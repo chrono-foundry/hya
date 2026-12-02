@@ -27,8 +27,10 @@
 //! deduplicated by hash within a session and deleted with it. A capture
 //! failure never fails the tool call: it only loses the snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_proto::event::FileStamp;
@@ -74,7 +76,7 @@ enum Prior {
 }
 
 /// What a file-changing call may touch, captured before it runs.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum Capture {
     /// The call changes no files this engine tracks.
     #[default]
@@ -90,21 +92,104 @@ enum Capture {
     Shell(Option<Box<GitCapture>>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GitCapture {
+    repo: Arc<GitRepo>,
+    before: Arc<GitState>,
+}
+
+#[derive(Debug)]
+struct GitRepo {
     root: PathBuf,
+    gitdir: PathBuf,
+    common: PathBuf,
+    dot_git: Option<Stat>,
+    commondir: Option<Stat>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HeadFingerprint {
+    head: Stat,
+    refs: Vec<(String, Option<Stat>)>,
+    packed_refs: Option<Stat>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint {
+    head: HeadFingerprint,
+    index: Option<Stat>,
+    exclude: Option<Stat>,
+}
+
+#[derive(Debug)]
+struct GitState {
     tree: Option<String>,
     dirty: BTreeMap<String, Prior>,
     skip: Option<String>,
+    cut: Option<(u64, u64)>,
+    fingerprint: Option<Fingerprint>,
+}
+
+impl GitState {
+    fn matches(&self, cut: Option<(u64, u64)>, fingerprint: &Option<Fingerprint>) -> bool {
+        cut.is_some()
+            && cut == self.cut
+            && fingerprint.is_some()
+            && *fingerprint == self.fingerprint
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GitCache(Mutex<VecDeque<(Arc<GitRepo>, Arc<GitState>)>>);
+
+impl GitCache {
+    fn get(&self, root: &Path) -> Option<(Arc<GitRepo>, Arc<GitState>)> {
+        let mut entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = entries.iter().position(|(repo, _)| repo.root == root)?;
+        let entry = entries.remove(index)?;
+        entries.push_front(entry.clone());
+        Some(entry)
+    }
+
+    fn put(&self, repo: Arc<GitRepo>, state: Arc<GitState>) {
+        let mut entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|(cached, _)| cached.root != repo.root);
+        entries.push_front((repo, state));
+        entries.truncate(16);
+    }
 }
 
 /// The paths a tool may read or change, with pre-call content for revert.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FileCapture(Capture);
 
 impl FileCapture {
     /// Capture a tool's reads or potential writes before execution.
     pub async fn full(tool: &str, input: &Value, workdir: &Path) -> Self {
+        Self::full_watched(tool, input, workdir, &super::WorkspaceWatches::default()).await
+    }
+
+    /// Use the runtime's worktree watch and Git snapshot cache.
+    pub async fn full_watched(
+        tool: &str,
+        input: &Value,
+        workdir: &Path,
+        watches: &super::WorkspaceWatches,
+    ) -> Self {
         match tool {
             "read" | "lsp" | "grep" => {
                 let path = text(input, "path")
@@ -122,7 +207,7 @@ impl FileCapture {
             }
             "bash" | "shell" if text(input, "command").is_some() => {
                 let cwd = text(input, "cwd").map(|cwd| resolve(workdir, cwd));
-                Self::git(cwd.as_deref().unwrap_or(workdir), workdir).await
+                Self::git(cwd.as_deref().unwrap_or(workdir), workdir, watches).await
             }
             _ => Self::default(),
         }
@@ -137,10 +222,32 @@ impl FileCapture {
         Self(Capture::Paths(captured))
     }
 
-    async fn git(cwd: &Path, workdir: &Path) -> Self {
+    async fn git(cwd: &Path, workdir: &Path, watches: &super::WorkspaceWatches) -> Self {
         Self(Capture::Shell(
-            GitCapture::before(cwd, workdir).await.map(Box::new),
+            GitCapture::before(cwd, workdir, watches)
+                .await
+                .map(Box::new),
         ))
+    }
+
+    /// Check both sides of the snapshot fence without starting Git.
+    pub async fn shell_unchanged(&self, watches: &super::WorkspaceWatches) -> bool {
+        let Capture::Shell(Some(capture)) = &self.0 else {
+            return false;
+        };
+        let cut = watches.git_cut(&capture.repo.root).await;
+        capture.before.matches(cut, &capture.repo.fingerprint())
+    }
+
+    /// Whether a canonical shell directory still belongs to this capture's checkout.
+    pub fn covers_shell_cwd(&self, cwd: &Path) -> bool {
+        if let Capture::Shell(Some(capture)) = &self.0
+            && let Some((root, marker)) = git_checkout(cwd)
+        {
+            capture.repo.root == root && capture.repo.dot_git.as_ref() == Some(&marker)
+        } else {
+            false
+        }
     }
 
     /// Whether finishing this capture can allocate revert blobs.
@@ -184,6 +291,30 @@ impl FileCapture {
         workspace: (&super::WorkspaceWatches, &Path),
         budget: &mut BlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
+        self.finish_span(
+            store,
+            session,
+            message,
+            Some(call),
+            output,
+            workspace,
+            budget,
+        )
+        .await
+    }
+
+    /// Finish a shell interval. A shared interval has no individual call ID.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_span(
+        self,
+        store: &SessionStore,
+        session: SessionId,
+        message: MessageId,
+        call: Option<ToolCallId>,
+        output: Option<&Value>,
+        workspace: (&super::WorkspaceWatches, &Path),
+        budget: &mut BlobBudget,
+    ) -> Result<CapturedFiles, CoreError> {
         if matches!(self.0, Capture::None) {
             return Ok((Vec::new(), None, Vec::new()));
         }
@@ -209,6 +340,7 @@ impl FileCapture {
                 call,
                 output,
                 std::mem::take(&mut watch.files),
+                watches,
                 budget,
             )
             .await?;
@@ -222,9 +354,10 @@ impl FileCapture {
         store: &SessionStore,
         session: SessionId,
         message: MessageId,
-        call: ToolCallId,
+        call: Option<ToolCallId>,
         output: Option<&Value>,
         shell_changes: Vec<FileStamp>,
+        watches: &super::WorkspaceWatches,
         budget: &mut BlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         let mut stamps = Vec::new();
@@ -272,7 +405,7 @@ impl FileCapture {
             }
             Capture::Shell(capture) => {
                 let changed = match capture {
-                    Some(capture) => capture.after().await,
+                    Some(capture) => capture.after(watches).await,
                     None => Vec::new(),
                 };
                 for (path, _) in &changed {
@@ -306,7 +439,7 @@ impl FileCapture {
             Some(Event::FilesChanged {
                 session,
                 message,
-                call: Some(call),
+                call,
                 files,
             }),
             stamps,
@@ -528,64 +661,112 @@ fn split_nul(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|entry| String::from_utf8_lossy(entry).into_owned())
 }
 
-impl GitCapture {
-    async fn before(cwd: &Path, workdir: &Path) -> Option<Self> {
-        let top = git(cwd, &["rev-parse", "--show-toplevel"]).await?;
-        let root = PathBuf::from(String::from_utf8_lossy(&top).trim());
-        if root.as_os_str().is_empty() {
+impl Stat {
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: if meta.is_dir() { 0 } else { meta.size() },
+                mtime: if meta.is_dir() {
+                    (0, 0)
+                } else {
+                    (meta.mtime(), meta.mtime_nsec())
+                },
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl GitRepo {
+    fn from_marker(root: &Path) -> Option<Self> {
+        let marker = root.join(".git");
+        let dot_git = Stat::read(&marker).ok()?;
+        let gitdir = if marker.is_dir() {
+            marker.canonicalize().ok()?
+        } else {
+            let pointer = std::fs::read_to_string(&marker).ok()?;
+            root.join(pointer.trim_end().strip_prefix("gitdir: ")?)
+                .canonicalize()
+                .ok()?
+        };
+        let common_path = gitdir.join("commondir");
+        let commondir = Stat::read(&common_path).ok()?;
+        let common = if commondir.is_some() {
+            gitdir
+                .join(std::fs::read_to_string(common_path).ok()?.trim_end())
+                .canonicalize()
+                .ok()?
+        } else {
+            gitdir.clone()
+        };
+        Some(Self {
+            root: root.to_owned(),
+            gitdir,
+            common,
+            dot_git,
+            commondir,
+        })
+    }
+
+    fn fingerprint(&self) -> Option<Fingerprint> {
+        if Stat::read(&self.root.join(".git")).ok()? != self.dot_git
+            || Stat::read(&self.gitdir.join("commondir")).ok()? != self.commondir
+        {
             return None;
         }
-        // Tool artifacts under `<workdir>/.hya/` are the engine's own files.
-        // `--show-toplevel` is canonical; the workdir may not be.
-        let skip = [
-            workdir.to_path_buf(),
-            workdir
-                .canonicalize()
-                .unwrap_or_else(|_| workdir.to_path_buf()),
-        ]
-        .iter()
-        .find_map(|base| {
-            base.join(".hya")
-                .strip_prefix(&root)
-                .ok()
-                .map(|rel| format!("{}/", rel.to_string_lossy()))
-        });
-        let tree = head_tree(&root).await;
-        let mut capture = Self {
-            root,
-            tree,
-            dirty: BTreeMap::new(),
-            skip,
-        };
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        for rel in capture.status().await? {
-            let path = capture.root.join(&rel);
-            let budget_left = files < MAX_DIRTY_FILES && bytes < MAX_DIRTY_BYTES;
-            let limit = if budget_left {
-                MAX_FILE_BYTES.min(MAX_DIRTY_BYTES - bytes)
-            } else {
-                0
-            };
-            let prior = read_prior_within(&path, limit).await;
-            if let Prior::Content(content) = &prior {
-                files += 1;
-                bytes += content.len() as u64;
+        let head_path = self.gitdir.join("HEAD");
+        let head = Stat::read(&head_path).ok()??;
+        let mut contents = std::fs::read_to_string(head_path).ok()?;
+        let mut refs = Vec::new();
+        while let Some(target) = contents.trim_end().strip_prefix("ref: ") {
+            // Git also bounds symbolic-ref resolution. Per-worktree refs
+            // stay in gitdir while ordinary branch refs live in commondir.
+            if refs.len() == 5
+                || !target.starts_with("refs/")
+                || !Path::new(target)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return None;
             }
-            capture.dirty.insert(rel, prior);
+            let dir = if ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+                .iter()
+                .any(|prefix| target.starts_with(prefix))
+            {
+                &self.gitdir
+            } else {
+                &self.common
+            };
+            let path = dir.join(target);
+            let stamp = Stat::read(&path).ok()?;
+            let exists = stamp.is_some();
+            refs.push((target.to_owned(), stamp));
+            if !exists {
+                break;
+            }
+            contents = std::fs::read_to_string(path).ok()?;
         }
-        Some(capture)
+        Some(Fingerprint {
+            head: HeadFingerprint {
+                head,
+                refs,
+                packed_refs: Stat::read(&self.common.join("packed-refs")).ok()?,
+            },
+            index: Stat::read(&self.gitdir.join("index")).ok()?,
+            exclude: Stat::read(&self.common.join("info/exclude")).ok()?,
+        })
     }
 
-    fn skipped(&self, rel: &str) -> bool {
-        self.skip
-            .as_deref()
-            .is_some_and(|skip| rel.starts_with(skip))
-    }
-
-    /// Dirty paths (modified, added, deleted, untracked; never ignored),
-    /// relative to the work tree root.
-    async fn status(&self) -> Option<Vec<String>> {
+    async fn state(
+        &self,
+        cut: Option<(u64, u64)>,
+        fingerprint: Option<Fingerprint>,
+        tree: Option<String>,
+        skip: Option<String>,
+    ) -> Option<Arc<GitState>> {
         let out = git(
             &self.root,
             &[
@@ -597,29 +778,176 @@ impl GitCapture {
             ],
         )
         .await?;
-        Some(
-            split_nul(&out)
-                .filter_map(|entry| entry.get(3..).map(str::to_owned))
-                .filter(|rel| !self.skipped(rel))
-                .collect(),
-        )
+        let mut dirty = BTreeMap::new();
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        for entry in split_nul(&out) {
+            let Some(rel) = entry.get(3..) else { continue };
+            if skip.as_ref().is_some_and(|skip| rel.starts_with(skip)) {
+                continue;
+            }
+            let limit = if files < MAX_DIRTY_FILES && bytes < MAX_DIRTY_BYTES {
+                MAX_FILE_BYTES.min(MAX_DIRTY_BYTES - bytes)
+            } else {
+                0
+            };
+            let prior = read_prior_within(&self.root.join(rel), limit).await;
+            if let Prior::Content(content) = &prior {
+                files += 1;
+                bytes += content.len() as u64;
+            }
+            dirty.insert(rel.to_owned(), prior);
+        }
+        Some(Arc::new(GitState {
+            tree,
+            dirty,
+            skip,
+            cut,
+            fingerprint,
+        }))
+    }
+
+    async fn sample(
+        &self,
+        watches: &super::WorkspaceWatches,
+        cached: &Arc<GitState>,
+        skip: Option<String>,
+    ) -> Option<Arc<GitState>> {
+        let cut = watches.git_cut(&self.root).await;
+        let fingerprint = self.fingerprint();
+        if cached.matches(cut, &fingerprint) && skip == cached.skip {
+            return Some(cached.clone());
+        }
+        let tree = if fingerprint.as_ref().is_some_and(|fp| {
+            cached
+                .fingerprint
+                .as_ref()
+                .is_some_and(|old| fp.head == old.head)
+        }) {
+            cached.tree.clone()
+        } else {
+            head_tree(&self.root).await
+        };
+        self.state(cut, fingerprint, tree, skip).await
+    }
+}
+
+fn git_checkout(cwd: &Path) -> Option<(&Path, Stat)> {
+    cwd.ancestors().find_map(|dir| {
+        Stat::read(&dir.join(".git"))
+            .ok()?
+            .map(|stamp| (dir, stamp))
+    })
+}
+
+impl GitCapture {
+    async fn before(cwd: &Path, workdir: &Path, watches: &super::WorkspaceWatches) -> Option<Self> {
+        let cwd = cwd.canonicalize().ok()?;
+        let workdir = workdir.canonicalize().ok()?;
+        let skip_for = |root: &Path| {
+            workdir
+                .join(".hya")
+                .strip_prefix(root)
+                .ok()
+                .map(|rel| format!("{}/", rel.to_string_lossy()))
+        };
+        let marker = git_checkout(&cwd);
+        let cached = marker.as_ref().and_then(|(root, stamp)| {
+            let (repo, state) = watches.git.get(root)?;
+            (repo.dot_git.as_ref() == Some(stamp)
+                && Stat::read(&repo.gitdir.join("commondir")).ok()? == repo.commondir)
+                .then_some((repo, state))
+        });
+        let (repo, before) = if let Some((repo, cached)) = cached {
+            let before = repo.sample(watches, &cached, skip_for(&repo.root)).await?;
+            (repo, before)
+        } else {
+            // Sample metadata before the first Git command. If it changes
+            // during discovery the tree must be resolved again.
+            let layout = marker
+                .as_ref()
+                .and_then(|(root, _)| GitRepo::from_marker(root));
+            let cut = match &layout {
+                Some(repo) => watches.git_cut(&repo.root).await,
+                None => None,
+            };
+            let prior_fp = layout.as_ref().and_then(GitRepo::fingerprint);
+            let out = git_output(
+                &cwd,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--show-toplevel",
+                    "--absolute-git-dir",
+                    "--git-common-dir",
+                    "HEAD^{tree}",
+                ],
+            )
+            .await?;
+            let mut lines = std::str::from_utf8(&out.stdout).ok()?.lines();
+            let root = PathBuf::from(lines.next()?);
+            let gitdir = PathBuf::from(lines.next()?);
+            let common = PathBuf::from(lines.next()?);
+            if !root.is_absolute() || !gitdir.is_absolute() || !common.is_absolute() {
+                return None;
+            }
+            let dot_git = Stat::read(&root.join(".git")).ok()?;
+            let commondir = Stat::read(&gitdir.join("commondir")).ok()?;
+            let repo = Arc::new(GitRepo {
+                root,
+                gitdir,
+                common,
+                dot_git,
+                commondir,
+            });
+            let same_layout = layout.is_some_and(|old| {
+                old.root == repo.root && old.gitdir == repo.gitdir && old.common == repo.common
+            });
+            let cut = cut.filter(|_| same_layout);
+            let fingerprint = if same_layout { prior_fp } else { None };
+            let tree = if same_layout && fingerprint != repo.fingerprint() {
+                head_tree(&repo.root).await
+            } else if out.status.success() {
+                lines.next().map(str::to_owned)
+            } else {
+                None
+            };
+            let before = repo
+                .state(cut, fingerprint, tree, skip_for(&repo.root))
+                .await?;
+            (repo, before)
+        };
+        watches.git.put(repo.clone(), before.clone());
+        Some(Self { repo, before })
     }
 
     /// Paths the command changed, each with its prior state.
-    async fn after(self) -> Vec<(PathBuf, Prior)> {
-        let Some(dirty_after) = self.status().await else {
+    async fn after(self, watches: &super::WorkspaceWatches) -> Vec<(PathBuf, Prior)> {
+        let Some(after) = self
+            .repo
+            .sample(watches, &self.before, self.before.skip.clone())
+            .await
+        else {
             return Vec::new();
         };
-        let mut candidates: BTreeSet<String> = self.dirty.keys().cloned().collect();
-        candidates.extend(dirty_after);
-        let tree_after = head_tree(&self.root).await;
-        if tree_after != self.tree {
+        if Arc::ptr_eq(&after, &self.before) {
+            return Vec::new();
+        }
+        let mut candidates: BTreeSet<String> = self
+            .before
+            .dirty
+            .keys()
+            .chain(after.dirty.keys())
+            .cloned()
+            .collect();
+        let tree_after = &after.tree;
+        if *tree_after != self.before.tree {
             // The command moved HEAD (commit, checkout, reset): every path
             // that differs between the two trees is a candidate too.
-            let listed = match (&self.tree, &tree_after) {
+            let listed = match (&self.before.tree, tree_after) {
                 (Some(before), Some(after)) => {
                     git(
-                        &self.root,
+                        &self.repo.root,
                         &[
                             "diff-tree",
                             "-r",
@@ -633,21 +961,35 @@ impl GitCapture {
                     .await
                 }
                 (None, Some(after)) => {
-                    git(&self.root, &["ls-tree", "-r", "--name-only", "-z", after]).await
+                    git(
+                        &self.repo.root,
+                        &["ls-tree", "-r", "--name-only", "-z", after],
+                    )
+                    .await
                 }
                 (Some(before), None) => {
-                    git(&self.root, &["ls-tree", "-r", "--name-only", "-z", before]).await
+                    git(
+                        &self.repo.root,
+                        &["ls-tree", "-r", "--name-only", "-z", before],
+                    )
+                    .await
                 }
                 (None, None) => None,
             };
             if let Some(listed) = listed {
-                candidates.extend(split_nul(&listed).filter(|rel| !self.skipped(rel)));
+                candidates.extend(split_nul(&listed).filter(|rel| {
+                    !self
+                        .before
+                        .skip
+                        .as_ref()
+                        .is_some_and(|skip| rel.starts_with(skip))
+                }));
             }
         }
         let mut changed = Vec::new();
         for rel in candidates {
-            let path = self.root.join(&rel);
-            let prior = match self.dirty.get(&rel) {
+            let path = self.repo.root.join(&rel);
+            let prior = match self.before.dirty.get(&rel) {
                 Some(prior) => prior.clone(),
                 None => self.clean_prior(&rel).await,
             };
@@ -655,17 +997,18 @@ impl GitCapture {
                 changed.push((path, prior));
             }
         }
+        watches.git.put(self.repo, after);
         changed
     }
 
     /// Prior content of a path that was clean before the command: its blob
     /// in the `HEAD` tree, or absent.
     async fn clean_prior(&self, rel: &str) -> Prior {
-        let Some(tree) = &self.tree else {
+        let Some(tree) = &self.before.tree else {
             return Prior::Absent;
         };
         let spec = format!("{tree}:{rel}");
-        let Some(size) = git(&self.root, &["cat-file", "-s", &spec]).await else {
+        let Some(size) = git(&self.repo.root, &["cat-file", "-s", &spec]).await else {
             return Prior::Absent;
         };
         let size: u64 = String::from_utf8_lossy(&size).trim().parse().unwrap_or(0);
@@ -678,7 +1021,7 @@ impl GitCapture {
                 reason: "too_large",
             };
         }
-        match git(&self.root, &["cat-file", "blob", &spec]).await {
+        match git(&self.repo.root, &["cat-file", "blob", &spec]).await {
             Some(bytes) => Prior::Content(bytes),
             None => Prior::Omitted {
                 signature: Signature {
@@ -988,7 +1331,8 @@ mod tests {
             let expected_key = expected.and_then(|path| ResourceKey::for_path(workdir, path));
 
             // Use the repo-wide capture so an unexpected write elsewhere is visible.
-            let capture = FileCapture::git(workdir, workdir).await;
+            let watches = crate::kernel::WorkspaceWatches::default();
+            let capture = FileCapture::git(workdir, workdir, &watches).await;
             assert!(matches!(&capture.0, Capture::Shell(Some(_))));
             let output = resolved.tool.execute(&ctx, input).await.unwrap();
             let (_, changes, _) = capture
@@ -996,9 +1340,10 @@ mod tests {
                     &store,
                     session,
                     MessageId::new(),
-                    ToolCallId::new(),
+                    Some(ToolCallId::new()),
                     Some(&output),
                     Vec::new(),
+                    &watches,
                     &mut BlobBudget::default(),
                 )
                 .await
@@ -1016,6 +1361,102 @@ mod tests {
                 (observed, _, _) => panic!("{name} observed unexpected effects: {observed:?}"),
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_git_metadata_invalidation(linked: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        let run = |root: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&main, &["init", "-q"]);
+        std::fs::write(main.join("tracked"), "old").unwrap();
+        run(&main, &["add", "tracked"]);
+        run(&main, &["commit", "-qm", "baseline"]);
+        let root = if linked {
+            let linked = tmp.path().join("linked");
+            run(
+                &main,
+                &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+            );
+            assert!(linked.join(".git").is_file());
+            linked
+        } else {
+            main.clone()
+        };
+        let watches = crate::kernel::WorkspaceWatches::default();
+        std::fs::write(root.join("tracked"), "new").unwrap();
+        let initial = GitCapture::before(&root, &root, &watches).await.unwrap();
+        let cut = initial.before.cut.expect("native Git worktree watch");
+        assert!(initial.before.dirty.contains_key("tracked"));
+        if linked {
+            assert_eq!(
+                initial.repo.common,
+                main.join(".git").canonicalize().unwrap()
+            );
+            assert_ne!(initial.repo.gitdir, initial.repo.common);
+        }
+        for args in [
+            &["add", "tracked"][..],
+            &["commit", "-qm", "changed"],
+            &["checkout", "-qb", "same-tree"],
+            &["pack-refs", "--all", "--prune"],
+            &["reset", "--soft", "HEAD^"],
+        ] {
+            let span = GitCapture::before(&root, &root, &watches).await.unwrap();
+            let before = span.before.clone();
+            run(&root, args);
+            // Each operation above changes metadata while leaving the working file alone.
+            assert_eq!(watches.git_cut(&root).await, Some(cut), "{args:?}");
+            assert!(span.after(&watches).await.is_empty(), "{args:?}");
+            let next = GitCapture::before(&root, &root, &watches).await.unwrap();
+            assert_ne!(next.before.fingerprint, before.fingerprint, "{args:?}");
+            assert_eq!(next.before.tree, head_tree(&root).await, "{args:?}");
+            assert_eq!(
+                next.before.dirty.contains_key("tracked"),
+                matches!(args[0], "add" | "reset"),
+                "{args:?}"
+            );
+            let (_, cached) = watches.git.get(&root).unwrap();
+            assert!(Arc::ptr_eq(&cached, &next.before));
+        }
+
+        // An external write between spans must be refreshed before the next command.
+        std::fs::write(root.join("tracked"), "external").unwrap();
+        let next = GitCapture::before(&root, &root, &watches).await.unwrap();
+        assert!(
+            matches!(&next.before.dirty["tracked"], Prior::Content(bytes) if bytes == b"external")
+        );
+        assert!(next.after(&watches).await.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn git_metadata_invalidates_clean_worktree_cut() {
+        check_git_metadata_invalidation(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linked_worktree_git_metadata_invalidates_clean_worktree_cut() {
+        check_git_metadata_invalidation(true).await;
     }
 
     #[tokio::test]
@@ -1049,32 +1490,31 @@ mod tests {
             "fixture",
         ]);
         for sample in 0..5 {
-            let (mut before, mut body, mut after) = (0., 0., 0.);
-            for _ in 0..32 {
-                let t = Instant::now();
-                let capture = GitCapture::before(&root, &root).await.unwrap();
-                before += t.elapsed().as_secs_f64();
-                let t = Instant::now();
+            let watches = crate::kernel::WorkspaceWatches::default();
+            let t = Instant::now();
+            let capture = GitCapture::before(&root, &root, &watches).await.unwrap();
+            let before = t.elapsed();
+            let t = Instant::now();
+            for _ in 0..16 {
                 let output = tokio::process::Command::new("bash")
                     .args(["-c", "true"])
                     .current_dir(&root)
                     .output()
                     .await
                     .unwrap();
-                body += t.elapsed().as_secs_f64();
                 assert!(output.status.success());
-                let t = Instant::now();
-                let changed = capture.after().await;
-                after += t.elapsed().as_secs_f64();
-                assert!(changed.is_empty());
             }
-            let us = 1e6 / 32.;
+            let body = t.elapsed();
+            let t = Instant::now();
+            assert!(capture.after(&watches).await.is_empty());
+            let after = t.elapsed();
+            let us = 1e6 / 16.;
             println!(
                 "git_capture sample={sample} before_us={:.3} bash_us={:.3} after_us={:.3} capture_us={:.3}",
-                before * us,
-                body * us,
-                after * us,
-                (before + after) * us
+                before.as_secs_f64() * us,
+                body.as_secs_f64() * us,
+                after.as_secs_f64() * us,
+                (before + after).as_secs_f64() * us
             );
         }
     }
@@ -1194,9 +1634,10 @@ mod tests {
                 &store,
                 session,
                 MessageId::new(),
-                ToolCallId::new(),
+                Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BlobBudget::default(),
             )
             .await
@@ -1321,9 +1762,10 @@ mod tests {
                 &store,
                 session,
                 MessageId::new(),
-                ToolCallId::new(),
+                Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BlobBudget::default(),
             ),
         )
@@ -1386,9 +1828,10 @@ mod tests {
                 &store,
                 session,
                 MessageId::new(),
-                ToolCallId::new(),
+                Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BlobBudget::default(),
             ),
         )

@@ -270,6 +270,9 @@ impl SessionEngine {
                 .commit_tool_results_then(actor_claim, session, results, move |envelopes| {
                     scope_optional_activation_hooks(session, activation, async move {
                         let deliveries = engine.publish_committed(envelopes);
+                        for on_commit in callbacks {
+                            on_commit();
+                        }
                         drop(completion);
                         drop(reservations);
                         engine.deliver_committed(deliveries).await;

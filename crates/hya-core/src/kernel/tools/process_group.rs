@@ -21,6 +21,7 @@ struct ShellJobContext {
 
 tokio::task_local! {
     static SHELL_JOB_CONTEXT: ShellJobContext;
+    static CAPTURE_JOBS: TaskTracker;
 }
 
 /// Let the Bash supervisor retain a workspace reservation and let the host
@@ -33,6 +34,11 @@ pub async fn with_shell_job_context<T>(
     SHELL_JOB_CONTEXT
         .scope(ShellJobContext { reservation, jobs }, execution)
         .await
+}
+
+/// Track this command separately so abandoned capture waits for its writes to stop.
+pub async fn track_capture_job<T>(jobs: TaskTracker, execution: impl Future<Output = T>) -> T {
+    CAPTURE_JOBS.scope(jobs, execution).await
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -114,7 +120,9 @@ impl BudgetGroup {
         let host_job = SHELL_JOB_CONTEXT
             .try_with(|host| (host.reservation.clone(), host.jobs.token()))
             .ok();
+        let capture_job = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
+            let _capture_job = capture_job;
             let (mut reservation, _tracked_job) = match host_job {
                 Some((reservation, tracked)) => (reservation, Some(tracked)),
                 None => (None, None),

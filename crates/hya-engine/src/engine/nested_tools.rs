@@ -213,12 +213,21 @@ impl NestedTools for TurnNestedTools {
                     Reservation::Stale => unreachable!("nested calls have no cached footprint"),
                 }
             };
-            let capture = Box::pin(file_snapshot::FileCapture::full(
-                resolved.tool.name(),
-                &input,
-                self.binding.workdir(),
-            ))
-            .await;
+            let name = resolved.tool.name();
+            let capture = if matches!(name, "bash" | "shell")
+                && call_effects(&self.engine, &self.binding, &resolved, &input).exclusivity
+                    != hya_tool::effects::Exclusivity::Exclusive
+            {
+                file_snapshot::FileCapture::default()
+            } else {
+                Box::pin(file_snapshot::FileCapture::full_watched(
+                    name,
+                    &input,
+                    self.binding.workdir(),
+                    &self.engine.workspace_watches,
+                ))
+                .await
+            };
             self.engine
                 .validate_actor_claim(self.actor_claim.as_ref())
                 .await

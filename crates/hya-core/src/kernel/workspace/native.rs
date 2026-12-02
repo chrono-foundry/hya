@@ -103,10 +103,11 @@ pub(super) struct Snapshot {
 pub(super) struct Filter {
     root: PathBuf,
     excluded: Vec<PathBuf>,
+    git: bool,
 }
 
 impl Filter {
-    pub fn new(root: PathBuf, db: Option<&DatabasePaths>) -> Self {
+    pub fn new(root: PathBuf, db: Option<&DatabasePaths>, git: bool) -> Self {
         let mut excluded = Vec::new();
         if let Some(db) = db {
             excluded.extend(
@@ -126,7 +127,11 @@ impl Filter {
                 excluded.push(PathBuf::from(name));
             }
         }
-        Self { root, excluded }
+        Self {
+            root,
+            excluded,
+            git,
+        }
     }
 
     // Tool calls may explicitly observe files through symlinks or outside the
@@ -137,6 +142,11 @@ impl Filter {
 
     pub fn contains(&self, path: &Path) -> bool {
         path.strip_prefix(&self.root).is_ok_and(|rel| {
+            if self.git {
+                // Git still reports tracked or unignored changes in directories
+                // omitted by workspace observations.
+                return !rel.components().any(|c| c.as_os_str() == ".git");
+            }
             !rel.components().any(|c| {
                 [".git", "target", "node_modules", ".venv", ".dev"]
                     .iter()
@@ -409,19 +419,24 @@ impl Monitor {
         filter: &Arc<Filter>,
         path: &Path,
     ) -> io::Result<Option<(u64, u64)>> {
+        let revision = self.revision(root, filter)?;
+        let watched = path
+            .parent()
+            .is_some_and(|parent| self.directories.contains_key(parent));
+        Ok(watched.then_some(revision))
+    }
+
+    pub(super) fn revision(&mut self, root: &Path, filter: &Arc<Filter>) -> io::Result<(u64, u64)> {
         let meta = fs::symlink_metadata(root)?;
         if self.root_id != (meta.dev(), meta.ino()) {
-            return Ok(None);
+            return Err(io::Error::other("workspace root replaced"));
         }
         let mut journal = lock(&self.journal);
         let topology = self.read_changes(filter, &mut journal)?;
         let revision = journal.rev;
         drop(journal);
         self.update_directories(topology, filter)?;
-        let watched = path
-            .parent()
-            .is_some_and(|parent| self.directories.contains_key(parent));
-        Ok(watched.then_some((self.watch_id, revision)))
+        Ok((self.watch_id, revision))
     }
 
     pub fn snapshot(
@@ -484,7 +499,7 @@ mod tests {
         let root = temp.path().canonicalize()?;
         let source = root.join("source");
         fs::write(&source, "old")?;
-        let filter = Arc::new(Filter::new(root.clone(), None));
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
         let mut monitor = Monitor::new(&root, filter.clone(), false)?;
         let first = monitor.path_revision(&root, &filter, &source)?;
         assert!(first.is_some());
@@ -503,7 +518,7 @@ mod tests {
         let root = temp.path().canonicalize()?;
         let source = root.join("source");
         fs::write(&source, "old")?;
-        let filter = Arc::new(Filter::new(root.clone(), None));
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
         let session = SessionId::new();
         let mut monitor = Monitor::new(&root, filter.clone(), true)?;
         let snapshot = monitor.snapshot(&root, &filter, session)?;
@@ -541,7 +556,7 @@ mod tests {
         let link = root.join("link");
         symlink(&outside, &link)?;
 
-        let filter = Arc::new(Filter::new(root.clone(), None));
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
         let mut monitor = Monitor::new(&root, filter.clone(), false)?;
         // A stale topology event can name a real directory below a symlink.
         monitor.update_directories(BTreeSet::from([link.join("nested")]), &filter)?;
@@ -557,7 +572,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?.join("workspace");
         fs::create_dir(&root)?;
-        let filter = Arc::new(Filter::new(root.clone(), None));
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
         let mut monitor = Monitor::new(&root, filter.clone(), false)?;
 
         let moved = root.with_file_name("moved");

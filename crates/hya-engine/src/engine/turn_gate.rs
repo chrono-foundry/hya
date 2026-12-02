@@ -50,6 +50,7 @@ tokio::task_local! {
 /// the cause recorded when the engine cancelled it.
 struct ActiveTurn {
     id: u64,
+    holders: usize,
     grant_lifetime: GrantLifetime,
     cancel: CancellationToken,
     cause: Option<FinishCause>,
@@ -123,6 +124,7 @@ impl TurnGate {
             session,
             ActiveTurn {
                 id,
+                holders: 1,
                 grant_lifetime: self.grants.lifetime(session),
                 cancel: CancellationToken::new(),
                 cause: None,
@@ -381,15 +383,50 @@ impl TurnGate {
         token
     }
 
+    /// Keep admission closed until an in-flight shell records its file changes.
+    pub(super) fn hold(
+        self: &Arc<Self>,
+        session: SessionId,
+        message: MessageId,
+    ) -> Option<TurnHold> {
+        let mut state = self.state();
+        let turn = state.active.get_mut(&session)?;
+        if turn.message != Some(message) {
+            return None;
+        }
+        turn.holders += 1;
+        Some(TurnHold {
+            gate: self.clone(),
+            session,
+            id: turn.id,
+        })
+    }
+
     fn release(&self, session: SessionId, id: u64) {
         {
             let mut state = self.state();
-            if state.active.get(&session).is_none_or(|turn| turn.id != id) {
+            let Some(turn) = state.active.get_mut(&session).filter(|turn| turn.id == id) else {
+                return;
+            };
+            turn.holders -= 1;
+            if turn.holders != 0 {
                 return;
             }
             state.active.remove(&session);
         }
         self.released.notify_waiters();
+    }
+}
+
+pub(super) struct TurnHold {
+    gate: Arc<TurnGate>,
+    session: SessionId,
+    id: u64,
+}
+
+impl Drop for TurnHold {
+    fn drop(&mut self) {
+        self.gate.release(self.session, self.id);
     }
 }
 

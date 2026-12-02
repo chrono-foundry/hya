@@ -23,6 +23,7 @@ use crate::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
 use crate::{AgentResourcePolicy, TurnBinding};
 
 mod bash_artifact;
+mod bash_capture;
 mod driven;
 #[cfg(test)]
 mod driven_tests;

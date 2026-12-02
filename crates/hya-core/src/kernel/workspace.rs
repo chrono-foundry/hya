@@ -33,6 +33,9 @@ use {
 /// directories. Files a tool observes in skipped trees are checked by metadata.
 #[derive(Default, Clone)]
 pub struct WorkspaceWatches {
+    pub(super) git: Arc<file_snapshot::GitCache>,
+    #[cfg(target_os = "linux")]
+    git_roots: Arc<Mutex<VecDeque<Arc<Root>>>>,
     #[cfg(target_os = "linux")]
     roots: Arc<Mutex<VecDeque<Arc<Root>>>>,
 }
@@ -178,7 +181,7 @@ impl WorkspaceWatches {
             let collect_initial = inventory && view.session.files.is_empty() && overlay.is_empty();
             let result = tokio::task::spawn_blocking(move || {
                 let path = path.canonicalize()?;
-                let root = watches.root(path, db.as_ref());
+                let root = watches.root(path, db.as_ref(), false);
                 let Some(snapshot) = root.snapshot(session, collect_initial)? else {
                     return Ok(None);
                 };
@@ -238,19 +241,42 @@ impl WorkspaceWatches {
         }
     }
 
+    /// A repo-wide revision for Git capture, independent of session readers.
+    pub(super) async fn git_cut(&self, path: &Path) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let watches = self.clone();
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let root = watches.root(path, None, true);
+                root.with_monitor(false, |monitor| monitor.revision(&root.path, &root.filter))
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    fn root(&self, path: PathBuf, db: Option<&hya_store::DatabasePaths>) -> Arc<Root> {
+    fn root(&self, path: PathBuf, db: Option<&hya_store::DatabasePaths>, git: bool) -> Arc<Root> {
         // Bound inotify instances in a long-lived daemon. Evicted readers
         // reconcile with their durable W on their next visit.
         const MAX_ROOTS: usize = 16;
-        let mut roots = lock(&self.roots);
+        let mut roots = lock(if git { &self.git_roots } else { &self.roots });
         let root = roots
             .iter()
             .position(|r| r.path == path)
             .and_then(|i| roots.remove(i))
             .unwrap_or_else(|| {
                 Arc::new(Root {
-                    filter: Arc::new(Filter::new(path.clone(), db)),
+                    filter: Arc::new(Filter::new(path.clone(), db, git)),
                     path,
                     monitor: Mutex::default(),
                 })
@@ -271,12 +297,22 @@ impl WorkspaceWatches {
 #[cfg(target_os = "linux")]
 impl Root {
     fn snapshot(&self, session: SessionId, collect_initial: bool) -> io::Result<Option<Snapshot>> {
+        self.with_monitor(collect_initial, |monitor| {
+            monitor.snapshot(&self.path, &self.filter, session)
+        })
+    }
+
+    fn with_monitor<T>(
+        &self,
+        collect_initial: bool,
+        mut read: impl FnMut(&mut Monitor) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let mut slot = lock(&self.monitor);
         if slot.retry_after.is_some_and(|t| t > Instant::now()) {
             return Ok(None);
         }
         if let Some(monitor) = slot.active.as_mut() {
-            match monitor.snapshot(&self.path, &self.filter, session) {
+            match read(monitor) {
                 Ok(snapshot) => return Ok(Some(snapshot)),
                 Err(error) => {
                     tracing::warn!(path=%self.path.display(),%error,"restarting workspace watch")
@@ -286,10 +322,10 @@ impl Root {
         }
         slot.retry_after = Some(Instant::now() + Duration::from_secs(30));
         let mut monitor = Monitor::new(&self.path, self.filter.clone(), collect_initial)?;
-        let snapshot = monitor.snapshot(&self.path, &self.filter, session)?;
+        let result = read(&mut monitor)?;
         slot.active = Some(monitor);
         slot.retry_after = None;
-        Ok(Some(snapshot))
+        Ok(Some(result))
     }
 
     fn collect(
@@ -468,7 +504,7 @@ mod tests {
         }
         for sample in 0..5 {
             let watch = WorkspaceWatches::default();
-            let root = watch.root(dir.clone(), None);
+            let root = watch.root(dir.clone(), None, false);
             let session = SessionId::new();
             let t = Instant::now();
             let snapshot = root.snapshot(session, true)?.expect("watch is supported");
@@ -504,7 +540,7 @@ mod tests {
     fn collects_source_changes_and_polls_known_files_in_pruned_trees() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?;
-        let root = WorkspaceWatches::default().root(path.clone(), None);
+        let root = WorkspaceWatches::default().root(path.clone(), None, false);
         let session = SessionId::new();
         let source = path.join("src");
         let target = path.join("target/debug");

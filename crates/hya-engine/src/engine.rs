@@ -224,6 +224,9 @@ impl Clone for SessionEngine {
     }
 }
 
+/// Runs once a staged event's transaction commits.
+pub type OnStagedCommit = Option<Box<dyn FnOnce() + Send>>;
+
 impl SessionEngine {
     /// Set transient MCP sources for this session alone. Pass an empty list
     /// when the owning transport closes.
