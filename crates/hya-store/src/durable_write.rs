@@ -90,6 +90,7 @@ pub(super) enum DurableWrite {
     Snapshot {
         session: SessionId,
         seq: u64,
+        reducers_epoch: u64,
         payload: Vec<u8>,
     },
 }

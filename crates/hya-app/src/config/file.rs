@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -93,6 +93,8 @@ pub(crate) struct FileConfig {
     /// Context-window settings (`context:` block).
     #[serde(default)]
     context: Option<ContextFile>,
+    /// Estimated in-process projection cache budget in bytes (default 1610612736).
+    pub(crate) projection_cache_budget_bytes: Option<NonZeroUsize>,
     /// Process-wide stream, step, and leaf tool admission.
     #[serde(default)]
     #[schemars(!default)]

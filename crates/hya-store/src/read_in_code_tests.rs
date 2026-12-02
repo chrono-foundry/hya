@@ -811,6 +811,7 @@ async fn read_in_code_writer_fanout() {
                                         DurableWrite::Snapshot {
                                             session,
                                             seq,
+                                            reducers_epoch: 0,
                                             payload: snapshot.clone(),
                                         },
                                         snapshot.len(),
@@ -882,4 +883,241 @@ async fn read_in_code_writer_fanout() {
             }
         }
     }
+}
+
+#[test]
+fn projection_estimator_matches_heap_through_growth_and_pruning() {
+    use crate::projection_size;
+    use hya_proto::{ProjectionReducer, ProjectionReducerRegistry, TodoItem, TodoStatus};
+    use serde_json::{Value, json};
+
+    struct Prune;
+    impl ProjectionReducer for Prune {
+        fn bundle_id(&self) -> &str {
+            "test/prune"
+        }
+
+        fn fold_extension(
+            &self,
+            projection: &mut Projection,
+            _: SessionId,
+            _: &str,
+            payload: &Value,
+        ) {
+            crate::measure_projection_reducer(projection, |projection, heap| {
+                heap.update_bundle(projection, self.bundle_id(), |entry| {
+                    *entry.or_insert(Value::Null) = payload.clone();
+                });
+            });
+        }
+    }
+
+    let session = SessionId::new();
+    let reducers = ProjectionReducerRegistry::new().with_reducer(Arc::new(Prune));
+    ALLOCATED.set(Some((0, 0)));
+    let mut projection = Arc::new(Projection::default());
+    let mut actual = ALLOCATED.take().unwrap().0;
+    let mut estimate = projection_size::projection_bytes(&projection);
+    let mut seq = 0;
+    let mut max_error = 0_f64;
+    let mut fold = |event| {
+        seq += 1;
+        let envelope = Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event,
+        };
+        ALLOCATED.set(Some((0, 0)));
+        projection_size::apply(
+            Arc::get_mut(&mut projection).unwrap(),
+            &mut estimate,
+            &envelope,
+            &reducers,
+        );
+        actual += ALLOCATED.take().unwrap().0;
+        assert_eq!(
+            estimate,
+            projection_size::projection_bytes(&projection),
+            "drift at seq {seq}"
+        );
+        let error = (estimate as f64 - actual as f64).abs() / actual as f64;
+        assert!(
+            error <= 0.2,
+            "seq {seq}: estimated={estimate} allocated={actual} error={error:.4}"
+        );
+        max_error = max_error.max(error);
+        (estimate, actual)
+    };
+
+    let mut messages = Vec::new();
+    let mut growth = (0, 0);
+    for index in 0..48 {
+        let message = MessageId::new();
+        let part = PartId::new();
+        messages.push((message, part));
+        fold(Event::MessageStarted {
+            session,
+            message,
+            role: Role::Assistant,
+            agent: Some("build".into()),
+            model: Some("fake/model".into()),
+        });
+        fold(Event::TextStart {
+            session,
+            message,
+            part,
+        });
+        growth = fold(Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: "x".repeat(2_153 + index * 32),
+        });
+    }
+    fold(Event::TodosUpdated {
+        session,
+        todos: (0..20)
+            .map(|index| TodoItem {
+                id: format!("todo-{index}"),
+                content: "follow up ".repeat(180),
+                status: TodoStatus::Pending,
+            })
+            .collect(),
+    });
+    fold(Event::Extension {
+        session,
+        bundle: "test/prune".into(),
+        kind: "grow".into(),
+        payload: json!(
+            (0..80)
+                .map(|_| json!({"text": "a".repeat(900)}))
+                .collect::<Vec<_>>()
+        ),
+    });
+    for _ in 0..20 {
+        fold(Event::Extension {
+            session,
+            bundle: "test/raw".into(),
+            kind: "grow".into(),
+            payload: json!({"text": "b".repeat(500)}),
+        });
+    }
+    let (message, part) = messages[0];
+    fold(Event::TextReplace {
+        session,
+        message,
+        part,
+        text: "replacement".into(),
+    });
+    let (message, part) = messages[1];
+    fold(Event::PartDeleted {
+        session,
+        message,
+        part,
+    });
+    let (message, _) = messages[5];
+    let reverted = fold(Event::SessionReverted {
+        session,
+        message,
+        files: vec![],
+    });
+    fold(Event::SessionUnreverted {
+        session,
+        files: vec![],
+    });
+    fold(Event::SessionReverted {
+        session,
+        message,
+        files: vec![],
+    });
+    fold(Event::MessageStarted {
+        session,
+        message: MessageId::new(),
+        role: Role::User,
+        agent: None,
+        model: None,
+    });
+    fold(Event::TodosUpdated {
+        session,
+        todos: vec![],
+    });
+    let shrunk = fold(Event::Extension {
+        session,
+        bundle: "test/prune".into(),
+        kind: "prune".into(),
+        payload: json!([]),
+    });
+    println!(
+        "projection estimate/allocated bytes: grow={growth:?} reverted={reverted:?} shrink={shrunk:?} max_error={:.4}% drift_bytes=0",
+        max_error * 100.0
+    );
+}
+
+#[test]
+fn projection_estimator_cleared_ordered_map_releases_capacity() {
+    use hya_proto::{ProjectionReducer, ProjectionReducerRegistry};
+    use serde_json::{Map, Value};
+
+    struct State;
+    impl ProjectionReducer for State {
+        fn bundle_id(&self) -> &str {
+            "test/object"
+        }
+
+        fn fold_extension(&self, projection: &mut Projection, _: SessionId, kind: &str, _: &Value) {
+            crate::measure_projection_reducer(projection, |projection, heap| {
+                heap.update_bundle(projection, self.bundle_id(), |entry| {
+                    let fields = entry
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .unwrap();
+                    if kind == "clear" {
+                        fields.clear();
+                    } else {
+                        for index in 0..20_000 {
+                            fields.insert(index.to_string(), Value::Bool(true));
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    let session = SessionId::new();
+    let reducers = ProjectionReducerRegistry::new().with_reducer(Arc::new(State));
+    ALLOCATED.set(Some((0, 0)));
+    let mut projection = Arc::new(Projection::default());
+    let mut actual = ALLOCATED.take().unwrap().0;
+    let mut estimate = crate::projection_size::projection_bytes(&projection);
+    for (index, kind) in ["grow", "clear"].into_iter().enumerate() {
+        let envelope = Envelope {
+            seq: EventSeq(index as u64 + 1),
+            ts_millis: 0,
+            event: Event::Extension {
+                session,
+                bundle: "test/object".into(),
+                kind: kind.into(),
+                payload: Value::Null,
+            },
+        };
+        ALLOCATED.set(Some((0, 0)));
+        crate::projection_size::apply(
+            Arc::get_mut(&mut projection).unwrap(),
+            &mut estimate,
+            &envelope,
+            &reducers,
+        );
+        actual += ALLOCATED.take().unwrap().0;
+        let error = (estimate as f64 - actual as f64).abs() / actual as f64;
+        println!(
+            "ordered map {kind}: estimated={estimate} allocated={actual} error={:.4}%",
+            error * 100.0
+        );
+        assert!(error < 0.15);
+        assert_eq!(
+            estimate,
+            crate::projection_size::projection_bytes(&projection)
+        );
+    }
+    assert!(actual < 2_000, "clear retained {actual} bytes");
 }

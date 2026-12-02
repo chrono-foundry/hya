@@ -47,6 +47,7 @@ profile = "bare"
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
 | `catalog_scopes` | `{max: usize, idle_ttl_secs: u64}` | `{max: 32, idle_ttl_secs: 1800}` | Cache size and idle timeout for per-Project bundle/plugin overlays. |
+| `projection_cache_budget_bytes` | Positive integer | `1610612736` | Estimated heap budget for cached session projections. |
 | `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
 | `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
 
@@ -163,6 +164,27 @@ The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
 and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
 Per-provider retry fields override it field by field, and the
 [retry environment variables](env-and-paths.md) take precedence.
+
+### `projection_cache_budget_bytes`
+
+The backend caches folded session state so repeated reads can replay only new
+events. A shared byte budget gives small sessions room to coexist and limits
+how much heap the in-process cache retains when sessions grow.
+
+Set this top-level field in `config.toml` or the selected profile, then restart
+the backend. For example, to give the cache 2 GiB, use this `config.toml`.
+
+```toml
+schema_version = 3
+projection_cache_budget_bytes = 2147483648
+```
+
+The field is an optional positive integer in bytes and defaults to
+`1610612736` (1.5 GiB). The backend evicts least recently used idle sessions
+first. When pinned projections reach 90% of the budget, new turns can receive
+the host overload error until active demand falls. The cache charges cached
+projections, versions still held by readers after replacement, and oversized
+pinned entries awaiting a checkpoint. Replay allocates memory separately.
 
 ### `admission`
 

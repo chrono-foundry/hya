@@ -2166,6 +2166,7 @@ name = "hya-store"
 version = "0.0.0"
 dependencies = [
  "futures",
+ "hashlink",
  "hya-paths",
  "hya-proto",
  "libc",

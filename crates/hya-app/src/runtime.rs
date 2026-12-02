@@ -1028,6 +1028,11 @@ async fn build_session_engine_with_mcp_defer(
     tool_config: (InvocationPolicy, config::EngineSettings),
     options: EngineBuildOptions,
 ) -> anyhow::Result<BuiltSessionEngine> {
+    let (invocation_policy, settings) = tool_config;
+    let store = match settings.file.projection_cache_budget_bytes {
+        Some(bytes) => store.with_projection_cache_budget(bytes),
+        None => store,
+    };
     let lifecycle = RuntimeTaskOwner::new();
     let owner_run_id = OwnerRunId::new();
     store
@@ -1044,7 +1049,6 @@ async fn build_session_engine_with_mcp_defer(
         .context("close turns a stopped process left open")?;
     crate::startup_trace::mark("interrupted_turns_recovered", None);
     crate::startup_trace::mark("store_recovery", None);
-    let (invocation_policy, settings) = tool_config;
     let builtins = settings.builtin_bundles().clone();
     let categories = Arc::new(settings.categories()?);
     let router = Arc::new(router);
@@ -1298,6 +1302,16 @@ async fn build_session_engine_with_mcp_defer(
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
     let started_services = native.start_services(&host_runtime).await?;
     engine.register_native_services(started_services.clone());
+    if !started_services.is_empty() {
+        spawn_service(
+            "service_projection_pins",
+            lifecycle.tasks.track_future(track_service_projection_pins(
+                Arc::downgrade(&engine),
+                engine.bus().subscribe(),
+                lifecycle.stop.clone(),
+            )),
+        );
+    }
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
@@ -1324,6 +1338,66 @@ async fn build_session_engine_with_mcp_defer(
         catalog_refresh,
         runtime_owner: owner_guard.disarm(),
     })
+}
+
+// The task owns the guards, so cancellation, exit and unwind release them.
+async fn track_service_projection_pins(
+    engine: std::sync::Weak<SessionEngine>,
+    mut events: tokio::sync::broadcast::Receiver<hya_proto::Envelope>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut pins = HashMap::new();
+    let mut discover = tokio::time::interval(Duration::from_secs(1));
+    let mut idle = tokio::time::interval(Duration::from_millis(100));
+    discover.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let (rescan, event) = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            _ = discover.tick() => (true, None),
+            _ = idle.tick(), if !pins.is_empty() => (false, None),
+            received = events.recv() => match received {
+                Ok(envelope) => (false, envelope.event.session()),
+                Err(RecvError::Lagged(_)) => (true, None),
+                Err(RecvError::Closed) => break,
+            },
+        };
+        let Some(engine) = engine.upgrade() else {
+            break;
+        };
+        if rescan {
+            let mut sessions = engine.store().in_memory_session_ids();
+            let indexed = tokio::select! {
+                () = stop.cancelled() => break,
+                result = engine.store().indexed_session_ids() => result,
+            };
+            match indexed {
+                Ok(indexed) => sessions.extend(indexed),
+                Err(error) => tracing::debug!(%error, "could not discover active service sessions"),
+            }
+            for session in sessions {
+                if engine.has_active_service_work(session) {
+                    pins.entry(session)
+                        .or_insert_with(|| engine.store().pin_projection(session));
+                }
+            }
+        }
+        if let Some(session) = event {
+            if engine.has_active_service_work(session) {
+                pins.entry(session)
+                    .or_insert_with(|| engine.store().pin_projection(session));
+            } else {
+                pins.remove(&session);
+            }
+        } else {
+            pins.retain(|session, _| engine.has_active_service_work(*session));
+        }
+    }
 }
 
 /// Spawn the long-lived runtime service `name` and record it as a `service`

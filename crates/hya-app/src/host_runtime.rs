@@ -146,6 +146,13 @@ impl AppHostRuntime {
         }
     }
 
+    fn pin_service_projection(&self, session: SessionId) -> Option<hya_store::ProjectionPinGuard> {
+        self.engine()
+            .ok()
+            .filter(|engine| engine.has_active_service_work(session))
+            .map(|engine| engine.store().pin_projection(session))
+    }
+
     /// Attach the constructed [`SessionEngine`] via a weak reference (avoiding
     /// an `Arc` cycle while enabling turn execution, hooks, catalog, and bus).
     pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
@@ -894,6 +901,7 @@ impl HostSessionStore for AppHostRuntime {
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, HostError> {
         self.on_host(async move {
+            let _pin = self.pin_service_projection(session);
             let appended = self.storage.append_events(session, claim, events).await?;
             if let Ok(engine) = self.engine() {
                 engine.publish_envelopes(appended.clone());
@@ -937,8 +945,11 @@ impl HostSessionStore for AppHostRuntime {
     }
 
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        self.on_host(async move { self.storage.read_projection(session).await })
-            .await
+        self.on_host(async move {
+            let _pin = self.pin_service_projection(session);
+            self.storage.read_projection(session).await
+        })
+        .await
     }
 
     async fn read_extension_state(
@@ -947,8 +958,11 @@ impl HostSessionStore for AppHostRuntime {
         bundle: &str,
     ) -> Result<Option<Value>, HostError> {
         let bundle = bundle.to_owned();
-        self.on_host(async move { self.storage.read_extension_state(session, &bundle).await })
-            .await
+        self.on_host(async move {
+            let _pin = self.pin_service_projection(session);
+            self.storage.read_extension_state(session, &bundle).await
+        })
+        .await
     }
 
     async fn session_metadata(

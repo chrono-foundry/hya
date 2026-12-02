@@ -158,6 +158,7 @@ schema_version = 3
 default_model = "@fast"
 permissions_file = "permissions.toml"
 permission_preset = "review"
+projection_cache_budget_bytes = 2147483648
 [roles]
 fast = ["anthropic/claude-sonnet", "openai/gpt-5"]
 [agents.main]
@@ -181,6 +182,7 @@ timeout_ms = 20000
 "#,
                 &[
                     "schema_version = 1",
+                    "schema_version = 3\nprojection_cache_budget_bytes = 0",
                     "schema_version = 3\n[admission]\nstreams = [0, 1, 1]",
                     "schema_version = 3\n[admission]\nsteps = [1, 1]",
                     "schema_version = 3\n[admission]\ntools = [1, 1, 1, 1]",
@@ -235,6 +237,7 @@ models_file = "catalog/review.toml"
 reasoning = "high"
 permissions_file = "permissions/review.toml"
 permission_preset = "review"
+projection_cache_budget_bytes = 2147483648
 [plugins.analyzer.config]
 strict = true
 [bundles."hya/network"]
@@ -245,6 +248,7 @@ model = "profile-judge"
                 &[
                     "schema_version = 3",
                     "extends = 1",
+                    "projection_cache_budget_bytes = -1",
                     "[context]\ntoken_accounting = 'typo'",
                 ][..],
             ),

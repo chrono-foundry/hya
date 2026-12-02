@@ -3314,3 +3314,91 @@ mod native_v3 {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn silent_service_projection_pin_is_discovered_and_released() {
+    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+
+    struct SilentService {
+        session: hya_proto::SessionId,
+        busy: AtomicBool,
+    }
+
+    #[async_trait]
+    impl NativeService for SilentService {
+        fn id(&self) -> &str {
+            "silent-test-service"
+        }
+        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+            Ok(())
+        }
+        async fn stop(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+        async fn health(&self) -> ServiceHealth {
+            ServiceHealth::healthy("ready")
+        }
+        fn is_session_busy(&self, session: hya_proto::SessionId) -> bool {
+            self.session == session && self.busy.load(Ordering::Acquire)
+        }
+    }
+
+    let engine = Arc::new(engine_with_catalog(catalog_with_agents(&["build"])).await);
+    let store = engine
+        .store()
+        .clone()
+        .with_projection_cache_budget(std::num::NonZeroUsize::new(5_200).unwrap());
+    let session = hya_proto::SessionId::new();
+    store
+        .append_events(
+            session,
+            vec![
+                Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: "build".into(),
+                    model: "fake/model".into(),
+                    workdir: ".".into(),
+                    project: None,
+                    kind: hya_proto::SessionKind::Project,
+                },
+                Event::SessionTitled {
+                    session,
+                    title: "x".repeat(4200),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    store.read_projection_shared(session).await.unwrap();
+
+    let service = Arc::new(SilentService {
+        session,
+        busy: AtomicBool::new(true),
+    });
+    engine.register_native_services(vec![service.clone()]);
+    let stop = CancellationToken::new();
+    let watcher = tokio::spawn(track_service_projection_pins(
+        Arc::downgrade(&engine),
+        engine.bus().subscribe(),
+        stop.clone(),
+    ));
+    let wait_for_pressure = async |expected| {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.projection_cache_under_pressure() != expected {
+                tick.tick().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for_pressure(true).await;
+    service.busy.store(false, Ordering::Release);
+    wait_for_pressure(false).await;
+    service.busy.store(true, Ordering::Release);
+    wait_for_pressure(true).await;
+    stop.cancel();
+    watcher.await.unwrap();
+    assert!(!store.projection_cache_under_pressure());
+}

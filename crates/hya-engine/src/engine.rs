@@ -242,7 +242,7 @@ impl SessionEngine {
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
         let runtime_owner = hya_proto::OwnerRunId::new();
-        let turn_gate = Arc::new(turn_gate::TurnGate::default());
+        let turn_gate = Arc::new(turn_gate::TurnGate::new(store.clone()));
         let artifacts = ArtifactPlane;
         Self {
             workspace_watches: Default::default(),
@@ -742,12 +742,12 @@ impl NativeReducerAdapter {
         inner: &dyn hya_runtime_abi::ProjectionReducer,
         projection: &mut hya_proto::Projection,
         ctx: &hya_runtime_abi::ExtensionEventContext,
+        heap: &mut hya_store::ProjectionHeapDelta,
     ) {
-        let state = projection
-            .extensions
-            .entry(ctx.bundle.clone())
-            .or_insert_with(|| inner.initial_state());
-        if inner.apply(state, ctx).is_err() {
+        let result = heap.update_bundle(projection, &ctx.bundle, |entry| {
+            inner.apply(entry.or_insert_with(|| inner.initial_state()), ctx)
+        });
+        if result.is_err() {
             return;
         }
         // A reducer's tool-output overrides become the parts' eviction notices,
@@ -769,7 +769,7 @@ impl NativeReducerAdapter {
                     .flat_map(|row| row.parts.iter_mut())
                     .find(|part| part.id() == replaced.part)
             {
-                *eviction_notice = Some(replaced.output);
+                heap.replace_eviction_notice(eviction_notice, replaced.output);
             }
             return;
         }
@@ -787,7 +787,7 @@ impl NativeReducerAdapter {
                 } = part
                     && let Some(output) = by_part.remove(id)
                 {
-                    *eviction_notice = Some(output);
+                    heap.replace_eviction_notice(eviction_notice, output);
                     if by_part.is_empty() {
                         return;
                     }
@@ -876,18 +876,19 @@ impl hya_proto::ProjectionReducer for NativeReducerAdapter {
             kind: kind.to_string(),
             payload: payload.clone(),
         };
-        if let Some(inner) = &self.inner {
-            Self::fold_owned(inner.as_ref(), projection, &ctx);
-        }
-        for observer in &self.observers {
-            let state = projection
-                .extensions
-                .entry(observer.bundle_id().to_string())
-                .or_insert_with(|| observer.initial_state());
-            if let Err(error) = observer.apply(state, &ctx) {
-                tracing::warn!(observer = observer.bundle_id(), %error, "observed event fold failed");
+        hya_store::measure_projection_reducer(projection, |projection, heap| {
+            if let Some(inner) = &self.inner {
+                Self::fold_owned(inner.as_ref(), projection, &ctx, heap);
             }
-        }
+            for observer in &self.observers {
+                let result = heap.update_bundle(projection, observer.bundle_id(), |entry| {
+                    observer.apply(entry.or_insert_with(|| observer.initial_state()), &ctx)
+                });
+                if let Err(error) = result {
+                    tracing::warn!(observer = observer.bundle_id(), %error, "observed event fold failed");
+                }
+            }
+        });
     }
 }
 

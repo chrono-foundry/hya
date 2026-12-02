@@ -30,6 +30,44 @@ The first live subscriber allocates the `EventBus` ring. A subscription receives
 - Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v2 `ProjectionReducer` into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
 - `Projection::apply` is idempotent on `seq <= last_seq`, allowing `hya-store` to cache serialized `projection_snapshot` checkpoints in SQLite and replay only the tail of new events on read.
 
+### Projection cache budget
+
+Each open `SessionStore` shares one in-process projection cache with its clones.
+Idle projections are evicted in least recently used order. Turns and active
+services pin sessions through reference-counted guards. If an active projection
+cannot fit after idle eviction, the cache declines the insertion and attempts
+to persist a snapshot of the least recently used pinned projection without
+outstanding reader references. It evicts that version after the write succeeds.
+The next read can start from the snapshot and fold the remaining events.
+Oversized projections are served on demand. A pinned projection that grows past
+the budget on append is charged while its replacement waits for a checkpoint.
+Spill work probes a bounded number of pinned entries at a time and serializes
+each checkpoint before borrowing the SQLite writer.
+
+For example, a store that is expected to retain 2 GiB of folded state can use
+this Config v3 setting. Restart the backend to apply it.
+
+```toml
+schema_version = 3
+projection_cache_budget_bytes = 2147483648
+```
+
+The optional top-level field is a positive integer in bytes and defaults to
+`1610612736`. Rust callers can use
+`SessionStore::with_projection_cache_budget(NonZeroUsize) -> SessionStore`
+during setup. `SessionStore::pin_projection(SessionId) -> ProjectionPinGuard`
+acquires a hold and dropping the guard releases it.
+`SessionStore::projection_cache_under_pressure() -> bool` reports whether
+estimated pinned demand plus retired shared versions has reached 90% of the
+budget. Turn admission uses the existing overload error in that case.
+`SessionStore::projection_cache_bytes() -> usize` includes cache entries,
+pending oversized checkpoints, and replaced versions still held by readers.
+Uncached reads, temporary replay allocations, and SQLite memory have separate
+lifetimes. The store updates the heap
+estimate from changed messages and bundle state. Native reducer adapters report
+the bundles and tool notices they modify, including observer updates. A generic
+reducer with unrestricted access to the projection requires a fresh estimate.
+
 ---
 
 ## 2. SQLite v2 Schema Overview (`hya-store`, `format_version = 2`)

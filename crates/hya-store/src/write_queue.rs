@@ -449,6 +449,12 @@ impl RawTxGuard {
             st.committed_seqs.record(*session, env.seq.0);
             self.inner.projections.apply_envelope(*session, env, false);
         }
+        drop(st);
+        if !self.inner.wal.needs_truncate() {
+            self.inner
+                .projections
+                .kick_spill(&self.inner.writer_pool, self.inner.write_timeout);
+        }
     }
 
     // The single writer connection processes the dropped transaction's rollback
@@ -977,10 +983,23 @@ impl WriteQueue {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn persist_snapshot(
         &self,
         session: SessionId,
         seq: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        let epoch = self.0.0.projections.reducers_epoch();
+        self.persist_snapshot_for_epoch(session, seq, epoch, payload)
+            .await
+    }
+
+    pub(super) async fn persist_snapshot_for_epoch(
+        &self,
+        session: SessionId,
+        seq: u64,
+        reducers_epoch: u64,
         payload: Vec<u8>,
     ) -> Result<(), StoreError> {
         let inner = &self.0.0;
@@ -1005,6 +1024,7 @@ impl WriteQueue {
                     durable: Some(DurableWrite::Snapshot {
                         session,
                         seq,
+                        reducers_epoch,
                         payload,
                     }),
                     events: Vec::new(),
@@ -1436,6 +1456,11 @@ async fn run_writer_task(inner: &Inner) {
         let reason = match executed {
             Ok(BatchOutcome::Complete(completion)) => {
                 publish_batch(inner, &mut ops, completion);
+                if !inner.wal.needs_truncate() {
+                    inner
+                        .projections
+                        .kick_spill(&inner.writer_pool, inner.write_timeout);
+                }
                 backoff = RETRY_BASE;
                 continue;
             }
@@ -1581,9 +1606,16 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
                 inner.projections.apply_envelope(session, env, false);
             }
             if result.snapshot_written
-                && let Some(DurableWrite::Snapshot { session, seq, .. }) = &op.durable
+                && let Some(DurableWrite::Snapshot {
+                    session,
+                    seq,
+                    reducers_epoch,
+                    ..
+                }) = &op.durable
             {
-                inner.projections.mark_persisted(*session, *seq);
+                inner
+                    .projections
+                    .mark_persisted(*session, *seq, *reducers_epoch);
             }
         }
     }
@@ -1987,6 +2019,7 @@ async fn write_durable_submission(
             session,
             seq,
             payload,
+            ..
         } => {
             let snapshot_written =
                 crate::projection_cache::persist_snapshot(tx, *session, *seq, payload).await?;

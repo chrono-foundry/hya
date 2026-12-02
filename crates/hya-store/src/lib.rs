@@ -24,6 +24,7 @@ mod permission;
 mod preferences;
 mod project;
 mod projection_cache;
+mod projection_size;
 mod recovery;
 mod runtime_owner;
 mod wal;
@@ -54,6 +55,9 @@ pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
 pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
 pub use project::{Project, ProjectSummary, normalize_project_path};
+pub use projection_cache::{DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard};
+#[doc(hidden)]
+pub use projection_size::{ProjectionHeapDelta, measure_projection_reducer};
 pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_terminal_events};
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use write_queue::{
@@ -119,6 +123,31 @@ tokio::task_local! {
 }
 
 impl SessionStore {
+    /// Configure the estimated projection heap budget before starting runtime work.
+    /// All clones of this store share the budget.
+    #[must_use]
+    pub fn with_projection_cache_budget(self, bytes: std::num::NonZeroUsize) -> Self {
+        self.projections.set_budget(bytes.get());
+        self
+    }
+
+    /// Pin a session's projection for the lifetime of a turn or background operation.
+    pub fn pin_projection(&self, session: SessionId) -> ProjectionPinGuard {
+        self.projections.pin(session)
+    }
+
+    /// Whether pinned projection demand has reached the admission high-water mark.
+    #[must_use]
+    pub fn projection_cache_under_pressure(&self) -> bool {
+        self.projections.under_pressure()
+    }
+
+    /// Estimated cached projection bytes, including pending spills and retired shared versions.
+    #[must_use]
+    pub fn projection_cache_bytes(&self) -> usize {
+        self.projections.bytes()
+    }
+
     /// Run reads on the reserved pool for an interactive request.
     pub async fn with_interactive_reads<T>(
         &self,
@@ -719,6 +748,7 @@ impl SessionStore {
                             persisted_seq: projection.last_seq,
                             unpersisted: 0,
                             projection: Arc::new(projection),
+                            bytes: None,
                         })
                 }
             },
@@ -726,10 +756,11 @@ impl SessionStore {
         let (persisted_seq, unpersisted) = base
             .as_ref()
             .map_or((0, 0), |base| (base.persisted_seq, base.unpersisted));
+        let bytes = base.as_ref().and_then(|base| base.bytes);
         let prepared =
             projection_cache::fold(conn, session, base.map(|base| base.projection), reducers)
                 .await?;
-        Ok((prepared, persisted_seq, unpersisted))
+        Ok((prepared.with_base_bytes(bytes), persisted_seq, unpersisted))
     }
 
     async fn run_bounded<F, T>(
@@ -850,6 +881,7 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError> {
+        let reducers_epoch = self.projections.reducers_epoch();
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
@@ -883,6 +915,7 @@ impl SessionStore {
                                     projection: folded.projection,
                                     persisted_seq,
                                     unpersisted,
+                                    bytes: None,
                                 }),
                                 Some(self.read_timeout),
                             )
@@ -922,23 +955,48 @@ impl SessionStore {
             }
         };
         let last_seq = projection.last_seq;
-        if allow_snapshot
+        let can_snapshot = allow_snapshot
             && INTERACTIVE_READ.try_with(|()| ()).is_err()
             && !self.read_only
+            && !self
+                .write_queue
+                .as_ref()
+                .is_some_and(write_queue::WriteQueue::wal_needs_truncate);
+        let write_timeout = self
+            .write_queue
+            .as_ref()
+            .map_or(WRITE_TIMEOUT, write_queue::WriteQueue::write_timeout);
+        if can_snapshot {
+            self.projections
+                .spill_pinned(&self.writer_pool, write_timeout)
+                .await;
+        }
+        let pinned_uncached = can_snapshot
             && last_seq > persisted_seq
-            && unpersisted >= self.projections.snapshot_interval()
+            && self.projections.is_pinned_uncached(session);
+        if can_snapshot
+            && last_seq > persisted_seq
+            && (unpersisted >= self.projections.snapshot_interval() || pinned_uncached)
         {
-            let signature = self.projections.reducers().signature();
-            match projection.encode_snapshot_with(&signature) {
+            let reducers = self.projections.reducers();
+            if self.projections.reducers_epoch() != reducers_epoch {
+                return Ok(projection);
+            }
+            match projection.encode_snapshot_with(&reducers.signature()) {
                 Ok(payload) => {
                     let persist_res = if let Some(queue) = &self.write_queue {
-                        if queue.wal_needs_truncate() {
+                        if !pinned_uncached && queue.wal_needs_truncate() {
                             Ok(())
                         } else {
                             self.run_bounded(
                                 "persist_snapshot",
                                 true,
-                                queue.persist_snapshot(session, last_seq, payload),
+                                queue.persist_snapshot_for_epoch(
+                                    session,
+                                    last_seq,
+                                    reducers_epoch,
+                                    payload,
+                                ),
                             )
                             .await
                         }
@@ -950,7 +1008,8 @@ impl SessionStore {
                             )
                             .await?
                             {
-                                self.projections.mark_persisted(session, last_seq);
+                                self.projections
+                                    .mark_persisted(session, last_seq, reducers_epoch);
                             }
                             Ok(())
                         }
@@ -979,6 +1038,17 @@ impl SessionStore {
         }
         sessions.extend(self.projections.known_sessions());
         sessions
+    }
+
+    /// Sessions with materialized placement records, without scanning the event log.
+    pub async fn indexed_session_ids(&self) -> Result<Vec<SessionId>, StoreError> {
+        self.run_read_bounded("indexed_session_ids", async |conn| {
+            let keys = sqlx::query_scalar::<_, Vec<u8>>("SELECT id FROM session")
+                .fetch_all(conn)
+                .await?;
+            keys.iter().map(|key| decode_session_key(key)).collect()
+        })
+        .await
     }
 
     /// Sessions present in the event log, newest-updated first.
