@@ -415,7 +415,8 @@ impl SessionEngine {
     ) -> Result<BatchEventStream, ProviderError> {
         let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
         let reasoning = messages::reasoning_for_model(model, input.request.reasoning);
-        let attempt = CompletionRequestView::new(input.request, model, reasoning);
+        let attempt = CompletionRequestView::new(input.request, model, reasoning)
+            .with_body_cache(input.body_cache);
         let route = input
             .routes
             .resolve(model)
@@ -446,7 +447,8 @@ impl SessionEngine {
                 input.request,
                 &candidate.model,
                 Some(candidate.reasoning),
-            );
+            )
+            .with_body_cache(input.body_cache);
             let result = match input.routes.resolve(attempt.model()) {
                 Some(resolved) => {
                     Self::check_request_context(&resolved, &attempt, input.tokens)?;

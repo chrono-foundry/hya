@@ -9,6 +9,10 @@ use crate::{
 };
 
 mod decoder;
+#[cfg(feature = "http-client")]
+mod segmented;
+#[cfg(feature = "http-client")]
+pub(crate) use segmented::ChatWireCache;
 
 pub use decoder::OpenAiChatDecoder;
 #[cfg(feature = "http-client")]
@@ -51,16 +55,7 @@ impl Protocol for OpenAiChatProtocol {
         output_limit: Option<u32>,
         images: bool,
     ) -> Result<Value, ProviderError> {
-        let registry = crate::registry::embedded_registry();
-        let compat = registry
-            .get("deepseek", req.model.as_str())
-            .map(|model| &model.compat);
-        self.encode_with_compat(
-            req,
-            output_limit,
-            images,
-            compat.unwrap_or(&ModelCompat::default()),
-        )
+        self.encode_with_compat(req, output_limit, images, model_compat(req))
     }
 
     fn encode_with_compat(
@@ -73,93 +68,28 @@ impl Protocol for OpenAiChatProtocol {
         let images = ToolImages::new(&req.messages, images);
         let mut messages = Vec::new();
         let thinking = compat.require_reasoning_replay.unwrap_or(false)
-            || req.messages.iter().any(|m| {
-                matches!(m, Message::Assistant { parts, .. }
-                if parts.iter().any(replays_reasoning))
-            });
-        let reasoning_field = match compat
-            .reasoning_field
-            .unwrap_or(ReasoningField::ReasoningContent)
-        {
-            ReasoningField::ReasoningContent => thinking.then_some("reasoning_content"),
-            ReasoningField::Reasoning => thinking.then_some("reasoning"),
-            ReasoningField::None => None,
-        };
-        let system_role = if compat.supports_developer_role == Some(true) {
-            "developer"
-        } else {
-            "system"
-        };
+            || req.messages.iter().any(message_replays_reasoning);
+        let reasoning_field = replay_field(compat, thinking);
+        let system_role = system_role(compat);
         if let Some(system) = &req.system {
             messages.push(json!({"role": system_role, "content": system}));
         }
-        for m in &req.messages {
-            match m {
-                Message::System { content, .. } => {
-                    messages.push(json!({"role": system_role, "content": content}));
-                }
-                Message::User { parts, .. } => {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": user_content(parts)?,
-                    }));
-                }
-                Message::Assistant { model, parts, .. } => {
-                    let same_model = hya_proto::context::same_model_id(model, &req.model);
-                    emit_assistant(&mut messages, parts, reasoning_field, same_model, &images)?;
-                }
-            }
+        for message in &req.messages {
+            emit_message(
+                &mut messages,
+                message,
+                req,
+                system_role,
+                reasoning_field,
+                &images,
+            )?;
         }
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name.as_str(),
-                        "description": t.description,
-                        "parameters": t.input_schema,
-                    }
-                })
-            })
-            .collect();
-        let mut body = json!({
-            "model": req.model.as_str(),
-            "messages": messages,
-            "stream": true,
-        });
-        if compat.supports_stream_options != Some(false) {
-            body["stream_options"] = json!({"include_usage": true});
-        }
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools);
-        }
-        if let Some(t) = req.temperature {
-            body["temperature"] = json!(t);
-        }
-        if let Some(m) = req.max_output_tokens {
-            let field = match compat.max_tokens_field.unwrap_or(MaxTokensField::MaxTokens) {
-                MaxTokensField::MaxTokens => "max_tokens",
-                MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
-            };
-            body[field] = json!(m);
-        }
-        if let Some(label) = req
-            .reasoning
-            .and_then(|e| e.openai_label(req.model.as_str()))
-        {
-            let model_name = req.model.as_str().rsplit('/').next();
-            let label = if label == "xhigh"
-                && model_name.is_some_and(|name| name.eq_ignore_ascii_case("kimi-k3"))
-            {
-                "max"
-            } else {
-                label
-            };
-            body["reasoning_effort"] = json!(label);
-        }
-        Ok(body)
+        Ok(body_fields(
+            req,
+            compat,
+            Value::Array(messages),
+            encode_tools(req),
+        ))
     }
 
     fn decoder(
@@ -170,6 +100,123 @@ impl Protocol for OpenAiChatProtocol {
     ) -> Box<dyn Decoder> {
         Box::new(OpenAiChatDecoder::new(session, message))
     }
+}
+
+pub(crate) fn model_compat(req: &CompletionRequest) -> &'static ModelCompat {
+    static DEFAULT: std::sync::OnceLock<ModelCompat> = std::sync::OnceLock::new();
+    crate::registry::embedded_registry()
+        .get("deepseek", req.model.as_str())
+        .map_or_else(|| DEFAULT.get_or_init(ModelCompat::default), |m| &m.compat)
+}
+
+fn message_replays_reasoning(message: &Message) -> bool {
+    matches!(message, Message::Assistant { parts, .. } if parts.iter().any(replays_reasoning))
+}
+
+fn replay_field(compat: &ModelCompat, thinking: bool) -> Option<&'static str> {
+    match compat
+        .reasoning_field
+        .unwrap_or(ReasoningField::ReasoningContent)
+    {
+        ReasoningField::ReasoningContent => thinking.then_some("reasoning_content"),
+        ReasoningField::Reasoning => thinking.then_some("reasoning"),
+        ReasoningField::None => None,
+    }
+}
+
+fn system_role(compat: &ModelCompat) -> &'static str {
+    if compat.supports_developer_role == Some(true) {
+        "developer"
+    } else {
+        "system"
+    }
+}
+
+fn emit_message(
+    out: &mut Vec<Value>,
+    message: &Message,
+    req: &CompletionRequest,
+    system_role: &str,
+    reasoning_field: Option<&str>,
+    images: &ToolImages<'_>,
+) -> Result<(), ProviderError> {
+    match message {
+        Message::System { content, .. } => {
+            out.push(json!({"role": system_role, "content": content}));
+        }
+        Message::User { parts, .. } => {
+            out.push(json!({"role": "user", "content": user_content(parts)?}));
+        }
+        Message::Assistant { model, parts, .. } => {
+            let same_model = hya_proto::context::same_model_id(model, &req.model);
+            emit_assistant(out, parts, reasoning_field, same_model, images)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_tools(req: &CompletionRequest) -> Option<Value> {
+    (!req.tools.is_empty()).then(|| {
+        Value::Array(
+            req.tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name.as_str(),
+                            "description": t.description,
+                            "parameters": t.input_schema,
+                        }
+                    })
+                })
+                .collect(),
+        )
+    })
+}
+
+fn body_fields(
+    req: &CompletionRequest,
+    compat: &ModelCompat,
+    messages: Value,
+    tools: Option<Value>,
+) -> Value {
+    let mut body = json!({
+        "model": req.model.as_str(),
+        "messages": messages,
+        "stream": true,
+    });
+    if compat.supports_stream_options != Some(false) {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    if let Some(tools) = tools {
+        body["tools"] = tools;
+    }
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(m) = req.max_output_tokens {
+        let field = match compat.max_tokens_field.unwrap_or(MaxTokensField::MaxTokens) {
+            MaxTokensField::MaxTokens => "max_tokens",
+            MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+        };
+        body[field] = json!(m);
+    }
+    if let Some(label) = req
+        .reasoning
+        .and_then(|e| e.openai_label(req.model.as_str()))
+    {
+        let model_name = req.model.as_str().rsplit('/').next();
+        let label = if label == "xhigh"
+            && model_name.is_some_and(|name| name.eq_ignore_ascii_case("kimi-k3"))
+        {
+            "max"
+        } else {
+            label
+        };
+        body["reasoning_effort"] = json!(label);
+    }
+    body
 }
 
 fn user_content(parts: &[Part]) -> Result<Value, ProviderError> {

@@ -8,7 +8,9 @@ use hya_proto::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
-use hya_provider::{CompletionRequest, ProviderRetryClass, router::BatchEventStream};
+use hya_provider::{
+    CompletionRequest, ProviderRetryClass, http::RequestBodyCache, router::BatchEventStream,
+};
 use hya_tool::AgentDef;
 use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
@@ -324,6 +326,7 @@ impl SessionEngine {
             request_tokens: RequestTokenEstimate::default(),
             prompt_revision: 0,
             transcript: RenderedTranscriptCache::default(),
+            request_bodies: RequestBodyCache::default(),
             transcript_changes: self.store.track_transcript(session),
             request_edits: ChatParamsEdits::default(),
             tool_state: ToolState::default(),
@@ -401,6 +404,7 @@ struct EngineHarness<'a> {
     request_tokens: RequestTokenEstimate,
     prompt_revision: u64,
     transcript: RenderedTranscriptCache,
+    request_bodies: RequestBodyCache,
     transcript_changes: hya_store::TranscriptChanges,
     request_edits: ChatParamsEdits,
     tool_state: ToolState,
@@ -490,6 +494,8 @@ impl EngineHarness<'_> {
             &self.attachments,
             changes.as_deref(),
         );
+        self.request_bodies
+            .invalidate_from(self.transcript.unchanged_prefix());
     }
 
     async fn prepare_prompt(&mut self, projection: &Projection) -> Result<(), CoreError> {
@@ -885,6 +891,13 @@ impl Harness for EngineHarness<'_> {
                 .unchanged_messages(request.messages.len()),
             same_prompt.then_some(self.prompt.overhead_tokens),
         );
+        self.request_bodies.begin_request(
+            self.request_edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+            (!self.request_edits.untracked && self.request_edits.tools.is_none())
+                .then_some(self.prompt_revision),
+        );
         Ok(request)
     }
 
@@ -901,6 +914,11 @@ impl Harness for EngineHarness<'_> {
 
     fn reclaim_request(&mut self, request: CompletionRequest) {
         let mut edits = std::mem::take(&mut self.request_edits);
+        self.request_bodies.invalidate_from(
+            edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+        );
         self.prompt.tools = edits.tools.take();
         if edits.untracked {
             // A process hook may have edited the lent buffers in place.
@@ -978,6 +996,7 @@ impl Harness for EngineHarness<'_> {
         let mut input = OpenRequest {
             routes: &mut self.routes,
             request,
+            body_cache: &mut self.request_bodies,
             tokens: &mut self.request_tokens,
             session,
             message,

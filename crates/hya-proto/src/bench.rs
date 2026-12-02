@@ -130,7 +130,7 @@ pub mod phase {
     }
 
     /// Counter names, indexed by the constants below.
-    pub const COUNTER_NAMES: [&str; 7] = [
+    pub const COUNTER_NAMES: [&str; 8] = [
         "cache_miss",
         "snapshot_bytes",
         "rows",
@@ -138,6 +138,7 @@ pub mod phase {
         "request_hash_prefix_hits",
         "request_token_full_scans",
         "admitted_input_tokens",
+        "wire_body_serializations",
     ];
     /// Projection read found no cached base.
     pub const CACHE_MISS: usize = 0;
@@ -154,6 +155,9 @@ pub mod phase {
     pub const REQUEST_TOKEN_FULL_SCANS: usize = 5;
     /// Input token estimates summed over candidate context checks.
     pub const ADMITTED_INPUT_TOKENS: usize = 6;
+
+    /// Completed HTTP request bodies serialized, before any transport attempts.
+    pub const WIRE_BODY_SERIALIZATIONS: usize = 7;
 
     static COUNTERS: [AtomicU64; COUNTER_NAMES.len()] =
         [const { AtomicU64::new(0) }; COUNTER_NAMES.len()];

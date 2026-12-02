@@ -36,11 +36,12 @@ binary if needed. Capture stdout separately for each run.
 | E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
 
 The warm E4 check appends 10 KB to an active assistant after stocking the
-render, token and digest caches with 0.64, 1.31 or 2.41 MB of projected text.
+render, token, digest, and OpenAI Chat wire caches with 0.64, 1.31 or 2.41 MB of projected text.
 It times rendering, borrowed candidate setup, provider encode plus JSON
 serialization, token estimation, and canonical hashing. `pass=sum` is total
 elapsed time per sample, including wire preparation. `context_bytes` describes
 the seeded text and `wire_bytes` describes the encoded request after the delta.
+Every iteration checks wire bytes against the route’s JSON value encoder.
 The fixture keeps the large history in earlier messages so the hash can reuse
 that prefix. A change inside a large active assistant requires hashing that
 whole message because its canonical metadata precedes the parts.

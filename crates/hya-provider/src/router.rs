@@ -21,6 +21,8 @@ pub struct CompletionRequestView<'a> {
     request: &'a mut CompletionRequest,
     model: &'a ModelRef,
     reasoning: Option<crate::ReasoningEffort>,
+    #[cfg(feature = "http-client")]
+    body_cache: Option<&'a mut crate::http::RequestBodyCache>,
 }
 
 impl<'a> CompletionRequestView<'a> {
@@ -34,7 +36,17 @@ impl<'a> CompletionRequestView<'a> {
             request,
             model,
             reasoning,
+            #[cfg(feature = "http-client")]
+            body_cache: None,
         }
+    }
+
+    /// Reuse prepared HTTP bodies and incremental wire segments for this turn.
+    #[cfg(feature = "http-client")]
+    #[must_use]
+    pub fn with_body_cache(mut self, cache: &'a mut crate::http::RequestBodyCache) -> Self {
+        self.body_cache = Some(cache);
+        self
     }
 
     /// Selected candidate model.
@@ -48,14 +60,17 @@ impl<'a> CompletionRequestView<'a> {
     }
 
     #[cfg(feature = "http-client")]
-    pub(crate) fn encode<T>(self, encode: impl FnOnce(&mut CompletionRequest) -> T) -> T {
+    pub(crate) fn encode<T>(
+        self,
+        encode: impl FnOnce(&mut CompletionRequest, Option<&mut crate::http::RequestBodyCache>) -> T,
+    ) -> T {
         let request = self.request;
         let model = std::mem::replace(&mut request.model, self.model.clone());
         let reasoning = std::mem::replace(&mut request.reasoning, self.reasoning);
         let max_output_tokens = request.max_output_tokens;
         let headers = std::mem::take(&mut request.headers);
         request.headers.clone_from(&headers);
-        let result = encode(request);
+        let result = encode(request, self.body_cache);
         request.model = model;
         request.reasoning = reasoning;
         request.max_output_tokens = max_output_tokens;

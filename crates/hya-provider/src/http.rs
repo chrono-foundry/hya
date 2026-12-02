@@ -9,8 +9,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use hya_proto::{Message, MessageId, ModelRef, SessionId};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
@@ -175,6 +178,7 @@ pub struct ModelMetadata {
 /// disabled so auth headers are never followed cross-origin.
 pub struct HttpProvider {
     openai_chat: bool,
+    identity: Arc<()>,
     /// Whether prompt-cache breakpoints are enabled on this route.
     prompt_caching: bool,
     id: String,
@@ -186,6 +190,48 @@ pub struct HttpProvider {
     caps: Capabilities,
     catalog_source: ModelCatalogSource,
     stream_idle_timeout: Duration,
+}
+
+/// Turn-local wire cache. Start a new revision whenever the logical request
+/// changes. All opens for that revision can reuse the prepared body per route.
+#[derive(Default)]
+pub struct RequestBodyCache {
+    prepared: Vec<PreparedBody>,
+    chat: crate::openai::ChatWireCache,
+    tool_revision: Option<u64>,
+}
+
+impl RequestBodyCache {
+    /// Discard cached encodings after the first changed rendered message.
+    pub fn invalidate_from(&mut self, unchanged_messages: usize) {
+        self.chat.invalidate_from(unchanged_messages);
+    }
+
+    /// Start a request revision. Only the leading `unchanged_messages` from
+    /// the previous revision and tools with the same revision may be reused.
+    /// Use zero and `None` for history and tools replaced by a hook.
+    pub fn begin_request(&mut self, unchanged_messages: usize, tool_revision: Option<u64>) {
+        self.prepared.clear();
+        self.invalidate_from(unchanged_messages);
+        if tool_revision.is_none() || self.tool_revision != tool_revision {
+            self.chat.invalidate_tools();
+        }
+        self.tool_revision = tool_revision;
+    }
+}
+
+#[derive(Clone)]
+struct PreparedRequest {
+    model: ModelRef,
+    reasoning: Option<ReasoningEffort>,
+    headers: BTreeMap<String, String>,
+    body: Bytes,
+}
+
+struct PreparedBody {
+    route: Arc<()>,
+    extra_headers: BTreeMap<String, String>,
+    request: PreparedRequest,
 }
 
 /// Per-model token limits attached to an HTTP route.
@@ -206,16 +252,8 @@ impl HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let body = self.prepare_request(&mut req)?;
-        self.open_encoded(
-            req.model,
-            req.reasoning,
-            req.headers,
-            body,
-            session,
-            message,
-        )
-        .await
+        let prepared = self.prepare_bytes(&mut req, None)?;
+        self.open_encoded(prepared, session, message).await
     }
 
     /// Encode using the round's buffers, then open the stream with the encoded body.
@@ -225,28 +263,22 @@ impl HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let (model, reasoning, headers, body) = view.encode(|request| {
-            let body = self.prepare_request(request)?;
-            Ok::<_, ProviderError>((
-                request.model.clone(),
-                request.reasoning,
-                std::mem::take(&mut request.headers),
-                body,
-            ))
-        })?;
-        self.open_encoded(model, reasoning, headers, body, session, message)
-            .await
+        let prepared = view.encode(|request, cache| self.prepare_bytes(request, cache))?;
+        self.open_encoded(prepared, session, message).await
     }
 
     async fn open_encoded(
         &self,
-        model: ModelRef,
-        reasoning: Option<ReasoningEffort>,
-        headers: BTreeMap<String, String>,
-        body: Value,
+        prepared: PreparedRequest,
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
+        let PreparedRequest {
+            model,
+            reasoning,
+            headers,
+            body,
+        } = prepared;
         let url = self.protocol.endpoint_url(&self.base_url, model.as_str());
         let resp = self
             .core
@@ -301,6 +333,7 @@ impl HttpProvider {
         let prompt_caching = protocol.supports_prompt_cache();
         Ok(Self {
             openai_chat: false,
+            identity: Arc::new(()),
             id: id.into(),
             protocol: Arc::clone(&protocol),
             core: RouteCore {
@@ -618,7 +651,7 @@ impl RouteCore {
     async fn send_request(
         &self,
         url: &str,
-        body: &Value,
+        body: &Bytes,
         extra_headers: &BTreeMap<String, String>,
         model: Option<&str>,
         max_attempts: usize,
@@ -652,7 +685,12 @@ impl RouteCore {
                 .map_err(|error| ProviderError::Http(error.clone()))?;
             let result = timeout(
                 self.response_header_timeout,
-                client.post(url).headers(headers).json(body).send(),
+                client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .headers(headers)
+                    .body(body.clone())
+                    .send(),
             )
             .await;
             let error = match result {
@@ -789,21 +827,80 @@ impl HttpProvider {
         caps
     }
 
+    /// Prepare a candidate's wire body without opening a connection.
+    pub fn encoded_body_bytes(
+        &self,
+        view: CompletionRequestView<'_>,
+    ) -> Result<Bytes, ProviderError> {
+        view.encode(|request, cache| self.prepare_bytes(request, cache))
+            .map(|prepared| prepared.body)
+    }
+
     /// The JSON body this route sends for `req`.
     ///
     /// # Errors
     /// Same as a completion request: unknown model or encoding failure.
     pub fn encoded_body(&self, mut req: CompletionRequest) -> Result<Value, ProviderError> {
-        self.prepare_request(&mut req)
+        let (row, output_limit, images) = self.prepare_model(&mut req);
+        let compat = self.apply_compat_headers(&mut req, row);
+        self.encode_value(&mut req, row, output_limit, images, compat.as_ref())
     }
 
-    /// Rewrite the request to the bare upstream model id, apply the model's
-    /// known output limit, and encode its body.
-    ///
-    /// A known limit (`max_output > 0` from [`ModelLimitOverride`]) is the
-    /// default for an unset `max_output_tokens` and clamps an explicit one.
-    /// Without a known limit the request is encoded unchanged.
-    fn prepare_request(&self, req: &mut CompletionRequest) -> Result<Value, ProviderError> {
+    fn prepare_bytes(
+        &self,
+        req: &mut CompletionRequest,
+        mut cache: Option<&mut RequestBodyCache>,
+    ) -> Result<PreparedRequest, ProviderError> {
+        let (row, output_limit, images) = self.prepare_model(req);
+        if let Some(hit) = cache.as_ref().and_then(|cache| {
+            cache.prepared.iter().find(|entry| {
+                Arc::ptr_eq(&entry.route, &self.identity)
+                    && entry.request.model == req.model
+                    && entry.request.reasoning == req.reasoning
+                    && entry.extra_headers == req.headers
+            })
+        }) {
+            return Ok(hit.request.clone());
+        }
+
+        let extra_headers = cache.as_ref().map(|_| req.headers.clone());
+        let compat = self.apply_compat_headers(req, row);
+        // The built-in Chat protocol has no post-encode hook. The ABI
+        // protocol path still gives hooks the mutable JSON value and headers.
+        let body = if self.openai_chat {
+            let compat = compat.unwrap_or_else(|| crate::openai::model_compat(req).clone());
+            let mut uncached = crate::openai::ChatWireCache::default();
+            let chat = cache
+                .as_mut()
+                .map_or(&mut uncached, |cache| &mut cache.chat);
+            chat.encode(req, images, &compat)?
+        } else {
+            let value = self.encode_value(req, row, output_limit, images, compat.as_ref())?;
+            Bytes::from(serde_json::to_vec(&value).map_err(json_error)?)
+        };
+        let prepared = PreparedRequest {
+            model: req.model.clone(),
+            reasoning: req.reasoning,
+            headers: std::mem::take(&mut req.headers),
+            body,
+        };
+        if let (Some(cache), Some(extra_headers)) = (cache, extra_headers) {
+            cache.prepared.push(PreparedBody {
+                route: Arc::clone(&self.identity),
+                extra_headers,
+                request: prepared.clone(),
+            });
+        }
+        let phase = hya_proto::bench::phase::WIRE_BODY_SERIALIZATIONS;
+        hya_proto::bench::phase::count(phase, 1);
+        Ok(prepared)
+    }
+
+    /// Apply the upstream model id and its default and maximum output budget.
+    fn prepare_model(
+        &self,
+        req: &mut CompletionRequest,
+    ) -> (Option<&RouteModel>, Option<u32>, bool) {
         let row = self
             .served_model_name(&req.model)
             .and_then(|id| self.models.get(id));
@@ -819,19 +916,38 @@ impl HttpProvider {
         if let Some(limit) = output_limit {
             req.max_output_tokens = Some(req.max_output_tokens.map_or(limit, |max| max.min(limit)));
         }
-        let mut body = if let Some(row) = row {
-            let mut compat = crate::registry::embedded_registry()
-                .get(self.protocol.kind(), req.model.as_str())
-                .or_else(|| {
-                    crate::registry::embedded_registry().get("deepseek", req.model.as_str())
-                })
-                .map_or_else(crate::ModelCompat::default, |model| model.compat.clone());
-            compat.overlay(&row.metadata.compat);
-            let headers = std::mem::take(&mut req.headers);
-            req.headers = compat.headers.clone();
-            req.headers.extend(headers);
+        (row, output_limit, images)
+    }
+
+    fn apply_compat_headers(
+        &self,
+        req: &mut CompletionRequest,
+        row: Option<&RouteModel>,
+    ) -> Option<crate::ModelCompat> {
+        let row = row?;
+        let registry = crate::registry::embedded_registry();
+        let mut compat = registry
+            .get(self.protocol.kind(), req.model.as_str())
+            .or_else(|| registry.get("deepseek", req.model.as_str()))
+            .map_or_else(crate::ModelCompat::default, |model| model.compat.clone());
+        compat.overlay(&row.metadata.compat);
+        let headers = std::mem::take(&mut req.headers);
+        req.headers = compat.headers.clone();
+        req.headers.extend(headers);
+        Some(compat)
+    }
+
+    fn encode_value(
+        &self,
+        req: &mut CompletionRequest,
+        row: Option<&RouteModel>,
+        output_limit: Option<u32>,
+        images: bool,
+        compat: Option<&crate::ModelCompat>,
+    ) -> Result<Value, ProviderError> {
+        let mut body = if let Some(compat) = compat {
             self.protocol
-                .encode_with_compat(req, output_limit, images, &compat)?
+                .encode_with_compat(req, output_limit, images, compat)?
         } else {
             self.protocol.encode_for_model(req, output_limit, images)?
         };
@@ -866,6 +982,10 @@ impl HttpProvider {
     fn served_model_id(&self, model: &ModelRef) -> Option<String> {
         self.served_model_name(model).map(str::to_owned)
     }
+}
+
+pub(crate) fn json_error(error: serde_json::Error) -> ProviderError {
+    ProviderError::Http(error.to_string())
 }
 
 /// Insert protocol-built headers into `headers`.
@@ -1050,6 +1170,7 @@ impl Provider for HttpProvider {
             .capabilities(model)
             .is_some_and(|caps| self.sends_tool_images(&caps));
         let body = wire.encode(messages, system, &model_id, images)?;
+        let body = Bytes::from(serde_json::to_vec(&body).map_err(json_error)?);
         let resp = self
             .core
             .send_request(

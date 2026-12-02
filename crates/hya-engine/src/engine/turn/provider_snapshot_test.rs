@@ -85,6 +85,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
             &mut super::hooks::OpenRequest {
                 routes: &mut super::TurnRoutes::new(engine.provider_router()),
                 request: &mut request,
+                body_cache: &mut Default::default(),
                 tokens: &mut Default::default(),
                 session: SessionId::new(),
                 message: MessageId::new(),

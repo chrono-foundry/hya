@@ -15,6 +15,7 @@ use crate::{CoreError, kernel::Failure};
 pub(super) struct OpenRequest<'a> {
     pub(super) routes: &'a mut TurnRoutes,
     pub(super) request: &'a mut CompletionRequest,
+    pub(super) body_cache: &'a mut hya_provider::http::RequestBodyCache,
     pub(super) tokens: &'a mut crate::kernel::request::RequestTokenEstimate,
     pub(super) session: SessionId,
     pub(super) message: MessageId,

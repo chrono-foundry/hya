@@ -21,6 +21,7 @@ pub struct RenderedTranscriptCache {
     notices: HashMap<MessageId, Notice>,
     seq: Option<u64>,
     attachment_count: usize,
+    unchanged_prefix: usize,
     evicted: HashMap<MessageId, HashSet<PartId>>,
     tokens: RoundTokenCache,
     hash: HashCheckpoint,
@@ -246,11 +247,17 @@ impl RenderedTranscriptCache {
             self.evicted.remove(&removed.id());
             dirty = dirty.min(next);
         }
+        self.unchanged_prefix = dirty;
         if dirty < next || dirty == next && self.tokens.len() > next {
             self.tokens.update(&self.messages, dirty);
             self.hash.invalidate_from(dirty);
         }
         &self.messages
+    }
+
+    /// Leading messages retained unchanged by the most recent update.
+    pub fn unchanged_prefix(&self) -> usize {
+        self.unchanged_prefix
     }
 
     pub(crate) fn token_totals(&self) -> TranscriptTokens {

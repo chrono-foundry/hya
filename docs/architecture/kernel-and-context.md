@@ -404,3 +404,26 @@ Anthropic route. When a login adds or changes an OAuth credential, the
 published route selects the newly saved issuer's registered OAuth flow. The
 provider's configured protocol and base URL still govern requests.
 Concurrent OAuth refreshes for the same provider share one in-flight request.
+
+### HTTP request bodies across retries
+
+HTTP completion routes prepare one JSON body for each engine request revision,
+route publication, served model ID, reasoning effort, and set of extra
+headers. Each transport attempt sends the same bytes with
+`Content-Type: application/json` by default. The route resolves authentication
+again for every attempt, so a refreshed bearer after a 401 or 403 applies
+to the next POST. An engine round retry with the same request reuses the
+prepared body as well.
+
+This happens automatically for ordinary turns, including routes supplied by
+native provider bundles. For example, when an attempt receives a 401 and
+the refreshed attempt receives a 503 that exhausts the HTTP retry budget,
+the next engine open can resend those bytes with the new bearer. Native
+protocols still return a JSON value from their encoder and can change it
+and the extra headers through `Protocol::post_encode` before serialization.
+
+The built-in OpenAI Chat route keeps encoded message and tool-schema
+segments for the duration of the turn. It reuses the unchanged transcript
+prefix and updates replay-dependent segments when reasoning becomes
+visible or the active tool-image round changes. The outgoing JSON retains
+the same field order and content as the OpenAI Chat value encoder.

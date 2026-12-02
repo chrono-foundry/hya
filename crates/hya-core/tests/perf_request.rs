@@ -313,7 +313,7 @@ fn perf_request_incremental_passes() {
     use hya_core::kernel::request::RenderedTranscriptCache;
     use hya_proto::bench::phase;
     use hya_proto::{MessageId, PartId};
-    use hya_provider::router::CompletionRequestView;
+    use hya_provider::{HttpProvider, http::RequestBodyCache, router::CompletionRequestView};
     use hya_store::TranscriptChange;
     use hya_tool::rewrite::ModelWindow;
 
@@ -330,6 +330,13 @@ fn perf_request_incremental_passes() {
         sends_tool_images: false,
     };
 
+    let route = HttpProvider::new_openai_chat(
+        "deepseek",
+        "http://localhost",
+        None,
+        ["deepseek-chat".into()],
+    )
+    .unwrap();
     for (kb, context_bytes) in [(512, 640_000), (1024, 1_310_000), (2048, 2_410_000)] {
         let events = synthetic_context(kb, &agent, &model);
         let base_bytes: usize = events
@@ -422,7 +429,15 @@ fn perf_request_incremental_passes() {
         }
         let mut cache = RenderedTranscriptCache::default();
         cache.update(&agent, &before, &model, &attachments, None);
-        let seed = request_with_messages("system", Vec::new(), &model, cache.take_messages(), None);
+        let mut seed =
+            request_with_messages("system", Vec::new(), &model, cache.take_messages(), None);
+        let mut wire = RequestBodyCache::default();
+        wire.begin_request(0, Some(0));
+        route
+            .encoded_body_bytes(
+                CompletionRequestView::new(&mut seed, &model, None).with_body_cache(&mut wire),
+            )
+            .unwrap();
         cache
             .request_sha256(&seed, Some(0), seed.messages.len())
             .unwrap();
@@ -436,6 +451,8 @@ fn perf_request_incremental_passes() {
             None,
         );
         let golden_hash = request_sha256(&expected).unwrap();
+        let golden_body =
+            serde_json::to_vec(&route.encoded_body(expected.clone()).unwrap()).unwrap();
         let golden_count = TokenAccounting::default().estimate_request(
             &expected.messages,
             expected.system.as_deref(),
@@ -461,15 +478,16 @@ fn perf_request_incremental_passes() {
             let cut = request.messages.len();
             let digest = cache.request_sha256(&request, Some(0), cut).unwrap();
             let hashed = Instant::now();
-            let attempt = CompletionRequestView::new(&mut request, &model, None);
+            wire.begin_request(cache.unchanged_prefix(), Some(0));
+            let attempt =
+                CompletionRequestView::new(&mut request, &model, None).with_body_cache(&mut wire);
             std::hint::black_box((attempt.model(), attempt.request()));
             let candidate = Instant::now();
             let tokens = cache
                 .request_tokens(attempt.request(), Some(cut), Some(overhead))
                 .estimate(attempt.request(), window);
             let counted = Instant::now();
-            let body = OpenAiChatProtocol.encode(attempt.request()).unwrap();
-            let bytes = serde_json::to_vec(&body).unwrap();
+            let bytes = route.encoded_body_bytes(attempt).unwrap();
             let encoded = Instant::now();
             let token_elapsed = std::time::Duration::from_nanos(
                 phase::snapshot()[phase::TOKEN_ESTIMATE].1 - token_before,
@@ -479,6 +497,7 @@ fn perf_request_incremental_passes() {
 
             assert_eq!(tokens, golden_count);
             assert_eq!(digest, golden_hash);
+            assert_eq!(&bytes[..], golden_body, "E4 iteration {i}");
             std::hint::black_box(&bytes);
             if i > 0 {
                 for (row, elapsed) in rows.iter_mut().zip([
@@ -502,6 +521,7 @@ fn perf_request_incremental_passes() {
                 &attachments,
                 Some(&[TranscriptChange::PartDeleted(message, part)]),
             );
+            wire.invalidate_from(cache.unchanged_prefix());
         }
         phase::set_enabled(false);
         for (pass, row) in [

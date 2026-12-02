@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["http-client"]
-http-client = ["dep:reqwest", "dep:httpdate"]
+http-client = ["dep:reqwest", "dep:httpdate", "dep:bytes"]
 
 [dependencies]
 hya-proto = { workspace = true }
@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bytes = { version = "1", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

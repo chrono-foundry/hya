@@ -411,3 +411,51 @@ pub fn catalog_headers(request: &CapturedRequest) -> Vec<&str> {
         })
         .collect()
 }
+
+/// Loopback route that forces a bearer refresh, exhausts its HTTP attempts,
+/// and succeeds on the next open.
+pub async fn oauth_round_retry_route(
+    model: &str,
+) -> (hya_provider::HttpProvider, Arc<Mutex<Vec<CapturedRequest>>>) {
+    let unauthorized =
+        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let unavailable =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let ok = sse_ok(&[
+        r#"data: {"choices":[{"delta":{"content":"recovered"}}]}"#,
+        r#"data: {"choices":[{"finish_reason":"stop"}]}"#,
+        "data: [DONE]",
+    ]);
+    let (url, _, requests) =
+        start_scripted_server(vec![unauthorized.into(), unavailable.into(), ok]).await;
+    let refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let resolver = Arc::clone(&refreshed);
+    let route = hya_provider::HttpProvider::new(
+        "retry",
+        stub_protocol("retry-fixture"),
+        &url,
+        None,
+        [model.to_string()],
+    )
+    .unwrap()
+    .with_retry(fast_retry(2))
+    .with_bearer_resolver(Arc::new(move || {
+        let resolver = Arc::clone(&resolver);
+        Box::pin(async move {
+            let token = if resolver.load(Ordering::Relaxed) {
+                "fresh"
+            } else {
+                "stale"
+            };
+            Ok(hya_provider::SecretString::new(token.to_string()))
+        })
+    }))
+    .with_auth_refresher(Arc::new(move |_| {
+        let refreshed = Arc::clone(&refreshed);
+        Box::pin(async move {
+            refreshed.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+    }));
+    (route, requests)
+}
