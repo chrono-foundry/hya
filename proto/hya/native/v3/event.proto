@@ -1,0 +1,396 @@
+syntax = "proto3";
+
+package hya.native.v3;
+
+import "hya/native/v3/contract.proto";
+
+// Typed records for durable replay and transient engine events. Session scope is carried by the envelope or the enclosing append request.
+
+enum SessionKind {
+  SESSION_KIND_UNSPECIFIED = 0;
+  SESSION_KIND_PROJECT = 1;
+  SESSION_KIND_TEMPORARY = 2;
+}
+
+enum UsagePurpose {
+  USAGE_PURPOSE_UNSPECIFIED = 0;
+  USAGE_PURPOSE_TURN = 1;
+  USAGE_PURPOSE_TITLE = 2;
+  USAGE_PURPOSE_COMPACTION = 3;
+  USAGE_PURPOSE_OTHER = 4;
+}
+
+enum CompactionStrategy {
+  COMPACTION_STRATEGY_UNSPECIFIED = 0;
+  COMPACTION_STRATEGY_NATIVE = 1;
+  COMPACTION_STRATEGY_LOCAL_SUMMARIZER = 2;
+  COMPACTION_STRATEGY_SNAP_COMPACT = 3;
+  COMPACTION_STRATEGY_HANDOFF = 4;
+  COMPACTION_STRATEGY_REWRITE = 5;
+}
+
+enum TodoStatus {
+  TODO_STATUS_UNSPECIFIED = 0;
+  TODO_STATUS_PENDING = 1;
+  TODO_STATUS_IN_PROGRESS = 2;
+  TODO_STATUS_BLOCKED = 3;
+  TODO_STATUS_COMPLETED = 4;
+}
+
+message TodoItem {
+  string id = 1;
+  string content = 2;
+  TodoStatus status = 3;
+}
+
+message StepCut {
+  string through_part = 1;
+  string kept_head = 2;
+}
+
+message ViewRef {
+  uint64 cut = 1;
+  string request_sha256 = 2;
+}
+
+message FileStamp {
+  bytes path = 1;
+  optional int64 mtime_ns = 2;
+  optional uint64 size = 3;
+}
+
+enum FileStateKind {
+  FILE_STATE_KIND_UNSPECIFIED = 0;
+  FILE_STATE_KIND_ABSENT = 1;
+  FILE_STATE_KIND_STORED = 2;
+  FILE_STATE_KIND_OMITTED = 3;
+}
+
+message FileState {
+  FileStateKind kind = 1;
+  optional string hash = 2;
+  optional uint64 size = 3;
+  optional string reason = 4;
+}
+
+message FileChange {
+  bytes path = 1;
+  FileState before = 2;
+  bool observed = 3;
+}
+
+message FileRestore {
+  bytes path = 1;
+  FileState restored = 2;
+  FileState saved = 3;
+  bool observed = 4;
+  optional string error = 5;
+}
+
+// Sequence zero identifies a transient event. Durable sequences are positive.
+message Envelope {
+  string session = 1;
+  uint64 seq = 2;
+  int64 timestamp_millis = 3;
+  Event event = 4;
+}
+
+message SessionCreated {
+  optional string parent = 1;
+  string agent = 2;
+  ModelRef model = 3;
+  bytes workdir = 4;
+  optional string project = 5;
+  SessionKind kind = 6;
+}
+
+message InitialContextRecorded {
+  string text = 1;
+}
+
+message SessionAgentModelOverrideSet {
+  string agent = 1;
+  ModelRef model = 2;
+}
+
+message SessionPermissionModeSet {
+  string mode = 1;
+}
+
+message SessionTitled {
+  string title = 1;
+}
+
+message SessionMetadataSet {
+  AttachmentRef metadata = 1;
+}
+
+// Original JSON number preserved as a decimal lexeme.
+message SessionArchived {
+  string archived_number = 1;
+}
+
+message SessionEphemeralSet {
+  bool ephemeral = 1;
+}
+
+message AgentSwitched {
+  string agent = 1;
+}
+
+message ModelSwitched {
+  ModelRef model = 1;
+}
+
+message CommandExecuted {
+  string command = 1;
+  string arguments = 2;
+  string message = 3;
+}
+
+message MessageStarted {
+  string message = 1;
+  MessageRole role = 2;
+  optional string agent = 3;
+  ModelRef model = 4;
+}
+
+message TurnBindingRecorded {
+  string message = 1;
+  uint64 generation = 2;
+  string system_sha256 = 3;
+  string tools_sha256 = 4;
+}
+
+message UserPromptContextRecorded {
+  string message = 1;
+  repeated AttachmentRef files = 2;
+  repeated AttachmentRef agents = 3;
+}
+
+message MessageFinished {
+  string message = 1;
+  MessageRole role = 2;
+  FinishReason finish = 3;
+  TokenUsage tokens = 4;
+  optional FinishCause cause = 5;
+}
+
+message PartDeleted {
+  string message = 1;
+  string part = 2;
+}
+
+message StepStarted {
+  string message = 1;
+  uint32 step = 2;
+  ViewRef view = 3;
+}
+
+message StepFinished {
+  string message = 1;
+  uint32 step = 2;
+  FinishReason finish = 3;
+  optional string error = 4;
+}
+
+message TextStart {
+  string message = 1;
+  string part = 2;
+}
+
+message TextDelta {
+  string message = 1;
+  string part = 2;
+  string delta = 3;
+}
+
+message TextReplace {
+  string message = 1;
+  string part = 2;
+  string text = 3;
+}
+
+message TextEnd {
+  string message = 1;
+  string part = 2;
+}
+
+message ReasoningStart {
+  string message = 1;
+  string part = 2;
+  optional string reason = 3;
+}
+
+message ReasoningDelta {
+  string message = 1;
+  string part = 2;
+  string delta = 3;
+}
+
+message ReasoningEnd {
+  string message = 1;
+  string part = 2;
+  AttachmentRef provider_data = 3;
+}
+
+message ReasoningReplace {
+  string message = 1;
+  string part = 2;
+  string text = 3;
+}
+
+message ToolInputStart {
+  string message = 1;
+  string part = 2;
+  string call = 3;
+  string name = 4;
+}
+
+message ToolInputDelta {
+  string message = 1;
+  string part = 2;
+  string call = 3;
+  string name = 4;
+  string delta = 5;
+}
+
+message ToolCallRequested {
+  string message = 1;
+  string part = 2;
+  string call = 3;
+  string name = 4;
+  AttachmentRef input = 5;
+  AttachmentRef provider_data = 6;
+}
+
+message EventToolResult {
+  string message = 1;
+  string part = 2;
+  string call = 3;
+  AttachmentRef output = 4;
+  uint64 time_ms = 5;
+}
+
+message EventToolError {
+  string message = 1;
+  string part = 2;
+  string call = 3;
+  string message_text = 4;
+  AttachmentRef value = 5;
+}
+
+message ToolPartUpdated {
+  string message = 1;
+  string part = 2;
+  ToolPartState state = 3;
+}
+
+message ContextCompacted {
+  string message = 1;
+  CompactionStrategy strategy = 2;
+  string from_message = 3;
+  string to_message = 4;
+  uint32 folded_count = 5;
+  uint64 input_tokens_est = 6;
+  uint64 threshold = 7;
+  StepCut step_cut = 8;
+}
+
+message SessionForked {
+  string source = 1;
+  optional string before_message = 2;
+}
+
+message UsageRecorded {
+  optional string message = 1;
+  optional uint32 step = 2;
+  ModelRef model = 3;
+  UsagePurpose purpose = 4;
+  TokenUsage tokens = 5;
+}
+
+message TodosUpdated {
+  repeated TodoItem todos = 1;
+}
+
+message FilesChanged {
+  string message = 1;
+  optional string call = 2;
+  repeated FileChange files = 3;
+}
+
+message FilesObserved {
+  bool external = 1;
+  repeated FileStamp files = 2;
+}
+
+message SessionReverted {
+  string message = 1;
+  repeated FileRestore files = 2;
+}
+
+message SessionUnreverted {
+  repeated FileRestore files = 1;
+}
+
+message EventError {
+  string code = 1;
+  string message = 2;
+  optional string failed_message = 3;
+}
+
+message EventExtension {
+  string bundle = 1;
+  string kind = 2;
+  AttachmentRef payload = 3;
+}
+
+message Event {
+  oneof payload {
+    SessionCreated session_created = 1;
+    InitialContextRecorded initial_context_recorded = 2;
+    Empty initial_context_invalidated = 3;
+    SessionAgentModelOverrideSet session_agent_model_override_set = 4;
+    SessionPermissionModeSet session_permission_mode_set = 5;
+    SessionTitled session_titled = 6;
+    SessionMetadataSet session_metadata_set = 7;
+    SessionArchived session_archived = 8;
+    Empty session_unarchived = 9;
+    SessionEphemeralSet session_ephemeral_set = 10;
+    AgentSwitched agent_switched = 11;
+    ModelSwitched model_switched = 12;
+    CommandExecuted command_executed = 13;
+    MessageStarted message_started = 14;
+    TurnBindingRecorded turn_binding_recorded = 15;
+    UserPromptContextRecorded user_prompt_context_recorded = 16;
+    MessageFinished message_finished = 17;
+    PartDeleted part_deleted = 18;
+    StepStarted step_started = 19;
+    StepFinished step_finished = 20;
+    TextStart text_start = 21;
+    TextDelta text_delta = 22;
+    TextReplace text_replace = 23;
+    TextEnd text_end = 24;
+    ReasoningStart reasoning_start = 25;
+    ReasoningDelta reasoning_delta = 26;
+    ReasoningEnd reasoning_end = 27;
+    ReasoningReplace reasoning_replace = 28;
+    ToolInputStart tool_input_start = 29;
+    ToolInputDelta tool_input_delta = 30;
+    ToolCallRequested tool_call_requested = 31;
+    EventToolResult tool_result = 32;
+    EventToolError tool_error = 33;
+    ToolPartUpdated tool_part_updated = 34;
+    ContextCompacted context_compacted = 35;
+    SessionForked session_forked = 36;
+    UsageRecorded usage_recorded = 37;
+    TodosUpdated todos_updated = 38;
+    FilesChanged files_changed = 39;
+    FilesObserved files_observed = 40;
+    SessionReverted session_reverted = 41;
+    SessionUnreverted session_unreverted = 42;
+    EventError error = 43;
+    EventExtension extension = 44;
+  }
+}

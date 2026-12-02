@@ -1,0 +1,1262 @@
+syntax = "proto3";
+
+package hya.native.v3.host;
+
+import "hya/native/v3/contract.proto";
+import "hya/native/v3/event.proto";
+import "hya/native/v3/stream.proto";
+
+// Host-originated authority is conveyed by the C context token. All request identities are independently scoped by the host.
+
+message SessionSummary {
+  string session = 1;
+  optional string parent = 2;
+  optional string agent = 3;
+  ModelRef model = 4;
+  optional bytes workdir = 5;
+  optional string title = 6;
+  optional string project = 7;
+  bool archived = 8;
+  AttachmentRef metadata = 9;
+  uint64 event_count = 10;
+}
+
+message ExpectedSequence {
+  string session = 1;
+  uint64 seq = 2;
+}
+
+message EventWrite {
+  string session = 1;
+  Event event = 2;
+  PreparedEventCapability capability = 3;
+}
+
+message ClaimRequest {
+  string bundle = 1;
+  string resource_key = 2;
+  string owner_id = 3;
+  uint64 ttl_millis = 4;
+  AttachmentRef metadata = 5;
+}
+
+message ClaimLease {
+  string bundle = 1;
+  string resource_key = 2;
+  string owner_id = 3;
+  uint64 epoch = 4;
+  int64 expires_at_millis = 5;
+  AttachmentRef metadata = 6;
+}
+
+message ProjectFileChange {
+  bytes path = 1;
+  string session = 2;
+  int64 changed_millis = 3;
+  bool created = 4;
+}
+
+message ProjectSessionChange {
+  string session = 1;
+  int64 updated_millis = 2;
+}
+
+message ProjectionView {
+  uint64 revision = 1;
+  uint64 through_seq = 2;
+  SessionSummary session = 3;
+  repeated ProjectedMessage messages = 4;
+  repeated ExtensionState extensions = 5;
+  bytes next_cursor = 6;
+  TodoView todos = 7;
+  uint64 file_revision = 8;
+  repeated FileStamp files = 9;
+  SessionKind session_kind = 10;
+  optional string permission_mode = 11;
+  bool ephemeral = 12;
+  repeated AttributedUsage usage = 13;
+  optional string initial_context = 14;
+  optional string forked_from = 15;
+  optional string forked_before = 16;
+  map<string, ModelRef> agent_model_overrides = 17;
+}
+
+message TodoView {
+  repeated TodoItem items = 1;
+  uint64 last_id = 2;
+}
+
+message UsageTotals {
+  uint64 input = 1;
+  uint64 output = 2;
+  uint64 cache_read = 3;
+  uint64 cache_write = 4;
+  uint64 reasoning = 5;
+  uint64 reasoning_unknown_output = 6;
+  uint64 calls = 7;
+}
+
+message AttributedUsage {
+  ModelRef model = 1;
+  UsagePurpose purpose = 2;
+  UsageTotals usage = 3;
+}
+
+message FileChangeRecord {
+  optional string call_id = 1;
+  FileChange file = 2;
+}
+
+message ProjectedMessage {
+  Message message = 1;
+  optional int64 created_millis = 2;
+  optional int64 updated_millis = 3;
+  optional uint64 config_generation = 4;
+  FinishCause finish_cause = 5;
+  repeated AttributedUsage usage = 6;
+  repeated AttachmentRef files = 7;
+  repeated AttachmentRef agents = 8;
+  uint64 folded_parts = 9;
+  repeated FileChangeRecord file_changes = 10;
+  OperationError error = 11;
+}
+
+message ExtensionState {
+  string bundle = 1;
+  AttachmentRef value = 2;
+}
+
+// AppendBatch checks expected sequences, fences, grants and lease mutations in one atomic write.
+service SessionStore {
+  option (hya.native.v3.interface_id) = 1;
+
+  rpc SessionExists(SessionRef) returns (SessionExistsResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc ReadEvents(ReadEventsRequest) returns (ReadEventsResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc AppendEvents(AppendEventsRequest) returns (AppendEventsResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc AppendExtensionEvent(AppendExtensionEventRequest) returns (AppendExtensionEventResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc ReadProjection(ReadProjectionRequest) returns (ReadProjectionResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc ReadExtensionState(ReadExtensionStateRequest) returns (ReadExtensionStateResponse) {
+    option (hya.native.v3.method_id) = 6;
+  }
+
+  rpc SessionMetadata(SessionRef) returns (SessionMetadataResponse) {
+    option (hya.native.v3.method_id) = 7;
+  }
+
+  rpc RuntimeOwnerId(Empty) returns (RuntimeOwnerIdResponse) {
+    option (hya.native.v3.method_id) = 8;
+  }
+
+  rpc FindSessionsWithExtension(FindSessionsWithExtensionRequest) returns (FindSessionsWithExtensionResponse) {
+    option (hya.native.v3.method_id) = 9;
+  }
+
+  rpc StageExtensionEvent(StageExtensionEventRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 10;
+  }
+
+  rpc AppendBatch(AppendBatchRequest) returns (AppendBatchResponse) {
+    option (hya.native.v3.method_id) = 11;
+  }
+
+  rpc ProjectChanges(ProjectChangesRequest) returns (ProjectChangesResponse) {
+    option (hya.native.v3.method_id) = 12;
+  }
+
+  rpc AllowedWorkspaceRoots(Empty) returns (AllowedWorkspaceRootsResponse) {
+    option (hya.native.v3.method_id) = 13;
+  }
+}
+
+message SessionExistsResponse {
+  bool exists = 1;
+}
+
+message ReadEventsRequest {
+  string session = 1;
+  SequenceRange range = 2;
+}
+
+message ReadEventsResponse {
+  repeated Envelope envelopes = 1;
+  optional uint64 next_after = 2;
+}
+
+message AppendEventsRequest {
+  string session = 1;
+  SessionFence fence = 2;
+  repeated Event events = 3;
+}
+
+message AppendEventsResponse {
+  repeated Envelope envelopes = 1;
+}
+
+message AppendExtensionEventRequest {
+  string session = 1;
+  string bundle = 2;
+  string kind = 3;
+  AttachmentRef payload = 4;
+  SessionFence fence = 5;
+}
+
+message AppendExtensionEventResponse {
+  Envelope envelope = 1;
+}
+
+message ReadProjectionRequest {
+  string session = 1;
+  FieldMask field_mask = 2;
+  MessageRange range = 3;
+  Page page = 4;
+}
+
+message ReadProjectionResponse {
+  ProjectionView projection = 1;
+}
+
+message ReadExtensionStateRequest {
+  string session = 1;
+  string bundle = 2;
+  FieldMask field_mask = 3;
+}
+
+message ReadExtensionStateResponse {
+  AttachmentRef value = 1;
+  uint64 revision = 2;
+}
+
+message SessionMetadataResponse {
+  SessionSummary metadata = 1;
+}
+
+message RuntimeOwnerIdResponse {
+  optional string owner_run_id = 1;
+}
+
+message FindSessionsWithExtensionRequest {
+  string bundle = 1;
+  string kind = 2;
+  Page page = 3;
+}
+
+message FindSessionsWithExtensionResponse {
+  repeated string sessions = 1;
+  bytes next_cursor = 2;
+}
+
+message StageExtensionEventRequest {
+  uint64 staging_token = 1;
+  string target_session = 2;
+  string bundle = 3;
+  string kind = 4;
+  AttachmentRef payload = 5;
+  optional uint64 receipt_id = 6;
+}
+
+message AppendBatchRequest {
+  SessionFence fence = 1;
+  repeated ExpectedSequence expect = 2;
+  repeated EventWrite events = 3;
+  repeated ClaimRequest acquire = 4;
+  repeated ClaimLease release = 5;
+}
+
+message AppendBatchResponse {
+  repeated Envelope envelopes = 1;
+  repeated ClaimLease acquired = 2;
+}
+
+message ProjectChangesRequest {
+  string project = 1;
+  int64 since_millis = 2;
+  uint32 limit = 3;
+  optional string exclude_session = 4;
+  Page page = 5;
+}
+
+message ProjectChangesResponse {
+  repeated ProjectSessionChange sessions = 1;
+  repeated ProjectFileChange files = 2;
+  bytes next_cursor = 3;
+}
+
+message AllowedWorkspaceRootsResponse {
+  repeated bytes roots = 1;
+}
+
+message TransientStateKey {
+  string bundle = 1;
+  string session = 2;
+  string key = 3;
+}
+
+message StateKey {
+  string bundle = 1;
+  string scope = 2;
+  string key = 3;
+}
+
+message StateEntry {
+  StateKey key = 1;
+  AttachmentRef value = 2;
+  uint64 version = 3;
+  int64 updated_at_millis = 4;
+}
+
+// Transient subscriptions start with the current value and use conflatable stream.TransientState records.
+service BundleStorage {
+  option (hya.native.v3.interface_id) = 2;
+
+  rpc GetTransientState(TransientStateKey) returns (GetTransientStateResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc SetTransientState(SetTransientStateRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc SubscribeTransientState(TransientStateKey) returns (SubscribeTransientStateResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc GetState(StateKey) returns (GetStateResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc PutState(PutStateRequest) returns (PutStateResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc AcquireClaim(ClaimRequest) returns (ClaimLease) {
+    option (hya.native.v3.method_id) = 6;
+  }
+
+  rpc RenewClaim(RenewClaimRequest) returns (ClaimLease) {
+    option (hya.native.v3.method_id) = 7;
+  }
+
+  rpc ReleaseClaim(ClaimLease) returns (Empty) {
+    option (hya.native.v3.method_id) = 8;
+  }
+
+  rpc ReadClaim(ReadClaimRequest) returns (ReadClaimResponse) {
+    option (hya.native.v3.method_id) = 9;
+  }
+
+  rpc ListClaims(ListClaimsRequest) returns (ListClaimsResponse) {
+    option (hya.native.v3.method_id) = 10;
+  }
+}
+
+message GetTransientStateResponse {
+  AttachmentRef value = 1;
+}
+
+message SetTransientStateRequest {
+  TransientStateKey key = 1;
+  AttachmentRef value = 2;
+}
+
+message SubscribeTransientStateResponse {
+  ConduitRef conduit = 1;
+}
+
+message GetStateResponse {
+  StateEntry entry = 1;
+}
+
+message PutStateRequest {
+  StateKey key = 1;
+  AttachmentRef value = 2;
+  optional uint64 expected_version = 3;
+}
+
+message PutStateResponse {
+  StateEntry entry = 1;
+}
+
+message RenewClaimRequest {
+  ClaimLease lease = 1;
+  uint64 ttl_millis = 2;
+}
+
+message ReadClaimRequest {
+  string bundle = 1;
+  string resource_key = 2;
+}
+
+message ReadClaimResponse {
+  ClaimLease lease = 1;
+}
+
+message ListClaimsRequest {
+  string bundle = 1;
+  Page page = 2;
+}
+
+message ListClaimsResponse {
+  repeated ClaimLease leases = 1;
+  bytes next_cursor = 2;
+}
+
+enum TurnStart {
+  TURN_START_UNSPECIFIED = 0;
+  TURN_START_ALWAYS = 1;
+  TURN_START_IF_IDLE = 2;
+}
+
+enum TurnState {
+  TURN_STATE_UNSPECIFIED = 0;
+  TURN_STATE_IDLE = 1;
+  TURN_STATE_RUNNING = 2;
+  TURN_STATE_COMPLETED = 3;
+  TURN_STATE_CANCELLED = 4;
+  TURN_STATE_FAILED = 5;
+}
+
+enum AgentRunState {
+  AGENT_RUN_STATE_UNSPECIFIED = 0;
+  AGENT_RUN_STATE_DONE = 1;
+  AGENT_RUN_STATE_FAILED = 2;
+  AGENT_RUN_STATE_CANCELLED = 3;
+  AGENT_RUN_STATE_TIMEOUT = 4;
+}
+
+enum RouteFailureClass {
+  ROUTE_FAILURE_CLASS_UNSPECIFIED = 0;
+  ROUTE_FAILURE_CLASS_NONE = 1;
+  ROUTE_FAILURE_CLASS_TRANSPORT = 2;
+  ROUTE_FAILURE_CLASS_RATE_LIMITED = 3;
+  ROUTE_FAILURE_CLASS_SERVER = 4;
+  ROUTE_FAILURE_CLASS_UNKNOWN_MODEL = 5;
+  ROUTE_FAILURE_CLASS_AUTH = 6;
+  ROUTE_FAILURE_CLASS_INCOMPATIBLE = 7;
+  ROUTE_FAILURE_CLASS_HTTP = 8;
+  ROUTE_FAILURE_CLASS_DECODE = 9;
+  ROUTE_FAILURE_CLASS_INTERNAL = 10;
+  ROUTE_FAILURE_CLASS_ABORTED = 11;
+  ROUTE_FAILURE_CLASS_CANCELLED = 12;
+}
+
+message ModelRouteEntry {
+  ModelRef model = 1;
+  optional string reasoning = 2;
+}
+
+message ResolvedModelRoute {
+  repeated ModelRouteEntry candidates = 1;
+  uint64 selected_index = 2;
+}
+
+message RouteOutcome {
+  uint32 step = 1;
+  uint32 candidate_index = 2;
+  ModelRef model = 3;
+  string reasoning = 4;
+  RouteFailureClass failure_class = 5;
+}
+
+message TurnStartInput {
+  string session = 1;
+  optional string prompt = 2;
+  optional string agent = 3;
+  ModelRef model = 4;
+  optional string system_override = 5;
+  AttachmentRef metadata = 6;
+  SessionFence actor_claim = 7;
+  optional string guidance = 8;
+  ResolvedModelRoute route = 9;
+  TurnStart start = 10;
+}
+
+message TurnOutcome {
+  string session = 1;
+  optional string message_id = 2;
+  FinishReason finish_reason = 3;
+  string output_text = 4;
+  optional string error = 5;
+  repeated RouteOutcome route_outcomes = 6;
+}
+
+// Admission executes under the host lease after fenced readiness. The callback may reenter scoped storage.
+service TurnRunner {
+  option (hya.native.v3.interface_id) = 3;
+
+  rpc RunTurn(TurnStartInput) returns (TurnOutcome) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc RunTurnWithAdmission(RunTurnWithAdmissionRequest) returns (TurnOutcome) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc StopFencedSidecar(SessionFence) returns (Empty) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc SpawnSessionAndRun(SpawnSessionAndRunRequest) returns (TurnOutcome) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc CancelTurn(CancelTurnRequest) returns (CancelTurnResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc TurnStatus(SessionRef) returns (TurnStatusResponse) {
+    option (hya.native.v3.method_id) = 6;
+  }
+
+  rpc UserText(UserTextRequest) returns (UserTextResponse) {
+    option (hya.native.v3.method_id) = 7;
+  }
+
+  rpc DrainCause(Empty) returns (DrainCauseResponse) {
+    option (hya.native.v3.method_id) = 8;
+  }
+}
+
+message RunTurnWithAdmissionRequest {
+  TurnStartInput turn = 1;
+  uint64 admission_handle = 2;
+}
+
+message SpawnSessionAndRunRequest {
+  optional string parent = 1;
+  string agent = 2;
+  ModelRef model = 3;
+  optional bytes workdir = 4;
+  optional string title = 5;
+  string prompt = 6;
+  AttachmentRef metadata = 7;
+}
+
+message CancelTurnRequest {
+  string session = 1;
+  optional string reason = 2;
+}
+
+message CancelTurnResponse {
+  bool signalled = 1;
+}
+
+message TurnStatusResponse {
+  TurnState state = 1;
+  optional string diagnostic = 2;
+}
+
+message UserTextRequest {
+  string session = 1;
+  string text = 2;
+}
+
+message UserTextResponse {
+  string text = 1;
+}
+
+message DrainCauseResponse {
+  optional FinishCause cause = 1;
+}
+
+message ModelCall {
+  ModelRef model = 1;
+  optional string system = 2;
+  repeated Message messages = 3;
+  repeated ToolSchema tools = 4;
+  optional float temperature = 5;
+  optional uint32 max_tokens = 6;
+  optional string reasoning_effort = 7;
+  AttachmentRef json_schema = 8;
+  UsagePurpose purpose = 9;
+}
+
+message ModelCatalogEntry {
+  ModelRef model = 1;
+  bool servable = 2;
+  repeated string reasoning_variants = 3;
+}
+
+message CategoryRoute {
+  string category = 1;
+  repeated ModelRef candidates = 2;
+}
+
+// Stream returns a lossless conduit for stream.ModelChunk records. The call cancels via its ordinary cancel handle while opening; close the conduit to cancel the active stream.
+service ModelCaller {
+  option (hya.native.v3.interface_id) = 4;
+
+  rpc Complete(ModelCall) returns (CompleteResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Stream(ModelCall) returns (StreamResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc CompactWindow(CompactWindowRequest) returns (CompactWindowResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc ResolveModelRoute(ResolveModelRouteRequest) returns (ResolvedModelRoute) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc ModelCatalog(ModelCatalogRequest) returns (ModelCatalogResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+}
+
+message CompleteResponse {
+  ModelRef model = 1;
+  string text = 2;
+  optional string reasoning = 3;
+  repeated ToolInvocation tool_calls = 4;
+  FinishReason finish_reason = 5;
+  TokenUsage usage = 6;
+}
+
+message StreamResponse {
+  ConduitRef conduit = 1;
+}
+
+message CompactWindowRequest {
+  ModelRef model = 1;
+  repeated Message messages = 2;
+}
+
+message CompactWindowResponse {
+  optional string marker = 1;
+}
+
+message ResolveModelRouteRequest {
+  repeated ModelRouteEntry candidates = 1;
+}
+
+message ModelCatalogRequest {
+  Page page = 1;
+  FieldMask field_mask = 2;
+}
+
+message ModelCatalogResponse {
+  ModelRef default_model = 1;
+  repeated string providers = 2;
+  repeated ModelCatalogEntry models = 3;
+  repeated CategoryRoute categories = 4;
+  bytes next_cursor = 5;
+}
+
+// A supplied cursor replays later durable stream.ObserverEvent records before
+// tailing live events. Without a cursor, start at the current live edge.
+service EventBus {
+  option (hya.native.v3.interface_id) = 5;
+
+  rpc Subscribe(SubscribeRequest) returns (SubscribeResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc PublishExtension(PublishExtensionRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message SubscribeRequest {
+  stream.EventFilter filter = 1;
+  optional uint64 after_seq = 2;
+  DeliveryClass delivery_class = 3;
+  uint64 session_byte_cap = 4;
+}
+
+message SubscribeResponse {
+  ConduitRef conduit = 1;
+}
+
+message PublishExtensionRequest {
+  string session = 1;
+  string bundle = 2;
+  string kind = 3;
+  AttachmentRef payload = 4;
+}
+
+enum AgentRole {
+  AGENT_ROLE_UNSPECIFIED = 0;
+  AGENT_ROLE_MAIN = 1;
+  AGENT_ROLE_CHILD = 2;
+}
+
+enum HandoffPolicy {
+  HANDOFF_POLICY_UNSPECIFIED = 0;
+  HANDOFF_POLICY_MODEL = 1;
+  HANDOFF_POLICY_DETERMINISTIC = 2;
+}
+
+message AgentModelPolicy {
+  optional string model = 1;
+  optional string category = 2;
+  optional string reasoning = 3;
+}
+
+message ResourceView {
+  repeated string allow = 1;
+  repeated string deny = 2;
+  map<string, string> aliases = 3;
+  optional string namespace = 4;
+}
+
+message AgentDescriptor {
+  string name = 1;
+  optional string description = 2;
+  AgentModelPolicy model_policy = 3;
+  optional string system = 4;
+  ResourceView resources = 5;
+  AgentRole role = 6;
+  optional string color = 7;
+  optional bytes prompt_source = 8;
+  optional string prompt_digest = 9;
+  optional bytes workdir = 10;
+  repeated string can_spawn = 11;
+  bool private = 12;
+  repeated string advertise = 13;
+  HandoffPolicy handoff = 14;
+  repeated string hook_refs = 15;
+}
+
+message BundleDescriptor {
+  string id = 1;
+  string version = 2;
+  bool enabled = 3;
+  optional string description = 4;
+  optional bytes root = 5;
+  AttachmentRef manifest = 6;
+  string publisher = 7;
+  string digest = 8;
+  repeated AgentDescriptor agents = 9;
+}
+
+// Config reads are scoped. Large catalog reads use pages and field masks.
+service CatalogReader {
+  option (hya.native.v3.interface_id) = 6;
+
+  rpc GetAgent(GetAgentRequest) returns (GetAgentResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc GetBundle(GetBundleRequest) returns (GetBundleResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc BundleConfig(BundleConfigRequest) returns (BundleConfigResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc GlobalConfig(GlobalConfigRequest) returns (GlobalConfigResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc ResolveScopeCatalog(ResolveScopeCatalogRequest) returns (ResolveScopeCatalogResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc AgentCallOptions(AgentCallOptionsRequest) returns (AgentCallOptionsResponse) {
+    option (hya.native.v3.method_id) = 6;
+  }
+
+  rpc AuthorizeAgentRun(AuthorizeAgentRunRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 7;
+  }
+
+  rpc AuthorizePermission(AuthorizePermissionRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 8;
+  }
+}
+
+message GetAgentRequest {
+  string name = 1;
+  optional string session = 2;
+  FieldMask field_mask = 3;
+}
+
+message GetAgentResponse {
+  AgentDescriptor agent = 1;
+}
+
+message GetBundleRequest {
+  string id = 1;
+  FieldMask field_mask = 2;
+}
+
+message GetBundleResponse {
+  BundleDescriptor bundle = 1;
+}
+
+message BundleConfigRequest {
+  string bundle = 1;
+  FieldMask field_mask = 2;
+}
+
+message BundleConfigResponse {
+  AttachmentRef config = 1;
+}
+
+message GlobalConfigRequest {
+  FieldMask field_mask = 1;
+}
+
+message GlobalConfigResponse {
+  AttachmentRef config = 1;
+}
+
+message ResolveScopeCatalogRequest {
+  optional string session = 1;
+  optional bytes directory = 2;
+  Page page = 3;
+  FieldMask field_mask = 4;
+}
+
+message ResolveScopeCatalogResponse {
+  bytes workdir = 1;
+  repeated bytes project_roots = 2;
+  repeated BundleDescriptor bundles = 3;
+  string runtime_fingerprint = 4;
+  repeated string diagnostics = 5;
+  bytes next_cursor = 6;
+}
+
+message AgentCallOptionsRequest {
+  string session = 1;
+  string agent = 2;
+}
+
+message AgentCallOptionsResponse {
+  optional string system = 1;
+  ModelRef model = 2;
+  optional string reasoning = 3;
+}
+
+message AuthorizeAgentRunRequest {
+  string session = 1;
+  string caller = 2;
+  string agent = 3;
+}
+
+message AuthorizePermissionRequest {
+  PermissionAction action = 1;
+  PermissionResource resource = 2;
+  optional string tool = 3;
+  bool read_only = 4;
+}
+
+message PreparedEvent {
+  Event event = 1;
+  PreparedEventCapability capability = 2;
+}
+
+// Only the host mints prepared event capabilities from successful peer replies.
+service ExtensionRegistry {
+  option (hya.native.v3.interface_id) = 7;
+
+  rpc HasBundle(HasBundleRequest) returns (HasBundleResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc InvokeBundleApi(BundleApiCall) returns (InvokeBundleApiResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc HasHook(HasHookRequest) returns (HasHookResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc InvokeHook(InvokeHookRequest) returns (InvokeHookResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+}
+
+message HasBundleRequest {
+  string bundle = 1;
+}
+
+message HasBundleResponse {
+  bool present = 1;
+}
+
+message InvokeBundleApiResponse {
+  BundleApiResult result = 1;
+  repeated PreparedEvent prepared_events = 2;
+}
+
+message HasHookRequest {
+  optional string session = 1;
+  string point = 2;
+}
+
+message HasHookResponse {
+  bool present = 1;
+}
+
+message InvokeHookRequest {
+  optional string session = 1;
+  string point = 2;
+  AttachmentRef input = 3;
+}
+
+message InvokeHookResponse {
+  AttachmentRef output = 1;
+}
+
+enum DeadlineStage {
+  DEADLINE_STAGE_UNSPECIFIED = 0;
+  DEADLINE_STAGE_NORMAL = 1;
+  DEADLINE_STAGE_WRAP_UP = 2;
+  DEADLINE_STAGE_FINAL = 3;
+  DEADLINE_STAGE_OVER = 4;
+}
+
+// Stage watermarks use the same monotonic clock as the C header.
+service DeadlineService {
+  option (hya.native.v3.interface_id) = 8;
+
+  rpc GetWatermarks(Empty) returns (GetWatermarksResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message GetWatermarksResponse {
+  DeadlineStage stage = 1;
+  uint64 wrap_up_mono_ns = 2;
+  uint64 final_mono_ns = 3;
+  uint64 over_mono_ns = 4;
+}
+
+// The host owns admission, cancellation and CLI-exit draining for yielded work.
+service BackgroundJobs {
+  option (hya.native.v3.interface_id) = 9;
+
+  rpc Admit(AdmitRequest) returns (AdmitResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Cancel(CancelRequest) returns (CancelResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc Drain(Empty) returns (DrainResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+}
+
+message AdmitRequest {
+  string session = 1;
+  string tool = 2;
+  AttachmentRef arguments = 3;
+}
+
+message AdmitResponse {
+  uint64 job = 1;
+}
+
+message CancelRequest {
+  uint64 job = 1;
+}
+
+message CancelResponse {
+  bool signalled = 1;
+}
+
+message DrainResponse {
+  uint64 jobs_drained = 1;
+}
+
+// The host tracks service busy state from leases and retires remaining leases as part of service teardown.
+service BusyLeases {
+  option (hya.native.v3.interface_id) = 10;
+
+  rpc Acquire(AcquireRequest) returns (AcquireResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Release(ReleaseRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message AcquireRequest {
+  uint64 service_handle = 1;
+  string session = 2;
+}
+
+message AcquireResponse {
+  uint64 lease = 1;
+}
+
+message ReleaseRequest {
+  uint64 lease = 1;
+}
+
+message StreamTier {
+  uint32 min_depth = 1;
+  optional uint32 max_depth = 2;
+  uint32 capacity = 3;
+  uint32 reserved = 4;
+}
+
+// R4 control-plane configuration. The host performs admission and release locally for each stream.
+service StreamGovernor {
+  option (hya.native.v3.interface_id) = 11;
+
+  rpc Configure(ConfigureRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message ConfigureRequest {
+  repeated StreamTier tiers = 1;
+  uint32 total_capacity = 2;
+}
+
+// Scoped helpers for a rewrite call; after appending, reread the transcript at the new durable revision.
+service RewriteHost {
+  option (hya.native.v3.interface_id) = 12;
+
+  rpc ReadTranscript(ReadTranscriptRequest) returns (ReadTranscriptResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc BeforeCompaction(BeforeCompactionRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc AfterCompaction(AfterCompactionRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 3;
+  }
+}
+
+message ReadTranscriptRequest {
+  string session = 1;
+  MessageRange range = 2;
+  Page page = 3;
+  FieldMask field_mask = 4;
+}
+
+message ReadTranscriptResponse {
+  repeated Message messages = 1;
+  uint64 projection_revision = 2;
+  bytes next_cursor = 3;
+}
+
+message BeforeCompactionRequest {
+  string session = 1;
+  uint64 tokens = 2;
+}
+
+message AfterCompactionRequest {
+  string session = 1;
+  uint64 summary_tokens = 2;
+}
+
+message CheckPermission {
+  PermissionAction action = 1;
+  PermissionResource resource = 2;
+  bool interactive = 3;
+}
+
+// The host may narrow the requested set and returns the paths covered by the reservation.
+message ReserveFiles {
+  repeated bytes paths = 1;
+}
+
+message FileReservation {
+  uint64 token = 1;
+  repeated bytes paths = 2;
+}
+
+message PostWriteEffect {
+  uint64 reservation_token = 1;
+  bytes path = 2;
+}
+
+message UriWriteEffect {
+  string uri = 1;
+  AttachmentRef content = 2;
+}
+
+message QuestionOption {
+  string label = 1;
+  string description = 2;
+}
+
+message Question {
+  string question = 1;
+  string header = 2;
+  repeated QuestionOption options = 3;
+  bool multiple = 4;
+  optional bool allow_custom = 5;
+  optional string default_text = 6;
+}
+
+message AskQuestions {
+  repeated Question questions = 1;
+}
+
+message SelectedOptions {
+  repeated uint32 indices = 1;
+}
+
+message QuestionAnswer {
+  oneof answer {
+    SelectedOptions selected = 1;
+    string free_text = 2;
+    Empty cancelled = 3;
+  }
+}
+
+message Answers {
+  repeated QuestionAnswer answers = 1;
+}
+
+message ToolEffect {
+  uint64 effect_id = 1;
+  oneof effect {
+    CheckPermission permission = 2;
+    ReserveFiles reserve_files = 3;
+    uint64 release_reservation = 4;
+    PostWriteEffect post_write = 5;
+    ToolInvocation call_nested = 6;
+    AskQuestions ask = 7;
+    string read_uri = 8;
+    UriWriteEffect write_uri = 9;
+  }
+}
+
+message PostWriteOutcome {
+  bool modified = 1;
+  repeated string warnings = 2;
+}
+
+message UriContent {
+  AttachmentRef body = 1;
+  string media_type = 2;
+  AttachmentRef metadata = 3;
+}
+
+message EffectCompletion {
+  uint64 effect_id = 1;
+  oneof outcome {
+    OperationError error = 2;
+    PermissionOutcome permission = 3;
+    FileReservation reservation = 4;
+    PostWriteOutcome post_write = 5;
+    ToolResult nested = 6;
+    Answers answers = 7;
+    UriContent uri_content = 8;
+    AttachmentRef uri_result = 9;
+    Empty released = 10;
+  }
+}
+
+
+enum SkillOrigin {
+  SKILL_ORIGIN_UNSPECIFIED = 0;
+  SKILL_ORIGIN_FILESYSTEM = 1;
+  SKILL_ORIGIN_EMBEDDED = 2;
+  SKILL_ORIGIN_VIRTUAL = 3;
+}
+
+message Skill {
+  string name = 1;
+  string description = 2;
+  AttachmentRef markdown = 3;
+  repeated string allowed_tools = 4;
+  optional string model = 5;
+  bytes path = 6;
+  optional bytes directory = 7;
+  SkillOrigin origin = 8;
+  bool disable_model_invocation = 9;
+}
+
+// All effects are authorized by the call scope. Effects execute in request order. PostWrite runs under a valid reservation before the originating tool rereads and stamps the file.
+service ToolHost {
+  option (hya.native.v3.interface_id) = 13;
+
+  rpc ApplyEffects(ApplyEffectsRequest) returns (ApplyEffectsResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc ListNested(ListNestedRequest) returns (ListNestedResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc CallNested(ToolInvocation) returns (ToolResult) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc WorkspaceState(Empty) returns (WorkspaceStateResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc RunAgent(RunAgentRequest) returns (RunAgentResponse) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc ReadSkill(ReadSkillRequest) returns (ReadSkillResponse) {
+    option (hya.native.v3.method_id) = 6;
+  }
+}
+
+message ApplyEffectsRequest {
+  repeated ToolEffect effects = 1;
+}
+
+message ApplyEffectsResponse {
+  repeated EffectCompletion completions = 1;
+}
+
+message ListNestedRequest {
+  Page page = 1;
+}
+
+message ListNestedResponse {
+  repeated ToolSchema tools = 1;
+  bytes next_cursor = 2;
+}
+
+message WorkspaceStateResponse {
+  optional string revision = 1;
+}
+
+message RunAgentRequest {
+  string agent = 1;
+  string prompt = 2;
+  optional string description = 3;
+  ModelRef model = 4;
+  optional uint64 timeout_secs = 5;
+}
+
+message RunAgentResponse {
+  string handle = 1;
+  string session = 2;
+  AgentRunState status = 3;
+  string report = 4;
+}
+
+message ReadSkillRequest {
+  string name = 1;
+}
+
+message ReadSkillResponse {
+  Skill skill = 1;
+}

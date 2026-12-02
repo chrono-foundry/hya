@@ -129,6 +129,7 @@ sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", defau
 # --- v2 dual-protocol contract (hya-api runtime + xtask codegen) ---
 prost = { version = "0.13", features = ["prost-derive"] }
 prost-types = "0.13"
+prost-build = "0.13"
 pbjson = "0.7"
 tonic = "0.13"
 pbjson-types = "0.7"

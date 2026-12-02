@@ -501,6 +501,10 @@ Disabling or reloading a v3 bundle runs, in order:
 
 ## 3. Interface contract overview
 
+The [ABI v2 to v3 contract map](../extend/abi-v3-contract-map.md) lists the
+implemented header and schema paths and gives the migration destination for
+each v2 method and type.
+
 This section names every C-level element and its semantics. HT-12.2
 (`CHR-149`) writes the normative header and protobuf files from it; field
 order, padding and exact integer widths beyond those stated here are

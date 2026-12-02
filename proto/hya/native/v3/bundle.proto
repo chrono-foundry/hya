@@ -1,0 +1,622 @@
+syntax = "proto3";
+
+package hya.native.v3.bundle;
+
+import "hya/native/v3/contract.proto";
+import "hya/native/v3/event.proto";
+
+// Bundle exports are selected by the registration handle granted during negotiation.
+
+message ExportRef {
+  uint64 handle = 1;
+}
+
+message ServiceSession {
+  uint64 handle = 1;
+  string session = 2;
+}
+
+// Stop completes once the service has drained its tasks. Busy updates use host.BusyLeases.
+service Service {
+  option (hya.native.v3.interface_id) = 101;
+
+  rpc Start(ExportRef) returns (Empty) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Stop(StopRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc Health(ExportRef) returns (HealthResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc CancelSession(ServiceSession) returns (CancelSessionResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc WaitSessionIdle(ServiceSession) returns (Empty) {
+    option (hya.native.v3.method_id) = 5;
+  }
+}
+
+message StopRequest {
+  uint64 handle = 1;
+  optional FinishCause cause = 2;
+}
+
+message HealthResponse {
+  bool healthy = 1;
+  string status = 2;
+  AttachmentRef details = 3;
+}
+
+message CancelSessionResponse {
+  bool signalled = 1;
+}
+
+enum HookPoint {
+  HOOK_POINT_UNSPECIFIED = 0;
+  HOOK_POINT_TOOL_EXECUTE_BEFORE = 1;
+  HOOK_POINT_TOOL_EXECUTE_AFTER = 2;
+  HOOK_POINT_TOOL_VISIBILITY = 3;
+  HOOK_POINT_COMPACTION_BEFORE = 4;
+  HOOK_POINT_COMPACTION_AFTER = 5;
+  HOOK_POINT_SESSION_START = 6;
+  HOOK_POINT_SESSION_END = 7;
+  HOOK_POINT_COMMAND_EXECUTE_BEFORE = 8;
+  HOOK_POINT_MESSAGE_USER_BEFORE = 9;
+  HOOK_POINT_TURN_ADMIT = 10;
+  HOOK_POINT_TEXT_COMPLETE = 11;
+  HOOK_POINT_CHAT_PARAMS = 12;
+  HOOK_POINT_MODEL_FALLBACK = 13;
+  HOOK_POINT_PERMISSION_ASK = 14;
+  HOOK_POINT_PERMISSION_APPROVE = 15;
+  HOOK_POINT_EVENT_OBSERVE = 16;
+  HOOK_POINT_MODEL_STREAM_PERMIT = 17;
+  HOOK_POINT_TURN_STOP = 18;
+  HOOK_POINT_SESSION_CLOSE = 19;
+  HOOK_POINT_HEADLESS_RUN = 20;
+  HOOK_POINT_SESSION_RESTORE = 21;
+  HOOK_POINT_RUNTIME_RESTORED = 22;
+}
+
+enum HookMode {
+  HOOK_MODE_UNSPECIFIED = 0;
+  HOOK_MODE_OBSERVE = 1;
+  HOOK_MODE_INTERCEPT = 2;
+}
+
+// MODEL_STREAM_PERMIT is retained as a map entry only. Registration for this point is invalid under R4.
+message HookInterest {
+  HookPoint point = 1;
+  HookMode mode = 2;
+  repeated string tools = 3;
+  repeated string agents = 4;
+  repeated string event_kinds = 5;
+}
+
+// Declared points are fully qualified bundle-owned names. Permission identity is 32 bytes when present.
+message HookRegistration {
+  repeated HookInterest interests = 1;
+  repeated string declared_points = 2;
+  optional bytes permission_identity = 3;
+  optional uint64 health_service_handle = 4;
+}
+
+message ToolAfterInput {
+  string message_id = 1;
+  ToolInvocation call = 2;
+  ToolResult result = 3;
+  bool notices = 4;
+  uint64 staging_token = 5;
+}
+
+message ToolVisibilityInput {
+  optional string agent = 1;
+  repeated string candidate_tools = 2;
+  bool interactive = 3;
+  uint32 depth = 4;
+}
+
+message CommandInput {
+  string command = 1;
+  string arguments = 2;
+  string text = 3;
+}
+
+message ChatParamsInput {
+  string root_session = 1;
+  optional string agent = 2;
+  string message_id = 3;
+  AttachmentRef params = 4;
+}
+
+message PermissionAskInput {
+  PermissionAction action = 1;
+  PermissionResource resource = 2;
+}
+
+message TurnAdmitInput {
+  string root_session = 1;
+  optional string agent = 2;
+  SessionFence actor_claim = 3;
+}
+
+message DeclaredHookInput {
+  string point = 1;
+  AttachmentRef input = 2;
+}
+
+enum HeadlessPhase {
+  HEADLESS_PHASE_UNSPECIFIED = 0;
+  HEADLESS_PHASE_START = 1;
+  HEADLESS_PHASE_TURN_ENDED = 2;
+  HEADLESS_PHASE_END = 3;
+}
+
+message HeadlessInput {
+  HeadlessPhase phase = 1;
+  FinishReason finish_reason = 2;
+}
+
+enum VisibilityDecision {
+  VISIBILITY_DECISION_UNSPECIFIED = 0;
+  VISIBILITY_DECISION_PRESERVE = 1;
+  VISIBILITY_DECISION_HIDE = 2;
+  VISIBILITY_DECISION_ALLOW_ONLY = 3;
+}
+
+message VisibilityOutcome {
+  VisibilityDecision decision = 1;
+  repeated string tools = 2;
+}
+
+message CommandOutcome {
+  // ExecuteUserTool is valid only for the authenticated inbound shell command.
+  oneof decision {
+    string rewritten_text = 1;
+    ToolInvocation execute_user_tool = 2;
+  }
+}
+
+message TurnAdmitOutcome {
+  oneof decision {
+    Empty admit = 1;
+    uint64 readiness_handle = 2;
+    string refuse_reason = 3;
+    string steer_text = 4;
+  }
+}
+
+
+message InterceptRequest {
+  uint64 handle = 1;
+  optional string session = 2;
+  HookPoint point = 3;
+  oneof input {
+    ToolAfterInput tool_after = 4;
+    ToolVisibilityInput visibility = 5;
+    CommandInput command = 6;
+    string user_text = 7;
+    TurnAdmitInput turn_admit = 8;
+    ChatParamsInput chat_params = 9;
+    PermissionAskInput permission_ask = 10;
+    FinishCause turn_stop = 11;
+    Empty session_close = 12;
+    HeadlessInput headless = 13;
+    Empty session_restore = 14;
+    Empty runtime_restored = 15;
+  }
+}
+
+message InterceptResponse {
+  oneof outcome {
+    ToolResult tool_after = 1;
+    VisibilityOutcome visibility = 2;
+    CommandOutcome command = 3;
+    string user_text = 4;
+    TurnAdmitOutcome turn_admit = 5;
+    AttachmentRef chat_params = 6;
+    PermissionOutcome permission_ask = 7;
+    bool held_work = 8;
+    string pending_line = 9;
+    string restore_text = 10;
+  }
+}
+
+
+// Observers bind to host event conduits. Intercepts run in registered order with the matching typed input. A close error refuses deletion; failed readiness refuses admission.
+service Hook {
+  option (hya.native.v3.interface_id) = 102;
+
+  rpc Intercept(InterceptRequest) returns (InterceptResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc InvokeDeclared(InvokeDeclaredRequest) returns (InvokeDeclaredResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc AwaitReadiness(AwaitReadinessRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 3;
+  }
+}
+
+message InvokeDeclaredRequest {
+  uint64 handle = 1;
+  optional string session = 2;
+  DeclaredHookInput declared = 3;
+}
+
+message InvokeDeclaredResponse {
+  AttachmentRef output = 1;
+}
+
+message AwaitReadinessRequest {
+  uint64 handle = 1;
+  uint64 readiness_handle = 2;
+}
+
+// The host binds read-only invocations to a read-only context token.
+service Driver {
+  option (hya.native.v3.interface_id) = 103;
+
+  rpc Run(RunRequest) returns (RunResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message RunRequest {
+  uint64 handle = 1;
+  string session = 2;
+  optional string agent = 3;
+  ModelRef model = 4;
+  bytes workdir = 5;
+  AttachmentRef args = 6;
+  bool read_only = 7;
+}
+
+message RunResponse {
+  string stdout = 1;
+  string stderr = 2;
+  int32 exit_code = 3;
+}
+
+enum ApiScope {
+  API_SCOPE_UNSPECIFIED = 0;
+  API_SCOPE_SESSION = 1;
+  API_SCOPE_GLOBAL = 2;
+}
+
+message Endpoint {
+  string id = 1;
+  HttpMethod method = 2;
+  ApiScope scope = 3;
+  string path = 4;
+  string description = 5;
+}
+
+message ApiRegistration {
+  repeated Endpoint endpoints = 1;
+}
+
+// The host resolves the endpoint and authorizes its scope before dispatch.
+service BundleApi {
+  option (hya.native.v3.interface_id) = 104;
+
+  rpc Handle(HandleRequest) returns (BundleApiResult) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message HandleRequest {
+  uint64 handle = 1;
+  string api = 2;
+  HttpMethod method = 3;
+  ApiScope scope = 4;
+  string path = 5;
+  map<string, string> path_params = 6;
+  map<string, string> query = 7;
+  AttachmentRef body = 8;
+  optional string session = 9;
+}
+
+message UriRegistration {
+  string scheme = 1;
+  string description = 2;
+  bool writable = 3;
+}
+
+message UriContext {
+  optional string session = 1;
+  SessionFence fence = 2;
+  bytes workdir = 3;
+}
+
+service UriHandler {
+  option (hya.native.v3.interface_id) = 105;
+
+  rpc Read(UriReadRequest) returns (UriReadResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Write(WriteRequest) returns (WriteResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message UriReadRequest {
+  uint64 handle = 1;
+  UriContext context = 2;
+  string uri = 3;
+}
+
+message UriReadResponse {
+  AttachmentRef body = 1;
+  string media_type = 2;
+  AttachmentRef metadata = 3;
+}
+
+message WriteRequest {
+  uint64 handle = 1;
+  UriContext context = 2;
+  string uri = 3;
+  AttachmentRef content = 4;
+}
+
+message WriteResponse {
+  AttachmentRef result = 1;
+}
+
+// Absent message_id skips the turn cleanly. Completion errors reject admission.
+service Admission {
+  option (hya.native.v3.interface_id) = 106;
+
+  rpc Admit(AdmitRequest) returns (AdmitResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message AdmitRequest {
+  uint64 handle = 1;
+  string session = 2;
+  SessionFence fence = 3;
+}
+
+message AdmitResponse {
+  optional string message_id = 1;
+}
+
+// Bundle-owned immutable generation for one projection lineage.
+message StateHandle {
+  uint64 id = 1;
+  // Resident memory attributed to this generation.
+  uint64 retained_bytes = 2 [json_name = "residentBytes"];
+  uint64 watermark = 3;
+}
+
+message ReducerRegistration {
+  string owner_bundle = 1;
+  uint32 schema_version = 2;
+  repeated string observed_bundles = 3;
+}
+
+message ToolOutputOverride {
+  string part_id = 1;
+  string output = 2;
+}
+
+// Apply publishes a new generation only on success. Readers may retain the prior generation until Release. The host applies all reducers at the same watermark.
+service Reducer {
+  option (hya.native.v3.interface_id) = 107;
+
+  rpc Init(InitRequest) returns (InitResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Apply(ApplyRequest) returns (ApplyResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc Read(ReducerReadRequest) returns (ReducerReadResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc Release(ReleaseRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 4;
+  }
+}
+
+message InitRequest {
+  uint64 handle = 1;
+  string session = 2;
+  uint64 watermark = 3;
+}
+
+message InitResponse {
+  StateHandle state = 1;
+}
+
+message ApplyRequest {
+  uint64 handle = 1;
+  uint64 state_id = 2;
+  repeated Envelope events = 3;
+  uint64 through_seq = 4;
+}
+
+message ApplyResponse {
+  StateHandle state = 1;
+  repeated ToolOutputOverride tool_output_overrides = 2;
+}
+
+message ReducerReadRequest {
+  uint64 handle = 1;
+  uint64 state_id = 2;
+  FieldMask field_mask = 3;
+}
+
+message ReducerReadResponse {
+  AttachmentRef view = 1;
+}
+
+message ReleaseRequest {
+  uint64 handle = 1;
+  uint64 state_id = 2;
+}
+
+enum ToolResultPolicy {
+  TOOL_RESULT_POLICY_UNSPECIFIED = 0;
+  TOOL_RESULT_POLICY_DEFAULT = 1;
+  TOOL_RESULT_POLICY_SELF_BUDGETED = 2;
+  TOOL_RESULT_POLICY_CODING = 3;
+  TOOL_RESULT_POLICY_CODING_WITH_DIFF = 4;
+}
+
+message ToolRegistration {
+  ToolSchema schema = 1;
+  ToolResultPolicy result_policy = 2;
+  bool ends_turn = 3;
+  NoticesPolicy notices = 4;
+}
+
+message RosterEntry {
+  string name = 1;
+  optional string description = 2;
+  optional string category = 3;
+  string mode = 4;
+  optional string effort = 5;
+  optional string effort_source = 6;
+}
+
+message ToolCallContext {
+  string session = 1;
+  optional string parent_session = 2;
+  repeated RosterEntry roster = 3;
+  repeated bytes workspace_roots = 4;
+  bytes workdir = 5;
+  SessionFence fence = 6;
+  optional string message_id = 7;
+  optional string workspace_revision = 8;
+  uint32 depth = 9;
+  optional string guidance = 10;
+}
+
+// The item token authorizes only its own effects, result staging and nested operations.
+message ToolBatchItem {
+  string operation_id = 1;
+  uint64 context_token = 2;
+  uint64 staging_token = 3;
+  uint64 deadline_mono_ns = 4;
+  uint64 budget_ns = 5;
+  ToolInvocation call = 6;
+  ToolCallContext context = 7;
+}
+
+message ToolCompletion {
+  string operation_id = 1;
+  ToolResult result = 2;
+}
+
+// Return one outcome per operation. Batch transport status is separate from each tool outcome. The host commits results in its ordered transaction and emits post-commit receipts.
+service Tool {
+  option (hya.native.v3.interface_id) = 108;
+
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc CancelOperation(CancelOperationRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message SubmitBatchRequest {
+  uint64 handle = 1;
+  repeated ToolBatchItem calls = 2;
+}
+
+message SubmitBatchResponse {
+  repeated ToolCompletion completions = 1;
+}
+
+message CancelOperationRequest {
+  uint64 handle = 1;
+  string operation_id = 2;
+}
+
+enum TokenAccounting {
+  TOKEN_ACCOUNTING_UNSPECIFIED = 0;
+  TOKEN_ACCOUNTING_AUTO = 1;
+  TOKEN_ACCOUNTING_PROVIDER = 2;
+  TOKEN_ACCOUNTING_ESTIMATE = 3;
+}
+
+message RewriteContext {
+  string session = 1;
+  string message_id = 2;
+  ModelRef model = 3;
+  optional uint64 max_context = 4;
+  bool usage_reporting = 5;
+  bool sends_tool_images = 6;
+  ReasoningReplay reasoning_replay = 7;
+  uint64 overhead_tokens = 8;
+  optional uint64 pressure_used = 9;
+  optional uint64 pressure_threshold = 10;
+  bytes workdir = 11;
+  TokenAccounting token_accounting = 12;
+  uint64 projection_revision = 13;
+}
+
+// Read projected state and transcripts through the scoped host services. Reread after durable mutations before estimating or rewriting again.
+service Rewriter {
+  option (hya.native.v3.interface_id) = 109;
+
+  rpc BeforeRound(BeforeRoundRequest) returns (BeforeRoundResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc RewriteNow(RewriteNowRequest) returns (RewriteNowResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message BeforeRoundRequest {
+  uint64 handle = 1;
+  RewriteContext context = 2;
+}
+
+message BeforeRoundResponse {
+  bool log_changed = 1;
+}
+
+message RewriteNowRequest {
+  uint64 handle = 1;
+  RewriteContext context = 2;
+}
+
+message RewriteNowResponse {
+  bool log_changed = 1;
+}
+
+// The tool host holds the file reservation through normalization, readback, interception and stamping.
+service PostWrite {
+  option (hya.native.v3.interface_id) = 110;
+
+  rpc Normalize(NormalizeRequest) returns (NormalizeResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message NormalizeRequest {
+  uint64 handle = 1;
+  uint64 reservation_token = 2;
+  bytes workdir = 3;
+  bytes path = 4;
+}
+
+message NormalizeResponse {
+  bool modified = 1;
+  repeated string warnings = 2;
+}
