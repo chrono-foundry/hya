@@ -38,10 +38,31 @@ sequence for each verified entry. The writer advances it as commits publish.
 `read_projection_shared(session).await` returns the cached `Arc<Projection>`
 directly when its sequence matches the committed log plus any acknowledged
 in-memory tail. A cold or evicted entry and an entry invalidated by rollback
-must be verified by a SQLite fold. Session-tree deletion fences concurrent
-folds before they can repopulate the cache. Read-only connections always
-validate the anchor and read the tail from SQLite so they see commits made by
-the owning process.
+must be verified by a SQLite fold. The read folds outside the write queue
+mutex. It installs the result only if the publication epoch still matches
+the epoch captured before the SQLite read. Event publication, rollback
+invalidation, and session-tree deletion advance the epoch. A reducer
+generation change discards the previous fold's base before retrying. Read-only
+connections always validate the anchor and read the tail from SQLite so they
+see commits made by the owning process.
+
+A unique cached view advances in place. While a caller holds a view, the
+cache shares its transcript and bundle state with the writer. For example,
+if the caller holds a view while the writer appends a text delta, the cache
+copies the affected message and materializes the updated transcript when a
+reader requests it. The reader releases the cache mutex before materializing
+and replaces the entry only if its captured version is still current. The budget charges the base view and the changed state.
+After materialization it keeps charging the earlier view until its readers
+release it.
+
+The host reducer adapter implements
+`ProjectionReducer::fold_extension_sparse(&self, state: &mut dyn ProjectionExtensionState, event: &Envelope) -> bool`.
+The adapter returns `true` after applying an extension event through
+`state.update_bundle` for each changed bundle and `state.replace_tool_outputs`
+for changed eviction notices. The default implementation returns `false`
+without mutating state, which requests the full `Projection` for reducers
+that need arbitrary access. Native bundles still use ABI v2
+`ProjectionReducer::apply` on their own JSON value.
 
 Idle projections are evicted in least recently used order. Turns and active
 services pin sessions through reference-counted guards. If an active projection
@@ -239,8 +260,14 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
   upsert checks the event anchor and protects a newer row from older folds.
   SQLite folds and committed appends request a checkpoint when the cached
   projection reaches its snapshot interval. The writer coalesces deferred
-  requests by session and retries them when a raw transaction releases the
-  writer or queue capacity becomes available. Cache spills also checkpoint.
+  requests by session up to the configured bulk operation limit. Pending
+  requests carry metadata only. After the raw transaction barrier, the
+  writer encodes the latest eligible committed view still in the cache.
+  A single staging slot with the same byte limit as the bulk lane holds an
+  encoded checkpoint while the lane is full. Returning bulk capacity wakes
+  the writer. Encoding stops at the staging limit. The cache records the
+  skipped sequence and waits at least 1,024 more events before retrying an
+  oversized checkpoint. Exit draining includes pending requests and staged bytes. Cache spills also checkpoint.
   Extension event lookups use the SQLite read pool and return
   `StoreDegraded` while acknowledged events may still be waiting for disk.
 - Raw transactions that access SQLite directly verify their recorded appends

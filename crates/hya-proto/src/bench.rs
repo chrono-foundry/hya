@@ -88,9 +88,9 @@ pub mod phase {
     pub const SUBMIT: usize = 4;
     /// One writer transaction on disk.
     pub const SQLITE_TX: usize = 5;
-    /// Projection-cache apply of a committed op (under the queue mutex).
+    /// Projection-cache apply of a committed write group.
     pub const CACHE_APPLY: usize = 6;
-    /// `finish_fold` (under the queue mutex).
+    /// Time with the queue mutex held to capture a projection fold fence.
     pub const FOLD_LOCKED: usize = 7;
     /// Whole cached projection read.
     pub const READ_PROJECTION: usize = 8;

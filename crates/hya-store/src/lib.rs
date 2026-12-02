@@ -740,13 +740,13 @@ impl SessionStore {
         &self,
         conn: &mut SqliteConnection,
         session: SessionId,
-        base_override: Option<projection_cache::Base>,
+        base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let reducers = self.projections.reducers();
+        let (reducers, epoch) = self.projections.reducer_generation();
         let signature = reducers.signature();
         let base = match base_override {
-            Some(base) => Some(base),
-            None => match self.projections.get(session) {
+            Some((base, generation)) if generation == epoch => Some(base),
+            _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => {
                     hya_proto::bench::phase::count(hya_proto::bench::phase::CACHE_MISS, 1);
@@ -857,10 +857,10 @@ impl SessionStore {
         &self,
         queue: &write_queue::WriteQueue,
         session: SessionId,
-        base_override: Option<projection_cache::Base>,
+        base_override: Option<(projection_cache::Base, u64)>,
         timeout: Option<Duration>,
     ) -> Result<write_queue::FoldOutcome, StoreError> {
-        let snapshot = queue.begin_fold(session);
+        let snapshot = queue.begin_fold();
         let limit = timeout.unwrap_or_else(|| {
             if snapshot.was_degraded {
                 self.read_timeout.min(queue.write_timeout())
@@ -892,6 +892,20 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError> {
+        loop {
+            let epoch = self.projections.reducers_epoch();
+            let result = self.cached_projection_at_epoch(session, epoch).await;
+            if self.projections.reducers_epoch() == epoch {
+                return result;
+            }
+        }
+    }
+
+    async fn cached_projection_at_epoch(
+        &self,
+        session: SessionId,
+        reducers_epoch: u64,
+    ) -> Result<Arc<Projection>, StoreError> {
         if let Some(projection) = self
             .write_queue
             .as_ref()
@@ -899,7 +913,6 @@ impl SessionStore {
         {
             return Ok(projection);
         }
-        let reducers_epoch = self.projections.reducers_epoch();
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
@@ -907,7 +920,15 @@ impl SessionStore {
                         self.load_prepared_projection(conn, session, None).await
                     })
                     .await?;
-                let (folded, p, u) = self.projections.advance(session, prepared, p, u, &[], None);
+                let (folded, p, u, _) = self.projections.advance(
+                    session,
+                    prepared,
+                    p,
+                    u,
+                    std::iter::empty(),
+                    None,
+                    || true,
+                );
                 (folded.projection, p, u, true)
             }
             Some(queue) => {
@@ -923,12 +944,15 @@ impl SessionStore {
                             .fold_once_with_queue(
                                 queue,
                                 session,
-                                Some(projection_cache::Base {
-                                    projection: folded.projection,
-                                    persisted_seq,
-                                    unpersisted,
-                                    bytes: None,
-                                }),
+                                Some((
+                                    projection_cache::Base {
+                                        projection: folded.projection,
+                                        persisted_seq,
+                                        unpersisted,
+                                        bytes: None,
+                                    },
+                                    reducers_epoch,
+                                )),
                                 Some(self.read_timeout),
                             )
                             .await
@@ -990,50 +1014,34 @@ impl SessionStore {
             && last_seq > persisted_seq
             && (unpersisted >= self.projections.snapshot_interval() || pinned_uncached)
         {
-            let reducers = self.projections.reducers();
-            if self.projections.reducers_epoch() != reducers_epoch {
-                return Ok(projection);
-            }
-            match projection.encode_snapshot_with(&reducers.signature()) {
-                Ok(payload) => {
-                    let persist_res = if let Some(queue) = &self.write_queue {
-                        if !pinned_uncached && queue.wal_needs_truncate() {
-                            Ok(())
-                        } else {
-                            self.run_bounded(
-                                "persist_snapshot",
-                                true,
-                                queue.persist_snapshot_for_epoch(
-                                    session,
-                                    last_seq,
-                                    reducers_epoch,
-                                    payload,
-                                ),
-                            )
-                            .await
+            let persist_res = if let Some(queue) = &self.write_queue {
+                self.run_bounded(
+                    "persist_snapshot",
+                    true,
+                    queue.request_snapshot(session, &projection, reducers_epoch),
+                )
+                .await
+            } else {
+                async {
+                    let reducers = self.projections.reducers();
+                    if self.projections.reducers_epoch() == reducers_epoch {
+                        let payload = projection.encode_snapshot_with(&reducers.signature())?;
+                        let mut conn = self.writer_pool.acquire().await?;
+                        if projection_cache::persist_snapshot(
+                            &mut conn, session, last_seq, &payload,
+                        )
+                        .await?
+                        {
+                            self.projections
+                                .mark_persisted(session, last_seq, reducers_epoch);
                         }
-                    } else {
-                        async {
-                            let mut conn = self.writer_pool.acquire().await?;
-                            if projection_cache::persist_snapshot(
-                                &mut conn, session, last_seq, &payload,
-                            )
-                            .await?
-                            {
-                                self.projections
-                                    .mark_persisted(session, last_seq, reducers_epoch);
-                            }
-                            Ok(())
-                        }
-                        .await
-                    };
-                    if let Err(error) = persist_res {
-                        tracing::debug!(%session, "projection snapshot not persisted: {error}");
                     }
+                    Ok(())
                 }
-                Err(error) => {
-                    tracing::debug!(%session, "projection snapshot not encoded: {error}");
-                }
+                .await
+            };
+            if let Err(error) = persist_res {
+                tracing::debug!(%session, "projection snapshot not persisted: {error}");
             }
         }
         Ok(projection)

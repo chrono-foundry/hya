@@ -18,6 +18,12 @@ thread_local! {
     static COMMITS: RefCell<Option<Vec<Commit>>> = const { RefCell::new(None) };
 }
 
+pub(super) fn count_allocations(run: impl FnOnce()) -> u64 {
+    ALLOCATED.set(Some((0, 0)));
+    run();
+    ALLOCATED.replace(None).unwrap().1
+}
+
 struct Allocator;
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;

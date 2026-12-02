@@ -738,47 +738,73 @@ impl NativeReducerAdapter {
         }
     }
 
-    fn fold_owned(
-        inner: &dyn hya_runtime_abi::ProjectionReducer,
-        projection: &mut hya_proto::Projection,
+    fn fold(
+        &self,
+        state: &mut dyn hya_proto::ProjectionExtensionState,
         ctx: &hya_runtime_abi::ExtensionEventContext,
-        heap: &mut hya_store::ProjectionHeapDelta,
     ) {
-        let result = heap.update_bundle(projection, &ctx.bundle, |entry| {
-            inner.apply(entry.or_insert_with(|| inner.initial_state()), ctx)
-        });
-        if result.is_err() {
-            return;
+        if let Some(inner) = &self.inner {
+            let mut result = Ok(());
+            state.update_bundle(&ctx.bundle, &mut |entry| {
+                result = inner.apply(entry.or_insert_with(|| inner.initial_state()), ctx);
+            });
+            if result.is_ok() {
+                let overrides = inner.tool_output_overrides(ctx);
+                state.replace_tool_outputs(
+                    overrides
+                        .into_iter()
+                        .map(|item| (item.part, item.output))
+                        .collect(),
+                );
+            }
         }
-        // A reducer's tool-output overrides become the parts' eviction notices,
-        // which the kernel sends in place of the outputs. Index multiple
-        // overrides into a map so application is O(K + P) instead of O(K * P).
-        let overrides = inner.tool_output_overrides(ctx);
-        if overrides.is_empty() {
-            return;
+        for observer in &self.observers {
+            state.update_bundle(observer.bundle_id(), &mut |entry| {
+                if let Err(error) = observer.apply(entry.or_insert_with(|| observer.initial_state()), ctx) {
+                    tracing::warn!(observer = observer.bundle_id(), %error, "observed event fold failed");
+                }
+            });
         }
-        if overrides.len() == 1 {
-            if let Some(replaced) = overrides.into_iter().next()
+    }
+}
+
+struct FullExtensionState<'a> {
+    projection: &'a mut hya_proto::Projection,
+    heap: &'a mut hya_store::ProjectionHeapDelta,
+}
+
+impl hya_proto::ProjectionExtensionState for FullExtensionState<'_> {
+    fn update_bundle(
+        &mut self,
+        bundle: &str,
+        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, Value>),
+    ) {
+        self.heap.update_bundle(self.projection, bundle, update);
+    }
+
+    fn replace_tool_outputs(&mut self, mut outputs: Vec<(hya_proto::PartId, String)>) {
+        if outputs.len() == 1 {
+            if let Some((part, output)) = outputs.pop()
                 && let Some(hya_proto::PartProjection::Tool {
                     eviction_notice, ..
-                }) = projection
+                }) = self
+                    .projection
                     .session
                     .messages
                     .iter_mut()
                     .rev()
                     .flat_map(|row| row.parts.iter_mut())
-                    .find(|part| part.id() == replaced.part)
+                    .find(|item| item.id() == part)
             {
-                heap.replace_eviction_notice(eviction_notice, replaced.output);
+                self.heap.replace_eviction_notice(eviction_notice, output);
             }
             return;
         }
-        let mut by_part: HashMap<hya_proto::PartId, String> =
-            HashMap::with_capacity(overrides.len());
-        for replaced in overrides {
-            by_part.insert(replaced.part, replaced.output);
+        if outputs.is_empty() {
+            return;
         }
-        for row in projection.session.messages.iter_mut().rev() {
+        let mut by_part: HashMap<_, _> = outputs.into_iter().collect();
+        for row in self.projection.session.messages.iter_mut().rev() {
             for part in &mut row.parts {
                 if let hya_proto::PartProjection::Tool {
                     id,
@@ -787,7 +813,7 @@ impl NativeReducerAdapter {
                 } = part
                     && let Some(output) = by_part.remove(id)
                 {
-                    heap.replace_eviction_notice(eviction_notice, output);
+                    self.heap.replace_eviction_notice(eviction_notice, output);
                     if by_part.is_empty() {
                         return;
                     }
@@ -877,18 +903,36 @@ impl hya_proto::ProjectionReducer for NativeReducerAdapter {
             payload: payload.clone(),
         };
         hya_store::measure_projection_reducer(projection, |projection, heap| {
-            if let Some(inner) = &self.inner {
-                Self::fold_owned(inner.as_ref(), projection, &ctx, heap);
-            }
-            for observer in &self.observers {
-                let result = heap.update_bundle(projection, observer.bundle_id(), |entry| {
-                    observer.apply(entry.or_insert_with(|| observer.initial_state()), &ctx)
-                });
-                if let Err(error) = result {
-                    tracing::warn!(observer = observer.bundle_id(), %error, "observed event fold failed");
-                }
-            }
+            self.fold(&mut FullExtensionState { projection, heap }, &ctx);
         });
+    }
+
+    fn fold_extension_sparse(
+        &self,
+        state: &mut dyn hya_proto::ProjectionExtensionState,
+        event: &hya_proto::Envelope,
+    ) -> bool {
+        let hya_proto::Event::Extension {
+            session,
+            bundle,
+            kind,
+            payload,
+        } = &event.event
+        else {
+            unreachable!("only extension events dispatch to an extension reducer");
+        };
+        self.fold(
+            state,
+            &hya_runtime_abi::ExtensionEventContext {
+                session: *session,
+                seq: event.seq,
+                ts_millis: event.ts_millis,
+                bundle: bundle.clone(),
+                kind: kind.clone(),
+                payload: payload.clone(),
+            },
+        );
+        true
     }
 }
 

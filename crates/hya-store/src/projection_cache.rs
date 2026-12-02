@@ -28,6 +28,8 @@
 //! - Folds inside a writer transaction may see the transaction's own
 //!   uncommitted events, so they read the cache but never write it back.
 
+mod cow;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -57,15 +59,92 @@ pub(crate) struct ProjectionCache {
     snapshot_interval: AtomicU64,
     spill: Arc<tokio::sync::Mutex<()>>,
     spill_requests: AtomicU64,
+    #[cfg(test)]
+    materialization_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Entry {
     projection: Arc<Projection>,
+    overlay: Option<Arc<cow::Overlay>>,
+    view_bytes: usize,
     persisted_seq: u64,
+    skipped_snapshot_seq: u64,
     unpersisted: u64,
     // None means no exact disk watermark. It is evicted with the projection.
     committed_seq: Option<u64>,
     bytes: usize,
+}
+
+impl Entry {
+    fn base(&self) -> Base {
+        Base {
+            projection: Arc::clone(&self.projection),
+            persisted_seq: self.persisted_seq,
+            unpersisted: self.unpersisted,
+            bytes: Some(self.view_bytes),
+        }
+    }
+
+    fn last_seq(&self) -> u64 {
+        self.overlay
+            .as_ref()
+            .map_or(self.projection.last_seq, |overlay| overlay.last_seq())
+    }
+
+    fn snapshot_due(&self, interval: u64) -> bool {
+        let seq = self.last_seq();
+        let interval = if self.skipped_snapshot_seq == 0 {
+            interval
+        } else {
+            interval.max(DEFAULT_SNAPSHOT_INTERVAL)
+        };
+        self.committed_seq == Some(seq)
+            && seq > self.persisted_seq.max(self.skipped_snapshot_seq)
+            && self.unpersisted >= interval
+    }
+
+    fn materialize(&mut self) {
+        if let Some(overlay) = self.overlay.take() {
+            let base = std::mem::take(&mut self.projection);
+            self.projection = Arc::new(Arc::unwrap_or_clone(overlay).materialize(base));
+            self.view_bytes = projection_size::projection_bytes(&self.projection);
+            self.bytes = self.view_bytes;
+        }
+    }
+
+    fn apply(&mut self, env: &Envelope, reducers: &ProjectionReducerRegistry) {
+        let shared = Arc::strong_count(&self.projection) > 1;
+        if shared
+            && (self.overlay.is_some()
+                || !self.projection.session.messages.is_empty()
+                || !self.projection.extensions.is_empty()
+                || self.projection.session.revert.is_some())
+        {
+            let overlay = self
+                .overlay
+                .get_or_insert_with(|| Arc::new(cow::Overlay::new(&self.projection)));
+            if Arc::make_mut(overlay).apply(&self.projection, env, reducers) {
+                self.bytes = self.view_bytes + overlay.bytes();
+                return;
+            }
+        }
+        self.materialize();
+        if shared
+            && self.projection.session.messages.is_empty()
+            && self.projection.extensions.is_empty()
+            && self.projection.session.revert.is_none()
+        {
+            self.projection = Arc::new(cow::metadata(&self.projection));
+            self.bytes = projection_size::projection_bytes(&self.projection);
+        }
+        let old = Arc::as_ptr(&self.projection);
+        let projection = Arc::make_mut(&mut self.projection);
+        if !std::ptr::eq(old, projection) {
+            self.bytes = projection_size::projection_bytes(projection);
+        }
+        projection_size::apply(projection, &mut self.bytes, env, reducers);
+        self.view_bytes = self.bytes;
+    }
 }
 
 #[derive(Default)]
@@ -110,10 +189,10 @@ impl Entries {
             let key = Arc::as_ptr(&entry.projection) as usize;
             if self
                 .retained
-                .insert(key, (Arc::downgrade(&entry.projection), entry.bytes))
+                .insert(key, (Arc::downgrade(&entry.projection), entry.view_bytes))
                 .is_none()
             {
-                self.retained_bytes += entry.bytes;
+                self.retained_bytes += entry.view_bytes;
             }
         }
     }
@@ -322,6 +401,8 @@ impl ProjectionCache {
             snapshot_interval: AtomicU64::new(DEFAULT_SNAPSHOT_INTERVAL),
             spill: Arc::new(tokio::sync::Mutex::new(())),
             spill_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            materialization_pause: Mutex::new(None),
         }
     }
 
@@ -427,12 +508,12 @@ impl ProjectionCache {
     }
 
     async fn spill_one(&self, writer: &sqlx::SqlitePool, timeout: std::time::Duration) -> bool {
-        let (session, projection, epoch, reducers, oversized) = {
+        let (session, view, epoch, reducers, oversized) = {
             let mut entries = self.entries();
             if let Some((&session, entry)) = entries.oversized.front() {
                 (
                     session,
-                    Arc::clone(&entry.projection),
+                    self.materialized(entry),
                     self.reducers_epoch(),
                     self.reducers(),
                     true,
@@ -464,19 +545,22 @@ impl ProjectionCache {
                 let Some(entry) = entries.pinned.get(&session) else {
                     return false;
                 };
-                if entry.persisted_seq == entry.projection.last_seq {
+                if entry.persisted_seq == entry.last_seq() {
                     entries.remove(session, 1);
                     return true;
                 }
                 (
                     session,
-                    Arc::clone(&entry.projection),
+                    self.materialized(entry),
                     self.reducers_epoch(),
                     self.reducers(),
                     false,
                 )
             }
         };
+        let projection = self
+            .finish_materialization(session, view, oversized)
+            .projection;
         let last_seq = projection.last_seq;
         let payload = match projection.encode_snapshot_with(&reducers.signature()) {
             Ok(payload) => payload,
@@ -518,6 +602,7 @@ impl ProjectionCache {
             && Arc::ptr_eq(&entry.projection, &projection)
         {
             entry.persisted_seq = last_seq;
+            entry.skipped_snapshot_seq = 0;
             entry.unpersisted = 0;
             drop(projection);
             if let Some(target) = entries.spill_target() {
@@ -542,6 +627,14 @@ impl ProjectionCache {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn reducer_generation(&self) -> (Arc<ProjectionReducerRegistry>, u64) {
+        let reducers = self
+            .reducers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (Arc::clone(&reducers), self.reducers_epoch())
     }
 
     pub(crate) fn set_reducers(&self, next: ProjectionReducerRegistry) {
@@ -599,16 +692,75 @@ impl ProjectionCache {
             .collect()
     }
 
+    fn materialized(&self, entry: &Entry) -> (Base, Option<Arc<cow::Overlay>>) {
+        (entry.base(), entry.overlay.clone())
+    }
+
+    fn finish_materialization(
+        &self,
+        session: SessionId,
+        (mut base, overlay): (Base, Option<Arc<cow::Overlay>>),
+        oversized: bool,
+    ) -> Base {
+        let Some(overlay) = overlay else { return base };
+        #[cfg(test)]
+        {
+            let pause = self
+                .materialization_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        let projection = Arc::new((*overlay).clone().materialize(base.projection));
+        let bytes = projection_size::projection_bytes(&projection);
+        let mut entries = self.entries();
+        let current = if oversized {
+            entries.oversized.get(&session)
+        } else {
+            entries.get(session).map(|entry| &*entry)
+        };
+        if current
+            .and_then(|entry| entry.overlay.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, &overlay))
+        {
+            let mut entry = if oversized {
+                let entry = entries
+                    .oversized
+                    .remove(&session)
+                    .unwrap_or_else(|| unreachable!("checked entry exists"));
+                entries.retire(&entry, 1);
+                entry
+            } else {
+                entries
+                    .remove(session, 1)
+                    .unwrap_or_else(|| unreachable!("checked entry exists"))
+            };
+            entry.overlay = None;
+            entry.projection = Arc::clone(&projection);
+            entry.view_bytes = bytes;
+            entry.bytes = bytes;
+            base.persisted_seq = entry.persisted_seq;
+            base.unpersisted = entry.unpersisted;
+            if oversized {
+                entries.bytes += bytes;
+                entries.set_pinned_bytes(session, bytes);
+                entries.oversized.insert(session, entry);
+            } else {
+                entries.insert(session, entry);
+            }
+        }
+        base.projection = projection;
+        base.bytes = Some(bytes);
+        base
+    }
+
     /// The cached base for `session`, if any.
     pub(crate) fn get(&self, session: SessionId) -> Option<Base> {
-        let mut entries = self.entries();
-        let entry = entries.get(session)?;
-        Some(Base {
-            projection: Arc::clone(&entry.projection),
-            persisted_seq: entry.persisted_seq,
-            unpersisted: entry.unpersisted,
-            bytes: Some(entry.bytes),
-        })
+        let view = self.materialized(self.entries().get(session)?);
+        Some(self.finish_materialization(session, view, false))
     }
 
     pub(crate) fn verified_projection(
@@ -619,21 +771,50 @@ impl ProjectionCache {
         let mut entries = self.entries();
         let entry = entries.get(session)?;
         let visible_seq = entry.committed_seq?.max(queued_seq);
-        (entry.projection.last_seq == visible_seq).then(|| Arc::clone(&entry.projection))
+        if entry.last_seq() != visible_seq {
+            return None;
+        }
+        let view = self.materialized(entry);
+        drop(entries);
+        Some(self.finish_materialization(session, view, false).projection)
+    }
+
+    pub(crate) fn is_checkpoint_candidate(
+        &self,
+        session: SessionId,
+        projection: &Arc<Projection>,
+        epoch: u64,
+    ) -> bool {
+        let mut entries = self.entries();
+        self.reducers_epoch() == epoch
+            && entries.get(session).is_some_and(|entry| {
+                entry.last_seq() == projection.last_seq
+                    && Arc::ptr_eq(&entry.projection, projection)
+                    && entry.snapshot_due(self.snapshot_interval())
+            })
     }
 
     // A periodic snapshot must describe committed rows only.
     pub(crate) fn periodic_snapshot(&self, session: SessionId) -> Option<(Arc<Projection>, u64)> {
-        let entries = self.entries();
-        let entry = entries
-            .idle
-            .get(&session)
-            .or_else(|| entries.pinned.get(&session))?;
-        let seq = entry.projection.last_seq;
-        (entry.committed_seq == Some(seq)
-            && seq > entry.persisted_seq
-            && entry.unpersisted >= self.snapshot_interval())
-        .then(|| (Arc::clone(&entry.projection), self.reducers_epoch()))
+        let mut entries = self.entries();
+        let entry = entries.get(session)?;
+        if entry.snapshot_due(self.snapshot_interval()) {
+            let epoch = self.reducers_epoch();
+            let view = self.materialized(entry);
+            drop(entries);
+            let base = self.finish_materialization(session, view, false);
+            let mut entries = self.entries();
+            if self.reducers_epoch() == epoch
+                && entries.get(session).is_some_and(|entry| {
+                    entry.last_seq() == base.projection.last_seq
+                        && Arc::ptr_eq(&entry.projection, &base.projection)
+                        && entry.snapshot_due(self.snapshot_interval())
+                })
+            {
+                return Some((base.projection, epoch));
+            }
+        }
+        None
     }
 
     pub(crate) fn invalidate_watermarks(&self, sessions: impl IntoIterator<Item = SessionId>) {
@@ -643,6 +824,19 @@ impl ProjectionCache {
             if let Some(entry) = idle.get_mut(&session).or_else(|| pinned.get_mut(&session)) {
                 entry.committed_seq = None;
             }
+        }
+    }
+
+    /// Back off until another normal snapshot interval of events has arrived.
+    pub(crate) fn mark_oversized_snapshot(&self, session: SessionId, seq: u64, epoch: u64) {
+        let mut entries = self.entries();
+        if self.reducers_epoch() == epoch
+            && let Some(entry) = entries.get(session)
+            && entry.last_seq() >= seq
+            && seq > entry.persisted_seq.max(entry.skipped_snapshot_seq)
+        {
+            entry.skipped_snapshot_seq = seq;
+            entry.unpersisted = 0;
         }
     }
 
@@ -656,9 +850,10 @@ impl ProjectionCache {
         let Entries { idle, pinned, .. } = &mut *entries;
         let entry = idle.get_mut(&session).or_else(|| pinned.get_mut(&session));
         if let Some(entry) = entry
-            && entry.projection.last_seq == last_seq
+            && entry.last_seq() == last_seq
         {
             entry.persisted_seq = last_seq;
+            entry.skipped_snapshot_seq = 0;
             entry.unpersisted = 0;
         }
     }
@@ -678,10 +873,8 @@ impl ProjectionCache {
                 if committed && let Some(seq) = &mut entry.committed_seq {
                     *seq = (*seq).max(env.seq.0);
                 }
-                if env.seq.0 <= entry.projection.last_seq {
-                    return committed
-                        && entry.committed_seq == Some(entry.projection.last_seq)
-                        && entry.unpersisted >= self.snapshot_interval();
+                if env.seq.0 <= entry.last_seq() {
+                    return committed && entry.snapshot_due(self.snapshot_interval());
                 }
                 // Temporarily take ownership so `Arc::make_mut` avoids cloning when
                 // no external reader holds an `Arc<Projection>`.
@@ -694,7 +887,7 @@ impl ProjectionCache {
         };
         let (mut entry, base_seq) = match base {
             Some(entry) => {
-                let base_seq = entry.projection.last_seq;
+                let base_seq = entry.last_seq();
                 (entry, base_seq)
             }
             None => {
@@ -703,8 +896,11 @@ impl ProjectionCache {
                 (
                     Entry {
                         projection,
+                        overlay: None,
+                        view_bytes: bytes,
                         bytes,
                         persisted_seq: 0,
+                        skipped_snapshot_seq: 0,
                         unpersisted: 0,
                         committed_seq: None,
                     },
@@ -712,31 +908,24 @@ impl ProjectionCache {
                 )
             }
         };
-        apply_sized_tail(
-            &mut entry.projection,
-            &mut entry.bytes,
-            std::slice::from_ref(env),
-            &reducers,
-        );
+        entry.apply(env, &reducers);
         entry.unpersisted += 1;
         let mut entries = self.entries();
         if !Arc::ptr_eq(&reducers, &self.reducers()) {
             return false;
         }
         if let Some(existing) = entries.get(session) {
-            if existing.projection.last_seq >= entry.projection.last_seq {
+            if existing.last_seq() >= entry.last_seq() {
                 return false;
             }
             // If another thread raced and advanced the cache past `base_seq`
             // (but below `env.seq`), drop the entry so the next read folds from SQLite.
-            if existing.projection.last_seq > base_seq {
+            if existing.last_seq() > base_seq {
                 entries.remove(session, 1);
                 return false;
             }
         }
-        let due = committed
-            && entry.committed_seq == Some(entry.projection.last_seq)
-            && entry.unpersisted >= self.snapshot_interval();
+        let due = committed && entry.snapshot_due(self.snapshot_interval());
         if committed && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
             entries.set_pinned_bytes(session, entry.bytes);
             entries.bytes += entry.bytes;
@@ -750,58 +939,65 @@ impl ProjectionCache {
         }
     }
 
-    /// Transfer cache ownership, apply the tail outside the global mutex, and
-    /// publish the updated projection.
-    pub(crate) fn advance(
+    /// Fold off-lock, then check the writer epoch while holding the cache mutex.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance<'a>(
         &self,
         session: SessionId,
-        mut prepared: PreparedFold,
+        prepared: PreparedFold,
         mut persisted_seq: u64,
         mut unpersisted: u64,
-        tail: &[Envelope],
+        tail: impl Iterator<Item = &'a Envelope>,
         committed_seq: Option<u64>,
-    ) -> (Folded, u64, u64) {
-        {
-            let mut entries = self.entries();
-            if Arc::ptr_eq(&prepared.reducers, &self.reducers())
-                && let Some(entry) = entries.get(session)
-                && Arc::ptr_eq(&entry.projection, &prepared.projection)
-            {
-                if prepared.tail.is_empty()
-                    && !tail.iter().any(|env| env.seq.0 > entry.projection.last_seq)
-                {
-                    entry.committed_seq = committed_seq;
-                    let persisted = entry.persisted_seq;
-                    let unpersisted = entry.unpersisted;
-                    return (prepared.finish(), persisted, unpersisted);
-                }
-                prepared.bytes = Some(entry.bytes);
-                // The cache and prepared fold both own the same allocation.
-                entries.remove(session, 2);
-            }
-        }
-        let reducers = Arc::clone(&prepared.reducers);
+        can_publish: impl Fn() -> bool,
+    ) -> (Folded, u64, u64, bool) {
+        let reducers = prepared.reducers;
         let mut bytes = prepared
             .bytes
             .unwrap_or_else(|| projection_size::projection_bytes(&prepared.projection));
-        let applied = prepared.applied;
-        let rebuilt = prepared.rebuilt;
         let mut projection = prepared.projection;
-        apply_sized_tail(&mut projection, &mut bytes, &prepared.tail, &reducers);
-        let queued_applied = apply_sized_tail(&mut projection, &mut bytes, tail, &reducers);
+        if prepared.rebuilt {
+            persisted_seq = 0;
+            unpersisted = prepared.applied;
+        }
+        let mut tail = tail.peekable();
+        if !prepared.tail.is_empty() || tail.peek().is_some() {
+            if Arc::strong_count(&projection) == 2 {
+                let mut entries = self.entries();
+                if can_publish()
+                    && Arc::ptr_eq(&reducers, &self.reducers())
+                    && entries.get(session).is_some_and(|entry| {
+                        entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
+                    })
+                    && Arc::strong_count(&projection) == 2
+                {
+                    // The cache and this fold own the two references. Move the
+                    // cache's reference out before mutating the unique view.
+                    entries.remove(session, 2);
+                }
+            }
+            let old = Arc::as_ptr(&projection);
+            let current = Arc::make_mut(&mut projection);
+            if !std::ptr::eq(old, current) {
+                bytes = projection_size::projection_bytes(current);
+            }
+            for env in &prepared.tail {
+                projection_size::apply(current, &mut bytes, env, &reducers);
+                unpersisted += 1;
+            }
+            for env in tail {
+                projection_size::apply(current, &mut bytes, env, &reducers);
+                unpersisted += 1;
+            }
+        }
         let mut folded = Folded {
             projection,
-            applied,
-            rebuilt,
+            applied: prepared.applied,
+            rebuilt: prepared.rebuilt,
         };
-        if rebuilt {
-            persisted_seq = 0;
-            unpersisted = 0;
-        }
-        unpersisted += applied + queued_applied;
         let mut entries = self.entries();
-        if !Arc::ptr_eq(&reducers, &self.reducers()) {
-            return (folded, persisted_seq, unpersisted);
+        if !can_publish() || !Arc::ptr_eq(&reducers, &self.reducers()) {
+            return (folded, persisted_seq, unpersisted, false);
         }
         if let Some(anchor) = prepared.missing_anchor
             && entries
@@ -816,45 +1012,36 @@ impl ProjectionCache {
             if entries.get(session).is_none() {
                 entries.set_pinned_bytes(session, 0);
             }
-            return (folded, persisted_seq, unpersisted);
+            return (folded, persisted_seq, unpersisted, true);
         }
         if let Some(existing) = entries.get(session)
-            && existing.projection.last_seq >= folded.projection.last_seq
+            && existing.last_seq() >= folded.projection.last_seq
         {
-            if existing.projection.last_seq == folded.projection.last_seq {
+            if existing.last_seq() == folded.projection.last_seq {
                 existing.committed_seq = committed_seq;
             }
-            folded.projection = Arc::clone(&existing.projection);
+            let view = self.materialized(existing);
+            drop(entries);
+            let base = self.finish_materialization(session, view, false);
+            folded.projection = base.projection;
             folded.applied = 0;
             folded.rebuilt = false;
-            return (folded, existing.persisted_seq, existing.unpersisted);
+            return (folded, base.persisted_seq, base.unpersisted, true);
         }
         entries.insert(
             session,
             Entry {
                 projection: Arc::clone(&folded.projection),
+                overlay: None,
+                view_bytes: bytes,
                 persisted_seq,
+                skipped_snapshot_seq: 0,
                 unpersisted,
                 committed_seq,
                 bytes,
             },
         );
-        (folded, persisted_seq, unpersisted)
-    }
-
-    /// Apply `tail` on top of `prepared` without inserting or updating the cache.
-    pub(crate) fn finish_without_caching(
-        &self,
-        prepared: PreparedFold,
-        tail: &[Envelope],
-    ) -> Folded {
-        let reducers = Arc::clone(&prepared.reducers);
-        let mut folded = prepared.finish();
-        folded.applied =
-            folded
-                .applied
-                .saturating_add(apply_tail(&mut folded.projection, tail, &reducers));
-        folded
+        (folded, persisted_seq, unpersisted, true)
     }
 
     /// Drop every entry for `sessions` (e.g. a deleted session and its
@@ -869,51 +1056,6 @@ impl ProjectionCache {
             entries.set_pinned_bytes(session, 0);
         }
     }
-}
-
-fn apply_sized_tail(
-    projection: &mut Arc<Projection>,
-    bytes: &mut usize,
-    tail: &[Envelope],
-    reducers: &ProjectionReducerRegistry,
-) -> u64 {
-    if !tail.iter().any(|env| env.seq.0 > projection.last_seq) {
-        return 0;
-    }
-    let old = Arc::as_ptr(projection);
-    let projection = Arc::make_mut(projection);
-    if !std::ptr::eq(old, projection) {
-        // Clone can change capacities throughout the projection.
-        *bytes = projection_size::projection_bytes(projection);
-    }
-    let mut applied = 0;
-    for env in tail {
-        if env.seq.0 > projection.last_seq {
-            projection_size::apply(projection, bytes, env, reducers);
-            applied += 1;
-        }
-    }
-    applied
-}
-
-fn apply_tail(
-    projection: &mut Arc<Projection>,
-    tail: &[Envelope],
-    reducers: &ProjectionReducerRegistry,
-) -> u64 {
-    let last_seq = projection.last_seq;
-    if !tail.iter().any(|env| env.seq.0 > last_seq) {
-        return 0;
-    }
-    let mut applied = 0_u64;
-    let proj = Arc::make_mut(projection);
-    for env in tail {
-        if env.seq.0 > proj.last_seq {
-            proj.apply_with(env, reducers);
-            applied = applied.saturating_add(1);
-        }
-    }
-    applied
 }
 
 fn seq_param(seq: u64) -> i64 {
@@ -1426,5 +1568,72 @@ mod tests {
         let updated = store.projections.get(session).unwrap();
         assert_eq!(updated.persisted_seq, last_seq);
         assert_eq!(updated.unpersisted, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dirty_materialization_leaves_unrelated_cache_reads_available() {
+        use super::{Entry, Envelope, EventSeq, ProjectionCache, projection_size};
+        use std::sync::Arc;
+
+        let cache = Arc::new(ProjectionCache::new());
+        let [dirty, other] = [SessionId::new(), SessionId::new()];
+        let base = Arc::new(Projection {
+            last_seq: 1,
+            extensions: std::collections::BTreeMap::from([(
+                "shared".into(),
+                serde_json::json!("old"),
+            )]),
+            ..Projection::default()
+        });
+        let bytes = projection_size::projection_bytes(&base);
+        for session in [dirty, other] {
+            cache.entries().insert(
+                session,
+                Entry {
+                    projection: Arc::clone(&base),
+                    overlay: None,
+                    view_bytes: bytes,
+                    persisted_seq: 0,
+                    skipped_snapshot_seq: 0,
+                    unpersisted: 0,
+                    committed_seq: Some(1),
+                    bytes,
+                },
+            );
+        }
+        let update = move |seq, title: &str| Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 1,
+            event: hya_proto::Event::SessionTitled {
+                session: dirty,
+                title: title.into(),
+            },
+        };
+        cache.apply_envelope(dirty, &update(2, "dirty"), true);
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *cache.materialization_pause.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        }));
+        let read = tokio::task::spawn_blocking({
+            let cache = Arc::clone(&cache);
+            move || cache.verified_projection(dirty, 0).unwrap()
+        });
+        running.await.unwrap();
+        let concurrent = tokio::task::spawn_blocking({
+            let cache = Arc::clone(&cache);
+            move || {
+                assert_eq!(cache.verified_projection(other, 0).unwrap().last_seq, 1);
+                cache.apply_envelope(dirty, &update(3, "newer"), true);
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), concurrent).await;
+        resume.send(()).unwrap();
+        result
+            .expect("unrelated read and write completed during materialization")
+            .unwrap();
+        assert_eq!(read.await.unwrap().last_seq, 2);
+        assert_eq!(cache.verified_projection(dirty, 0).unwrap().last_seq, 3);
     }
 }

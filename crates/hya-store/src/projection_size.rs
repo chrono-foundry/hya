@@ -10,7 +10,7 @@ use hya_proto::{
 };
 use serde_json::Value;
 
-fn vec_storage<T>(items: &Vec<T>) -> usize {
+pub(super) fn vec_storage<T>(items: &Vec<T>) -> usize {
     items.capacity() * size_of::<T>()
 }
 
@@ -18,7 +18,7 @@ fn vec_bytes<T>(items: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
     vec_storage(items) + items.iter().map(heap).sum::<usize>()
 }
 
-fn btree_storage<K, V>(len: usize) -> usize {
+pub(super) fn btree_storage<K, V>(len: usize) -> usize {
     // Estimate node storage from Rust's 11-slot nodes and minimum occupancy.
     let nodes = if len <= 11 {
         usize::from(len != 0)
@@ -151,7 +151,7 @@ fn part_bytes(part: &PartProjection) -> usize {
     }
 }
 
-fn message_bytes(message: &MessageProjection) -> usize {
+pub(super) fn message_bytes(message: &MessageProjection) -> usize {
     message.agent.as_ref().map_or(0, |agent| agent.0.capacity())
         + message.model.as_ref().map_or(0, |model| model.0.capacity())
         + message
@@ -238,6 +238,23 @@ pub(crate) fn projection_bytes(projection: &Projection) -> usize {
             .sum::<usize>()
 }
 
+pub(super) fn transcript_message(event: &Event) -> Option<MessageId> {
+    match event {
+        Event::StepStarted { message, .. }
+        | Event::TurnBindingRecorded { message, .. }
+        | Event::TextEnd { message, .. }
+        | Event::TextDelta { message, .. }
+        | Event::TextReplace { message, .. }
+        | Event::ReasoningDelta { message, .. }
+        | Event::ReasoningReplace { message, .. }
+        | Event::ReasoningEnd { message, .. }
+        | Event::ToolResult { message, .. }
+        | Event::ToolError { message, .. }
+        | Event::ToolPartUpdated { message, .. } => Some(*message),
+        _ => message_id(event),
+    }
+}
+
 fn message_id(event: &Event) -> Option<MessageId> {
     match event {
         Event::MessageStarted { message, .. }
@@ -306,6 +323,14 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
         }
 }
 
+pub(super) fn bundle_bytes(projection: &Projection, bundle: &str) -> usize {
+    btree_storage::<String, Value>(projection.extensions.len())
+        + projection
+            .extensions
+            .get_key_value(bundle)
+            .map_or(0, |(key, state)| key.capacity() + extension_bytes(state))
+}
+
 struct ReducerMeasurement {
     projection: *const Projection,
     delta: Cell<Option<ProjectionHeapDelta>>,
@@ -331,22 +356,15 @@ impl ProjectionHeapDelta {
         bundle: &str,
         update: impl FnOnce(btree_map::Entry<'_, String, Value>) -> T,
     ) -> T {
-        let bytes = |projection: &Projection| {
-            btree_storage::<String, Value>(projection.extensions.len())
-                + projection
-                    .extensions
-                    .get_key_value(bundle)
-                    .map_or(0, |(key, state)| key.capacity() + extension_bytes(state))
-        };
         if self.enabled {
-            self.before += bytes(projection);
+            self.before += bundle_bytes(projection, bundle);
         }
         let result = update(projection.extensions.entry(bundle.to_owned()));
         if let Some(state) = projection.extensions.get_mut(bundle) {
             compact_extension_objects(state);
         }
         if self.enabled {
-            self.after += bytes(projection);
+            self.after += bundle_bytes(projection, bundle);
         }
         result
     }

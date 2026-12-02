@@ -380,7 +380,7 @@ async fn sqlite_pools_retire_idle_file_readers_but_keep_the_writer() {
 }
 
 #[tokio::test]
-async fn snapshot_persist_skips_without_waiting_when_writer_is_busy() {
+async fn snapshot_persist_defers_without_waiting_when_writer_is_busy() {
     let _guard = file_store_test_lock().await;
     let dir = std::env::temp_dir().join(format!(
         "hya-store-snapshot-try-{}-{}",

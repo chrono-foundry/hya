@@ -60,6 +60,20 @@ pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, Usa
 #[allow(deprecated, reason = "retain the public compatibility path")]
 pub use workspace::WorkspaceAdapterInfo;
 
+/// Targeted state access for host projection reducers that only update bundle
+/// state and tool eviction notices.
+pub trait ProjectionExtensionState {
+    /// Update one bundle's state.
+    fn update_bundle(
+        &mut self,
+        bundle: &str,
+        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
+    );
+
+    /// Replace tool eviction notices in newest-message order.
+    fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
+}
+
 /// Unix-epoch milliseconds. Used for `Envelope.ts_millis` and DB timestamps.
 #[must_use]
 pub fn now_millis() -> i64 {
