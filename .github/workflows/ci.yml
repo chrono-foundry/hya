@@ -126,13 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-run --workspace
-          for fixture in hya-cli-driver-example hya-mini-agents-example; do
-            library="lib${fixture//-/_}.so"
-            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
-            test -n "$input"
-            mkdir -p "target/debug/build/$fixture/ci-archive/out"
-            cp "$input" "target/debug/build/$fixture/ci-archive/out/$library"
-          done
+          cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
           cargo nextest archive --locked --profile ci --workspace \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst"
           test -x target/debug/hya
@@ -207,12 +201,7 @@ jobs:
           stage="${RUNNER_TEMP}/ci-bins"
           mkdir -p "$stage/deps"
           cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
-          for fixture in hya-cli-driver-example hya-mini-agents-example; do
-            library="lib${fixture//-/_}.so"
-            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
-            test -n "$input"
-            cp "$input" "$stage/deps/$library"
-          done
+          cp target/debug/libhya_cli_driver_example.so target/debug/libhya_mini_agents_example.so "$stage/deps/"
       - name: upload prebuilt binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

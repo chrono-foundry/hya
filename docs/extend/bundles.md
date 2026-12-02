@@ -13,12 +13,13 @@ Bundles run on one of three archetypes:
 | --- | --- | --- | --- |
 | **Static Bundle** | `static` *(default)* | Agents, skills, slash commands, workflows, channel templates, MCP declarations, standalone TUI extensions | Portable (`target: "any"`) |
 | **JS / TS Bundle** | `js` (`managed` \| `process` \| `claude`) | Custom tools, hooks, HTTP `BundleApi` handlers, custom permission modes, imported Claude Code plugins (isolated Bun subprocess over stdio NDJSON JSON-RPC 2.0) | Portable (`target: "any"`) |
-| **Native Rust Bundle** | `native` (`abi_version: 2`) | High-performance tools, context rewriters, background services, drivers, providers, projection reducers, URI handlers (compiled Rust `cdylib` against `hya-runtime-abi`, optionally paired with `tui:`) | Per-target & ABI (`<target-triple>`, `abi_digest`) |
+| **Native Bundle** | `native` (`abi_version: 3`) | Compiled tools, rewriters, services, drivers, providers, reducers and URI handlers. Rust authors use `hya-bundle-sdk`. Can be paired with `tui:`. | Target and negotiated interface revisions |
 
 For deeper references, see:
 - **[`hyabundle` Specification](hyabundle-spec.md)** — Normative manifest, descriptor schemas, CLI mounting, and archive bounds.
 - **[Native ABI v3 loading and handshake](../architecture/native-abi-v3.md#21-loading)** for compiled libraries that declare `runtime.abi_version: 3`. See [v3 bundle exports and scoped tools](native-v3-services.md#bundle-exports-and-scoped-tools) for registration and usage.
-- **[Native Bundle Runtime ABI v2](native-abi.md)** — `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, and native extension traits.
+- **[Native Runtime ABI v3](native-abi.md)** — C loading, typed SDK calls, batched conduits and a worked example.
+- **[Native ABI v2 → v3 migration](native-abi-migration.md)** — Porting a lockstep native bundle.
 - **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** — JS/TS JSON-RPC 2.0 protocol and all hook points.
 - **[TUI Extensions (`@hya/tui-sdk` v2)](tui-extensions.md)** — Dynamic panes, tool cards, slash commands, and sandbox permissions.
 - **[Open Static Registry Protocol](registry-protocol.md)** — Registry JSON schemas, Sigstore provenance, advisories, and offline mirrors.
@@ -116,7 +117,7 @@ JS bundles run out-of-process under Bun (`mode: managed` for high-level JS modul
 
 #### Custom HTTP/gRPC endpoints (`apis:` / `BundleApi`)
 
-A `process` JS bundle (or a native ABI v2 bundle implementing `NativeBundleApiHandler`) can expose JSON endpoints on the Hya v2 server (`/v2/sessions/{session}/bundles/{bundle}/{path}` or `/v2/bundles/{bundle}/api/{path}`):
+A `process` JS bundle or a native bundle can expose JSON endpoints on the Hya v2 server (`/v2/sessions/{session}/bundles/{bundle}/{path}` or `/v2/bundles/{bundle}/api/{path}`):
 
 ```yaml
 kind: Bundle
@@ -209,59 +210,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 ```
 
-### 1.4 Developing a Native Rust bundle (`runtime.kind: native`)
+### 1.4 Developing a native bundle (`runtime.kind: native`)
 
-Native bundles compile to a Rust `cdylib` (`.so` on Linux, `.dylib` on macOS). ABI v3 uses the compiler-independent C wire boundary and the `hya-bundle-sdk` crate. ABI v2 uses the lockstep `hya-runtime-abi` crate and `Arc<dyn HostRuntime>`. Both use the public ABI crates for host access.
-
-The deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider`, `hya-runtime-abi`, plus `rust-toolchain.toml`, `Cargo.lock.abi`, and `abi-manifest.json`) matches the host's exact compiler and cross-boundary dependency features. ABI-changing host releases and independent `abi-v<abi_version>` releases publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` alongside `abi-manifest-<target>.json`. Host releases with an unchanged ABI still publish the manifest, and the existing SDK remains compatible.
-
-1. **Inspect your target Hya host ABI:**
-   ```sh
-   hya abi info --json
-   # Fields: "hya_version", "target", "rustc", "abi_version" (2),
-   #         "abi_semver", "abi_contract_digest", "abi_digest", "abi_id"
-   ```
-2. **Download the ABI SDK** from the release whose SDK archive matches the host's `abi_id` and target, or generate it from a matching local Hya checkout:
-   ```sh
-   cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk
-   ```
-3. **Wire your native crate into the extracted SDK workspace:**
-   Extract the archive, copy `Cargo.lock.abi` to `Cargo.lock`, add your bundle crate as a workspace member, and depend only on `hya-runtime-abi = { workspace = true }` plus ordinary crates (do not enable `tokio/parking_lot`):
-   ```toml
-   [package]
-   name = "acme-weather-native"
-   version = "1.0.0"
-   edition = "2024"
-
-   [lib]
-   crate-type = ["cdylib"]
-
-   [dependencies]
-   async-trait = "0.1"
-   hya-runtime-abi = { workspace = true }
-   serde = { version = "1", features = ["derive"] }
-   serde_json = "1"
-   ```
-4. **Declare `runtime` in `bundle.yaml` and compile:**
-   ```yaml
-   kind: Bundle
-   schema_version: 2
-   identity:
-     id: acme/weather
-     version: 1.0.0
-     publisher: acme
-   runtime:
-     kind: native
-     abi_version: 2
-     crate_dir: native
-     library: native/libacme_weather_native.so   # .dylib on macOS
-     capabilities: [tools]
-   resources:
-     tools:
-       - id: weather
-         path: tools/weather.json
-   ```
-   Build with the compiler pinned in the SDK's `rust-toolchain.toml`, place the compiled library at `runtime.library`, and pack with a `hya` binary that reports the same full `abi_digest`.
+Compile a platform library (`.so` on Linux, `.dylib` on macOS). ABI v3
+uses a compiler-independent C boundary. Use [`hya-bundle-sdk`](rust-bundle-sdk.md)
+for Rust or [the C kit](native-v3-kit.md) for other languages. Existing ABI v2
+bundles remain supported during the transition and require the exact
+lockstep SDK identified by `hya abi info --json`. See the
+[migration guide](native-abi-migration.md) for porting existing bundles.
 
 #### Native ABI v3 manifest and packaging
 
@@ -306,7 +262,10 @@ covers the deprecated v1 endpoints.
 
 #### Provider kinds (`capabilities: [providers]`)
 
-A native ABI v2 bundle can add model provider kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login <provider> --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
+A native ABI v3 bundle can add model provider kinds by declaring
+`providers` in `runtime.capabilities` and returning a `ProtocolRegistration`
+in `Describe`. See [provider codecs, catalog and OAuth](native-v3-providers-and-rewrites.md).
+Existing ABI v2 bundles add kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login <provider> --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
 
 #### Adding TUI extensions (`tui:`) and CLI commands (`cli:`)
 
@@ -334,7 +293,7 @@ Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migr
 | `assets` | Optional list of runtime data files (`[{ id, path }]`), including JSON schemas, TUI sources, Workflow sources (`workflows/<id>.hya.md`), and channel templates (`channels/<id>.yaml`). *(Legacy top-level `workflow:` and `channels:` keys are rejected.)* |
 | `agents` | Optional list of standalone Markdown agent references (`{ path: "agents/<id>.md" }`) or inline Agent definitions (`id`, `role: main \| subagent`, `description?`, `prompt?`, `model_policy?`, `resource_view?`, `advertise?`, `handoff?: model \| deterministic`, `private?`, `can_spawn?`, `hook_refs?`). |
 | `schemas` | Optional custom URI schemes (`[{ scheme, tool, writable? }]`) routed through `read`/`write` (native bundles may also register `UriSchemaHandler`). |
-| `apis` | Optional custom HTTP/gRPC endpoints mounted on `hya.v2.BundleApi` and served by a `js` `process` runtime or a native `NativeBundleApiHandler`. |
+| `apis` | Optional custom HTTP/gRPC endpoints mounted on `hya.v2.BundleApi` and served by a `js` `process` runtime or a native BundleApi registration. |
 | `permission_modes` | Optional custom session permission modes (`[{ id, title, description? }]`) backed by `permission.approve`. |
 | `cli` | Optional `hya` CLI subcommands contributed by this bundle (`driver:` or `api:` routes). |
 | `tui` | Optional `{ api_version: 2, entry, sdk: "2.1.0", permissions: [...] }` (may be combined with `runtime.kind: native`). |
@@ -357,18 +316,29 @@ Hya injects `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (and expands `$
 
 ### 1.8 Replaceability example: `example/mini-agents`
 
-[`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) is a minimal multi-agent bundle built only against `hya-runtime-abi` (plus `async-trait`, `serde`, `serde_json`) and `@hya/tui-sdk`. It replaces `hya/multi-agent`'s `task` tool and child session with zero private core hooks:
+The host's [`example/mini-agents` fixture](../../crates/hya-e2e/tests/fixtures/mini-agents)
+uses `hya-bundle-sdk` for its native library and `@hya/tui-sdk` for its tool
+card. It supplies the `task` tool and runs a child session without
+`hya/multi-agent`. After building the library, copying it into the bundle
+directory, and setting `runtime.library` (for example,
+`native/libhya_mini_agents_example.so`), use the following commands.
 
 ```sh
-hya bundle install example/mini-agents -y
+hya bundle verify ./mini-agents
+hya bundle pack ./mini-agents ./mini-agents.hyabundle
+hya bundle install ./mini-agents.hyabundle -y
 hya --bundles example/mini-agents
 ```
 
 | Part | Contract |
 | --- | --- |
-| Manifest | `identity: {id: example/mini-agents, ...}`, `runtime: {kind: native, abi_version: 2, crate_dir: native, capabilities: [tools]}`, `resources.tools: [{id: task, path: tools/task.json}]`, `tui: {api_version: 2, entry: tui/main.ts, permissions: [tui.render, tui.transcript.read, tui.transcript.embed]}`. |
-| Tool `task` | Input `{description, prompt, agent?}` (`agent` defaults to `hya-bare`), authorizes via `catalog_reader().authorize_agent_run(...)`, runs `turn_runner().spawn_session_and_run(...)`, and returns `{child_session_id, output_text, error}`. |
-| TUI | `registerToolRenderer({id: "mini-task", tools: ["task"]})` renders `<agent> · <description>` and `{type: "transcript", sessionId: output.child_session_id}`. |
+| Manifest | ABI v3 with `tools` capability. Required host interfaces are SessionStore (1), TurnRunner (3), CatalogReader (6) and ToolHost (13), each at minimum revision 1. |
+| Tool `task` | Takes `{description, prompt, agent?}` with agent defaulting to `hya-bare`. Checks permission through `ToolHost.ApplyEffects`, authorizes via `CatalogReader.AuthorizeAgentRun`, and runs `TurnRunner.SpawnSessionAndRun`. The JSON result is `{child_session_id, output_text, error}`. |
+| TUI | The `mini-task` tool renderer shows the agent and description and embeds the child transcript via `{type: "transcript", sessionId: output.child_session_id}`. |
+
+The host also ships a [CLI driver fixture](../../crates/hya-backend/tests/fixtures/cli-driver-example)
+that registers `Driver.Run` and Global and Session `BundleApi.Handle` endpoints
+with no required reverse interfaces.
 
 ---
 
@@ -623,7 +593,12 @@ Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For nat
 }
 ```
 
-When publishing an ABI v3 artifact, use `abi_major: 3` with the manifest's `encoding`, `required_interfaces`, and `optional_interfaces`. A v3 artifact omits the lockstep digest. Publish both ABI variants in a single `artifacts` array when you support both.
+For ABI v3 use `abi_major: 3` with the manifest's `encoding`,
+`required_interfaces`, and `optional_interfaces`. Omit the lockstep digest.
+Publish both ABI variants in a single Registry v2 `artifacts` array when
+you support both. Registry `/v1/**` is deprecated as of the ABI v3
+transition release and serves v2 metadata through the overlap. See the
+[release-based sunset schedule](registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 > **Prerequisite parity:** Every `requires` entry declared inside the `.hyabundle` manifest must also appear in the registry release's `requires` array so clients can resolve and verify the complete closure before installing.
 

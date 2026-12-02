@@ -6,7 +6,7 @@ identity:
   publisher: hya
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities:
     - drivers

@@ -46,13 +46,14 @@ New to Hya, or looking up how to run a workflow, switch models, or connect from 
 
 Customize Hya or build your own apps and scripts on top of it—without touching Hya's core Rust source code.
 
-- **[Extending Hya: Overview](extend/overview.md)** — Decision table: `AGENTS.md` vs Skills vs Commands vs Workflows vs MCP vs `.hyabundle` vs Native ABI v2 vs TUI Extensions.
+- **[Extending Hya: Overview](extend/overview.md)** — Decision table: `AGENTS.md` vs Skills vs Commands vs Workflows vs MCP vs `.hyabundle` vs Native ABI v3 vs TUI Extensions.
 - **[Authoring Skills & Slash Commands](extend/skills-and-commands.md)** — `SKILL.md` frontmatter, discovery precedence, and `.hya/commands/*.md` argument templates.
 - **[Authoring Workflows & Evaluators](extend/authoring-workflows.md)** — Writing `*.hya.md` Stage DAGs, loop verifiers, per-stage model routing, and custom Goal/Loop judges.
-- **[Developing, Installing & Publishing Bundles (`.hyabundle`)](extend/bundles.md)** — Authoring static, JS/TS, and Native ABI v2 bundles, installing from registries/local files/mirrors/Git/`--claude`, and publishing to static registries.
+- **[Developing, Installing & Publishing Bundles (`.hyabundle`)](extend/bundles.md)** — Authoring static, JS/TS, and Native ABI v3 bundles, installing from registries/local files/mirrors/Git/`--claude`, and publishing to static registries.
 - **[`hyabundle` Specification](extend/hyabundle-spec.md)** — Canonical `schema_version: 2` `bundle.yaml` & descriptor schemas, 21 official profile packages, `overrides: hya/bare`, loading precedence, and independent bundle releases.
 - **[Open Static Registry Protocol](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
-- **[Native Bundle Runtime ABI v2](extend/native-abi.md)** — Writing compiled Rust `cdylib` bundles with `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, `NativeRegistrations`, and `ExtensionPlanes`.
+- **[Native Runtime ABI v3](extend/native-abi.md)** — Build and install a Rust SDK example and use the C entry, versioned RPC interfaces and batched conduits.
+- **[Native ABI v2 → v3 Migration Guide](extend/native-abi-migration.md)** — Port lockstep native bundles and publish v3 artifacts to Registry v2.
 - **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.
 - **[Rust bundle SDK](extend/rust-bundle-sdk.md)** — Write a Rust bundle against the ABI v3 C boundary.

@@ -1780,10 +1780,7 @@ dependencies = [
 name = "hya-cli-driver-example"
 version = "0.0.0"
 dependencies = [
- "async-trait",
- "hya-runtime-abi",
- "serde_json",
- "tokio-util",
+ "hya-bundle-sdk",
 ]
 
 [[package]]
@@ -1952,10 +1949,7 @@ dependencies = [
 name = "hya-mini-agents-example"
 version = "0.0.0"
 dependencies = [
- "async-trait",
- "hya-runtime-abi",
- "serde",
- "serde_json",
+ "hya-bundle-sdk",
 ]
 
 [[package]]

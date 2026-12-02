@@ -94,6 +94,9 @@ pub use hya_native_v3_wire::bundle_runtime::AttachmentData;
 pub use hya_native_v3_wire::rpc::{CallError, FrameBatch, Method, Packet, WireMessage};
 pub use hya_native_v3_wire::{dispatch, wire};
 
+/// JSON values for tool arguments, API bodies, and bundle state.
+pub use serde_json;
+
 /// Native terminal status codes.
 pub mod status {
     pub use hya_native_v3_wire::ffi::{

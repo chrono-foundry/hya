@@ -1,134 +1,129 @@
-//! `hya/cli-driver-example`: a minimal native bundle that adds `hya`
-//! commands (ADR-0040). `hya example-echo` runs this bundle's `echo` driver;
-//! `hya example-status` calls its Global `status` BundleApi endpoint on an
-//! in-memory store, `hya example-db-status` the same endpoint on `--db`, and
-//! `hya example-session` its Session-scope `session` endpoint on `--db`.
+//! Native ABI v3 CLI driver and Global and Session BundleApi endpoints.
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use hya_runtime_abi::{
-    DriverReport, DriverRequest, HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler,
-    NativeBundleApiReply, NativeBundleApiRequest, NativeDriver,
+use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
+use hya_bundle_sdk::dispatch::bundle::{bundle_api, driver};
+use hya_bundle_sdk::serde_json::{Value, json};
+use hya_bundle_sdk::status::{STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
+use hya_bundle_sdk::wire::{
+    self as w, bundle as b,
+    handshake::{Concurrency, DescribeResponse, Export, Registration, registration},
 };
-use serde_json::json;
-use tokio_util::sync::CancellationToken;
+use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
-/// Bundle identity.
-pub const BUNDLE_ID: &str = "hya/cli-driver-example";
+type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 
-/// Driver `echo`: prints `args.text` `args.times` times, upper-cased with
-/// `args.loud`.
-pub struct EchoDriver;
+struct Example;
 
-#[async_trait]
-impl NativeDriver for EchoDriver {
-    fn name(&self) -> &str {
-        "echo"
+impl BundleAuthor for Example {
+    fn new() -> Self {
+        Self
     }
 
+    fn describe(&self) -> DescribeResponse {
+        DescribeResponse {
+            concurrency: Concurrency::Concurrent as i32,
+            exports: vec![Export {
+                interface: "hya.native.v3.bundle.Driver".into(),
+                interface_id: driver::ID,
+                revision: driver::REVISION,
+                handle: 1,
+                name: "echo".into(),
+                ..Default::default()
+            }],
+            registrations: vec![Registration {
+                handle: 2,
+                interface_id: bundle_api::ID,
+                descriptor: Some(registration::Descriptor::Api(b::ApiRegistration {
+                    endpoints: vec![
+                        b::Endpoint {
+                            id: "status".into(),
+                            method: w::HttpMethod::Post as i32,
+                            scope: b::ApiScope::Global as i32,
+                            path: "/status".into(),
+                            description: "Report the example bundle's status.".into(),
+                        },
+                        b::Endpoint {
+                            id: "session".into(),
+                            method: w::HttpMethod::Post as i32,
+                            scope: b::ApiScope::Session as i32,
+                            path: "/session".into(),
+                            description: "Report the session the call is bound to.".into(),
+                        },
+                    ],
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn route(router: &mut Router<Self>) {
+        hya_bundle_sdk::register_interface!(router, driver);
+        hya_bundle_sdk::register_interface!(router, bundle_api);
+    }
+}
+
+impl driver::Handler<CallContext<'_>, AttachmentData> for Example {
     async fn run(
         &self,
-        _runtime: Arc<dyn HostRuntime>,
-        request: DriverRequest,
-        _cancel: CancellationToken,
-    ) -> Result<DriverReport, HostError> {
-        let text = request.args["text"]
-            .as_str()
-            .ok_or_else(|| HostError::InvalidInput("`text` is required".into()))?;
-        let text = if request.args["loud"].as_bool() == Some(true) {
+        _: &CallContext<'_>,
+        request: Packet<b::RunRequest, AttachmentData>,
+    ) -> Reply<b::RunResponse> {
+        let args: Value = decode_body(&request, &request.message.args)?.unwrap_or_default();
+        let text = args["text"].as_str().ok_or_else(|| CallError {
+            code: STATUS_INVALID_ARGUMENT,
+            message: "`text` is required".into(),
+            detail: Vec::new(),
+        })?;
+        let text = if args["loud"].as_bool() == Some(true) {
             text.to_uppercase()
         } else {
-            text.to_string()
+            text.to_owned()
         };
-        let times = request.args["times"].as_u64().unwrap_or(1);
         let mut stdout = String::new();
-        for _ in 0..times {
+        for _ in 0..args["times"].as_u64().unwrap_or(1) {
             stdout.push_str(&text);
             stdout.push('\n');
         }
-        Ok(DriverReport {
+        Ok(Packet::new(b::RunResponse {
             stdout,
-            ..DriverReport::default()
-        })
+            ..Default::default()
+        }))
     }
 }
 
-/// BundleApi endpoints `status` (Global `POST /status`): a status line;
-/// `session` (Session `POST /session`): the bound session and the caller's
-/// `cwd`, after blocking for `args.delay_ms` (default 0).
-pub struct StatusApi {
-    endpoints: Vec<NativeApiEndpoint>,
-}
-
-impl StatusApi {
-    /// The handler with its two endpoints.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            endpoints: vec![
-                NativeApiEndpoint {
-                    id: "status".into(),
-                    method: hya_runtime_abi::ApiMethod::Post,
-                    scope: hya_runtime_abi::ApiScope::Global,
-                    path: "/status".into(),
-                    description: "Report the example bundle's status.".into(),
-                },
-                NativeApiEndpoint {
-                    id: "session".into(),
-                    method: hya_runtime_abi::ApiMethod::Post,
-                    scope: hya_runtime_abi::ApiScope::Session,
-                    path: "/session".into(),
-                    description: "Report the session the call is bound to.".into(),
-                },
-            ],
-        }
-    }
-}
-
-impl Default for StatusApi {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl NativeBundleApiHandler for StatusApi {
-    fn id(&self) -> &str {
-        BUNDLE_ID
-    }
-
-    fn endpoints(&self) -> &[NativeApiEndpoint] {
-        &self.endpoints
-    }
-
+impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
     async fn handle(
         &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError> {
-        let args = &request.body["args"];
-        let cwd = request.body["cwd"].as_str().unwrap_or_default();
-        let stdout = if request.api == "session" {
-            let delay = args["delay_ms"].as_u64().unwrap_or(0);
-            // No async runtime dependency in this example: block the handler.
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-            let session = request
-                .session
-                .map(|session| session.to_string())
-                .unwrap_or_default();
-            format!("session {session}\ncwd {cwd}\n")
-        } else {
-            let name = args["name"].as_str().unwrap_or("example");
-            format!("{name}: ok\n")
+        _: &CallContext<'_>,
+        request: Packet<b::HandleRequest, AttachmentData>,
+    ) -> Reply<w::BundleApiResult> {
+        let body: Value = decode_body(&request, &request.message.body)?.unwrap_or_default();
+        let args = &body["args"];
+        let stdout = match request.message.api.as_str() {
+            "session" => {
+                // Exercise a routed call beyond the ordinary client request timeout.
+                let delay = args["delay_ms"].as_u64().unwrap_or(0);
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let session = request.message.session.as_deref().unwrap_or_default();
+                let cwd = body["cwd"].as_str().unwrap_or_default();
+                format!("session {session}\ncwd {cwd}\n")
+            }
+            "status" => {
+                let name = args["name"].as_str().unwrap_or("example");
+                format!("{name}: ok\n")
+            }
+            _ => return Err(STATUS_NOT_FOUND.into()),
         };
-        Ok(NativeBundleApiReply {
+        let mut reply = Packet::new(w::BundleApiResult {
             status: 200,
-            body: json!({ "stdout": stdout, "stderr": "", "exit_code": 0 }),
-        })
+            ..Default::default()
+        });
+        reply.message.body = Some(attach_json(
+            &mut reply,
+            &json!({ "stdout": stdout, "stderr": "", "exit_code": 0 }),
+        )?);
+        Ok(reply)
     }
 }
 
-hya_runtime_abi::export_native_bundle_v2!(|out| {
-    out.drivers.push(Arc::new(EchoDriver));
-    out.api_handlers.push(Arc::new(StatusApi::new()));
-});
+hya_bundle_sdk::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "1.0.0");

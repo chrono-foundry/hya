@@ -8,37 +8,30 @@ use std::process::Command;
 
 use crate::common::{
     ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success,
-    combined_text, create_db, hya_bin,
+    combined_text, hya_bin,
 };
 
 const LIB: &str = "libhya_cli_driver_example.so";
 
-/// The example cdylibs Cargo built beside `hya` (`deps/`, then build units
-/// newest first). Each Cargo invocation may build its own unit, and only one
-/// that `hya`'s invocation built carries `hya`'s ABI digest.
-fn example_libraries() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+/// Cargo emits the fixture beside the host or in its dependency directory.
+fn example_library() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let bin = PathBuf::from(hya_bin());
     let debug = bin.parent().ok_or("hya binary has no parent")?;
-    let mut units = std::fs::read_dir(debug.join("build/hya-cli-driver-example"))
+    if let Some(lib) = [debug.join(LIB), debug.join("deps").join(LIB)]
         .into_iter()
-        .flatten()
+        .find(|lib| lib.is_file())
+    {
+        return Ok(lib);
+    }
+    // Cargo can keep dev-dependency artifacts in their build-unit directory.
+    std::fs::read_dir(debug.join("build/hya-cli-driver-example"))?
         .filter_map(|unit| {
             let lib = unit.ok()?.path().join("out").join(LIB);
             Some((lib.metadata().ok()?.modified().ok()?, lib))
         })
-        .collect::<Vec<_>>();
-    units.sort_by(|left, right| right.cmp(left));
-    let deps = debug.join("deps").join(LIB);
-    let libraries = deps
-        .is_file()
-        .then_some(deps)
-        .into_iter()
-        .chain(units.into_iter().map(|(_, lib)| lib))
-        .collect::<Vec<_>>();
-    if libraries.is_empty() {
-        return Err("hya-cli-driver-example cdylib not built".into());
-    }
-    Ok(libraries)
+        .max()
+        .map(|(_, lib)| lib)
+        .ok_or_else(|| "hya-cli-driver-example cdylib not built".into())
 }
 
 /// Package the example bundle with `library`, stripped, as `runtime.library`.
@@ -50,14 +43,7 @@ fn pack_example(scratch: &Scratch, library: &Path) -> Result<PathBuf, Box<dyn st
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     std::fs::write(src.join("bundle.yaml"), manifest)?;
-    let lib = src.join("native").join(LIB);
-    let strip = Command::new("strip")
-        .arg("--strip-debug")
-        .arg("-o")
-        .arg(&lib)
-        .arg(library)
-        .output()?;
-    assert_success("strip example library", &strip);
+    strip_cdylib(&src.join("native"), LIB, library)?;
     let pkg = scratch.0.join("example.hyabundle");
     let pack = scratch
         .hya()
@@ -79,27 +65,17 @@ fn with_bare(scratch: &Scratch, bare: bool) -> Command {
     command
 }
 
-/// A scratch home with the example installed from the cdylib that carries
-/// this `hya`'s ABI digest.
+/// A scratch home with the example installed from a v3 package.
 fn installed_example(prefix: &str) -> Result<Scratch, Box<dyn std::error::Error>> {
-    for library in example_libraries()? {
-        let scratch = Scratch::new(prefix)?;
-        let pkg = pack_example(&scratch, &library)?;
-        let install = scratch
-            .hya()
-            .args(["bundle", "install", "-y"])
-            .arg(&pkg)
-            .output()?;
-        assert_success("bundle install", &install);
-        let probe = with_bare(&scratch, false)
-            .args(["example-echo", "--text", "probe"])
-            .output()?;
-        if !String::from_utf8_lossy(&probe.stderr).contains("different hya-runtime-abi") {
-            assert_success("example-echo probe", &probe);
-            return Ok(scratch);
-        }
-    }
-    Err("no hya-cli-driver-example cdylib matches this hya build; build both in one Cargo invocation (`cargo test -p hya-backend -p hya-cli-driver-example`, or `--workspace`)".into())
+    let scratch = Scratch::new(prefix)?;
+    let pkg = pack_example(&scratch, &example_library()?)?;
+    let install = scratch
+        .hya()
+        .args(["bundle", "install", "-y"])
+        .arg(&pkg)
+        .output()?;
+    assert_success("bundle install", &install);
+    Ok(scratch)
 }
 
 #[test]
@@ -212,7 +188,6 @@ fn database_commands_claim_the_db_and_run_in_process() -> TestResult {
 fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> TestResult {
     let scratch = installed_example("installed-cli-db-errors")?;
     std::fs::create_dir_all(scratch.0.join("state"))?;
-    create_db(&scratch.db())?;
     session_on_db(&scratch, &["--slow"])?;
 
     let missing = hya_proto::SessionId::new().to_string();
@@ -242,7 +217,6 @@ fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> Test
 async fn database_commands_route_through_the_owning_server() -> TestResult {
     let scratch = installed_example("installed-cli-routed")?;
     std::fs::create_dir_all(scratch.0.join("state"))?;
-    create_db(&scratch.db())?;
     let server = start_server(&scratch)?;
 
     let status = with_bare(&scratch, false)
@@ -360,38 +334,6 @@ async fn install_prepared_native(
     Ok(())
 }
 
-/// Find the `hya-cli-driver-example` cdylib whose ABI matches this `hya` binary,
-/// returning a stripped copy in `scratch`.
-async fn matching_example_library(
-    scratch: &Scratch,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let bin = PathBuf::from(hya_bin());
-    let debug = bin.parent().ok_or("hya binary has no parent")?;
-    let direct = debug.join(LIB);
-    let candidates = direct
-        .is_file()
-        .then_some(direct)
-        .into_iter()
-        .chain(example_libraries()?);
-    let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
-    )?
-    .replace("crate_dir: native", &format!("library: native/{LIB}"));
-    for (idx, library) in candidates.enumerate() {
-        let stripped = strip_cdylib(&scratch.0, &format!("probe-{idx}-{LIB}"), &library)?;
-        let probe_scratch = Scratch::new("installed-cli-probe")?;
-        install_prepared_native(&probe_scratch, "probe", &manifest, LIB, &stripped, 1).await?;
-        let probe = with_bare(&probe_scratch, false)
-            .args(["example-echo", "--text", "probe"])
-            .output()?;
-        if !String::from_utf8_lossy(&probe.stderr).contains("different hya-runtime-abi") {
-            assert_success("example-echo probe", &probe);
-            return Ok(stripped);
-        }
-    }
-    Err("no hya-cli-driver-example cdylib matches this hya build".into())
-}
-
 /// Strict CLI flag validation rejects bare-only flags on `-p` and bundle
 /// subcommands, enforces `FlagCaps` on unsupported shared flags, enforces `u32`
 /// bounds at parse time (exit 2), and never misreads `--text --bare` as global
@@ -484,11 +426,11 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
 async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_shadowing()
 -> TestResult {
     let scratch = Scratch::new("installed-cli-arbitrary-pos")?;
-    let example_lib = matching_example_library(&scratch).await?;
+    let example_lib = strip_cdylib(&scratch.0, LIB, &example_library()?)?;
 
     // 1. Mount `inspect-ext` under the core `session` namespace.
     let ext_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/session-ext\n  version: 1.0.0\n  publisher: acme\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    database: true\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
     );
     install_prepared_native(
         &scratch,
@@ -500,17 +442,17 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     )
     .await?;
 
-    // Parent help lists `inspect-ext` with `[from: acme/session-ext]`.
+    // Parent help lists `inspect-ext` with `[from: hya/cli-driver-example]`.
     let parent_help = scratch.hya().args(["session", "--help"]).output()?;
     assert_success("session --help", &parent_help);
     let parent_help_out = String::from_utf8(parent_help.stdout)?;
     assert!(
         parent_help_out.contains("inspect-ext")
-            && parent_help_out.contains("[from: acme/session-ext]"),
+            && parent_help_out.contains("[from: hya/cli-driver-example]"),
         "parent help must attribute bundle command:\n{parent_help_out}"
     );
 
-    // Subcommand help starts with `[from: acme/session-ext]`.
+    // Subcommand help starts with `[from: hya/cli-driver-example]`.
     let sub_help = scratch
         .hya()
         .args(["session", "inspect-ext", "--help"])
@@ -518,13 +460,16 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     assert_success("session inspect-ext --help", &sub_help);
     let sub_help_out = String::from_utf8(sub_help.stdout)?;
     assert!(
-        sub_help_out.starts_with("[from: acme/session-ext] "),
-        "subcommand help must start with [from: acme/session-ext]:\n{sub_help_out}"
+        sub_help_out.starts_with("[from: hya/cli-driver-example] "),
+        "subcommand help must start with [from: hya/cli-driver-example]:\n{sub_help_out}"
     );
 
     // Executing `hya session inspect-ext --name probe` invokes the bundle handler.
+    std::fs::create_dir_all(scratch.0.join("state"))?;
     let exec_out = scratch
         .hya()
+        .arg("--db")
+        .arg(scratch.db())
         .args(["session", "inspect-ext", "--name", "probe"])
         .output()?;
     assert_success("session inspect-ext", &exec_out);
@@ -533,7 +478,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 2. Shadowing a core command (`session list`) is rejected cleanly.
     let shadow_scratch = Scratch::new("installed-cli-shadow-core")?;
     let shadow_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-shadow\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
     );
     install_prepared_native(
         &shadow_scratch,
@@ -556,12 +501,10 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
         combined_text(&shadow_help)
     );
     // And direct invocation of `hya session list` still runs the core command (never hijacked).
-    std::fs::create_dir_all(shadow_scratch.0.join("state"))?;
-    create_db(&shadow_scratch.db())?;
     let core_list = shadow_scratch
         .hya()
         .args(["session", "list", "--db"])
-        .arg(shadow_scratch.db())
+        .arg(scratch.db())
         .output()?;
     assert_success("core session list unshadowed", &core_list);
     assert!(
@@ -572,7 +515,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 3. Mounting under a leaf command (`exec`) is rejected cleanly.
     let leaf_scratch = Scratch::new("installed-cli-leaf-parent")?;
     let leaf_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-leaf\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
     );
     install_prepared_native(
         &leaf_scratch,
@@ -596,7 +539,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
 
     // 4. Declaring a reserved flag (`--model`) is rejected at pack/prepare time.
     let reserved_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-flag\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
     let Err(err) = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
         "evil-flag",

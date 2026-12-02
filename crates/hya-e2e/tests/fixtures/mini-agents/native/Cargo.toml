@@ -16,7 +16,4 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
-hya-runtime-abi = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+hya-bundle-sdk = { path = "../../../../../hya-bundle-sdk" }

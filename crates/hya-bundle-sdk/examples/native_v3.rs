@@ -14,8 +14,7 @@ use hya_bundle_sdk::status::*;
 use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
 use hya_bundle_sdk::wire::bundle as b;
 use hya_bundle_sdk::wire::handshake::{
-    Concurrency, DescribeResponse, Export, InterfaceRequirement, Registration,
-    registration::Descriptor,
+    DescribeResponse, Export, InterfaceRequirement, Registration, registration::Descriptor,
 };
 use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router, wire};
 use tokio_util::sync::CancellationToken;
@@ -25,10 +24,16 @@ type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 const STREAM_HANDLE: u64 = 2;
 const CONDUIT_BYTES: &[u8] = b"\xff\0\xc0";
 
+#[derive(Default)]
+struct WaitSlot {
+    token: Option<CancellationToken>,
+    pending_cancel: bool,
+}
+
 struct Example {
     worker: Mutex<Option<ServiceTask>>,
     busy: AtomicBool,
-    waiting: Mutex<Option<CancellationToken>>,
+    waiting: Mutex<WaitSlot>,
     stream_released: AtomicBool,
     managed: Tools<Managed>,
 }
@@ -46,7 +51,6 @@ impl BundleAuthor for Example {
 
     fn describe(&self) -> DescribeResponse {
         DescribeResponse {
-            concurrency: Concurrency::Concurrent as i32,
             requires: vec![InterfaceRequirement {
                 interface: "hya.native.v3.host.SessionStore".into(),
                 min_revision: 1,
@@ -270,12 +274,12 @@ impl Drop for Permit<'_> {
     }
 }
 
-struct ClearWaiting<'a>(&'a Mutex<Option<CancellationToken>>);
+struct ClearWaiting<'a>(&'a Mutex<WaitSlot>);
 
 impl Drop for ClearWaiting<'_> {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.0.lock() {
-            *slot = None;
+            slot.token = None;
         }
     }
 }
@@ -305,13 +309,13 @@ impl tool::Handler<CallContext<'_>, AttachmentData> for Example {
         if request.message.operation_id != "wait" {
             return Err(STATUS_NOT_FOUND.into());
         }
-        let token = self
-            .waiting
-            .lock()
-            .map_err(|_| STATUS_INTERNAL)?
-            .clone()
-            .ok_or(STATUS_NOT_FOUND)?;
-        token.cancel();
+        let mut slot = self.waiting.lock().map_err(|_| STATUS_INTERNAL)?;
+        if let Some(token) = slot.token.take() {
+            drop(slot);
+            token.cancel();
+        } else {
+            slot.pending_cancel = true;
+        }
         Ok(Packet::default())
     }
 
@@ -331,8 +335,15 @@ impl tool::Handler<CallContext<'_>, AttachmentData> for Example {
         for call in &request.message.calls {
             let session = match call.operation_id.as_str() {
                 "wait" => {
-                    let token = context.cancellation().child_token();
-                    *self.waiting.lock().map_err(|_| STATUS_INTERNAL)? = Some(token.clone());
+                    let token = {
+                        let mut slot = self.waiting.lock().map_err(|_| STATUS_INTERNAL)?;
+                        if std::mem::take(&mut slot.pending_cancel) {
+                            return Err(STATUS_CANCELLED.into());
+                        }
+                        let token = context.cancellation().child_token();
+                        slot.token = Some(token.clone());
+                        token
+                    };
                     let _clear = ClearWaiting(&self.waiting);
                     token.cancelled().await;
                     return Err(STATUS_CANCELLED.into());

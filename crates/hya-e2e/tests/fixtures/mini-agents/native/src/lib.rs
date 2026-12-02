@@ -1,134 +1,238 @@
-//! `example/mini-agents`: a minimal replacement for `hya/multi-agent`'s
-//! `task` tool and child session, built against `hya-runtime-abi` alone.
-//! Installed, it runs under `hya --bare` (which disables `hya/multi-agent`),
-//! so a first-party bundle needs no path into the core that this one lacks.
+//! Replace the built-in `task` tool using only the Native ABI v3 SDK.
 
-use std::sync::Arc;
+use hya_bundle_sdk::dispatch::{
+    bundle::tool,
+    host::{catalog_reader, session_store, tool_host, turn_runner},
+};
+use hya_bundle_sdk::serde_json::{self, Value, json};
+use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT, STATUS_PERMISSION_DENIED};
+use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bundle_sdk::wire::{
+    self as w, bundle as b,
+    handshake::{Concurrency, DescribeResponse, InterfaceRequirement, Registration, registration},
+    host as h,
+};
+use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
-use async_trait::async_trait;
-use hya_runtime_abi::hya_proto::{AgentName, ToolSchema};
-use hya_runtime_abi::hya_tool::tool::obj_schema;
-use hya_runtime_abi::hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
-use hya_runtime_abi::{HostRuntime, TurnSpawnRequest};
-use serde::Deserialize;
-use serde_json::{Value, json};
+const DEFAULT_AGENT: &str = "hya-bare";
+const DESCRIPTION: &str =
+    "Run one child agent on a task in a new child session and return its final answer.";
 
-/// Agent a child runs when the call names none.
-pub const DEFAULT_AGENT: &str = "hya-bare";
+struct MiniAgents(Tools<TaskTool>);
 
-/// `task`: run `prompt` as the first turn of a new child session of the
-/// calling session and return the child's final text.
-pub struct TaskTool {
-    runtime: Arc<dyn HostRuntime>,
-}
+impl BundleAuthor for MiniAgents {
+    fn new() -> Self {
+        Self(Tools::new(TaskTool))
+    }
 
-impl TaskTool {
-    /// The tool over the host `runtime` it was registered with.
-    #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>) -> Self {
-        Self { runtime }
+    fn describe(&self) -> DescribeResponse {
+        DescribeResponse {
+            concurrency: Concurrency::Concurrent as i32,
+            requires: ["SessionStore", "TurnRunner", "CatalogReader", "ToolHost"]
+                .map(|name| InterfaceRequirement {
+                    interface: format!("hya.native.v3.host.{name}"),
+                    min_revision: 1,
+                    min_host_release: None,
+                })
+                .into(),
+            registrations: vec![Registration {
+                handle: 1,
+                interface_id: tool::ID,
+                descriptor: Some(registration::Descriptor::Tool(b::ToolRegistration {
+                    schema: Some(w::ToolSchema {
+                        name: "task".into(),
+                        description: DESCRIPTION.into(),
+                        ..Default::default()
+                    }),
+                    conduit_completions: true,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn route(router: &mut Router<Self>) {
+        Tools::register(router, |bundle| &bundle.0);
     }
 }
 
-/// The model-facing schema; `tools/task.json` declares the same parameters.
-fn task_schema() -> ToolSchema {
-    obj_schema(
-        "task",
-        "Run one child agent on a task in a new child session and return its final answer.",
-        json!({
-            "description": {"type": "string", "description": "Short 3-5 word description of the task"},
-            "prompt": {"type": "string", "description": "Task instructions for the child agent"},
-            "agent": {"type": "string", "description": "Agent id to run (defaults to hya-bare)"}
-        }),
-        &["description", "prompt"],
-    )
-}
+struct TaskTool;
 
-#[derive(Deserialize)]
-struct TaskInput {
-    description: String,
-    prompt: String,
-    agent: Option<String>,
-}
-
-#[async_trait]
 impl Tool for TaskTool {
-    fn name(&self) -> &str {
-        "task"
+    async fn effects(
+        &self,
+        request: Packet<b::EffectsRequest, AttachmentData>,
+    ) -> Result<b::EffectsResponse, CallError> {
+        Ok(b::EffectsResponse {
+            footprints: vec![
+                b::EffectFootprint {
+                    effect_class: b::EffectClass::SessionControl as i32,
+                    ..Default::default()
+                };
+                request.message.arguments.len()
+            ],
+        })
     }
 
-    fn schema(&self) -> ToolSchema {
-        task_schema()
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let input: TaskInput =
-            serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
-        let session = ctx
-            .session
-            .ok_or_else(|| ToolError::Input("task runs only inside a session".into()))?;
-        let agent = AgentName::new(input.agent.as_deref().unwrap_or(DEFAULT_AGENT));
-        ctx.permission
-            .assert(Action::Task, Resource::Agent(agent.as_str().to_owned()))
-            .await?;
-        let host_error = |error: hya_runtime_abi::HostError| ToolError::Other(error.to_string());
-        let projection = self
-            .runtime
-            .session_store()
-            .read_projection(session)
-            .await
-            .map_err(host_error)?;
-        let caller = projection
-            .session
-            .agent
-            .clone()
-            .ok_or_else(|| ToolError::Other("the calling session has no agent".into()))?;
-        self.runtime
-            .catalog_reader()
-            .authorize_agent_run(session, &caller, &agent)
-            .await
-            .map_err(host_error)?;
-        let outcome = self
-            .runtime
-            .turn_runner()
-            .spawn_session_and_run(
-                TurnSpawnRequest {
-                    parent: Some(session),
-                    agent,
-                    model: None,
-                    workdir: None,
-                    title: Some(input.description),
-                    prompt: input.prompt,
-                    metadata: None,
-                },
-                ctx.cancel.clone(),
+    async fn execute(
+        &self,
+        context: &CallContext<'_>,
+        _: u64,
+        request: ToolRequest<'_>,
+    ) -> Result<ToolOutput, CallError> {
+        let session = request
+            .message
+            .context
+            .ok_or(STATUS_INVALID_ARGUMENT)?
+            .session;
+        let reference = request
+            .message
+            .call
+            .and_then(|call| call.arguments)
+            .ok_or(STATUS_INVALID_ARGUMENT)?;
+        let data = request
+            .attachments
+            .get(reference.index as usize)
+            .ok_or(STATUS_INVALID_ARGUMENT)?;
+        let input: Value = serde_json::from_slice(&data.bytes)
+            .map_err(|err| error(STATUS_INVALID_ARGUMENT, err.to_string()))?;
+        let required = |name: &str| {
+            input[name].as_str().ok_or_else(|| {
+                error(
+                    STATUS_INVALID_ARGUMENT,
+                    format!("`{name}` must be a string"),
+                )
+            })
+        };
+        let title = required("description")?.to_owned();
+        let prompt = required("prompt")?.to_owned();
+        let agent = match &input["agent"] {
+            Value::Null => DEFAULT_AGENT,
+            _ => required("agent")?,
+        };
+        let host = context.host();
+        let permission = host
+            .call(
+                tool_host::APPLY_EFFECTS,
+                Packet::new(h::ApplyEffectsRequest {
+                    effects: vec![h::ToolEffect {
+                        effect_id: 1,
+                        effect: Some(h::tool_effect::Effect::Permission(h::CheckPermission {
+                            action: Some(w::PermissionAction {
+                                name: "task".into(),
+                            }),
+                            resource: Some(w::PermissionResource {
+                                kind: "agent".into(),
+                                identifier: Some(agent.into()),
+                                path: None,
+                            }),
+                            interactive: true,
+                        })),
+                    }],
+                }),
             )
-            .await
-            .map_err(host_error)?;
-        Ok(json!({
-            "child_session_id": outcome.session.to_string(),
-            "output_text": outcome.output_text,
-            "error": outcome.error,
-        }))
+            .await?;
+        match permission
+            .message
+            .completions
+            .into_iter()
+            .next()
+            .and_then(|item| item.outcome)
+        {
+            Some(h::effect_completion::Outcome::Permission(outcome)) => {
+                if !matches!(
+                    outcome.decision(),
+                    w::PermissionDecision::AllowOnce | w::PermissionDecision::AllowAlways
+                ) {
+                    return Err(error(
+                        STATUS_PERMISSION_DENIED,
+                        outcome
+                            .feedback
+                            .unwrap_or_else(|| "agent run denied".into()),
+                    ));
+                }
+            }
+            Some(h::effect_completion::Outcome::Error(outcome)) => {
+                return Err(error(outcome.code, outcome.message));
+            }
+            _ => return Err(STATUS_INTERNAL.into()),
+        }
+        let projection = host
+            .call(
+                session_store::READ_PROJECTION,
+                Packet::new(h::ReadProjectionRequest {
+                    session: session.clone(),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let caller = projection
+            .message
+            .projection
+            .and_then(|projection| projection.session)
+            .and_then(|session| session.agent)
+            .ok_or_else(|| error(STATUS_INTERNAL, "the calling session has no agent".into()))?;
+        host.call(
+            catalog_reader::AUTHORIZE_AGENT_RUN,
+            Packet::new(h::AuthorizeAgentRunRequest {
+                session: session.clone(),
+                caller,
+                agent: agent.into(),
+            }),
+        )
+        .await?;
+        let outcome = host
+            .call(
+                turn_runner::SPAWN_SESSION_AND_RUN,
+                Packet::new(h::SpawnSessionAndRunRequest {
+                    parent: Some(session),
+                    agent: agent.into(),
+                    title: Some(title),
+                    prompt,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .message;
+        Ok(ToolOutput {
+            bytes: json!({
+                "child_session_id": outcome.session,
+                "output_text": outcome.output_text,
+                "error": outcome.error,
+            })
+            .to_string()
+            .into_bytes(),
+            opaque: false,
+            notices: w::NoticesPolicy::Unspecified,
+        })
     }
 }
 
-hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
-    out.tools
-        .push(Arc::new(TaskTool::new(Arc::clone(ctx.runtime()))) as Arc<dyn Tool>);
-});
+fn error(code: u32, message: String) -> CallError {
+    CallError {
+        code,
+        message,
+        detail: Vec::new(),
+    }
+}
+
+hya_bundle_sdk::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "1.0.0");
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn schema_matches_the_declared_descriptor() -> Result<(), serde_json::Error> {
+    fn registration_matches_the_declared_tool() -> Result<(), serde_json::Error> {
         let descriptor: Value = serde_json::from_str(include_str!("../../tools/task.json"))?;
-        let schema = task_schema();
-        assert_eq!(descriptor["name"], schema.name.as_str());
-        assert_eq!(descriptor["description"], schema.description.as_str());
-        assert_eq!(descriptor["parameters"], schema.input_schema);
+        assert_eq!(descriptor["name"], "task");
+        assert_eq!(descriptor["description"], DESCRIPTION);
+        assert_eq!(descriptor["permission"], "task");
+        assert_eq!(
+            descriptor["parameters"]["required"],
+            json!(["description", "prompt"])
+        );
         Ok(())
     }
 }

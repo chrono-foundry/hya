@@ -9,7 +9,7 @@
 - **Skills & Commands** — on-demand `SKILL.md` guides and `/command` slash-command templates;
 - **Advanced extensions** — compiled `*.hya.md` Workflows, vertical channel policies, custom URI `schemas:`, custom HTTP/gRPC `apis:`, custom `permission_modes:`, and sandboxed `@hya/tui-sdk` TUI panels.
 
-For a step-by-step developing, installing, and publishing walkthrough, see **[Developing, Installing & Publishing Bundles (`.hyabundle`)](bundles.md)**. For the native Rust `cdylib` contract, see **[Native Bundle Runtime ABI v2](native-abi.md)**.
+For a step-by-step developing, installing, and publishing walkthrough, see **[Developing, Installing & Publishing Bundles (`.hyabundle`)](bundles.md)**. For the native library contract, see **[Native Runtime ABI v3](native-abi.md)**.
 
 ---
 
@@ -23,7 +23,7 @@ For a step-by-step developing, installing, and publishing walkthrough, see **[De
 | --- | --- | --- | --- | --- |
 | **Static Bundle** | `static` *(default)* | No executable code; declarative manifests and assets only | Agents, Skills, Commands, Workflows, Channel policies, remote/local MCP config, standalone TUI bundles | Zero extra processes, zero native library overhead |
 | **JS Bundle** | `js` | Out-of-process JS/TS interpreter (Bun) speaking **stdio NDJSON JSON-RPC 2.0 (Plugin Protocol v1)**; natively compatible with **Claude Code Plugins** | Ecosystem & user plugins: custom tools, hooks, model routers, HTTP APIs, permission modes, TUI extensions, imported Claude plugins | Separate OS subprocess; crashes or timeouts cannot destabilize the Hya host |
-| **Native Bundle** | `native` | Pure Rust crate compiled to a dynamic library (`.so` / `.dylib` / `.dll`), loaded via `dlopen` against Lockstep Native ABI v2 (`crates/hya-runtime-abi`) | High-performance built-in capabilities (any subset on top of `hya --bare`), kernel-level `Rewriter` extensions, managed services, drivers, and `BundleApi` handlers | In-process dynamic library; verified against 32-byte SHA-256 ABI v2 digest and mediated exclusively through `Arc<dyn HostRuntime>` |
+| **Native Bundle** | `native` | Platform dynamic library (`.so` / `.dylib`) using the v3 C ABI. ABI v2 lockstep Rust libraries are supported during the transition. | Tools, rewriters, services, drivers, providers, reducers, and BundleApi handlers | In-process library with negotiated v3 interface revisions or a verified v2 ABI digest |
 
 ### 1.2 Core Invariants
 
@@ -115,7 +115,7 @@ runtime:
   command: [bun, run, "${BUNDLE_ROOT}/src/index.ts"]  # process mode argv
   timeout_ms: 30000             # Optional: 1000..=3600000
   # --- when kind: native ---
-  abi_version: 2                # Native ABI 2 (lockstep) or 3 (C wire boundary)
+  abi_version: 3                # Native ABI 3 (C wire boundary) or 2 (lockstep)
   # For ABI v3:
   # encoding: protobuf
   # required_interfaces: [{ interface_id: 1, min_revision: 1 }]
@@ -168,7 +168,7 @@ agents:
 
 # Advanced capabilities
 schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
-apis: []                        # Custom HTTP/gRPC endpoints (JS process mode OR Native ABI v2 NativeBundleApiHandler)
+apis: []                        # Custom HTTP/gRPC endpoint resources for JS process mode
 permission_modes: []            # Custom permission modes paired with hook/permission.approve
 cli: []                         # `hya` commands this bundle contributes (see "CLI commands" below)
 tui:                            # Sandboxed TUI extension (@hya/tui-sdk v2; may be combined with runtime.kind: native)
@@ -201,7 +201,7 @@ Hya v2 accepts **`schema_version: 2` manifests exclusively**. Legacy v1 manifest
 A bundle can add commands to the `hya` command line at **arbitrary positions** — either at the top level or mounted under any existing namespace command via `parent: [...]`. When the bundle is enabled, `hya --help` (or the parent namespace's `--help`) lists them prefixed with **`[from: <vendor/name>]`**, and `hya [parent...] <name> …` runs them; when it is disabled (or with `--bare` for built-in bundles, or `--pure` for user-installed bundles) they do not exist. An enabled user-installed bundle with the same ID as a non-preset first-party bundle (or declaring `overrides:` / the same namespace) shadows that first-party bundle across CLI, runtime, and providers—even if the replacement omits `cli:`, the shadowed first-party CLI entry is suppressed. Each command routes to one of the bundle's own extension points:
 
 - `driver: <name>` runs the bundle's native driver `<bundle-id>:<name>` in a headless in-memory session. The driver receives the parsed arguments as `DriverRequest::args` and returns a `DriverReport` (`stdout`, `stderr`, `exit_code`), which `hya` prints and exits with. Only `runtime.kind: native` bundles have drivers.
-- `api: <endpoint-id>` calls one of the bundle's BundleApi endpoints with the JSON body `{"args": {…}, "cwd": "<absolute working directory of the caller>"}`; the reply body must be `{"stdout": …, "stderr": …, "exit_code": …}`, which `hya` prints (stdout, then stderr) and exits with when `exit_code` is nonzero. A failure the bundle detects is such a reply (for example `stderr: "Error: <message>\n"`, `exit_code: 1`); a missing endpoint, a non-2xx status, or a body of another shape is reported by `hya` itself (`Error: …`, exit 1). A Session-scope endpoint runs for a new session in the caller's directory; a Global endpoint gets no session. This works for JS (`apis:`) and native (`NativeBundleApiHandler`) bundles alike.
+- `api: <endpoint-id>` calls one of the bundle's BundleApi endpoints with the JSON body `{"args": {…}, "cwd": "<absolute working directory of the caller>"}`; the reply body must be `{"stdout": …, "stderr": …, "exit_code": …}`, which `hya` prints (stdout, then stderr) and exits with when `exit_code` is nonzero. A failure the bundle detects is such a reply (for example `stderr: "Error: <message>\n"`, `exit_code: 1`); a missing endpoint, a non-2xx status, or a body of another shape is reported by `hya` itself (`Error: …`, exit 1). A Session-scope endpoint runs for a new session in the caller's directory; a Global endpoint gets no session. This works for JS (`apis:`) and native (v3 `ApiRegistration` or v2 `NativeBundleApiHandler`) bundles alike.
 
 By default an `api` route runs on a headless in-memory store. With `database: true` it runs against `--db` instead, under the same database lock as `hya exec` (see [CLI reference: Database lock & exit codes](../reference/cli.md#database-lock--exit-codes)):
 
@@ -344,7 +344,7 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
 - **`entrypoint`**:
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
-  - Native: matches `Tool::name()` registered into `NativeRegistrations::tools` by `hya_native_register_v2`; mismatches fail bundle loading.
+  - Native: matches `ToolRegistration.schema.name` in v3 `Describe` or `Tool::name()` in v2 registration. Mismatches fail bundle loading.
 - **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core`.
 
 #### Declaring call effects
@@ -444,7 +444,7 @@ points (`goal.evaluate`, `loop.verifier`, `loop.planner`, and
 | `js` | Exported function loaded by `hya-plugin-bun` (`<path>#<export>`) |
 | `rpc` | Standalone JSON-RPC 2.0 process method (`hook/<event>`) |
 | `command` | Shell command hook executed by `hya-plugin-claude` (Claude Code compatibility) |
-| `native` | Native dynamic-library hook handler registered via ABI v2 (`hya_native_register_v2` / `NativeRegistrations::hooks`) |
+| `native` | Native library hook handler. ABI v3 declares interests in `Describe`. ABI v2 uses `NativeRegistrations::hooks`. |
 
 ### 4.3 MCP Server Descriptor (`mcp/<server-id>.json`)
 
@@ -544,18 +544,22 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 | `.mcp.json` | `resources.mcp` |
 | `hooks/hooks.json` | `PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `hya/multi-agent:spawn` *(unsupported events fail import explicitly)* |
 
-### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
+### 5.2 Native bundle ABI
 
-Official native bundles target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+`runtime.abi_version: 3` selects the C loader and the `hya_v3_entry` symbol.
+`Describe` must match the prepared identity, required and optional interface
+revisions, and offer the encoding declared in the manifest.
+Native exports and registration descriptors must be covered by the
+corresponding `runtime.capabilities`. Host APIs are available via scoped
+in-process RPC and batched conduits. See [Native Runtime ABI v3](native-abi.md)
+for the header, exact schemas and a complete example.
 
-| Exported C symbol | Required | Purpose |
-| --- | --- | --- |
-| `hya_native_abi_v2(out: *mut u8)` | Yes | Writes a 32-byte SHA-256 ABI v2 digest verified before registration. Mismatches fail cleanly with `AbiError::DigestMismatch`. |
-| `hya_native_with_runtime_v2(handle, callback, state)` | Yes | Polls async futures synchronously inside the bundle's Tokio runtime context. |
-| `hya_native_share_deadline_v2(cell: *const c_void)` | Yes | Shares the host's process-lifetime deadline cell with the dynamic library. |
-| `hya_native_register_v2(ctx, regs, error_out) -> i32` | Yes | Populates `NativeRegistrations` (`tools`, `rewriters`, `services`, `hooks`, `api_handlers`, `projection_reducers`, `uri_schema_handlers`, `hook_points`, `drivers`, `providers`) via `export_native_bundle_v2!`. |
-
-For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` internals, and a complete worked Rust example, see **[Native Bundle Runtime ABI v2](native-abi.md)**. ABI v3 provides a compiler-independent C wire boundary. See the [ABI v3 manifest and packaging example](bundles.md#native-abi-v3-manifest-and-packaging).
+`runtime.abi_version: 2` selects the lockstep loader. It checks the
+32-byte ABI digest and registers through `hya_native_register_v2` with a
+scoped `HostRuntime`. Its compiler and dependency feature set must match
+the ABI SDK. Native bundles in both ABI majors use mediated host interfaces
+and must keep private runtime crates out of their dependency tree. See the
+[migration guide](native-abi-migration.md) for upgrades.
 
 ---
 
@@ -594,8 +598,9 @@ separate archive entry. Its JSON `content` contains optional `encoding`
 `optional_interfaces` arrays of `{interface_id: u32, min_revision: u32}`.
 The resource and bundle digests cover this content. Older format 5 packages
 can omit the resource. Public ABI v3 compatibility metadata belongs to
-Registry v2, whose [protocol](registry-protocol.md) specifies the deprecated
-Registry v1 sunset.
+Registry v2 (`/.well-known/hya-registry-v2.json` and `/v2/**`).
+Registry `/v1/**` is deprecated as of the ABI v3 transition release. See
+the [release-based sunset schedule](registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 To produce an archive that requires SessionStore revision 1, set
 `runtime.abi_version: 3`, `runtime.encoding: protobuf` and
@@ -642,7 +647,7 @@ overrides `HYA_BUILTIN_BUNDLES` and `config.toml` `bundles.builtin`.
 
 `runtime.native_artifact` in `.hya-prepared.json` records `target`,
 `abi_version`, `abi_digest`, `rustc`, and `library_sha256`. The loader checks
-the library's actual ABI digest at registration. Only a bundle with
+v3 negotiation at load or the v2 library's actual ABI digest at registration. Only a bundle with
 verified `TrustTier::Official` can activate `tool_plane: full`. See the
 [registry protocol](registry-protocol.md) for the exact fields and policy.
 
@@ -659,7 +664,7 @@ verified `TrustTier::Official` can activate `tool_plane: full`. See the
 ## 8. Independent bundle releases
 
 The [official bundle repository](https://github.com/chrono-foundry/hya-bundles)
-builds native packages against the four-crate ABI SDK and publishes
+builds native packages against the corresponding ABI SDK and publishes
 target-specific signed archives. Core CI uses local fixtures. The host
 release publishes a target-specific SDK and can notify the official bundle
 repository with the `hya-abi-changed` event.

@@ -1036,34 +1036,17 @@ apis:
 
 const MINI_AGENTS_LIB: &str = "libhya_mini_agents_example.so";
 
-/// The `hya-mini-agents-example` cdylibs Cargo built beside `hya` (`deps/`,
-/// the uplifted copy, then build units newest first). Only one built in
-/// `hya`'s own Cargo invocation carries `hya`'s ABI digest.
-fn mini_agents_libraries() -> Vec<PathBuf> {
+/// Find the fixture beside the host or in its dependency directory.
+fn mini_agents_library() -> PathBuf {
     let bin = default_backend_bin();
     let debug = bin.parent().expect("hya binary has a parent");
-    let mut units = std::fs::read_dir(debug.join("build/hya-mini-agents-example"))
-        .into_iter()
-        .flatten()
-        .filter_map(|unit| {
-            let lib = unit.ok()?.path().join("out").join(MINI_AGENTS_LIB);
-            Some((lib.metadata().ok()?.modified().ok()?, lib))
-        })
-        .collect::<Vec<_>>();
-    units.sort_by(|left, right| right.cmp(left));
-    let libraries = [
+    [
         debug.join("deps").join(MINI_AGENTS_LIB),
         debug.join(MINI_AGENTS_LIB),
     ]
     .into_iter()
-    .filter(|lib| lib.is_file())
-    .chain(units.into_iter().map(|(_, lib)| lib))
-    .collect::<Vec<_>>();
-    assert!(
-        !libraries.is_empty(),
-        "hya-mini-agents-example cdylib not built; run `cargo build --locked -p hya-backend -p hya-mini-agents-example`"
-    );
-    libraries
+    .find(|lib| lib.is_file())
+    .expect("hya-mini-agents-example cdylib not built; run `cargo build --locked -p hya-mini-agents-example`")
 }
 
 /// Package the test fixture with `library` as `runtime.library`.
@@ -1123,43 +1106,28 @@ fn offered_tools(request: &Value) -> Vec<String> {
     names
 }
 
-/// T2.61 — `example/mini-agents`, built only against `hya-runtime-abi` and
+/// T2.61 — `example/mini-agents`, built only against `hya-bundle-sdk` and
 /// `@hya/tui-sdk` and installed as a package, replaces `hya/multi-agent`'s
 /// `task` tool and child session under `--bare`, which disables every builtin.
 #[tokio::test]
 async fn example_mini_agents_replaces_builtin_task() {
     let tmp = TempDir::new("mini-agents");
-    let mut env = None;
-    for (index, library) in mini_agents_libraries().into_iter().enumerate() {
-        let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
-        let built = E2eEnvBuilder::new()
-            .builtin_bundles(&["example/mini-agents"])
-            .agent("hya-bare")
-            .preinstall_bundle(package)
-            .scripts(vec![
-                tool_step(
-                    "task",
-                    json!({"description": "say child ok", "prompt": "Reply CHILD_OK."}),
-                ),
-                text_step("CHILD_OK"),
-                text_step("PARENT_DONE"),
-            ])
-            .build()
-            .await;
-        match built {
-            Ok(built) => {
-                env = Some(built);
-                break;
-            }
-            // A cdylib from another Cargo invocation: try the next one.
-            Err(error) if error.to_string().contains("different hya-runtime-abi") => {}
-            Err(error) => panic!("bare backend with mini-agents: {error}"),
-        }
-    }
-    let env = env.expect(
-        "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
-         invocation (`cargo build --locked -p hya-backend -p hya-mini-agents-example`)",
-    );
+    let package = pack_mini_agents(tmp.path(), &mini_agents_library());
+    let env = E2eEnvBuilder::new()
+        .builtin_bundles(&["example/mini-agents"])
+        .agent("hya-bare")
+        .preinstall_bundle(package)
+        .scripts(vec![
+            tool_step(
+                "task",
+                json!({"description": "say child ok", "prompt": "Reply CHILD_OK."}),
+            ),
+            text_step("CHILD_OK"),
+            text_step("PARENT_DONE"),
+        ])
+        .build()
+        .await
+        .expect("bare backend with mini-agents");
 
     let session = env.create_session().await.unwrap();
     let turn = env.prompt(session, "delegate to a child").await.unwrap();
@@ -1216,39 +1184,25 @@ async fn example_mini_agents_replaces_builtin_task() {
 #[tokio::test]
 async fn example_mini_agents_works_with_code_mode_agent_call() {
     let tmp = TempDir::new("mini-agents-code-mode");
-    let mut env = None;
-    for (index, library) in mini_agents_libraries().into_iter().enumerate() {
-        let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
-        let built = E2eEnvBuilder::new()
-            .builtin_bundles(&["example/mini-agents"])
-            .agent("hya-bare")
-            .code_mode("with_tools")
-            .preinstall_bundle(package)
-            .scripts(vec![
-                tool_step(
-                    "code-mode__run",
-                    json!({
-                        "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
-                    }),
-                ),
-                text_step("CODE_MODE_CHILD_OK"),
-                text_step("CODE_MODE_PARENT_DONE"),
-            ])
-            .build()
-            .await;
-        match built {
-            Ok(built) => {
-                env = Some(built);
-                break;
-            }
-            Err(error) if error.to_string().contains("different hya-runtime-abi") => {}
-            Err(error) => panic!("bare code-mode with mini-agents: {error}"),
-        }
-    }
-    let env = env.expect(
-        "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
-         invocation (`cargo build --locked -p hya-backend -p hya-mini-agents-example`)",
-    );
+    let package = pack_mini_agents(tmp.path(), &mini_agents_library());
+    let env = E2eEnvBuilder::new()
+        .builtin_bundles(&["example/mini-agents"])
+        .agent("hya-bare")
+        .code_mode("with_tools")
+        .preinstall_bundle(package)
+        .scripts(vec![
+            tool_step(
+                "code-mode__run",
+                json!({
+                    "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
+                }),
+            ),
+            text_step("CODE_MODE_CHILD_OK"),
+            text_step("CODE_MODE_PARENT_DONE"),
+        ])
+        .build()
+        .await
+        .expect("bare code-mode with mini-agents");
 
     let session = env.create_session().await.unwrap();
     let turn = env
