@@ -101,6 +101,42 @@ requires zero hook lookups under locks and zero new hook chains per live
 frame. The turn's cache holds weak references. Accepted observer deliveries
 retain the chains they use through dispatch.
 
+### Preparing a completion request
+
+A turn keeps the rendered transcript between rounds to reuse text and tool
+payloads. The cache follows the exact projection cut used by context preflight.
+New events identify changed parts. The current assistant's step boundary,
+transient notices, tool output eviction, compaction and rewrites, and model
+attribution can also change what an existing row sends.
+
+**Usage.** Request reuse is automatic in `hya --bare` and with the installed
+`default` profile. For example, run `hya --bare exec "Read Cargo.toml and
+summarize the workspace"`. The round after the read tool retains earlier
+rendered parts, adds the tool result, and gives each HTTP candidate the same
+message and schema buffers. Run the [E4 preparation check](../contributing/perf-harness.md)
+to observe the difference.
+
+**Host interfaces.** `RenderedTranscriptCache::update` takes the agent, an
+immutable `Projection`, the requested model, attachment data, and the complete
+set of payload invalidations from the preceding cut. The store tracks those
+invalidations alongside the in-process projection fold. It returns the ordered `&[Message]`.
+Initial rendering needs only the projection. The engine temporarily moves the
+contiguous message buffer into the round request, then reclaims it after
+streaming and request accounting. `CompletionRequestView<'_>` lends that request
+and its tool schemas to `ProviderRouter::stream_view` or the equivalent
+resolved-route entry point. These return canonical `BatchEventStream` events.
+HTTP encoding applies candidate and wire metadata for the synchronous encoder
+call, then restores the round metadata before sending the encoded body.
+Non-HTTP routes receive an owned `CompletionRequest` through `Provider::stream`.
+
+A `params_only` chat-params hook can patch scalar settings such as `system`.
+`last_message` exposes the last message, while `full_history` exposes the whole
+history and schemas. Host hook adapters use
+`ChatParamsState::replace_messages(scope, Vec<Message>)` and
+`replace_tools(Vec<ToolSchema>)` for scoped replacements. Those changes apply to
+the current round and retries. The next round uses the original buffers and
+updates them from the projection.
+
 ### Composing the installed bundle set
 
 | Surface / Capability | Official `default` profile installed (`profile = "full"`) | Empty set (`--bare`, `profile = "bare"`) | `--bare --pure` |

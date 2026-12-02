@@ -1025,3 +1025,99 @@ async fn escaped_error_key_does_not_trip_http_error_precheck() {
         "expected no terminal error, got {evs:?}"
     );
 }
+
+#[tokio::test]
+async fn borrowed_http_candidates_encode_in_place_and_restore_round_metadata() {
+    use hya_provider::router::CompletionRequestView;
+
+    struct Inspect {
+        messages: usize,
+        tools: usize,
+    }
+
+    impl Protocol for Inspect {
+        fn kind(&self) -> &str {
+            "test-borrowed"
+        }
+
+        fn description(&self) -> &str {
+            "Records the buffers passed through the v2 encoder"
+        }
+
+        fn encode(&self, request: &CompletionRequest) -> Result<Value, ProviderError> {
+            assert_eq!(request.messages.as_ptr() as usize, self.messages);
+            assert_eq!(request.tools.as_ptr() as usize, self.tools);
+            assert_eq!(request.reasoning, Some(ReasoningEffort::High));
+            assert_eq!(request.headers["X-Test-Request"], "kept");
+            if request.model.as_str() == "reject" {
+                return Err(ProviderError::Decode("candidate rejected".into()));
+            }
+            assert_eq!(request.model.as_str(), "accept");
+            assert_eq!(request.max_output_tokens, Some(32));
+            OpenAiChatProtocol.encode(request)
+        }
+
+        fn decoder(
+            &self,
+            session: SessionId,
+            message: MessageId,
+            reasoning: Option<ReasoningEffort>,
+        ) -> Box<dyn hya_provider::Decoder> {
+            OpenAiChatProtocol.decoder(session, message, reasoning)
+        }
+    }
+
+    let (url, _, requests) = start_scripted_server(vec![sse_ok(&["data: [DONE]"])]).await;
+    let mut request = req("preferred");
+    request.tools.push(ToolSchema {
+        name: ToolName::new("inspect"),
+        description: "inspect data".into(),
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+    });
+    request.max_output_tokens = Some(80);
+    request.reasoning = Some(ReasoningEffort::Low);
+    request
+        .headers
+        .insert("X-Test-Request".into(), "kept".into());
+    let route = HttpProvider::new(
+        "route",
+        Arc::new(Inspect {
+            messages: request.messages.as_ptr() as usize,
+            tools: request.tools.as_ptr() as usize,
+        }),
+        &url,
+        None,
+        ["reject".into(), "accept".into()],
+    )
+    .unwrap()
+    .with_model_limits([(
+        "accept".into(),
+        hya_provider::http::ModelLimitOverride {
+            context: 0,
+            output: 32,
+        },
+    )]);
+    let router = ProviderRouter::new().with_http(Arc::new(route));
+
+    for candidate in ["route/reject#high", "route/accept#high"] {
+        let model = ModelRef::new(candidate);
+        let result = router
+            .stream_view(
+                CompletionRequestView::new(&mut request, &model, Some(ReasoningEffort::High)),
+                SessionId::new(),
+                MessageId::new(),
+            )
+            .await;
+        if candidate.starts_with("route/reject") {
+            assert!(matches!(result, Err(ProviderError::Decode(_))));
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(request.model.as_str(), "preferred");
+        assert_eq!(request.reasoning, Some(ReasoningEffort::Low));
+        assert_eq!(request.max_output_tokens, Some(80));
+        assert_eq!(request.headers["X-Test-Request"], "kept");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}

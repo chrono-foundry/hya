@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub use crate::router::BatchEventStream;
+use crate::router::CompletionRequestView;
 
 const MAX_REQUEST_ATTEMPTS: usize = 3;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -201,28 +202,66 @@ impl HttpProvider {
     /// Open an SSE response and yield its decoded events in per-read batches.
     pub async fn stream_batches(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
-        let (req, body) = self.prepare_request(req)?;
-        let url = self
-            .protocol
-            .endpoint_url(&self.base_url, req.model.as_str());
+        let body = self.prepare_request(&mut req)?;
+        self.open_encoded(
+            req.model,
+            req.reasoning,
+            req.headers,
+            body,
+            session,
+            message,
+        )
+        .await
+    }
+
+    /// Encode using the round's buffers, then open the stream with the encoded body.
+    pub async fn stream_view(
+        &self,
+        view: CompletionRequestView<'_>,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let (model, reasoning, headers, body) = view.encode(|request| {
+            let body = self.prepare_request(request)?;
+            Ok::<_, ProviderError>((
+                request.model.clone(),
+                request.reasoning,
+                std::mem::take(&mut request.headers),
+                body,
+            ))
+        })?;
+        self.open_encoded(model, reasoning, headers, body, session, message)
+            .await
+    }
+
+    async fn open_encoded(
+        &self,
+        model: ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        headers: BTreeMap<String, String>,
+        body: Value,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let url = self.protocol.endpoint_url(&self.base_url, model.as_str());
         let resp = self
             .core
             .send_request(
                 &url,
                 &body,
-                &req.headers,
-                Some(req.model.as_str()),
+                &headers,
+                Some(model.as_str()),
                 self.core.retry.max_attempts,
             )
             .await?;
         let decoder: Box<dyn crate::wire::ChunkDecoder> = if self.openai_chat {
             Box::new(OpenAiChatDecoder::new(session, message))
         } else {
-            Box::new(self.protocol.decoder(session, message, req.reasoning))
+            Box::new(self.protocol.decoder(session, message, reasoning))
         };
         Ok(stream::start(resp, decoder, self.stream_idle_timeout))
     }
@@ -754,8 +793,8 @@ impl HttpProvider {
     ///
     /// # Errors
     /// Same as a completion request: unknown model or encoding failure.
-    pub fn encoded_body(&self, req: CompletionRequest) -> Result<Value, ProviderError> {
-        self.prepare_request(req).map(|(_, body)| body)
+    pub fn encoded_body(&self, mut req: CompletionRequest) -> Result<Value, ProviderError> {
+        self.prepare_request(&mut req)
     }
 
     /// Rewrite the request to the bare upstream model id, apply the model's
@@ -764,10 +803,7 @@ impl HttpProvider {
     /// A known limit (`max_output > 0` from [`ModelLimitOverride`]) is the
     /// default for an unset `max_output_tokens` and clamps an explicit one.
     /// Without a known limit the request is encoded unchanged.
-    fn prepare_request(
-        &self,
-        mut req: CompletionRequest,
-    ) -> Result<(CompletionRequest, Value), ProviderError> {
+    fn prepare_request(&self, req: &mut CompletionRequest) -> Result<Value, ProviderError> {
         let row = self
             .served_model_name(&req.model)
             .and_then(|id| self.models.get(id));
@@ -795,9 +831,9 @@ impl HttpProvider {
             req.headers = compat.headers.clone();
             req.headers.extend(headers);
             self.protocol
-                .encode_with_compat(&req, output_limit, images, &compat)?
+                .encode_with_compat(req, output_limit, images, &compat)?
         } else {
-            self.protocol.encode_for_model(&req, output_limit, images)?
+            self.protocol.encode_for_model(req, output_limit, images)?
         };
         self.protocol.post_encode(
             &mut body,
@@ -805,7 +841,7 @@ impl HttpProvider {
             row.and_then(|row| row.metadata.prompt_cache)
                 .unwrap_or(self.prompt_caching),
         );
-        Ok((req, body))
+        Ok(body)
     }
 
     /// Return the claimed bare model id without allocating.

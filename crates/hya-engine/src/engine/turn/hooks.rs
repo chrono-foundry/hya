@@ -14,7 +14,7 @@ use crate::{CoreError, kernel::Failure};
 
 pub(super) struct OpenRequest<'a> {
     pub(super) routes: &'a mut TurnRoutes,
-    pub(super) request: &'a CompletionRequest,
+    pub(super) request: &'a mut CompletionRequest,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
 }

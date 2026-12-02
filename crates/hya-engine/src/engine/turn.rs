@@ -1,6 +1,8 @@
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
 use hya_provider::router::{BatchEventStream, ResolvedRoute};
-use hya_provider::{Capabilities, CompletionRequest, ProviderError, ProviderRouter};
+use hya_provider::{
+    Capabilities, CompletionRequest, ProviderError, ProviderRouter, router::CompletionRequestView,
+};
 use hya_tool::{AgentDef, ResolvedTool};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -295,7 +297,7 @@ impl SessionEngine {
     async fn stream_with_model_fallback(
         &self,
         routes: &mut TurnRoutes,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
         session: SessionId,
         message: MessageId,
         lineage: RequestLineage<'_>,
@@ -303,11 +305,12 @@ impl SessionEngine {
         // Candidate order for this turn. An unconfigured plane yields exactly
         // one candidate — the preferred model — reproducing today's direct
         // router call; each configured chain starts with its own key.
-        let candidates: &[ModelRef] = match self.model_fallback_chain(&request.model) {
+        let preferred = request.model.clone();
+        let candidates: &[ModelRef] = match self.model_fallback_chain(&preferred) {
             Some(chain) => chain,
-            None => std::slice::from_ref(&request.model),
+            None => std::slice::from_ref(&preferred),
         };
-        debug_assert_eq!(candidates.first(), Some(&request.model));
+        debug_assert_eq!(candidates.first(), Some(&preferred));
         let mut tried: Vec<ModelRef> = Vec::new();
         let mut last_failure = None;
         for (index, candidate) in candidates.iter().enumerate() {
@@ -394,8 +397,9 @@ impl SessionEngine {
     fn check_request_context(
         &self,
         route: &ResolvedRoute,
-        request: &CompletionRequest,
+        view: &CompletionRequestView<'_>,
     ) -> Result<(), ProviderError> {
+        let request = view.request();
         let capabilities = route.capabilities();
         let accounting = self
             .token_accounting
@@ -414,7 +418,7 @@ impl SessionEngine {
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
             return Err(ProviderError::Incompatible(format!(
                 "final request for {} exceeds context window: estimated {} input tokens + {} output tokens > {} tokens after context reduction",
-                request.model,
+                view.model(),
                 tokens,
                 request.max_output_tokens.unwrap_or(0),
                 capabilities.max_context
@@ -428,20 +432,19 @@ impl SessionEngine {
     async fn stream_model_candidate(
         &self,
         routes: &mut TurnRoutes,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
         model: &ModelRef,
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
         let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
-        let mut attempt = request.clone();
-        attempt.model = model.clone();
-        attempt.reasoning = messages::reasoning_for_model(&attempt.model, request.reasoning);
+        let reasoning = messages::reasoning_for_model(model, request.reasoning);
+        let attempt = CompletionRequestView::new(request, model, reasoning);
         let route = routes
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
         self.check_request_context(&route, &attempt)?;
-        route.stream_batches(attempt, session, message).await
+        route.stream_view(attempt, session, message).await
     }
 
     /// Open one explicitly routed stream, starting at admission's candidate.
@@ -452,7 +455,7 @@ impl SessionEngine {
     async fn stream_with_explicit_route(
         &self,
         routes: &mut TurnRoutes,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
         session: SessionId,
         message: MessageId,
         route: &ExplicitTurnRoute,
@@ -463,15 +466,14 @@ impl SessionEngine {
         for index in pinned.unwrap_or(route.route().selected_index)..candidates.len() {
             let candidate = &candidates[index];
             route.begin_attempt(index);
-            let mut attempt = request.clone();
-            attempt.model = candidate.model.clone();
-            attempt.reasoning = Some(candidate.reasoning);
-            let result = match routes.resolve(&attempt.model) {
+            let attempt =
+                CompletionRequestView::new(request, &candidate.model, Some(candidate.reasoning));
+            let result = match routes.resolve(attempt.model()) {
                 Some(resolved) => {
                     self.check_request_context(&resolved, &attempt)?;
-                    resolved.stream_batches(attempt, session, message).await
+                    resolved.stream_view(attempt, session, message).await
                 }
-                None => Err(ProviderError::UnknownModel(attempt.model.to_string())),
+                None => Err(ProviderError::UnknownModel(attempt.model().to_string())),
             };
             match result {
                 Ok(stream) => {
@@ -1111,8 +1113,8 @@ impl SessionEngine {
         &self,
         session: SessionId,
         projection: &hya_proto::Projection,
-    ) -> Result<AttachmentData, CoreError> {
-        let mut data = AttachmentData::new();
+        data: &mut AttachmentData,
+    ) -> Result<(), CoreError> {
         for (blob, mime) in attachment_blobs(projection) {
             if data.contains_key(&blob) {
                 continue;
@@ -1121,7 +1123,7 @@ impl SessionEngine {
                 data.insert(blob, crate::attachments::data_url(&mime, &bytes));
             }
         }
-        Ok(data)
+        Ok(())
     }
 
     /// Model a Root turn of `session` would request first, before

@@ -1,6 +1,6 @@
 //! Scope-selective native chat-params payloads and host-side dispatch.
 
-use hya_proto::{AgentName, Message, MessageId, SessionId};
+use hya_proto::{AgentName, Message, MessageId, SessionId, ToolSchema};
 use hya_provider::{CompletionRequest, ReasoningEffort};
 use hya_runtime_abi::HostError;
 use serde::Serialize;
@@ -26,6 +26,26 @@ pub struct ChatParamsState<'a> {
     pub request: &'a mut CompletionRequest,
     /// Hook-local nucleus sampling parameter. ABI v2 has no provider field for it.
     pub top_p: Option<f32>,
+    edits: ChatParamsEdits,
+}
+
+/// Buffers displaced by history or tool patches, kept for the turn cache.
+#[derive(Default)]
+pub(crate) struct ChatParamsEdits {
+    history: Option<Vec<Message>>,
+    last: Vec<(usize, Option<Message>)>,
+    pub(crate) tools: Option<Vec<ToolSchema>>,
+}
+
+impl ChatParamsEdits {
+    pub(crate) fn restore_messages(self, patched: Vec<Message>) -> Vec<Message> {
+        let mut messages = self.history.unwrap_or(patched);
+        for (prefix, last) in self.last.into_iter().rev() {
+            messages.truncate(prefix);
+            messages.extend(last);
+        }
+        messages
+    }
 }
 
 /// Host-only dispatcher for process hooks. This is outside the native ABI.
@@ -35,7 +55,50 @@ pub trait ChatParamsHook: Send + Sync {
     async fn patch_chat_params(&self, context: &ChatParamsContext, state: &mut ChatParamsState<'_>);
 }
 
-impl ChatParamsState<'_> {
+impl<'a> ChatParamsState<'a> {
+    /// Initialize a hook dispatch over a round request.
+    pub fn new(request: &'a mut CompletionRequest) -> Self {
+        Self {
+            request,
+            top_p: None,
+            edits: ChatParamsEdits::default(),
+        }
+    }
+
+    /// Replace history in the declared scope, retaining any displaced buffers
+    /// so the next round can reuse them.
+    pub fn replace_messages(&mut self, scope: ChatParamsScope, replacement: Vec<Message>) {
+        let messages = &mut self.request.messages;
+        match scope {
+            ChatParamsScope::ParamsOnly => {}
+            ChatParamsScope::LastMessage => {
+                let last = messages.pop();
+                if self.edits.history.is_none() {
+                    self.edits.last.push((messages.len(), last));
+                }
+                messages.extend(replacement);
+            }
+            ChatParamsScope::FullHistory => {
+                let previous = std::mem::replace(messages, replacement);
+                if self.edits.history.is_none() {
+                    self.edits.history = Some(previous);
+                }
+            }
+        }
+    }
+
+    /// Replace the offered tools and retain the original schemas for reuse.
+    pub fn replace_tools(&mut self, replacement: Vec<ToolSchema>) {
+        let previous = std::mem::replace(&mut self.request.tools, replacement);
+        if self.edits.tools.is_none() {
+            self.edits.tools = Some(previous);
+        }
+    }
+
+    pub(super) fn finish(self) -> ChatParamsEdits {
+        self.edits
+    }
+
     pub(super) fn scalar_params(&self) -> Map<String, Value> {
         let request = &self.request;
         let Value::Object(params) = json!({
@@ -129,10 +192,10 @@ impl ChatParamsState<'_> {
             request.headers = extra;
         }
         if let Some(messages) = messages {
-            scope.replace_messages(&mut request.messages, messages);
+            self.replace_messages(scope, messages);
         }
         if let Some(tools) = tools {
-            request.tools = tools;
+            self.replace_tools(tools);
         }
         Ok(())
     }
@@ -161,4 +224,53 @@ fn take<T: serde::de::DeserializeOwned>(
                 .map_err(|error| HostError::InvalidInput(format!("chat.params {key}: {error}")))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_history_and_tool_patches_preserve_the_next_rounds_base_buffers() {
+        let message = |content: &str| Message::System {
+            id: MessageId::new(),
+            content: content.to_owned(),
+        };
+        let original = vec![message("prefix"), message("last")];
+        let tools = vec![ToolSchema {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }];
+        let mut request = hya_core::kernel::request::request_with_messages(
+            "system",
+            tools,
+            &hya_proto::ModelRef::new("test/model"),
+            original.clone(),
+            None,
+        );
+        let tools_ptr = request.tools.as_ptr();
+        let messages_ptr = request.messages.as_ptr();
+        let mut state = ChatParamsState::new(&mut request);
+        state.replace_messages(ChatParamsScope::LastMessage, vec![]);
+        state.replace_messages(ChatParamsScope::LastMessage, vec![message("tail patch")]);
+        state.replace_messages(ChatParamsScope::FullHistory, vec![message("full patch")]);
+        state.replace_messages(ChatParamsScope::LastMessage, vec![message("final patch")]);
+        state.replace_tools(vec![]);
+        state.replace_tools(vec![]);
+        let mut edits = state.finish();
+        assert_eq!(request.messages.len(), 1);
+        assert!(
+            matches!(&request.messages[0], Message::System { content, .. } if content == "final patch")
+        );
+        assert!(request.tools.is_empty());
+        assert_eq!(
+            edits.tools.take().as_ref().map(|tools| tools.as_ptr()),
+            Some(tools_ptr)
+        );
+        let restored = edits.restore_messages(request.messages);
+        assert_eq!(json!(restored), json!(original));
+        assert_eq!(restored.as_ptr(), messages_ptr);
+    }
 }

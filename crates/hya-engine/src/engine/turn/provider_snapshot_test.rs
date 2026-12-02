@@ -70,7 +70,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
         .engine
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&engine));
-    let request = CompletionRequest {
+    let mut request = CompletionRequest {
         model: ModelRef::new("fake/model"),
         system: None,
         messages: Vec::new(),
@@ -83,7 +83,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     let (stream, _) = engine
         .stream_with_model_fallback(
             &mut super::TurnRoutes::new(engine.provider_router()),
-            &request,
+            &mut request,
             SessionId::new(),
             MessageId::new(),
             RequestLineage {

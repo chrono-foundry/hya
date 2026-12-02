@@ -34,6 +34,23 @@ binary if needed. Capture stdout separately for each run.
 | E6 event hub | `cargo test --release -p hya-server --lib hub_cost_per_event -- --ignored --nocapture` |
 | E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
 
+The paired E4 setup check uses 0.64, 1.31, and 2.41 MB of projected text with
+a fixed 10 KB assistant delta. It compares full rendering plus an owned
+candidate with incremental rendering plus a borrowed candidate. It runs with
+hooks disabled and with the default profile’s actual `hya/workspace-files`
+native chat-params hook. Supply an ABI-compatible workspace-files library.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" HYA_BENCH_WORKSPACE_LIB=/path/to/libhya_workspace_files.so \
+  cargo test --release -p hya-app --lib e4_request_setup -- --ignored --nocapture
+```
+
+Each E4 row reports the median and range over 21 samples after warm-up.
+Allocated bytes are requested bytes on the benchmark thread, including
+reallocation sizes. The timed region starts with the projection and
+invalidations in memory, includes scoped hook dispatch and candidate setup, and ends
+before context token estimation, digesting, and wire encoding.
+
 E5b opens one loopback HTTP stream per sample and sends chunks of 32
 content frames. For both ordinary content and the literal `"error"` token, it runs five
 samples unpaced and five with a 1 ms delay

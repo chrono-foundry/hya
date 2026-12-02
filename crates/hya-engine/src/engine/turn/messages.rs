@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use hya_proto::{Message, ModelRef, Projection, Role};
+use hya_proto::{ModelRef, Projection, Role};
 use hya_provider::ReasoningEffort;
 use hya_tool::ToolRegistrySnapshot;
 
@@ -14,22 +14,14 @@ pub(crate) use crate::kernel::request::map_parts;
 
 /// Blob hashes (with their image type) of the prompt images in the messages
 /// a request sends (after the latest compaction).
-pub(super) fn attachment_blobs(projection: &Projection) -> Vec<(String, String)> {
+pub(super) fn attachment_blobs(
+    projection: &Projection,
+) -> impl Iterator<Item = (String, String)> + '_ {
     compacted_messages(projection)
         .iter()
         .filter(|message| message.role == Role::User)
         .flat_map(|message| crate::attachments::recorded_attachments(&message.files))
         .map(|attachment| (attachment.blob, attachment.mime))
-        .collect()
-}
-
-pub(super) fn projection_to_messages(
-    agent: &AgentSpec,
-    projection: &Projection,
-    model: &ModelRef,
-    attachments: &AttachmentData,
-) -> Vec<Message> {
-    crate::kernel::request::projection_to_messages(&agent.name, projection, model, attachments)
 }
 
 /// The kernel prompt for `workdir` and the `tools` this round offers, then

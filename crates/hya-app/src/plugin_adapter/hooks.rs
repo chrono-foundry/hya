@@ -592,12 +592,12 @@ impl ChatParamsHook for PluginHostAdapter {
                 request.headers = extra;
             }
             if let Some(messages) = patch.messages {
-                scope.replace_messages(&mut request.messages, messages);
+                state.replace_messages(scope, messages);
             }
             if scope == ChatParamsScope::FullHistory
                 && let Some(tools) = patch.tools
             {
-                request.tools = tools;
+                state.replace_tools(tools);
             }
         }
     }

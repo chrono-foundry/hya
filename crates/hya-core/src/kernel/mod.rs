@@ -295,8 +295,10 @@ pub trait Harness: ToolGate {
     /// cancel stopped the opening.
     async fn open(
         &mut self,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
     ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
+    /// Reclaim buffers after the last attempt and the kernel's request accounting.
+    fn reclaim_request(&mut self, _request: CompletionRequest) {}
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError>;
     /// A round attempt completed.
@@ -530,7 +532,7 @@ pub async fn drive(
         let view = View {
             projection: &projection,
         };
-        let req = harness.request(&view).await?;
+        let mut req = harness.request(&view).await?;
         let view_ref = ViewRef {
             cut: view.cut(),
             request_sha256: request::request_sha256(&req)?,
@@ -558,7 +560,7 @@ pub async fn drive(
             pending_notice.is_some_and(|id| req.messages.iter().any(|m| m.id() == id));
         drop(projection);
         let (round, served) = loop {
-            let failure = match harness.open(&req).await {
+            let failure = match harness.open(&mut req).await {
                 Ok(None) => return Ok(FinishReason::Cancelled),
                 Err(error) => Failure {
                     error,
@@ -628,6 +630,8 @@ pub async fn drive(
             had_transient_notice,
             usage: round.tokens,
         };
+        let model = req.model.clone();
+        harness.reclaim_request(req);
         let dropped = prev
             .as_ref()
             .and_then(|prev| prev.dropped_reasoning(&this, replayed));
@@ -674,7 +678,7 @@ pub async fn drive(
         if had_calls {
             let execution = execute_calls(
                 scope,
-                &req.model,
+                &model,
                 harness,
                 round.tool_calls,
                 cancel,
