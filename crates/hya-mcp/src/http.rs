@@ -168,12 +168,7 @@ impl StreamableHttpTransport {
     }
 
     /// POST one JSON-RPC request and decode the response in either wire mode.
-    pub(crate) async fn call(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, McpError> {
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -184,39 +179,32 @@ impl StreamableHttpTransport {
         let body = serde_json::to_value(&request).map_err(|e| McpError::Json(e.to_string()))?;
         let is_initialize = method == METHOD_INITIALIZE;
 
-        let fut = async {
-            let response = self.send(body).await?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(http_error(status.as_u16(), body));
-            }
-            if is_initialize {
-                self.remember_handshake(&response);
-            }
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if content_type.contains("text/event-stream") {
-                read_matching_sse_response(response, id).await
-            } else {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| McpError::Io(e.to_string()))?;
-                let response: JsonRpcResponse =
-                    serde_json::from_slice(&bytes).map_err(|e| McpError::Json(e.to_string()))?;
-                response_result(response)
-            }
-        };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| McpError::Timeout {
-                method: method.to_string(),
-            })?
+        let response = self.send(body).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(http_error(status.as_u16(), body));
+        }
+        if is_initialize {
+            self.remember_handshake(&response);
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if content_type.contains("text/event-stream") {
+            read_matching_sse_response(response, id).await
+        } else {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| McpError::Io(e.to_string()))?;
+            let response: JsonRpcResponse =
+                serde_json::from_slice(&bytes).map_err(|e| McpError::Json(e.to_string()))?;
+            response_result(response)
+        }
     }
 
     /// POST one JSON-RPC notification; the server answers 202 without a body.
@@ -336,12 +324,7 @@ impl ClassicSseTransport {
     }
 
     /// POST a request and await its response frame on the SSE stream.
-    pub(crate) async fn call(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, McpError> {
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -349,28 +332,21 @@ impl ClassicSseTransport {
             method: method.to_string(),
             params,
         };
-        let operation = async {
-            let (tx, rx) = oneshot::channel();
-            let _pending = self.pending.register(id, tx).ok_or(McpError::Closed)?;
-            let response = self
-                .http
-                .post(&self.post_url)
-                .json(&request)
-                .send()
-                .await
-                .map_err(|e| McpError::Io(e.to_string()))?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(http_error(status.as_u16(), body));
-            }
-            rx.await.map_err(|_| McpError::Closed)?
-        };
-        tokio::time::timeout(timeout, operation)
+        let (tx, rx) = oneshot::channel();
+        let _pending = self.pending.register(id, tx).ok_or(McpError::Closed)?;
+        let response = self
+            .http
+            .post(&self.post_url)
+            .json(&request)
+            .send()
             .await
-            .map_err(|_| McpError::Timeout {
-                method: method.to_string(),
-            })?
+            .map_err(|e| McpError::Io(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(http_error(status.as_u16(), body));
+        }
+        rx.await.map_err(|_| McpError::Closed)?
     }
 
     /// POST a notification; no response frame is awaited.
@@ -459,11 +435,16 @@ mod ownership_tests {
                 pending: Arc::default(),
                 reader_task: Mutex::new(None),
             });
-            let deadline = Duration::from_secs(2);
             for cancel in [true, false] {
                 let post = tokio::spawn({
                     let transport = transport.clone();
-                    async move { transport.call("tools/list", json!({}), deadline).await }
+                    async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            transport.call("tools/list", json!({})),
+                        )
+                        .await
+                    }
                 });
                 let (_socket, _) = listener.accept().await.unwrap();
                 assert_eq!(transport.pending.pending_count(), 1);
@@ -472,8 +453,8 @@ mod ownership_tests {
                     assert!(post.await.unwrap_err().is_cancelled());
                 } else {
                     tokio::time::pause();
-                    tokio::time::advance(deadline).await;
-                    assert!(matches!(post.await.unwrap(), Err(McpError::Timeout { .. })));
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    assert!(post.await.unwrap().is_err());
                     tokio::time::resume();
                 }
                 assert_eq!(transport.pending.pending_count(), 0);

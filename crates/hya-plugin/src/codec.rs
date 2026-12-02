@@ -52,6 +52,10 @@ pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
 
 pub(crate) fn framing_error(error: hya_child_io::codec::FrameError) -> PluginError {
     match error {
+        error @ hya_child_io::codec::FrameError::ReplyQueueFull => {
+            PluginError::Io(error.to_string())
+        }
+        hya_child_io::codec::FrameError::Closed => PluginError::Closed,
         hya_child_io::codec::FrameError::Io(message) => PluginError::Io(message),
         hya_child_io::codec::FrameError::Json(message) => PluginError::Json(message),
         hya_child_io::codec::FrameError::OversizedLine => {

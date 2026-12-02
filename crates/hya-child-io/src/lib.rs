@@ -6,3 +6,5 @@ pub mod codec;
 pub mod io_tasks;
 /// Shared RPC admission and response registration.
 pub mod rpc;
+/// Batched NDJSON output with separate request and reply lanes.
+pub mod writer;

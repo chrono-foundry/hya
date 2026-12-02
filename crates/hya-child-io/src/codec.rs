@@ -10,6 +10,12 @@ pub enum FrameError {
     /// JSON serialization failed.
     #[error("json: {0}")]
     Json(String),
+    /// The connection writer stopped.
+    #[error("stdio writer closed")]
+    Closed,
+    /// The bounded priority reply lane is full.
+    #[error("stdio reply queue full")]
+    ReplyQueueFull,
     /// Input exceeded the shared byte limit.
     #[error("line exceeded 1048576 bytes")]
     OversizedLine,
@@ -56,6 +62,12 @@ where
     }
 }
 
+pub(crate) fn encode_frame(frame: &impl Serialize) -> Result<Vec<u8>, FrameError> {
+    let mut line = serde_json::to_vec(frame).map_err(|e| FrameError::Json(e.to_string()))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Serialize, write and flush one JSON frame followed by a newline.
 ///
 /// # Errors
@@ -64,13 +76,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     frame: &T,
 ) -> Result<(), FrameError> {
-    let line = serde_json::to_vec(frame).map_err(|e| FrameError::Json(e.to_string()))?;
+    let line = encode_frame(frame)?;
     writer
         .write_all(&line)
-        .await
-        .map_err(|e| FrameError::Io(e.to_string()))?;
-    writer
-        .write_all(b"\n")
         .await
         .map_err(|e| FrameError::Io(e.to_string()))?;
     writer

@@ -32,6 +32,7 @@ use crate::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
 use hya_child_io::rpc::{PendingReplies, RequestAdmission, scope_reverse_rpc};
+use hya_child_io::writer::{self, WriterLane};
 use hya_proto::{SessionId, ToolCallId};
 
 /// Default timeout for ordinary host→plugin requests (30s).
@@ -43,7 +44,6 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 type Pending = Arc<PendingReplies<Result<Value, PluginError>>>;
-type Writer = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 type Capabilities = Arc<StdMutex<HashMap<String, RegisteredCapability>>>;
 
 /// Host-owned operations available to one explicitly authorized request: a
@@ -99,15 +99,14 @@ pub struct PluginClient {
 }
 
 struct ClientInner {
-    writer: Writer,
+    writer: WriterLane,
     next_id: AtomicU64,
     pending: Pending,
     admission: RequestAdmission,
     capabilities: Capabilities,
     closed: Arc<std::sync::atomic::AtomicBool>,
     closed_token: CancellationToken,
-    timeout_taints_closed: bool,
-    reader_task: Mutex<Option<JoinHandle<()>>>,
+    stdio_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for ClientInner {
@@ -346,27 +345,39 @@ impl PluginClient {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        Self::new_with_timeout_policy(reader, writer, false)
+        Self::new_with_protocol(reader, writer, false)
     }
 
-    fn new_with_timeout_policy<R, W>(reader: R, writer: W, timeout_taints_closed: bool) -> Self
+    fn new_with_protocol<R, W>(reader: R, writer: W, strict_protocol: bool) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let pending = Arc::new(PendingReplies::default());
         let capabilities: Capabilities = Arc::new(StdMutex::new(HashMap::new()));
-        let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed_token = CancellationToken::new();
+        let (writer, priority, writer_task) = writer::spawn(writer, closed_token.clone(), {
+            let closed = closed.clone();
+            let closed_token = closed_token.clone();
+            let pending = pending.clone();
+            move |error| {
+                close_transport(
+                    &closed,
+                    &closed_token,
+                    &pending,
+                    crate::codec::framing_error(error),
+                );
+            }
+        });
         let reader_task = spawn_reader(
             reader,
-            writer.clone(),
+            priority,
             pending.clone(),
             capabilities.clone(),
             closed.clone(),
             closed_token.clone(),
-            timeout_taints_closed,
+            strict_protocol,
         );
         Self {
             inner: Arc::new(ClientInner {
@@ -377,20 +388,19 @@ impl PluginClient {
                 capabilities,
                 closed,
                 closed_token,
-                timeout_taints_closed,
-                reader_task: Mutex::new(Some(reader_task)),
+                stdio_tasks: Mutex::new(vec![reader_task, writer_task]),
             }),
         }
     }
 
-    /// Close the transport and join its stdout and host-capability tasks.
+    /// Close the transport and join its stdin, stdout and host-capability tasks.
     pub async fn shutdown(&self) {
         self.mark_closed(PluginError::Closed);
-        let mut task = self.inner.reader_task.lock().await;
-        if let Some(task) = task.as_mut() {
+        let mut tasks = self.inner.stdio_tasks.lock().await;
+        while let Some(task) = tasks.last_mut() {
             let _ = task.await;
+            tasks.pop();
         }
-        task.take();
     }
 
     /// # Errors
@@ -400,7 +410,7 @@ impl PluginClient {
         command: &[String],
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<(Self, ChildGuard), PluginError> {
-        Self::spawn_with_options(command, env, None, false, false, SpawnMode::Standard)
+        Self::spawn_with_options(command, env, None, SpawnMode::Standard)
     }
 
     /// Spawns a plugin with `cwd` as its current directory, otherwise using
@@ -415,7 +425,7 @@ impl PluginClient {
         cwd: &Path,
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<(Self, ChildGuard), PluginError> {
-        Self::spawn_with_options(command, env, Some(cwd), false, false, SpawnMode::Standard)
+        Self::spawn_with_options(command, env, Some(cwd), SpawnMode::Standard)
     }
 
     /// Spawns a bundle plugin in its activation directory while retaining a
@@ -429,26 +439,25 @@ impl PluginClient {
         cwd: &Path,
         env: Option<&BTreeMap<String, String>>,
     ) -> Result<(Self, ChildGuard), PluginError> {
-        Self::spawn_with_options(command, env, Some(cwd), true, true, SpawnMode::Bundle)
+        Self::spawn_with_options(command, env, Some(cwd), SpawnMode::Bundle)
     }
 
     fn spawn_with_options(
         command: &[String],
         env: Option<&BTreeMap<String, String>>,
         cwd: Option<&Path>,
-        capture_stderr: bool,
-        timeout_taints_closed: bool,
         mode: SpawnMode,
     ) -> Result<(Self, ChildGuard), PluginError> {
         let (program, args) = command.split_first().ok_or(PluginError::EmptyCommand)?;
         let mut cmd = Command::new(program);
-        if matches!(mode, SpawnMode::Bundle) {
+        let bundle = matches!(mode, SpawnMode::Bundle);
+        if bundle {
             cmd.env_clear();
         }
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if capture_stderr {
+            .stderr(if bundle {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -469,7 +478,7 @@ impl PluginClient {
             .stdin
             .take()
             .ok_or(PluginError::MissingPipe("stdin"))?;
-        let stderr = if capture_stderr {
+        let stderr = if bundle {
             Some(
                 child
                     .stderr
@@ -479,7 +488,7 @@ impl PluginClient {
         } else {
             None
         };
-        let client = Self::new_with_timeout_policy(stdout, stdin, timeout_taints_closed);
+        let client = Self::new_with_protocol(stdout, stdin, bundle);
         let (stderr_tail, stderr_task) = match stderr {
             Some(stderr) => {
                 let tail = Arc::new(StdMutex::new(Vec::new()));
@@ -529,7 +538,7 @@ impl PluginClient {
 
     /// # Errors
     /// `Json` on serialize failure, `Io` on write failure, `Timeout` if no reply
-    /// arrives in `timeout`, `Closed` if the channel ends, or `Rpc` on a plugin
+    /// arrives in `timeout`, `Closed` if the connection ends, or `Rpc` on a plugin
     /// error reply. `Overloaded` means all ordinary request slots are occupied.
     pub async fn call(
         &self,
@@ -537,36 +546,32 @@ impl PluginClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, PluginError> {
-        if self.is_closed() {
-            return Err(PluginError::Closed);
-        }
-        let _admission = self
-            .inner
-            .admission
-            .try_acquire(method)
-            .map_err(|_| PluginError::Overloaded)?;
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = JsonRpcRequest::new(id, method, params);
-        let (tx, rx) = oneshot::channel();
-        let _pending = self
-            .inner
-            .pending
-            .register(id, tx)
-            .ok_or(PluginError::Closed)?;
         let operation = async {
-            if let Err(error) = self.write_frame(&request).await {
-                self.mark_closed(error.clone());
-                return Err(error);
+            if self.is_closed() {
+                return Err(PluginError::Closed);
             }
-            match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(PluginError::Closed),
-            }
+            let _admission = self
+                .inner
+                .admission
+                .try_acquire(method)
+                .map_err(|_| PluginError::Overloaded)?;
+            let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+            let request = JsonRpcRequest::new(id, method, params);
+            let (tx, rx) = oneshot::channel();
+            let _pending = self
+                .inner
+                .pending
+                .register(id, tx)
+                .ok_or(PluginError::Closed)?;
+            self.inner
+                .writer
+                .request(&request, rx, crate::codec::framing_error)
+                .await
         };
         match tokio::time::timeout(timeout, operation).await {
             Ok(result) => result,
             Err(_) => {
-                if self.inner.timeout_taints_closed {
+                if matches!(method, METHOD_INITIALIZE | METHOD_SHUTDOWN) {
                     self.mark_closed(PluginError::Closed);
                 }
                 Err(PluginError::Timeout {
@@ -733,27 +738,15 @@ impl PluginClient {
     }
 
     /// # Errors
-    /// `Json` on serialize failure or `Io` on write failure.
+    /// `Json` on serialize failure, `Io` on write failure, or `Closed` on shutdown.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), PluginError> {
         if self.is_closed() {
             return Err(PluginError::Closed);
         }
         let notification = JsonRpcNotification::new(method, params);
-        match self.write_frame(&notification).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.mark_closed(error.clone());
-                Err(error)
-            }
-        }
-    }
-
-    async fn write_frame<T: serde::Serialize>(&self, frame: &T) -> Result<(), PluginError> {
-        if self.is_closed() {
-            return Err(PluginError::Closed);
-        }
-        let mut writer = self.inner.writer.lock().await;
-        hya_child_io::codec::write_frame(&mut *writer, frame)
+        self.inner
+            .writer
+            .send(&notification)
             .await
             .map_err(crate::codec::framing_error)
     }
@@ -775,11 +768,12 @@ impl PluginClient {
     }
 
     fn mark_closed(&self, error: PluginError) {
-        if self.inner.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.inner.closed_token.cancel();
-        self.inner.pending.close(Err(error));
+        close_transport(
+            &self.inner.closed,
+            &self.inner.closed_token,
+            &self.inner.pending,
+            error,
+        );
     }
 
     async fn initialize_with_params<T: Serialize>(
@@ -799,7 +793,7 @@ impl PluginClient {
 
 fn spawn_reader<R>(
     reader: R,
-    writer: Writer,
+    writer: WriterLane,
     pending: Pending,
     capabilities: Capabilities,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -816,14 +810,15 @@ where
         loop {
             while requests.try_join_next().is_some() {}
             let next = tokio::select! {
-                _ = closed_token.cancelled() => break,
+                biased;
+                () = closed_token.cancelled() => break,
                 next = read_bounded_line(&mut reader, &mut buf) => next,
             };
             match next {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(error) => {
-                    close_transport(&closed, &closed_token, &pending, error).await;
+                    close_transport(&closed, &closed_token, &pending, error);
                     break;
                 }
             }
@@ -835,8 +830,7 @@ where
                         &closed_token,
                         &pending,
                         PluginError::Json(e.to_string()),
-                    )
-                    .await;
+                    );
                     break;
                 }
             };
@@ -847,8 +841,7 @@ where
                         &closed_token,
                         &pending,
                         PluginError::Json("blank child stdout".to_string()),
-                    )
-                    .await;
+                    );
                     break;
                 }
                 continue;
@@ -873,8 +866,7 @@ where
                         &closed_token,
                         &pending,
                         PluginError::Json("unexpected child notification".to_string()),
-                    )
-                    .await;
+                    );
                     break;
                 }
                 Ok(Frame::Request(request)) => {
@@ -884,8 +876,7 @@ where
                             &closed_token,
                             &pending,
                             PluginError::Json("unexpected child request".to_string()),
-                        )
-                        .await;
+                        );
                         break;
                     }
                     let writer = writer.clone();
@@ -896,18 +887,23 @@ where
                     requests.spawn(async move {
                         let response =
                             dispatch_host_capability(request, &capabilities, &closed_token).await;
-                        if let Err(error) = write_host_response(&writer, response).await {
-                            close_transport(&closed, &closed_token, &pending, error).await;
+                        if let Err(error) = writer.reply(&response).await {
+                            close_transport(
+                                &closed,
+                                &closed_token,
+                                &pending,
+                                crate::codec::framing_error(error),
+                            );
                         }
                     });
                 }
                 Err(e) => {
-                    close_transport(&closed, &closed_token, &pending, PluginError::Json(e)).await;
+                    close_transport(&closed, &closed_token, &pending, PluginError::Json(e));
                     break;
                 }
             }
         }
-        close_transport(&closed, &closed_token, &pending, PluginError::Closed).await;
+        close_transport(&closed, &closed_token, &pending, PluginError::Closed);
         requests.abort_all();
         while requests.join_next().await.is_some() {}
     })
@@ -961,15 +957,6 @@ async fn dispatch_host_capability(
     }
 }
 
-async fn write_host_response(
-    writer: &Writer,
-    response: JsonRpcResponse,
-) -> Result<(), PluginError> {
-    hya_child_io::codec::write_frame(&mut *writer.lock().await, &response)
-        .await
-        .map_err(crate::codec::framing_error)
-}
-
 fn spawn_stderr_reader<R>(mut reader: R, tail: StderrTail) -> StderrTask
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -1006,15 +993,15 @@ fn append_stderr_tail(tail: &StderrTail, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
 }
 
-async fn close_transport(
+fn close_transport(
     closed: &std::sync::atomic::AtomicBool,
     closed_token: &CancellationToken,
     pending: &Pending,
     error: PluginError,
 ) {
     if !closed.swap(true, Ordering::SeqCst) {
-        closed_token.cancel();
         pending.close(Err(error));
+        closed_token.cancel();
     }
 }
 
@@ -1173,14 +1160,7 @@ mod tests {
         })
         .await;
         assert!(!tasks.is_empty());
-        let reader = client
-            .inner
-            .reader_task
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .abort_handle();
+        let reader = client.inner.stdio_tasks.lock().await[0].abort_handle();
         // Drop outside the scoped future: cleanup must use the captured tracker.
         drop(guard);
         tasks.close();
@@ -1356,6 +1336,69 @@ mod tests {
         }).await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn response_wins_over_a_stalled_batch_flush() {
+        use std::time::Duration;
+
+        let (writer, peer_read) = duplex(256);
+        let (mut peer_write, reader) = duplex(256);
+        let client = PluginClient::new(reader, writer);
+        let call = client.call("first", json!({}), Duration::from_secs(1));
+        let later = client.notify("later", json!("x".repeat(4096)));
+        let mut later = std::pin::pin!(later);
+        let mut call = std::pin::pin!(call);
+
+        // Poll both producers before the writer can form its batch.
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("request completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            result = &mut later => panic!("notification completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        let peer = async {
+            let mut lines = BufReader::new(peer_read).lines();
+            let request: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "first");
+            let reply = json!({"jsonrpc":"2.0", "id":request["id"], "result":true});
+            peer_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            // Keep the peer alive without reading the rest of the larger frame.
+            lines
+        };
+        let (result, _unread) = tokio::join!(call, peer);
+        assert_eq!(result.unwrap(), json!(true));
+        tokio::select! {
+            biased;
+            result = &mut later => panic!("later frame should still be blocked: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_preserve_broken_pipe_errors() {
+        let (writer, peer_read) = duplex(256);
+        let (_peer_write, reader) = duplex(256);
+        drop(peer_read);
+        let client = PluginClient::new(reader, writer);
+        let (first, second) = tokio::join!(
+            client.notify("first", json!({})),
+            client.notify("second", json!("x".repeat(8192))),
+        );
+        for result in [first, second] {
+            assert!(
+                matches!(result, Err(PluginError::Io(message)) if message.contains("broken pipe"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn close_signal_fires_after_successful_reply_followed_by_eof() {
         let (mut server_writer, client_reader) = duplex(1024);
@@ -1391,11 +1434,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_call_timeout_covers_blocked_request_write() {
+    async fn lifecycle_timeout_closes_bundle_during_blocked_write() {
         let (_reader_peer, client_reader) = duplex(1);
         let (client_writer, _writer_peer) = duplex(1);
-        let client = PluginClient::new_with_timeout_policy(client_reader, client_writer, true);
-        let method = "bundle/blocked-write";
+        let client = PluginClient::new_with_protocol(client_reader, client_writer, true);
+        let method = super::METHOD_INITIALIZE;
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(250),
             client.call(
@@ -1416,10 +1459,233 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bundle_timeout_revokes_capability_and_preserves_in_flight_sibling() {
+        use std::{sync::Arc, time::Duration};
+
+        let command = [
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)))
+
+slow = sibling = None
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        send(id=req["id"], result={
+            "protocol_version": 1,
+            "plugin": {"id": "timeout-fixture", "version": "0.1.0", "kind": "rust"},
+            "hooks": [], "tools": []
+        })
+    elif method == "tool/call":
+        slow = req["id"]
+        p = req["params"]
+        send(id=9000, method="host/capability", params={
+            "capability": p["host_capability"], "session": p["session"],
+            "call": p["call"], "method": "context.describe", "params": {}
+        })
+    elif method == "sibling":
+        sibling = req["id"]
+    elif req.get("id") == 9000:
+        assert req["error"]["code"] == -32001 and slow is not None and sibling is not None
+        send(id=slow, result={"ok": True, "output": "late"})
+        send(id=sibling, result={"done": True})
+    elif method == "shutdown":
+        send(id=req["id"], result={})
+        break
+"#,
+        ]
+        .map(str::to_owned);
+        let cwd = std::env::current_dir().unwrap();
+        let (client, mut guard) = PluginClient::spawn_bundle(&command, &cwd, None).unwrap();
+        client
+            .initialize(super::HostInfo {
+                name: "hya".into(),
+                version: "test".into(),
+            })
+            .await
+            .unwrap();
+
+        let (dropped, mut observed) = tokio::sync::oneshot::channel();
+        let capability = Arc::new(BlockingCapability {
+            entered: tokio::sync::Notify::new(),
+            dropped: std::sync::Mutex::new(Some(dropped)),
+        });
+        let slow = client.call_tool_with_capability_timeout(
+            "slow",
+            hya_proto::SessionId::new(),
+            hya_proto::ToolCallId::new(),
+            json!({}),
+            capability.clone(),
+            Duration::from_millis(500),
+        );
+        let sibling = client.call("sibling", json!({}), Duration::from_secs(3));
+        let inspect = async {
+            tokio::time::timeout(Duration::from_secs(2), capability.entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(client.inner.pending.pending_count(), 2);
+            assert_eq!(
+                super::lock_capabilities(&client.inner.capabilities).len(),
+                1
+            );
+        };
+        let (slow, sibling, ()) = tokio::join!(slow, sibling, inspect);
+        assert!(matches!(slow, Err(PluginError::Timeout { .. })));
+        assert_eq!(sibling.unwrap(), json!({"done": true}));
+        assert!(!client.is_closed());
+        assert_eq!(client.inner.pending.pending_count(), 0);
+        assert!(super::lock_capabilities(&client.inner.capabilities).is_empty());
+        assert!(
+            observed.try_recv().is_ok(),
+            "expired host operation must be dropped"
+        );
+        guard.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_waves_receive_priority_replies_with_a_full_request_lane() {
+        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use serde_json::Value;
+        use std::{sync::Arc, time::Duration};
+
+        struct Echo(tokio::sync::mpsc::UnboundedSender<()>);
+
+        #[async_trait::async_trait]
+        impl super::HostCapabilityHandler for Echo {
+            async fn handle(
+                &self,
+                _method: &str,
+                params: Value,
+            ) -> Result<Value, super::JsonRpcError> {
+                self.0.send(()).unwrap();
+                Ok(params)
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client_write, child_read) = duplex(1024);
+            let (mut child_write, client_read) = duplex(4096);
+            let client = PluginClient::new_with_protocol(client_read, client_write, true);
+            let mut lines = BufReader::new(child_read);
+            let (handled, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let handler = Arc::new(Echo(handled));
+            for _ in 0..2 {
+                let calls = (0..4)
+                    .map(|_| {
+                        tokio::spawn({
+                            let client = client.clone();
+                            let handler = handler.clone();
+                            async move {
+                                client
+                                    .call_tool_with_capability(
+                                        "outer",
+                                        hya_proto::SessionId::new(),
+                                        hya_proto::ToolCallId::new(),
+                                        json!({}),
+                                        handler,
+                                    )
+                                    .await
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+
+                let mut tool_ids = Vec::new();
+                let mut reverses = String::new();
+                let mut line = String::new();
+                for reverse_id in 9000..9004 {
+                    line.clear();
+                    lines.read_line(&mut line).await.unwrap();
+                    let tool: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(tool["method"], "tool/call");
+                    tool_ids.push(tool["id"].clone());
+                    let p = &tool["params"];
+                    let reverse = json!({
+                        "jsonrpc": "2.0", "id": reverse_id, "method": "host/capability",
+                        "params": {"capability": p["host_capability"], "call": p["call"],
+                            "session": p["session"], "method": "echo", "params": reverse_id}
+                    });
+                    reverses.push_str(&format!("{reverse}\n"));
+                }
+
+                let blocking = tokio::spawn({
+                    let client = client.clone();
+                    async move { client.notify("block", json!("x".repeat(16384))).await }
+                });
+                // Wait until the writer is stuck in the large frame on the 1 KiB pipe.
+                assert_eq!(
+                    tokio::io::AsyncReadExt::read_u8(&mut lines).await.unwrap(),
+                    b'{'
+                );
+                let params = json!({});
+                let mut queued = (0..REQUEST_CAPACITY)
+                    .map(|_| Box::pin(client.notify("queued", params.clone())))
+                    .collect::<Vec<_>>();
+                // Poll each producer once while the writer is blocked. Each queues a
+                // frame and waits for its flush, occupying every request-lane slot.
+                for call in &mut queued {
+                    tokio::select! {
+                        biased;
+                        result = call => panic!("queued frame completed early: {result:?}"),
+                        () = std::future::ready(()) => {}
+                    }
+                }
+                child_write.write_all(reverses.as_bytes()).await.unwrap();
+                for _ in 0..4 {
+                    observed.recv().await.unwrap();
+                }
+
+                line.clear();
+                lines.read_line(&mut line).await.unwrap(); // finish the active large frame
+                blocking.await.unwrap().unwrap();
+                let mut ids = Vec::new();
+                for _ in 0..4 {
+                    line.clear();
+                    lines.read_line(&mut line).await.unwrap();
+                    let reply: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(reply["id"], reply["result"]);
+                    ids.push(reply["id"].as_u64().unwrap());
+                }
+                ids.sort_unstable();
+                assert_eq!(ids, [9000, 9001, 9002, 9003]);
+
+                for id in tool_ids {
+                    let reply =
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true, "output": null}});
+                    child_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                for call in calls {
+                    assert!(call.await.unwrap().unwrap().ok);
+                }
+                for _ in 0..REQUEST_CAPACITY {
+                    line.clear();
+                    lines.read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], "queued");
+                }
+                for call in queued {
+                    call.await.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn bundle_transport_rejects_child_originated_request() {
         let (mut server_writer, client_reader) = duplex(1024);
         let (client_writer, _server_reader) = duplex(1024);
-        let client = PluginClient::new_with_timeout_policy(client_reader, client_writer, true);
+        let client = PluginClient::new_with_protocol(client_reader, client_writer, true);
         let request = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1442,7 +1708,7 @@ mod tests {
     async fn bundle_transport_rejects_child_originated_notification() {
         let (mut server_writer, client_reader) = duplex(1024);
         let (client_writer, _server_reader) = duplex(1024);
-        let client = PluginClient::new_with_timeout_policy(client_reader, client_writer, true);
+        let client = PluginClient::new_with_protocol(client_reader, client_writer, true);
         let notification = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "method": "child/notification",
@@ -1464,7 +1730,7 @@ mod tests {
     async fn bundle_transport_rejects_blank_stdout_frame() {
         let (mut server_writer, client_reader) = duplex(1024);
         let (client_writer, _server_reader) = duplex(1024);
-        let client = PluginClient::new_with_timeout_policy(client_reader, client_writer, true);
+        let client = PluginClient::new_with_protocol(client_reader, client_writer, true);
 
         server_writer.write_all(b"\n").await.unwrap();
 

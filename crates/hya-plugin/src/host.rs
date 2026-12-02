@@ -846,10 +846,10 @@ for line in sys.stdin:
     req = json.loads(line)
     if req.get('method') == 'initialize':
         result = {'protocol_version': 1, 'plugin': {'id': 'controlled', 'version': '1', 'kind': 'rust'}, 'hooks': [{'name': 'tool.execute.before'}]}
-    elif req.get('method') == 'shutdown':
+    elif req.get('method') == 'shutdown' and not req.get('params', {}).get('hold'):
         print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {}}), flush=True)
         break
-    elif mode == 'hold':
+    elif mode == 'hold' and not req.get('params', {}).get('ready'):
         control.write('call\n')
         control.flush()
         continue
@@ -967,17 +967,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn concurrent_old_failures_do_not_invalidate_replacement() {
-        concurrent_failed_calls(true).await;
-    }
-
-    #[tokio::test]
-    async fn concurrent_timeout_failures_do_not_invalidate_replacement() {
-        concurrent_failed_calls(false).await;
-    }
-
-    async fn concurrent_failed_calls(crash: bool) {
-        let (conn, listener, mut child) =
-            controlled_connection(if crash { 5000 } else { 100 }).await;
+        let (conn, listener, mut child) = controlled_connection(5000).await;
         let mut calls = (0..8)
             .map(|_| Box::pin(conn.call_hook(HookName::ToolExecuteBefore, json!({}))))
             .collect::<Vec<_>>();
@@ -992,18 +982,11 @@ for line in sys.stdin:
         for _ in 0..8 {
             child.read_line(&mut line).await.unwrap();
         }
-        if crash {
-            child.get_mut().write_all(b"exit\n").await.unwrap();
-            assert!(matches!(
-                calls.remove(0).await,
-                Err(crate::PluginError::Closed)
-            ));
-        } else {
-            assert!(matches!(
-                calls.remove(0).await,
-                Err(crate::PluginError::Timeout { .. })
-            ));
-        }
+        child.get_mut().write_all(b"exit\n").await.unwrap();
+        assert!(matches!(
+            calls.remove(0).await,
+            Err(crate::PluginError::Closed)
+        ));
         let (fresh, _child) = tokio::join!(
             conn.call_hook(HookName::ToolExecuteBefore, json!({})),
             control(&listener, "reply"),
@@ -1027,12 +1010,39 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn ensure_client_replaces_timeout_tainted_client_before_dispatch() {
+    async fn ordinary_hook_timeout_reuses_the_live_sidecar() {
+        let (conn, _listener, mut child) = controlled_connection(100).await;
+        let old = conn.ensure_client().await.unwrap();
+        let call = conn.call_hook(HookName::ToolExecuteBefore, json!({}));
+        let mut line = String::new();
+        let (result, received) = tokio::join!(call, child.read_line(&mut line));
+        assert!(received.unwrap() > 0);
+        assert!(matches!(result, Err(crate::PluginError::Timeout { .. })));
+        assert!(!old.is_closed());
+        let current = conn.ensure_client().await.unwrap();
+        assert!(old.same_connection(&current));
+        assert_eq!(
+            conn.call_hook(HookName::ToolExecuteBefore, json!({"ready": true}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert!(conn.restarts.lock().await.is_empty());
+        super::PluginHost {
+            plugins: vec![conn],
+        }
+        .terminate()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_client_replaces_sidecar_after_shutdown_timeout() {
         let (conn, listener, mut child) = controlled_connection(100).await;
         let old = conn.ensure_client().await.unwrap();
         let mut call = Box::pin(old.call(
-            "hook/tool.execute.before",
-            json!({}),
+            crate::messages::METHOD_SHUTDOWN,
+            json!({"hold": true}),
             std::time::Duration::from_millis(100),
         ));
         poll_fn(|cx| {
@@ -1060,7 +1070,7 @@ for line in sys.stdin:
         host.terminate().await.unwrap();
         assert!(
             !closed,
-            "ensure_client must replace a timeout-tainted client"
+            "ensure_client must replace the sidecar after a shutdown timeout"
         );
     }
 

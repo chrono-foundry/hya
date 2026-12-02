@@ -68,13 +68,25 @@ impl<T> PendingReplies<T> {
 
     /// Register one unique request ID until reply, cancellation, or timeout.
     pub fn register(&self, id: u64, sender: oneshot::Sender<T>) -> Option<PendingReply<'_, T>> {
-        self.lock().as_mut()?.insert(id, sender);
+        let count = {
+            let mut entries = self.lock();
+            let entries = entries.as_mut()?;
+            entries.insert(id, sender);
+            entries.len()
+        };
+        tracing::trace!(pending_count = count, "child RPC registered");
         Some(PendingReply { pending: self, id })
     }
 
     /// Remove the reply slot for an incoming response.
     pub fn take(&self, id: u64) -> Option<oneshot::Sender<T>> {
-        self.lock().as_mut()?.remove(&id)
+        let (sender, count) = {
+            let mut entries = self.lock();
+            let entries = entries.as_mut()?;
+            (entries.remove(&id)?, entries.len())
+        };
+        tracing::trace!(pending_count = count, "child RPC removed");
+        Some(sender)
     }
 
     /// Close registration and wake all outstanding calls.
@@ -83,6 +95,7 @@ impl<T> PendingReplies<T> {
         T: Clone,
     {
         let entries = self.lock().take();
+        tracing::trace!(pending_count = 0, "child RPC connection closed");
         for (_, sender) in entries.into_iter().flatten() {
             let _ = sender.send(reply.clone());
         }

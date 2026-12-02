@@ -107,12 +107,40 @@ from transient envelopes with `seq: 0` and use committed envelopes with
 notifications. A full queue drops the incoming notification and increments the
 process's drop counter, which Hya reports in backpressure warnings.
 
-Each connection admits up to 64 concurrent ordinary requests. A request above
-the limit fails locally with `PluginError::Overloaded`; a cancelled or timed-out
-call releases its slot and discards late replies. `initialize`, `shutdown`,
-and calls made by a validated `host/capability` handler bypass the limit. For
-example, a tool handling `tool/call` may invoke another plugin or MCP tool
-through `host/capability` while the ordinary request slots are occupied.
+Hya pipelines stdin writes for plugin sidecars and stdio MCP servers. One
+writer owns each child's stdin. It drains ready NDJSON frames into a batch
+and flushes once per batch. Before staging each frame, the writer checks the
+bounded reply queue ahead of the request and notification queue. Replies
+overtake requests still queued, including a request deferred while flushing
+a full batch. Frames already staged or being written retain their wire order.
+Read stdin continuously and match responses by ID while work is in flight.
+
+Each connection admits up to 64 concurrent ordinary requests. Excess
+calls fail immediately with `PluginError::Overloaded` or `McpError::Overloaded`.
+`initialize`, `shutdown`, and calls made by a validated `host/capability`
+handler bypass ordinary admission. The per-call deadline starts at call entry
+and includes queuing, flushing, and waiting for the reply. A matching reply
+completes its call even if another frame is still flushing. Notifications
+wait for their batch and surface its write I/O error if it fails. Cancellation or
+timeout releases the pending slot and revokes any call-scoped host capability.
+Hya discards late replies. An ordinary timeout leaves sibling calls running on
+the same sidecar. Plugin `initialize` and `shutdown` timeouts, framing errors,
+and pipe failures close the connection.
+
+For example, while an earlier `tool/call` is waiting on a host operation, a
+sidecar can read and handle a second `tool/call`. Its `host/capability`
+response uses the same JSON-RPC ID that the sidecar sent.
+
+For stdio MCP, Hya answers server-initiated requests on the priority reply
+queue and preserves the exact string or integer request ID. If a server
+request needs a reply while all 64 reply slots are occupied, Hya closes the
+connection and fails pending calls with `McpError::Io("stdio reply queue full")`.
+The stdout reader never waits for reply queue space.
+
+| Server method | Host response |
+| --- | --- |
+| `ping` | JSON-RPC success with `"result": {}` |
+| `roots/list` and other unsupported methods | JSON-RPC `"error": {"code": -32601, "message": "Method not found"}` |
 
 ---
 
