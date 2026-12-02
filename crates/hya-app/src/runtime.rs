@@ -1508,7 +1508,7 @@ where
 /// How often idle catalog scopes are swept.
 const CATALOG_SCOPE_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Periodically evict idle and over-capacity catalog scopes until `stop`
+/// Periodically evict catalog scopes and idle workspace readers until `stop`
 /// fires or the engine is gone.
 async fn run_catalog_scope_sweeper(
     engine: std::sync::Weak<SessionEngine>,
@@ -1529,6 +1529,11 @@ async fn run_catalog_scope_sweeper(
             break;
         };
         engine.sweep_catalog_scopes();
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            () = engine.sweep_idle_workspace_readers() => {}
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use super::RequestSlot;
 use crate::{
     ProviderError,
     router::BatchEventStream,
@@ -30,6 +31,7 @@ struct Queued {
 
 pub(super) fn start(
     resp: reqwest::Response,
+    slot: RequestSlot,
     decoder: Box<dyn ChunkDecoder>,
     idle_timeout: Duration,
 ) -> BatchEventStream {
@@ -42,6 +44,7 @@ pub(super) fn start(
             () = tx.closed() => {}
             () = pump(resp.bytes_stream(), decoder, &tx, idle_timeout, &budget, MAX_STREAM_BYTES) => {}
         }
+        drop(slot);
     });
     Box::pin(UnboundedReceiverStream::new(rx).map(|queued: Queued| queued.item))
 }

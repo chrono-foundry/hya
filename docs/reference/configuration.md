@@ -232,6 +232,48 @@ the host overload error until active demand falls. The cache charges cached
 projections, versions still held by readers after replacement, and oversized
 pinned entries awaiting a checkpoint. Replay allocates memory separately.
 
+### Workspace and upstream HTTP limits
+
+A Linux daemon shares native workspace notifications across sessions. An HTTPS
+provider that negotiates HTTP/2 can serve concurrent requests over the same
+connection. The limits below bound the watches, request slots, and stream
+buffers retained by these paths.
+
+Sessions use these limits automatically. To run 1,000 simultaneous model
+streams against one provider, use the root stream and step settings in the
+[admission example](#admission) and an upstream that advertises at least 80
+concurrent HTTP/2 streams per connection. The route spreads that load over 16
+client shards. Concurrent HTTP/1.1 requests spread across shards and can
+establish connections in parallel. Linux falls back to checking known files if a native watch cannot be
+established.
+
+| Resource | Scope | Limit and behavior |
+| --- | --- | --- |
+| Native workspace notifications | Linux process | Up to 4 inotify instances, each with one checkpoint marker, 512 monitors, 65,536 directory subscriptions, and 65,536 pending path changes. Up to 16 blocking watch jobs run across the process. |
+| Cached workspace roots | Engine | Up to 1,024 workspace roots and 16 Git roots. Least-recently-used roots can be evicted once no checkpoint is using them. |
+| Workspace cursors | Root | Up to 4,096 readers. Cursors expire after 30 minutes without a reader checkpoint. Archiving or deleting a session removes its cursor immediately. After expiry or eviction, the next turn performs a full root reconciliation against the durable file record. |
+| Upstream HTTP request slots | Route and process | 16 client shards per configured route with 80 requests each (1,280 per route), and 2,048 requests across HTTP routes in a process. A slot covers request setup through response consumption or cancellation. Saturated requests wait for capacity up to the route’s response-header timeout (60 seconds by default). A slot wait that times out returns a retryable transport error. The header deadline for each HTTP attempt starts separately. |
+| HTTP connection reuse | Client shard, origin and proxy | Reqwest pools connections by origin using its proxy policy. The least busy shard takes the next request. Each shard establishes one connection at a time. HTTP/2 uses adaptive flow-control windows, and each shard retains at most one idle connection per origin. |
+| SSE frame and queue | Active stream | One response reader task uses one idle timer. The frame-size limit and the queued-event accounting budget are each 1 MiB. |
+
+These transport and watcher limits require no additional configuration keys.
+The existing [projection cache budget](#projection_cache_budget_bytes) and
+[admission settings](#admission) control cached session memory and runtime
+concurrency.
+
+The original HT-11.4 load-driver comparison used 1,000 sessions across 160
+roots with one SSE subscriber per session. Values are the medians of three
+short runs per build, divided by 1,000, and include daemon overhead. These
+historical samples predate the current 80-slot shards and queueing behavior.
+
+| Per-session resource | Before idle | Shared pools idle | Before active | Shared pools active |
+| --- | ---: | ---: | ---: | ---: |
+| RSS (bytes) | 203,862 | 199,045 | 431,395 | 382,071 |
+| Tokio tasks | 1.021 | 1.021 | 5.996 | 4.046 |
+| Active timers | 0.964 | 0.998 | 2.977 | 2.993 |
+| File descriptors | 1.074 | 1.074 | 3.098 | 2.072 |
+| Upstream TLS sockets | 0 | 0 | 1.000 | 0.016 |
+
 ### `admission`
 
 The host reserves separate capacity for root sessions, direct children, and
@@ -244,6 +286,8 @@ active child context uses that child's depth. The root pool is reserved for root
 Set `[admission]` in `config.toml` or in the selected profile, then restart
 the backend. For example, a benchmark with 1,000 simultaneous root turns and
 additional room for child turns can use the following `config.toml` settings.
+The three stream reservations sum to 1,192 and fit within a single HTTP
+route's 1,280 slots.
 
 ```toml
 schema_version = 3
