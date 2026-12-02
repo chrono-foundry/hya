@@ -2020,13 +2020,22 @@ impl TurnToolGate<'_> {
                                             }
                                             let exec_t = hya_proto::bench::phase::start();
                                             let body = staged_guard.scope(execute_body(
-                                                permission, resolved, &ctx, std::mem::take(&mut tc.input),
-                                                reservation.as_ref(), shell_jobs,
+                                                permission,
+                                                resolved,
+                                                &ctx,
+                                                std::mem::take(&mut tc.input),
+                                                reservation.as_ref(),
+                                                shell_jobs,
+                                                engine,
+                                                message,
+                                                depth,
                                             ));
                                             let result = if let Some(capture) = &bash_capture {
                                                 hya_core::kernel::tools::process_group::track_capture_job(
-                                                    capture.jobs.clone(), body,
-                                                ).await
+                                                    capture.jobs.clone(),
+                                                    body,
+                                                )
+                                                .await
                                             } else {
                                                 body.await
                                             };
@@ -2591,6 +2600,9 @@ pub(crate) async fn execute_body(
     input: serde_json::Value,
     reservation: Option<&Arc<ToolReservation>>,
     shell_jobs: &TaskTracker,
+    engine: &SessionEngine,
+    message: MessageId,
+    depth: u32,
 ) -> Result<serde_json::Value, ToolError> {
     let body = permission.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
@@ -2604,20 +2616,45 @@ pub(crate) async fn execute_body(
         )
         .await;
     }
-    let Some(held) = reservation else {
-        return tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-            result = body => result,
-        };
-    };
     let mutations = TaskTracker::new();
+    let stager = ctx
+        .session
+        .and_then(|session| engine.capture_event_stager(session))
+        .map(|stage| {
+            Arc::new(move |event, committed| stage(event, committed).map_err(|err| err.to_string()))
+                as Arc<hya_tool::tool_host::Stage>
+        });
+    let held = reservation.map(Arc::downgrade);
+    let workdir = ctx.workdir.clone();
+    let metadata = hya_tool::tool_host::Metadata {
+        message,
+        depth,
+        stager,
+        tasks: mutations.clone(),
+        reserve: Arc::new(move |path| {
+            let held = held.as_ref()?.upgrade()?;
+            held.covers_file(&workdir, path)
+                .then_some(held as Arc<dyn Send + Sync>)
+        }),
+    };
+    let body = hya_tool::tool_host::CONTEXT.scope(metadata, body);
+    let execution = async {
+        match reservation {
+            Some(held) => {
+                hya_core::kernel::tools::blocking_mutation::with_reservation(
+                    mutations.clone(),
+                    held.clone() as Arc<dyn Send + Sync>,
+                    body,
+                )
+                .await
+            }
+            None => body.await,
+        }
+    };
     let result = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-        result = hya_core::kernel::tools::blocking_mutation::with_reservation(
-            mutations.clone(), held.clone() as Arc<dyn Send + Sync>, body,
-        ) => result,
+        result = execution => result,
     };
     // A worker already inside a blocking write cannot be aborted. Capture
     // the final file state only after that worker acknowledges exit.

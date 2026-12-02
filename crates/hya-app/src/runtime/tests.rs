@@ -3214,6 +3214,277 @@ mod native_v3 {
     ));
 
     #[tokio::test]
+    async fn c_v3_service_busy_leases_and_bundle_api_transport_parity() -> anyhow::Result<()> {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use hya_api::v2::{self as pb, bundle_api_server::BundleApi as _};
+        use tower::ServiceExt as _;
+
+        let home = tempdir();
+        let workdir = tempdir();
+        let _env = EnvGuard::with_home(&home, &workdir);
+        let prepared = crate::native_v3::conformance::prepare();
+        let id = "acme/v3-demo";
+        let registry_path = crate::bundle_registry_path();
+        std::fs::create_dir_all(registry_path.parent().unwrap())?;
+        let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
+        registry
+            .install(
+                &[],
+                NamespaceInstallPolicy::DenyConflicts,
+                BundleInstallCandidate {
+                    source_digest: [17; 32],
+                    prepared_digest: prepared.digest().to_string(),
+                    prepared_bytes: prepared.bytes().to_vec(),
+                    installed_at: 1_725_000_030,
+                },
+            )
+            .await?;
+        let value = serde_json::json!({"unsigned": u64::MAX, "signed": i64::MIN});
+        let exact = serde_json::to_vec(&value)?;
+        let cli = crate::invoke_read_only_bundle_api(
+            id,
+            "echo",
+            value.clone(),
+            workdir.clone(),
+            vec![],
+            false,
+            false,
+        )
+        .await?
+        .unwrap();
+        assert_eq!((cli.status, cli.body), (207, value.clone()));
+        let cli = crate::invoke_read_only_bundle_api(
+            id,
+            "echo",
+            serde_json::Value::Null,
+            workdir.clone(),
+            vec![],
+            false,
+            false,
+        )
+        .await?
+        .unwrap();
+        assert_eq!((cli.status, cli.body), (204, serde_json::Value::Null));
+        let stateless = crate::invoke_stateless_bundle_api_for(
+            id,
+            "echo",
+            value.clone(),
+            workdir.clone(),
+            false,
+            None,
+            false,
+        )
+        .await?
+        .unwrap();
+        assert_eq!((stateless.status, stateless.body), (207, value.clone()));
+        // The fixture’s database: false command targets the Session-scoped
+        // busy endpoint. The backend must fall through and open a session.
+        assert!(
+            crate::invoke_stateless_bundle_api_for(
+                id,
+                "busy",
+                serde_json::Value::Null,
+                workdir.clone(),
+                false,
+                None,
+                false,
+            )
+            .await?
+            .is_none()
+        );
+        let error = crate::invoke_read_only_bundle_api(
+            id,
+            "busy",
+            serde_json::Value::Null,
+            workdir.clone(),
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("database: read route"));
+        let oversized =
+            serde_json::Value::String("x".repeat(hya_engine::MAX_BUNDLE_API_BODY_BYTES));
+        let error = crate::invoke_read_only_bundle_api(
+            id,
+            "echo",
+            oversized,
+            workdir.clone(),
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("at most 524288"));
+
+        let (providers, model) = offline_router(None);
+        let mut agent = agent_with_model(&model, None);
+        agent.workdir = workdir.clone();
+        let mut built = build_session_engine(
+            SessionStore::connect_memory().await?,
+            providers,
+            &agent,
+            BTreeMap::new(),
+            Vec::new(),
+            (
+                InvocationPolicy::default(),
+                config::EngineSettings::load_existing_at(&config::active_config_path())?,
+            ),
+        )
+        .await?;
+        let service = &built.native_v3_services[0];
+        assert_eq!(service.health().await?.status, "ready");
+        let engine = built.engine();
+        let project = engine
+            .store()
+            .create_project("v3 conformance", &[workdir.to_string_lossy().into_owned()])
+            .await?;
+        let session = engine
+            .create(hya_engine::CreateSession {
+                parent: None,
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: Some(project.id),
+                kind: hya_proto::SessionKind::Project,
+            })
+            .await?;
+        let state = hya_server::AppState::new(engine.clone(), Arc::new(agent));
+        let router = hya_server::router(state.clone());
+        let grpc = hya_server::V2Grpc::new(state.clone());
+        let http = |method: &'static str, path: String, body: Vec<u8>| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (
+                    response.status().as_u16(),
+                    to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+                )
+            }
+        };
+        let echo_path = "/v2/bundles/acme%2Fv3-demo/api/echo?q=keep";
+        let (status, body) = http("POST", echo_path.into(), exact.clone()).await;
+        assert_eq!(status, 207, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), &exact);
+        let (status, body) = http("POST", echo_path.into(), b"null".to_vec()).await;
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
+        let grpc_request = |body_json| {
+            tonic::Request::new(pb::InvokeGlobalBundleApiRequest {
+                bundle: id.into(),
+                method: "POST".into(),
+                path: "/echo".into(),
+                query: [("q".into(), "keep".into())].into(),
+                body_json,
+                ..Default::default()
+            })
+        };
+        let reply = grpc
+            .invoke_global_bundle_api(grpc_request(Some(exact.clone())))
+            .await?
+            .into_inner();
+        assert_eq!((reply.status, reply.body_json), (207, Some(exact)));
+        let reply = grpc
+            .invoke_global_bundle_api(grpc_request(Some(b"null".to_vec())))
+            .await?
+            .into_inner();
+        assert_eq!(
+            (reply.status, reply.body_json, reply.body),
+            (204, None, None)
+        );
+        let large = vec![b' '; hya_engine::MAX_BUNDLE_API_BODY_BYTES + 1];
+        assert_eq!(http("POST", echo_path.into(), large.clone()).await.0, 400);
+        assert_eq!(
+            grpc.invoke_global_bundle_api(grpc_request(Some(large)))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let busy = || async {
+            let (status, body) = http("GET", format!("/v2/projects/{}", project.id), vec![]).await;
+            assert_eq!(status, 200);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["busy"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        assert!(!busy().await);
+        let session_api =
+            |path: &str| format!("/v2/sessions/{session}/bundles/acme%2Fv3-demo/{path}");
+        assert_eq!(http("POST", session_api("busy"), vec![]).await.0, 204);
+        assert!(busy().await && engine.has_active_service_work(session));
+        assert_eq!(http("POST", session_api("release"), vec![]).await.0, 204);
+        assert!(busy().await);
+        assert!(engine.cancel_service_work(session).await);
+        engine.wait_service_work_idle(session).await?;
+        assert!(!busy().await && !engine.has_active_service_work(session));
+        assert!(!engine.cancel_service_work(session).await);
+
+        let request = hya_runtime_abi::DriverRequest {
+            session,
+            agent: None,
+            model: None,
+            workdir: workdir.clone(),
+            args: serde_json::json!({"n": u64::MAX}),
+        };
+        let invalid = hya_runtime_abi::DriverRequest {
+            model: Some("unqualified".into()),
+            ..request.clone()
+        };
+        let error = crate::headless::prepare_driver(
+            &built,
+            "acme/v3-demo:fixture",
+            invalid,
+            Default::default(),
+        )?
+        .await
+        .unwrap_err();
+        assert!(matches!(error, hya_runtime_abi::HostError::InvalidInput(_)));
+        let report = crate::headless::prepare_driver(
+            &built,
+            "acme/v3-demo:fixture",
+            request,
+            Default::default(),
+        )?
+        .await?;
+        assert_eq!(
+            (report.stdout.as_str(), report.exit_code),
+            ("fixture driver", 7)
+        );
+
+        assert_eq!(http("POST", session_api("busy"), vec![]).await.0, 204);
+        let service = service.clone();
+        service.stop(hya_proto::FinishCause::Shutdown).await?;
+        assert_eq!(service.health().await?.status, "stopped");
+        assert!(!busy().await, "stop must retire unreleased leases");
+        state.shutdown().await;
+        let generation = built._native_v3[0].clone();
+        built.shutdown().await?;
+        let shutdown = generation.shutdown().await;
+        assert_eq!(
+            shutdown.finish_status,
+            Some(hya_native_v3_wire::ffi::STATUS_OK)
+        );
+        assert_eq!(shutdown.leaked_slabs, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bootstraps_v3_in_startup_cli_and_trusted_project_refresh() -> anyhow::Result<()> {
         use hya_engine::CatalogScope;
 
@@ -3288,7 +3559,7 @@ mod native_v3 {
         .await
         .unwrap_err();
         assert!(
-            cli_error.to_string().contains("negotiated ABI v3"),
+            cli_error.to_string().contains("serves no API endpoint"),
             "{cli_error}"
         );
         assert!(

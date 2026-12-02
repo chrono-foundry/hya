@@ -65,7 +65,7 @@ pub use agent_model_control::{
 };
 pub use bundle_cli::{
     CliContribution, cli_contributions, cli_contributions_for, invoke_read_only_bundle_api,
-    invoke_read_only_bundle_api_for,
+    invoke_read_only_bundle_api_for, invoke_stateless_bundle_api_for,
 };
 pub use headless::prepare_driver;
 pub use headless_run::run_headless_lead;

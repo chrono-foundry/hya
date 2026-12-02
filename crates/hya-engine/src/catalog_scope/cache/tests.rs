@@ -400,7 +400,7 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
     engine.sweep_catalog_scopes();
     assert!(registry.scope_overlay(&key).is_some());
 
-    assert!(engine.cancel_service_work(session));
+    assert!(engine.cancel_service_work(session).await);
     assert!(lease.cancellation().is_cancelled());
     service.busy.store(false, Ordering::Release);
     let mut idle = std::pin::pin!(engine.wait_service_work_idle(session));

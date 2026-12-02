@@ -141,7 +141,7 @@ impl Fixture {
             .await
             .unwrap();
         let bundle = &prepared().bundles()[0];
-        let loaded = super::load(bundle, Some(&host)).unwrap();
+        let (loaded, _, _) = super::load(bundle, &host).unwrap();
         let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
         engine
             .runtime_registry()
@@ -1548,4 +1548,287 @@ async fn fence_release_and_session_close_stop_kept_sidecars() {
         assert_eq!(sidecars.stopped.load(Ordering::SeqCst), i);
     }
     f.loaded.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow::Result<()> {
+    use hya_engine::{ApiMethod, BundleApiCall};
+    use hya_proto::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
+    use hya_runtime_abi::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
+    use hya_tool::{
+        Decision, InteractionPlane, PostWriteOutcome, QuestionAnswer, Tool, ToolCtx, ToolError,
+        ToolPermission,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct ClaimProbe(ActorClaim);
+    #[async_trait::async_trait]
+    impl Tool for ClaimProbe {
+        fn name(&self) -> &str {
+            "claim_probe"
+        }
+        fn schema(&self) -> hya_proto::ToolSchema {
+            hya_proto::ToolSchema {
+                name: self.name().into(),
+                description: "Assert nested actor claim".into(),
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            assert_eq!(ctx.operation.actor_claim(), Some(self.0));
+            assert_eq!(
+                ctx.handles()
+                    .resolve_uri(ctx.session, "fixture://data")
+                    .await
+                    .unwrap()
+                    .body,
+                "fixture URI"
+            );
+            assert_eq!(
+                ctx.handles()
+                    .write_uri(ctx.session, "fixture://data", "sample")
+                    .await
+                    .unwrap(),
+                hya_tool::handle::WriteHandleOutcome::Handled(json!({"ok":true})),
+            );
+            Ok(json!("nested-before-hook"))
+        }
+    }
+
+    struct After(OnceLock<Weak<SessionEngine>>);
+    #[async_trait::async_trait]
+    impl NativeHook for After {
+        fn id(&self) -> &str {
+            "after"
+        }
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ToolExecuteAfter]
+        }
+        async fn tool_execute_after(
+            &self,
+            input: NativeToolAfterInput,
+        ) -> Result<NativeToolAfterOutcome, HostError> {
+            if input.tool != "claim_probe" {
+                return Ok(NativeToolAfterOutcome::Continue {
+                    result: input.result,
+                });
+            }
+            assert!(
+                matches!(input.result, NativeToolResult::Ok { output, .. } if output == "nested-before-hook")
+            );
+            self.0
+                .get()
+                .unwrap()
+                .upgrade()
+                .unwrap()
+                .stage_extension_event(
+                    input.session,
+                    input.session,
+                    "acme/v3-demo",
+                    "nested-stage",
+                    json!({"verified": true}),
+                    None,
+                )?;
+            Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok {
+                    output: json!("nested-after-hook"),
+                    time_ms: 0,
+                },
+            })
+        }
+    }
+
+    struct Normalize;
+    #[async_trait::async_trait]
+    impl hya_tool::PostWriteNormalizer for Normalize {
+        async fn normalize(&self, _: &std::path::Path, path: &std::path::Path) -> PostWriteOutcome {
+            assert_eq!(path.file_name().unwrap(), "owned.txt");
+            tokio::fs::write(path, "normalized").await.unwrap();
+            PostWriteOutcome {
+                modified: true,
+                warnings: vec![],
+            }
+        }
+    }
+
+    let prepared = super::conformance::prepare();
+    let bundle = &prepared.bundles()[0];
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("owned.txt"), "original")?;
+    std::fs::write(dir.path().join("other.txt"), "other")?;
+    let store = SessionStore::connect_memory().await?;
+    let session = SessionId::new();
+    let parent = SessionId::new();
+    let owner = OwnerRunId::new();
+    let fence = store
+        .acquire_bundle_claim(
+            SESSION_FENCE_CLAIMS,
+            &session.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await?;
+    let claim = ActorClaim {
+        actor_id: session,
+        epoch: ActorEpoch::from_storage(fence.epoch),
+        owner_run_id: owner,
+    };
+    let providers = Arc::new(
+        ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: "v3_probe".into(),
+                    input: json!({"path":"owned.txt"}),
+                },
+                FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+            ],
+            vec![FakeStep::Finish(hya_proto::FinishReason::Stop)],
+        ]))),
+    );
+    let agent = AgentSpec {
+        name: "build".into(),
+        model: "fake".into(),
+        workdir: dir.path().into(),
+        system_prompt: String::new(),
+        reasoning: None,
+    };
+    let host = Arc::new(AppHostRuntime::new(
+        store.clone(),
+        owner,
+        dir.path().join("config.toml"),
+        providers.clone(),
+        agent.clone(),
+        Default::default(),
+    ));
+    let (loaded, registrations, _) = super::load(bundle, &host)?;
+    let tools = hya_core::kernel::tools::standard_registry();
+    hya_tool_loader::register_v3_tools(&tools, bundle, &loaded).map_err(anyhow::Error::msg)?;
+    tools.register_with_permission(Arc::new(ClaimProbe(claim)), ToolPermission::ReadOnly)?;
+    let catalog = BundleCatalog::from_verified_catalogs(&[&prepared])?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        tools,
+        Arc::new(AgentCatalog::new(Arc::new(catalog))?),
+    ));
+    let (permission, mut asks) = PermissionPlane::new(PermissionRules::new(vec![
+        Rule::new(Action::Tool, "*", Mode::Allow),
+        Rule::new(Action::Edit, "*", Mode::Allow),
+        Rule::new(Action::Read, "*", Mode::Allow),
+        Rule::new(Action::custom("fixture-check"), "*", Mode::Ask),
+    ]));
+    let (interaction, mut questions) = InteractionPlane::new();
+    let after = Arc::new(After(OnceLock::new()));
+    let engine = Arc::new(
+        SessionEngine::new(store, providers, runtime, permission, EventBus::default())
+            .with_hooks(after.clone())
+            .with_interaction(interaction)
+            .with_uri_schema_handlers(registrations.uri_schema_handlers, host.clone())
+            .with_post_write_normalizers(vec![Arc::new(Normalize)]),
+    );
+    after.0.set(Arc::downgrade(&engine)).ok().unwrap();
+    host.attach_engine(&engine);
+    let (apis, provider) = super::apis(bundle, &loaded)?.unwrap();
+    engine.runtime_registry().register_native_api_source(
+        "acme/v3-demo",
+        hya_engine::SourceApis::from_provider(apis, provider),
+    );
+    for (id, parent) in [(parent, None), (session, Some(parent))] {
+        engine
+            .store()
+            .append_event(
+                id,
+                &Event::SessionCreated {
+                    session: id,
+                    parent,
+                    agent: agent.name.clone(),
+                    model: agent.model.clone(),
+                    workdir: dir.path().to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                },
+            )
+            .await?;
+    }
+
+    let run = host.turn_runner().run_turn(
+        TurnStartRequest {
+            session,
+            prompt: Some("probe".into()),
+            agent: None,
+            model: None,
+            system_override: None,
+            metadata: None,
+            actor_claim: Some(claim),
+            guidance: Some("fixture guidance".into()),
+            route: None,
+            start: TurnStart::Always,
+        },
+        CancellationToken::new(),
+    );
+    let answer = async {
+        let ask = asks.recv().await.unwrap();
+        assert_eq!(ask.action, Action::custom("fixture-check"));
+        assert_eq!(ask.session, Some(session));
+        assert!(ask.message_id.is_some() && ask.call_id.is_some());
+        ask.reply.send(Decision::AllowOnce).unwrap();
+        let question = questions.recv().await.unwrap();
+        assert_eq!(question.session, Some(session));
+        assert_eq!(question.info.question, "Continue?");
+        let context = engine
+            .invoke_bundle_api(BundleApiCall {
+                bundle: "acme/v3-demo".into(),
+                method: ApiMethod::Post,
+                path: "/context".into(),
+                session: None,
+                query: Default::default(),
+                body: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            context.status, 204,
+            "ReadContext must complete while Ask is parked"
+        );
+        question
+            .reply
+            .send_many(vec![QuestionAnswer::FreeText("approved".into())])
+            .unwrap();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, answer) }).await?;
+    outcome?;
+    let events = engine.replay(session).await?;
+    let result = events.iter().position(|row| matches!(row.event, Event::ToolResult { ref output, .. } if output == "fixture complete")).unwrap();
+    let stage = events
+        .iter()
+        .position(
+            |row| matches!(row.event, Event::Extension { ref kind, .. } if kind == "nested-stage"),
+        )
+        .unwrap();
+    assert!(
+        stage < result,
+        "nested results commit their staged events before returning to the outer tool"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("owned.txt"))?,
+        "normalized"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("other.txt"))?,
+        "other"
+    );
+    let stale = engine
+        .invoke_bundle_api(BundleApiCall {
+            bundle: "acme/v3-demo".into(),
+            method: ApiMethod::Post,
+            path: "/stale".into(),
+            session: None,
+            query: Default::default(),
+            body: Value::Null,
+        })
+        .await?;
+    assert_eq!(stale.status, 204);
+    assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
+    Ok(())
 }

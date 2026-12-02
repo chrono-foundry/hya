@@ -4261,6 +4261,9 @@ pub struct InvokeSessionBundleApiRequest {
     /// 512 KiB).
     #[prost(message, optional, tag = "6")]
     pub body: ::core::option::Option<::pbjson_types::Value>,
+    /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
+    #[prost(bytes = "vec", optional, tag = "7")]
+    pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InvokeGlobalBundleApiRequest {
@@ -4282,6 +4285,9 @@ pub struct InvokeGlobalBundleApiRequest {
     /// JSON request body; absent for none (at most 512 KiB).
     #[prost(message, optional, tag = "5")]
     pub body: ::core::option::Option<::pbjson_types::Value>,
+    /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// One served bundle API call (the gRPC reply; HTTP returns `body` verbatim
 /// with `status` as the HTTP status).
@@ -4300,10 +4306,12 @@ pub struct BundleApiResponse {
     /// body.
     #[prost(string, tag = "4")]
     pub content_type: ::prost::alloc::string::String,
-    /// The process's JSON answer; absent when it answered no body. Numbers are
-    /// doubles over gRPC (HTTP keeps integers exact).
+    /// Legacy JSON answer; numbers in this field are doubles.
     #[prost(message, optional, tag = "5")]
     pub body: ::core::option::Option<::pbjson_types::Value>,
+    /// UTF-8 JSON answer preserving exact integer values; absent for an empty body.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// Generated client implementations.
 pub mod bundle_api_client {
@@ -7453,8 +7461,9 @@ pub struct SessionUpdated {
     /// archived, `false` when it was unarchived (explicitly or by a new turn).
     #[prost(bool, optional, tag = "6")]
     pub archived: ::core::option::Option<bool>,
-    /// New busy state of a root session (`SessionInfo.busy`): `true` when a
-    /// turn (or Workflow run) started, `false` when it went idle. Live-only
+    /// New busy state of a root session (`SessionInfo.busy`). It is `true`
+    /// while a server run, engine turn, or native service holds the session
+    /// busy, and `false` when all such work has finished. Live-only
     /// (`seq` 0), set alone, and only on the global stream (also with
     /// `interactions_only`); never on session streams and never replayed.
     #[prost(bool, optional, tag = "7")]
@@ -10437,8 +10446,10 @@ pub struct ProjectInfo {
     /// archived ones included.
     #[prost(uint32, tag = "7")]
     pub session_count: u32,
-    /// Whether a non-archived session of the Project is running a turn now
-    /// (the same run state as `SessionInfo.busy`). Live changes arrive as
+    /// Whether any unarchived session of the Project is busy with a server
+    /// run, engine turn, or native service lease. Archiving removes the
+    /// session’s contribution without cancelling its work. Unarchiving an
+    /// active session restores its contribution. Live changes arrive as
     /// `projectsUpdated` frames on the global event stream.
     #[prost(bool, tag = "8")]
     pub busy: bool,

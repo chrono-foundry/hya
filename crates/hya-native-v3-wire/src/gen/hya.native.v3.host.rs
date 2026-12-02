@@ -1354,6 +1354,18 @@ pub struct ReadSkillResponse {
     #[prost(message, optional, tag = "1")]
     pub skill: ::core::option::Option<Skill>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoreArtifactRequest {
+    #[prost(string, tag = "1")]
+    pub media_type: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub body: ::core::option::Option<super::AttachmentRef>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoreArtifactResponse {
+    #[prost(string, tag = "1")]
+    pub uri: ::prost::alloc::string::String,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum TurnStart {

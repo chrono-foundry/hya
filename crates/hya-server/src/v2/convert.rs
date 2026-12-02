@@ -244,7 +244,7 @@ pub(crate) fn to_struct(value: serde_json::Value) -> pbjson_types::Struct {
     }
 }
 
-fn to_pb_value(value: serde_json::Value) -> pbjson_types::Value {
+pub(crate) fn to_pb_value(value: serde_json::Value) -> pbjson_types::Value {
     use pbjson_types::value::Kind;
     use serde_json::Value as Json;
     let kind = match value {

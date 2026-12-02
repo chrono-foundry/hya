@@ -2082,6 +2082,9 @@ impl serde::Serialize for BundleApiResponse {
         if self.body.is_some() {
             len += 1;
         }
+        if self.body_json.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.BundleApiResponse", len)?;
         if !self.bundle.is_empty() {
             struct_ser.serialize_field("bundle", &self.bundle)?;
@@ -2097,6 +2100,11 @@ impl serde::Serialize for BundleApiResponse {
         }
         if let Some(v) = self.body.as_ref() {
             struct_ser.serialize_field("body", v)?;
+        }
+        if let Some(v) = self.body_json.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bodyJson", pbjson::private::base64::encode(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -2114,6 +2122,8 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
             "content_type",
             "contentType",
             "body",
+            "body_json",
+            "bodyJson",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2123,6 +2133,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
             Status,
             ContentType,
             Body,
+            BodyJson,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2149,6 +2160,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
                             "status" => Ok(GeneratedField::Status),
                             "contentType" | "content_type" => Ok(GeneratedField::ContentType),
                             "body" => Ok(GeneratedField::Body),
+                            "bodyJson" | "body_json" => Ok(GeneratedField::BodyJson),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2173,6 +2185,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
                 let mut status__ = None;
                 let mut content_type__ = None;
                 let mut body__ = None;
+                let mut body_json__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Bundle => {
@@ -2207,6 +2220,14 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
                             }
                             body__ = map_.next_value()?;
                         }
+                        GeneratedField::BodyJson => {
+                            if body_json__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bodyJson"));
+                            }
+                            body_json__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(BundleApiResponse {
@@ -2215,6 +2236,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResponse {
                     status: status__.unwrap_or_default(),
                     content_type: content_type__.unwrap_or_default(),
                     body: body__,
+                    body_json: body_json__,
                 })
             }
         }
@@ -11373,6 +11395,9 @@ impl serde::Serialize for InvokeGlobalBundleApiRequest {
         if self.body.is_some() {
             len += 1;
         }
+        if self.body_json.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.InvokeGlobalBundleApiRequest", len)?;
         if !self.bundle.is_empty() {
             struct_ser.serialize_field("bundle", &self.bundle)?;
@@ -11389,6 +11414,11 @@ impl serde::Serialize for InvokeGlobalBundleApiRequest {
         if let Some(v) = self.body.as_ref() {
             struct_ser.serialize_field("body", v)?;
         }
+        if let Some(v) = self.body_json.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bodyJson", pbjson::private::base64::encode(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -11404,6 +11434,8 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
             "path",
             "query",
             "body",
+            "body_json",
+            "bodyJson",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -11413,6 +11445,7 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
             Path,
             Query,
             Body,
+            BodyJson,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -11439,6 +11472,7 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
                             "path" => Ok(GeneratedField::Path),
                             "query" => Ok(GeneratedField::Query),
                             "body" => Ok(GeneratedField::Body),
+                            "bodyJson" | "body_json" => Ok(GeneratedField::BodyJson),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -11463,6 +11497,7 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
                 let mut path__ = None;
                 let mut query__ = None;
                 let mut body__ = None;
+                let mut body_json__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Bundle => {
@@ -11497,6 +11532,14 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
                             }
                             body__ = map_.next_value()?;
                         }
+                        GeneratedField::BodyJson => {
+                            if body_json__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bodyJson"));
+                            }
+                            body_json__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(InvokeGlobalBundleApiRequest {
@@ -11505,6 +11548,7 @@ impl<'de> serde::Deserialize<'de> for InvokeGlobalBundleApiRequest {
                     path: path__.unwrap_or_default(),
                     query: query__.unwrap_or_default(),
                     body: body__,
+                    body_json: body_json__,
                 })
             }
         }
@@ -11537,6 +11581,9 @@ impl serde::Serialize for InvokeSessionBundleApiRequest {
         if self.body.is_some() {
             len += 1;
         }
+        if self.body_json.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.InvokeSessionBundleApiRequest", len)?;
         if !self.session.is_empty() {
             struct_ser.serialize_field("session", &self.session)?;
@@ -11556,6 +11603,11 @@ impl serde::Serialize for InvokeSessionBundleApiRequest {
         if let Some(v) = self.body.as_ref() {
             struct_ser.serialize_field("body", v)?;
         }
+        if let Some(v) = self.body_json.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bodyJson", pbjson::private::base64::encode(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -11572,6 +11624,8 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
             "path",
             "query",
             "body",
+            "body_json",
+            "bodyJson",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -11582,6 +11636,7 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
             Path,
             Query,
             Body,
+            BodyJson,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -11609,6 +11664,7 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
                             "path" => Ok(GeneratedField::Path),
                             "query" => Ok(GeneratedField::Query),
                             "body" => Ok(GeneratedField::Body),
+                            "bodyJson" | "body_json" => Ok(GeneratedField::BodyJson),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -11634,6 +11690,7 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
                 let mut path__ = None;
                 let mut query__ = None;
                 let mut body__ = None;
+                let mut body_json__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Session => {
@@ -11674,6 +11731,14 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
                             }
                             body__ = map_.next_value()?;
                         }
+                        GeneratedField::BodyJson => {
+                            if body_json__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bodyJson"));
+                            }
+                            body_json__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(InvokeSessionBundleApiRequest {
@@ -11683,6 +11748,7 @@ impl<'de> serde::Deserialize<'de> for InvokeSessionBundleApiRequest {
                     path: path__.unwrap_or_default(),
                     query: query__.unwrap_or_default(),
                     body: body__,
+                    body_json: body_json__,
                 })
             }
         }

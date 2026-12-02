@@ -1,0 +1,327 @@
+//! Adapt bundle tool exports to the host tool registry.
+
+use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
+
+use hya_bundle::{Bundle, PreparedNativeCapability};
+use hya_native_v3_wire::{
+    dispatch::bundle::tool,
+    ffi::*,
+    rpc::{CallError, Encoded, Packet},
+    wire::{self as w, bundle as b},
+};
+use hya_proto::{ActorClaim, ToolSchema};
+use hya_tool::{
+    AgentDef, Notices, ParentSession, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy,
+};
+use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::control::{self, Scope};
+use super::host_services::{HOST_MESSAGE_BYTES, body, json};
+use super::rpc::next_call_id;
+use super::{Attachment, CallOptions, EventStager, LoadedV3, V3Client};
+
+pub(super) struct ToolScope {
+    pub ctx: ToolCtx,
+    pub name: String,
+    pub metadata: b::ToolCallContext,
+    pub expired: CancellationToken,
+    pub reserve: Option<Arc<hya_tool::tool_host::Reserve>>,
+    pub effects: Mutex<Reservations>,
+    pub reverse_calls: tokio_util::task::TaskTracker,
+}
+
+#[derive(Default)]
+pub(super) struct Reservations {
+    pub next: u64,
+    pub held: std::collections::HashMap<u64, Reservation>,
+}
+
+pub(super) struct Reservation {
+    pub paths: Vec<std::path::PathBuf>,
+    pub guards: Vec<Arc<dyn Send + Sync>>,
+}
+
+struct NativeTool {
+    handle: u64,
+    schema: ToolSchema,
+    client: V3Client,
+    encoding: u32,
+    bundle: String,
+    policy: ToolResultPolicy,
+    notices: Notices,
+    ends_turn: bool,
+}
+
+/// Encode the existing actor claim for a call scoped to this bundle.
+pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
+    let actor = claim.actor_id.to_string();
+    w::SessionFence {
+        session: actor.clone(),
+        holder_bundle: bundle.into(),
+        actor,
+        epoch: claim.epoch.get(),
+        owner_run_id: claim.owner_run_id.as_uuid().to_string(),
+        expires_at_millis: None,
+    }
+}
+
+/// Register v3 tools using the same manifest-owned permissions, names, effects,
+/// overrides and aliases as in-process native tools.
+pub fn register_v3_tools(
+    registry: &ToolRegistry,
+    bundle: &Bundle,
+    loaded: &LoadedV3,
+) -> Result<(), String> {
+    crate::v2_tools::register_native_tools(registry, bundle, v3_tools(bundle, loaded)?)
+}
+
+/// Construct adapters for the tool registrations in one negotiated generation.
+pub fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<dyn Tool>>, String> {
+    use w::handshake::registration::Descriptor;
+    let id = &bundle.identity().id;
+    let mut tools = Vec::new();
+    for registration in &loaded.description.registrations {
+        let Some(Descriptor::Tool(tool)) = &registration.descriptor else {
+            continue;
+        };
+        if !bundle.runtime().is_some_and(|runtime| {
+            runtime
+                .capabilities
+                .contains(&PreparedNativeCapability::Tools)
+        }) {
+            return Err(format!(
+                "{id}: v3 tool registration requires the tools capability"
+            ));
+        }
+        let schema = tool
+            .schema
+            .as_ref()
+            .ok_or_else(|| format!("{id}: missing v3 tool schema"))?;
+        // Describe has no attachment table. The prepared manifest owns the
+        // argument schema and the declared access class.
+        let resource = bundle
+            .tools()
+            .iter()
+            .find(|tool| tool.local_id == schema.name)
+            .ok_or_else(|| format!("{id}: undeclared tool {}", schema.name))?;
+        let descriptor = crate::v2_tools::descriptor_value(resource)?;
+        let schema = ToolSchema {
+            name: schema.name.clone().into(),
+            description: schema.description.clone(),
+            input_schema: descriptor
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+            output_schema: None,
+        };
+        let policy = match b::ToolResultPolicy::try_from(tool.result_policy) {
+            Ok(b::ToolResultPolicy::Unspecified | b::ToolResultPolicy::Default) => {
+                ToolResultPolicy::Default
+            }
+            Ok(b::ToolResultPolicy::SelfBudgeted) => ToolResultPolicy::SelfBudgeted,
+            Ok(b::ToolResultPolicy::Coding) => ToolResultPolicy::Coding,
+            Ok(b::ToolResultPolicy::CodingWithDiff) => ToolResultPolicy::CodingWithDiff,
+            Err(_) => return Err(format!("{id}: invalid policy for {}", schema.name)),
+        };
+        let notices = match w::NoticesPolicy::try_from(tool.notices) {
+            Ok(w::NoticesPolicy::Unspecified | w::NoticesPolicy::Allowed) => Notices::Allowed,
+            Ok(w::NoticesPolicy::NotInResult) => Notices::NotInResult,
+            Ok(w::NoticesPolicy::NotInRound) => Notices::NotInRound,
+            Err(_) => return Err(format!("{id}: invalid notices for {}", schema.name)),
+        };
+        tools.push(Arc::new(NativeTool {
+            handle: registration.handle,
+            schema,
+            policy,
+            notices,
+            ends_turn: tool.ends_turn,
+            client: loaded.client(),
+            encoding: loaded.encoding as u32,
+            bundle: id.clone(),
+        }) as Arc<dyn Tool>);
+    }
+    Ok(tools)
+}
+
+fn call_error(error: CallError) -> ToolError {
+    match error.code {
+        STATUS_CANCELLED => ToolError::Cancelled,
+        STATUS_INVALID_ARGUMENT => ToolError::Input(error.message),
+        STATUS_RESOURCE_EXHAUSTED => ToolError::Overloaded(error.to_string()),
+        _ => ToolError::Other(error.to_string()),
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for NativeTool {
+    fn name(&self) -> &str {
+        self.schema.name.as_str()
+    }
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+    fn result_policy(&self) -> ToolResultPolicy {
+        self.policy
+    }
+    fn ends_turn(&self) -> bool {
+        self.ends_turn
+    }
+    fn notices(&self, _: &Value) -> Notices {
+        self.notices
+    }
+
+    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        let token = next_call_id().ok_or_else(|| call_error(STATUS_RESOURCE_EXHAUSTED.into()))?;
+        let (message, depth, reserve, tasks, stage) = hya_tool::tool_host::CONTEXT
+            .try_with(|metadata| {
+                (
+                    Some(metadata.message.to_string()),
+                    metadata.depth,
+                    Some(metadata.reserve.clone()),
+                    Some(metadata.tasks.clone()),
+                    metadata.stager.clone().map(|stager| {
+                        Arc::new(move |event, receipt| {
+                            stager(event, receipt).map_err(hya_runtime_abi::HostError::InvalidInput)
+                        }) as Arc<EventStager>
+                    }),
+                )
+            })
+            .unwrap_or_default();
+        let metadata = b::ToolCallContext {
+            session: ctx.session.map(|id| id.to_string()).unwrap_or_default(),
+            parent_session: ctx.extension::<ParentSession>().map(|p| p.0.to_string()),
+            roster: ctx
+                .extension::<Arc<[AgentDef]>>()
+                .into_iter()
+                .flat_map(|roster| roster.iter())
+                .map(|a| b::RosterEntry {
+                    name: a.name.clone(),
+                    description: a.description.clone(),
+                    category: a.category.clone(),
+                    mode: a.mode.clone(),
+                    effort: a.effort.clone(),
+                    effort_source: a.effort_source.clone(),
+                })
+                .collect(),
+            workspace_roots: ctx
+                .roots
+                .iter()
+                .map(|p| p.as_os_str().as_bytes().to_vec())
+                .collect(),
+            workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
+            fence: ctx
+                .operation
+                .actor_claim()
+                .map(|claim| wire_actor_claim(claim, &self.bundle)),
+            message_id: message,
+            workspace_revision: None,
+            depth,
+            guidance: ctx.guidance.as_deref().map(str::to_owned),
+        };
+        let mut options = CallOptions {
+            interface_id: tool::ID,
+            method_id: tool::SUBMIT_BATCH.id.method,
+            encoding: self.encoding,
+            deadline_mono_ns: 0,
+            budget_ns: 0,
+            context_token: token,
+        };
+        control::apply_run(&mut options, control::current_run());
+        let operation = ctx.operation.operation_id().to_string();
+        let mut packet = Packet::new(b::SubmitBatchRequest {
+            handle: self.handle,
+            calls: Vec::new(),
+        });
+        let arguments = json(&mut packet, &input).map_err(call_error)?;
+        packet.message.calls.push(b::ToolBatchItem {
+            operation_id: operation.clone(),
+            context_token: token,
+            staging_token: if stage.is_some() { token } else { 0 },
+            deadline_mono_ns: options.deadline_mono_ns,
+            budget_ns: options.budget_ns,
+            call: Some(w::ToolInvocation {
+                call_id: ctx.operation.source_tool_call_id().to_string(),
+                tool: self.name().into(),
+                arguments: Some(arguments),
+            }),
+            context: Some(metadata.clone()),
+        });
+        let payload = packet.encode(self.encoding).map_err(call_error)?;
+        if payload.message.len() > HOST_MESSAGE_BYTES {
+            return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
+        }
+        let scope = Arc::new(ToolScope {
+            ctx: ctx.clone(),
+            name: self.name().into(),
+            metadata,
+            reserve,
+            expired: CancellationToken::new(),
+            effects: Mutex::default(),
+            reverse_calls: Default::default(),
+        });
+        let call = self
+            .client
+            .outbound
+            .invoke_scoped(
+                token,
+                options,
+                payload,
+                None,
+                Some(Scope {
+                    session: ctx.session,
+                    run: None,
+                    deadline_mono_ns: 0,
+                    stage,
+                    tool: Some(scope.clone()),
+                }),
+                false,
+            )
+            .map_err(|code| call_error(code.into()))?;
+        let cancel = ctx.cancel.clone();
+        let wait = async move {
+            let reply = call.wait_cancellable(&cancel).await;
+            // Keep the originating reservation alive through any admitted reverse effect.
+            scope.reverse_calls.close();
+            scope.reverse_calls.wait().await;
+            scope.effects.lock().await.held.clear();
+            reply
+        };
+        let reply: Result<Encoded<Attachment>, CallError> = match tasks {
+            Some(tasks) => tasks
+                .spawn(wait)
+                .await
+                .map_err(|err| ToolError::Other(err.to_string()))?,
+            None => wait.await,
+        }
+        .into();
+        let reply = reply.map_err(call_error)?;
+        if reply.message.len() > HOST_MESSAGE_BYTES {
+            return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
+        }
+        let mut reply = reply
+            .decode::<b::SubmitBatchResponse>(self.encoding)
+            .map_err(call_error)?;
+        let [completion] = reply.message.completions.as_mut_slice() else {
+            return Err(ToolError::Other("expected one v3 tool completion".into()));
+        };
+        if completion.operation_id != operation {
+            return Err(ToolError::Other(
+                "v3 tool completion names a different operation".into(),
+            ));
+        }
+        match completion.result.take().and_then(|result| result.outcome) {
+            Some(w::tool_result::Outcome::Output(reference)) => {
+                body(&reply, &Some(reference)).map_err(call_error)
+            }
+            Some(w::tool_result::Outcome::Error(err)) => Err(call_error(CallError {
+                code: err.code,
+                message: err.message,
+                detail: Vec::new(),
+            })),
+            None => Err(ToolError::Other("missing v3 tool outcome".into())),
+        }
+    }
+}

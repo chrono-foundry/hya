@@ -51,6 +51,11 @@ pub(crate) struct AppHostRuntime {
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
+    /// Runtime generations already started by the installed bundle tier.
+    #[cfg(unix)]
+    native_generations: std::sync::RwLock<
+        std::collections::BTreeMap<String, (String, Weak<hya_tool_loader::LoadedV3>)>,
+    >,
     /// Drivers of the loaded bundles, by `<bundle-id>:<name>`.
     drivers: std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn NativeDriver>>>,
     /// Bundle-declared hook points (`<bundle-id>:<point>`) of the loaded bundles.
@@ -78,6 +83,8 @@ impl AppHostRuntime {
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
+            #[cfg(unix)]
+            native_generations: Default::default(),
             drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
             fenced_sidecars: Arc::default(),
@@ -172,6 +179,37 @@ impl AppHostRuntime {
         let _ = self.sidecar_environment.set(sidecar);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn register_native_generation(
+        &self,
+        bundle: &hya_bundle::Bundle,
+        generation: &Arc<hya_tool_loader::LoadedV3>,
+    ) {
+        self.native_generations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                bundle.identity().id.clone(),
+                (bundle.digest().to_owned(), Arc::downgrade(generation)),
+            );
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn native_generation(
+        &self,
+        bundle: &hya_bundle::Bundle,
+    ) -> Option<Arc<hya_tool_loader::LoadedV3>> {
+        let generations = self
+            .native_generations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (digest, generation) = generations.get(&bundle.identity().id)?;
+        if digest != bundle.digest() {
+            return None;
+        }
+        generation.upgrade()
+    }
+
     /// Register the drivers `bundle_id` exports as `<bundle-id>:<name>`.
     pub(crate) fn register_drivers(&self, bundle_id: &str, drivers: Vec<Arc<dyn NativeDriver>>) {
         let mut registered = self
@@ -192,7 +230,7 @@ impl AppHostRuntime {
             .cloned()
     }
 
-    fn engine(&self) -> Result<Arc<SessionEngine>, HostError> {
+    pub(crate) fn engine(&self) -> Result<Arc<SessionEngine>, HostError> {
         self.engine
             .get()
             .and_then(Weak::upgrade)

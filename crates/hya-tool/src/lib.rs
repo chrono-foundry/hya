@@ -51,6 +51,8 @@ pub mod rewrite;
 mod skill;
 /// Tool trait, registry, and permission class metadata.
 pub mod tool;
+#[doc(hidden)]
+pub mod tool_host;
 
 pub use agents::AgentDef;
 pub use interaction::{

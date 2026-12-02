@@ -1079,6 +1079,7 @@ One endpoint a published bundle registers.
 | `path` (4) | `string` | Request path below the bundle mount with a leading `/` (for example `/items/42`); segments may be percent-encoded. |
 | `string> query` (5) | `map<string,` | Query parameters passed to the process verbatim (HTTP: the query string). |
 | `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (HTTP: the request body, at most 512 KiB). |
+| `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
 ### `InvokeGlobalBundleApiRequest`
 
@@ -1090,6 +1091,7 @@ One endpoint a published bundle registers.
 | `path` (3) | `string` | Request path below the bundle mount with a leading `/`. |
 | `string> query` (4) | `map<string,` | Query parameters passed to the process verbatim. |
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
+| `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
 ### `BundleApiResponse`
 
@@ -1102,7 +1104,8 @@ with `status` as the HTTP status).
 | `api` (2) | `string` | Matched endpoint id. |
 | `status` (3) | `uint32` | Status the bundle process answered, in 200..=599. |
 | `content_type` (4) | `string` | Media type of `body`: `application/json`, or empty when there is no body. |
-| `body` (5) | `google.protobuf.Value` | The process's JSON answer; absent when it answered no body. Numbers are doubles over gRPC (HTTP keeps integers exact). |
+| `body` (5) | `google.protobuf.Value` | Legacy JSON answer; numbers in this field are doubles. |
+| `body_json` (6) | `optional bytes` | UTF-8 JSON answer preserving exact integer values; absent for an empty body. |
 
 ### `ModelRef`
 
@@ -1812,7 +1815,7 @@ Session metadata changed.
 | `background` (4) | `optional bool` | New background flag when changed. |
 | `permission_mode` (5) | `optional string` | New permission mode of the session tree when changed (emitted on the root session only). |
 | `archived` (6) | `optional bool` | New archived flag of a root session when changed: `true` when it was archived, `false` when it was unarchived (explicitly or by a new turn). |
-| `busy` (7) | `optional bool` | New busy state of a root session (`SessionInfo.busy`): `true` when a turn (or Workflow run) started, `false` when it went idle. Live-only (`seq` 0), set alone, and only on the global stream (also with `interactions_only`); never on session streams and never replayed. |
+| `busy` (7) | `optional bool` | New busy state of a root session (`SessionInfo.busy`). It is `true` while a server run, engine turn, or native service holds the session busy, and `false` when all such work has finished. Live-only (`seq` 0), set alone, and only on the global stream (also with `interactions_only`); never on session streams and never replayed. |
 
 ### `MessageStarted`
 
@@ -2611,7 +2614,7 @@ One Project.
 | `created_at` (5) | `google.protobuf.Timestamp` | When the Project was created. |
 | `updated_at` (6) | `google.protobuf.Timestamp` | When the Project was last renamed or its roots replaced. |
 | `session_count` (7) | `uint32` | Root sessions (not subagent sessions) of the Project that still exist, archived ones included. |
-| `busy` (8) | `bool` | Whether a non-archived session of the Project is running a turn now (the same run state as `SessionInfo.busy`). Live changes arrive as `projectsUpdated` frames on the global event stream. |
+| `busy` (8) | `bool` | Whether any unarchived session of the Project is busy with a server run, engine turn, or native service lease. Archiving removes the session’s contribution without cancelling its work. Unarchiving an active session restores its contribution. Live changes arrive as `projectsUpdated` frames on the global event stream. |
 
 ### `ListProjectsRequest`
 

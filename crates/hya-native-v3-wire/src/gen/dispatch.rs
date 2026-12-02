@@ -167,6 +167,10 @@ pub const TOOL_HOST_WORKSPACE_STATE: u32 = 4;
 pub const TOOL_HOST_RUN_AGENT: u32 = 5;
 /// Dispatch method ID for ToolHost.ReadSkill.
 pub const TOOL_HOST_READ_SKILL: u32 = 6;
+/// Dispatch method ID for ToolHost.ReadContext.
+pub const TOOL_HOST_READ_CONTEXT: u32 = 7;
+/// Dispatch method ID for ToolHost.StoreArtifact.
+pub const TOOL_HOST_STORE_ARTIFACT: u32 = 8;
 /// Dispatch interface ID for Handshake.
 pub const INTERFACE_HANDSHAKE: u32 = 100;
 /// Dispatch method ID for Handshake.Describe.
@@ -320,7 +324,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.host.BusyLeases", 10, 1),
     ("hya.native.v3.host.StreamGovernor", 11, 1),
     ("hya.native.v3.host.RewriteHost", 12, 1),
-    ("hya.native.v3.host.ToolHost", 13, 1),
+    ("hya.native.v3.host.ToolHost", 13, 2),
     ("hya.native.v3.handshake.Handshake", 100, 1),
     ("hya.native.v3.bundle.Service", 101, 1),
     ("hya.native.v3.bundle.Hook", 102, 1),
@@ -508,13 +512,15 @@ pub mod host {
         AFTER_COMPACTION: after_compaction(crate::wire::host::AfterCompactionRequest) -> crate::wire::Empty = (3, 1);
     }
     crate::rpc::service! {
-        tool_host = (13, 1);
+        tool_host = (13, 2);
         APPLY_EFFECTS: apply_effects(crate::wire::host::ApplyEffectsRequest) -> crate::wire::host::ApplyEffectsResponse = (1, 1);
         LIST_NESTED: list_nested(crate::wire::host::ListNestedRequest) -> crate::wire::host::ListNestedResponse = (2, 1);
         CALL_NESTED: call_nested(crate::wire::ToolInvocation) -> crate::wire::ToolResult = (3, 1);
         WORKSPACE_STATE: workspace_state(crate::wire::Empty) -> crate::wire::host::WorkspaceStateResponse = (4, 1);
         RUN_AGENT: run_agent(crate::wire::host::RunAgentRequest) -> crate::wire::host::RunAgentResponse = (5, 1);
         READ_SKILL: read_skill(crate::wire::host::ReadSkillRequest) -> crate::wire::host::ReadSkillResponse = (6, 1);
+        READ_CONTEXT: read_context(crate::wire::Empty) -> crate::wire::bundle::ToolCallContext = (7, 2);
+        STORE_ARTIFACT: store_artifact(crate::wire::host::StoreArtifactRequest) -> crate::wire::host::StoreArtifactResponse = (8, 2);
     }
 }
 /// Typed provider service contracts.

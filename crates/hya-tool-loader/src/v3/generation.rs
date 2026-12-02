@@ -377,7 +377,8 @@ pub struct V3Client {
     generation: u64,
     encodings: Vec<u32>,
     services: Arc<[u64]>,
-    outbound: Arc<Outbound>,
+    managed_services: Arc<Mutex<Option<HashSet<u64>>>>,
+    pub(super) outbound: Arc<Outbound>,
 }
 
 impl V3Client {
@@ -488,6 +489,19 @@ impl V3Client {
             .invoke(options, payload, None, Some((session, Some(stage))), false)
     }
 
+    /// Record whether an application-managed service needs Stop during loader teardown.
+    pub fn record_service_running(&self, handle: u64, running: bool) {
+        let mut managed = lock(&self.managed_services);
+        let Some(services) = managed.as_mut() else {
+            unreachable!("application must opt into managing service lifecycle");
+        };
+        if running {
+            services.insert(handle);
+        } else {
+            services.remove(&handle);
+        }
+    }
+
     /// Signal advisory cancellation without freeing request state.
     pub fn cancel(&self, call_id: u64) {
         self.outbound.cancel(call_id);
@@ -575,6 +589,7 @@ impl Lifecycle {
             client: V3Client {
                 generation,
                 services: services.into(),
+                managed_services: Arc::default(),
                 encodings: negotiation
                     .encodings
                     .iter()
@@ -619,7 +634,14 @@ impl Lifecycle {
         anchor.get().conduits.drained().await;
 
         let mut report = ShutdownReport::default();
+        let managed = lock(&self.client.managed_services).clone();
         for &handle in self.client.services.iter() {
+            if managed
+                .as_ref()
+                .is_some_and(|services| !services.contains(&handle))
+            {
+                continue;
+            }
             let request = wire::bundle::StopRequest {
                 handle,
                 cause: None,
@@ -696,6 +718,12 @@ impl LoadedV3 {
     /// Obtain a client for this generation. Calls are refused after shutdown starts.
     pub fn client(&self) -> V3Client {
         self.lifecycle.client.clone()
+    }
+
+    /// Delegate service lifecycle to the application (also used by read-only
+    /// hosts that negotiate exports without ever starting services).
+    pub fn manage_services_externally(&self) {
+        *lock(&self.lifecycle.client.managed_services) = Some(HashSet::new());
     }
 
     /// Stop admission, cancel and drain both directions, stop exported services,

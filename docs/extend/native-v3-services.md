@@ -240,3 +240,85 @@ calling bundle generation, authorize one exact event on one target session
 and are consumed on a validated commit attempt. An abandoned capability can
 be released with the C host handle-release function. Arbitrary JSON response
 bodies carry no event authority.
+
+## Bundle exports and scoped tools
+
+### Introduction
+
+Installed native bundles can serve background work, run headless drivers,
+mount BundleApi endpoints, resolve custom URIs, and execute tools across
+the v3 table. A service acquires a host lease before owning session work
+and releases it when that work drains. The first and last leases update
+session and Project busy state even when the service emits no transcript
+event. The host retains admitted tool calls and their file reservations
+until the peer acknowledges completion.
+
+### Usage
+
+Declare ABI v3 and the capabilities used by the library in the manifest.
+
+~~~yaml
+runtime:
+  kind: native
+  abi_version: 3
+  library: libexample.so
+  capabilities: [services, drivers, schemas, apis, tools]
+resources:
+  tools: [{ id: format_note, path: tools/format_note.json }]
+cli:
+  - { name: example-echo, api: echo, database: false }
+~~~
+
+Describe named services and drivers in `exports`. Supply endpoint, URI and
+tool descriptors in `registrations` with their owning handle. Request
+`hya.native.v3.host.BusyLeases` revision 1 and
+`hya.native.v3.host.ToolHost` revision 2 when the bundle needs those methods.
+A tool with `effects: { effect_class: workspace_write, write_set: ["/path"] }`
+can call `ApplyEffects` with `reserve_files` for the path it received in the
+`path` argument. After writing, send `post_write` with the returned
+reservation token, read back the normalized file, and send
+`release_reservation`. The host gets the tool's input schema from the
+descriptor's `parameters` object and applies its declared permission class.
+
+For an installed bundle named `acme/example` serving POST `/echo`, HTTP
+and read-only CLI commands can target the same Global endpoint. A CLI
+command with `database: read` or `database: false` names it with `api: echo`.
+
+~~~sh
+curl -X POST http://localhost:8080/v2/bundles/acme%2Fexample/api/echo \
+  --data '{"sequence":18446744073709551615}'
+~~~
+
+An equivalent gRPC request sets `InvokeGlobalBundleApiRequest.body_json`
+to those UTF-8 JSON bytes and reads the reply's `body_json`. The read-only
+CLI invokes Global endpoints against its read-only catalog runtime without
+starting native services. A database-free command targeting a Session endpoint
+opens an in-memory session. A read-only database command requires Global scope.
+
+### Interface definitions
+
+| Interface | ID and revision | Request and reply |
+| --- | --- | --- |
+| `bundle.Service` | 101, rev 1 | `Start(ExportRef) → Empty`, `Stop(StopRequest) → Empty`, `Health(ExportRef) → HealthResponse`, `CancelSession(ServiceSession) → CancelSessionResponse`, `WaitSessionIdle(ServiceSession) → Empty` |
+| `host.BusyLeases` | 10, rev 1 | `Acquire({service_handle, session}) → {lease}` and `Release({lease}) → Empty`. Each lease belongs to the live service and its generation. Stop retires remaining leases. |
+| `bundle.Driver` | 103, rev 1 | `Run({handle, session, agent?, model?, workdir, args?, read_only}) → {stdout, stderr, exit_code}`. `args` refers to a JSON attachment. |
+| `bundle.BundleApi` | 104, rev 1 | `Handle({handle, api, method, scope, path, path_params, query, body?, session?}) → BundleApiResult`. Bodies use JSON attachments. Requests are limited to 512 KiB. Status is 200–599. An absent or JSON `null` reply body renders as empty. gRPC retains its legacy `body` field and preserves exact integers through `body_json`. |
+| `bundle.UriHandler` | 105, rev 1 | `Read(UriReadRequest) → {body, media_type, metadata?}` and `Write(WriteRequest) → {result}`. Requests carry the scheme URI and `UriContext` (session, actor fence and workdir). Write accepts a UTF-8 text attachment. |
+| `bundle.Tool` | 108, rev 1 | `SubmitBatch({handle, calls}) → {completions}`. Each item carries `context_token`, `operation_id`, `call.call_id` (the source tool call), `staging_token`, deadline, budget, arguments attachment and `ToolCallContext` (session, message, workdir, roots, guidance, actor fence, depth, parent session and agent roster). The host correlates completions by operation ID. |
+| `host.ToolHost` | 13, rev 2 | `ApplyEffects`, `ListNested`, `CallNested`, `WorkspaceState`, `RunAgent`, `ReadSkill`, `ReadContext`, `StoreArtifact`. Method 7 returns the captured `ToolCallContext`. Method 8 takes `{media_type, body}` with a UTF-8 attachment and returns `{uri}`. |
+
+Put the item's `context_token` in the C header on every reverse ToolHost
+call. The token expires at terminal completion. `ApplyEffects` reports a
+completion per effect in request order. `permission` and `ask` reach the
+call's permission and interaction planes. URI effects use its artifact,
+skill, and custom scheme router. `ReadSkill` resolves a named skill from
+the bound catalog, and `ReadContext` exposes ParentSession and the
+authorized AgentRoster. PostWrite requires a covered path and a live
+reservation token from this call. Nested tools inherit the original
+caller's view and actor claim and execute through the engine's after-hooks
+and staged events. A nonzero `staging_token` also authorizes
+`SessionStore.StageExtensionEvent` for the originating result transaction.
+
+The [bundle schema](../../proto/hya/native/v3/bundle.proto) and
+[host schema](../../proto/hya/native/v3/host.proto) specify the complete wire
+messages and field numbers.

@@ -684,7 +684,9 @@ pub struct BuiltSessionEngine {
     host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
     pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
     native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]>,
-    _native_v3: Vec<hya_tool_loader::LoadedV3>,
+    _native_v3: Vec<Arc<hya_tool_loader::LoadedV3>>,
+    #[cfg(unix)]
+    native_v3_services: Vec<Arc<crate::native_v3::Service>>,
     bundle_commands: Vec<hya_server::BundleCommandTemplate>,
     lifecycle: RuntimeTaskOwner,
     runtime_owner: Option<OwnerRunId>,
@@ -780,6 +782,10 @@ impl BuiltSessionEngine {
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
         let engine = self.engine.clone();
         let native_services = Arc::clone(&self.native_services);
+        #[cfg(unix)]
+        let v3_services = self.native_v3_services.clone();
+        #[cfg(unix)]
+        let v3_generations = self._native_v3.clone();
         let shutdown = self.lifecycle.shutdown();
         let io_tasks = self.lifecycle.io_tasks.clone();
         async move {
@@ -790,7 +796,24 @@ impl BuiltSessionEngine {
                     tracing::warn!(service = service.id(), %error, "native service stop failed");
                 }
             }));
-            let (report, _) = tokio::join!(engine.drain_turns(cause, DRAIN_DEADLINE), stops);
+            let stop_v3 = async {
+                #[cfg(unix)]
+                futures::future::join_all(v3_services.iter().map(|service| async {
+                    if let Err(error) = service.stop(cause).await {
+                        tracing::warn!(service = service.name(), %error, "v3 service stop failed");
+                    }
+                }))
+                .await;
+            };
+            let (report, _, ()) =
+                tokio::join!(engine.drain_turns(cause, DRAIN_DEADLINE), stops, stop_v3);
+            #[cfg(unix)]
+            futures::future::join_all(
+                v3_generations
+                    .iter()
+                    .map(|generation| generation.shutdown()),
+            )
+            .await;
             engine.runtime_registry().shutdown_sources().await;
             io_tasks.close();
             io_tasks.wait().await;
@@ -1073,6 +1096,8 @@ async fn build_session_engine_with_mcp_defer(
     let mut native_v3 = Vec::new();
     #[cfg(unix)]
     let mut native_v3_apis = Vec::new();
+    #[cfg(unix)]
+    let mut native_v3_services = Vec::new();
     for catalog in &active.installed {
         for bundle in catalog
             .bundles()
@@ -1082,17 +1107,24 @@ async fn build_session_engine_with_mcp_defer(
             if hya_tool_loader::is_v3_bundle(bundle) {
                 #[cfg(unix)]
                 {
-                    let loaded = crate::native_v3::load(bundle, Some(&app_host_runtime))?;
+                    let (loaded, regs, services) =
+                        crate::native_v3::load(bundle, &app_host_runtime)?;
+                    hya_tool_loader::register_v3_tools(&registry, bundle, &loaded)
+                        .map_err(anyhow::Error::msg)?;
+                    native.add(&app_host_runtime, bundle, regs)?;
+                    native_v3_services.extend(services);
                     if let Some((apis, provider)) = crate::native_v3::apis(bundle, &loaded)? {
                         native_v3_apis.push((
                             bundle.identity().id.clone(),
                             hya_engine::SourceApis::from_provider(apis, provider),
                         ));
                     }
+                    let loaded = Arc::new(loaded);
+                    app_host_runtime.register_native_generation(bundle, &loaded);
                     native_v3.push(loaded);
                 }
                 #[cfg(not(unix))]
-                native_v3.push(hya_tool_loader::load_bundle_v3(bundle)?);
+                native_v3.push(Arc::new(hya_tool_loader::load_bundle_v3(bundle)?));
                 continue;
             }
             let bundle_id = bundle.identity().id.clone();
@@ -1247,6 +1279,14 @@ async fn build_session_engine_with_mcp_defer(
         )
         .with_interaction(interaction);
 
+    #[cfg(unix)]
+    let engine_builder = engine_builder.with_push_services(
+        native_v3_services
+            .iter()
+            .cloned()
+            .map(|service| service as Arc<dyn hya_engine::PushService>)
+            .collect(),
+    );
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
     native.register_with(&engine)?;
@@ -1325,6 +1365,24 @@ async fn build_session_engine_with_mcp_defer(
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
     let started_services = native.start_services(&host_runtime).await?;
     engine.register_native_services(started_services.clone());
+    #[cfg(unix)]
+    for (index, service) in native_v3_services.iter().enumerate() {
+        if let Err(error) = service.start().await {
+            for running in native_v3_services[..index].iter().rev() {
+                let _ = running.stop(FinishCause::Shutdown).await;
+            }
+            for running in started_services.iter().rev() {
+                let _ = running.stop().await;
+            }
+            anyhow::bail!("start native v3 service `{}`: {error}", service.name());
+        }
+        match service.health().await {
+            Ok(health) => tracing::debug!(service = service.name(), ?health, "v3 service health"),
+            Err(error) => {
+                tracing::warn!(service = service.name(), %error, "v3 service health check failed")
+            }
+        }
+    }
     if !started_services.is_empty() {
         spawn_service(
             "service_projection_pins",
@@ -1355,6 +1413,8 @@ async fn build_session_engine_with_mcp_defer(
         app_host_runtime,
         native_services,
         _native_v3: native_v3,
+        #[cfg(unix)]
+        native_v3_services,
         bundle_commands,
         lifecycle,
         agent_model_control,
@@ -1408,7 +1468,7 @@ async fn track_service_session_pins(
             Default::default()
         };
         for session in event.into_iter().chain(sessions) {
-            if engine.has_native_service_work(session) {
+            if engine.has_legacy_service_work(session) {
                 if let std::collections::hash_map::Entry::Vacant(entry) = pins.entry(session) {
                     let scope = tokio::select! {
                         () = stop.cancelled() => return,
@@ -1428,7 +1488,7 @@ async fn track_service_session_pins(
             }
         }
         if event.is_none() {
-            pins.retain(|session, _| engine.has_native_service_work(*session));
+            pins.retain(|session, _| engine.has_legacy_service_work(*session));
         }
     }
 }

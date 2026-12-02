@@ -19,6 +19,8 @@ __attribute__((constructor)) static void mark_loaded(void) {
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":1,\"minHostRelease\":\"0.60.0\"}],"
 #elif MODE == 15
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":2}],"
+#elif MODE == 17
+#define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.ToolHost\",\"minRevision\":2},{\"interface\":\"hya.native.v3.host.BusyLeases\",\"minRevision\":1},{\"interface\":\"hya.native.v3.host.CatalogReader\",\"minRevision\":1}],"
 #elif MODE == 13
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":1}],"
 #elif MODE == 4
@@ -32,6 +34,18 @@ static const char description[] =
     "{";
 #elif MODE == 8
     "\x0a\x0c" "acme/v3-demo" "\x12\x05" "1.0.0" "\x22\x01\x01";
+#elif MODE == 17
+    DESCRIPTION_PREFIX
+    "\"encodings\":[\"ENCODING_PROTOJSON\"],"
+    REQUIREMENTS
+    "\"concurrency\":\"CONCURRENCY_CONCURRENT\","
+    "\"exports\":["
+    "{\"interface\":\"hya.native.v3.bundle.Service\",\"revision\":1,\"handle\":\"42\",\"name\":\"fixture\"},"
+    "{\"interface\":\"hya.native.v3.bundle.Driver\",\"revision\":1,\"handle\":\"44\",\"name\":\"fixture\"}],"
+    "\"registrations\":["
+    "{\"handle\":\"43\",\"api\":{\"endpoints\":[{\"id\":\"echo\",\"method\":\"HTTP_METHOD_POST\",\"scope\":\"API_SCOPE_GLOBAL\",\"path\":\"/echo\"},{\"id\":\"busy\",\"method\":\"HTTP_METHOD_POST\",\"scope\":\"API_SCOPE_SESSION\",\"path\":\"/busy\"},{\"id\":\"release\",\"method\":\"HTTP_METHOD_POST\",\"scope\":\"API_SCOPE_SESSION\",\"path\":\"/release\"},{\"id\":\"context\",\"method\":\"HTTP_METHOD_POST\",\"scope\":\"API_SCOPE_GLOBAL\",\"path\":\"/context\"},{\"id\":\"stale\",\"method\":\"HTTP_METHOD_POST\",\"scope\":\"API_SCOPE_GLOBAL\",\"path\":\"/stale\"}]}},"
+    "{\"handle\":\"45\",\"uri\":{\"scheme\":\"fixture\",\"description\":\"Fixture data\",\"writable\":true}},"
+    "{\"handle\":\"46\",\"tool\":{\"schema\":{\"name\":\"v3_probe\",\"description\":\"Probe context\"}}}]}";
 #else
     DESCRIPTION_PREFIX
     "\"encodings\":[\"ENCODING_PROTOJSON\",\"ENCODING_PROTOBUF\"],"
@@ -303,6 +317,11 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
         if (MODE == 11) return;
 #if MODE == 8
         if (header->request.len == 0) status.code = HYA_V3_STATUS_INVALID_ARGUMENT;
+#elif MODE == 17
+        if (!contains(header->request, "\"encoding\":\"ENCODING_PROTOJSON\"") ||
+            !contains(header->request, "\"granted\""))
+            status.code = HYA_V3_STATUS_FAILED_PRECONDITION;
+        reply = (hya_v3_bytes_t){(const uint8_t *)"{}", 2};
 #else
         if (!contains(header->request, "\"encoding\":\"ENCODING_PROTOBUF\"") ||
 #if MODE == 13
@@ -321,6 +340,10 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
     }
     complete(user, header->call_id, &status, reply, NULL);
 }
+
+#if MODE == 17
+#include "v3_extensions.c"
+#endif
 
 struct future_host_table {
     hya_v3_host_table_t prefix;
@@ -383,6 +406,13 @@ hya_v3_status_code_t hya_v3_entry(const hya_v3_host_table_t *host,
     bundle->finish = finish_conduit_peer;
     bundle->invoke = conduit_call;
     bundle->cancel_call = cancel_conduit_call;
+#elif MODE == 17
+    struct extension_peer *peer = calloc(1, sizeof(*peer));
+    peer->host = host;
+    pthread_mutex_init(&peer->mutex, NULL);
+    bundle->struct_size = sizeof(*bundle);
+    bundle->ctx = peer;
+    bundle->finish = extensions_finish;
 #elif MODE == 6
     bundle->struct_size -= 1;
 #elif MODE == 9
@@ -390,6 +420,10 @@ hya_v3_status_code_t hya_v3_entry(const hya_v3_host_table_t *host,
 #endif
     bundle->abi_major = MODE == 1 ? 4 : HYA_V3_ABI_MAJOR;
     bundle->bootstrap_encoding = MODE == 8 ? HYA_V3_ENCODING_PROTOBUF : HYA_V3_ENCODING_PROTOJSON;
+#if MODE == 17
+    bundle->call = extensions_call;
+#else
     bundle->call = call;
+#endif
     return HYA_V3_STATUS_OK;
 }

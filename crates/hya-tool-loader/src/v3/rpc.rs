@@ -295,6 +295,13 @@ impl Incoming {
             .clone()
     }
 
+    pub(super) fn tool_scope(&self) -> Result<Arc<super::tool::ToolScope>, CallError> {
+        lock(&self.endpoint.controls.scopes)
+            .get(&self.options.context_token)
+            .and_then(|scope| scope.tool.clone())
+            .ok_or_else(|| ffi::STATUS_PERMISSION_DENIED.into())
+    }
+
     pub(super) fn peer(&self, interface: u32, handle: u64) -> Result<&ReversePeer, CallError> {
         self.endpoint
             .peer
@@ -723,6 +730,7 @@ unsafe impl Sync for Outbound {}
 pub struct Call {
     id: u64,
     result: oneshot::Receiver<Reply>,
+    owner: Arc<Outbound>,
 }
 
 impl Call {
@@ -736,6 +744,21 @@ impl Call {
         self.result
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
+    }
+    /// Signal cancellation and wait for the peer to release call-local work.
+    pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
+        let owner = self.owner.clone();
+        let id = self.id;
+        let wait = self.wait();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            reply = &mut wait => reply,
+            () = cancel.cancelled() => {
+                owner.cancel(id);
+                wait.await
+            }
+        }
     }
 }
 
@@ -788,13 +811,38 @@ impl Outbound {
 
     pub(super) fn invoke(
         self: &Arc<Self>,
-        mut options: CallOptions,
+        options: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
         session: Option<(SessionId, Option<Arc<EventStager>>)>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        self.invoke_scoped(
+            id,
+            options,
+            payload,
+            frame,
+            session.map(|(session, stage)| Scope {
+                session: Some(session),
+                stage,
+                tool: None,
+                run: None,
+                deadline_mono_ns: 0,
+            }),
+            teardown,
+        )
+    }
+
+    pub(super) fn invoke_scoped(
+        self: &Arc<Self>,
+        id: u64,
+        mut options: CallOptions,
+        payload: Payload,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        scope: Option<Scope>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
         let request = {
             let mut state = lock(&self.state);
             if !state.callable || (!state.accepting && !teardown) {
@@ -821,17 +869,11 @@ impl Outbound {
         };
         let run = control::current_run();
         control::apply_run(&mut options, run);
-        let scope = session.map(|(session, stage)| {
+        let scope = scope.map(|mut scope| {
             options.context_token = id;
-            lock(&self.controls.scopes).insert(
-                id,
-                Scope {
-                    session,
-                    run,
-                    deadline_mono_ns: options.deadline_mono_ns,
-                    stage,
-                },
-            );
+            scope.run = run;
+            scope.deadline_mono_ns = options.deadline_mono_ns;
+            lock(&self.controls.scopes).insert(id, scope);
             id
         });
         let (reply, result) = oneshot::channel();
@@ -943,7 +985,11 @@ impl Outbound {
                 self.signal_cancel(id, pending.cancel_token);
             }
         }
-        Ok(Call { id, result })
+        Ok(Call {
+            id,
+            result,
+            owner: self.clone(),
+        })
     }
 
     fn completed(&self, id: u64) {
@@ -1126,8 +1172,11 @@ unsafe extern "C" fn outbound_complete(
         Reply::internal(message)
     });
     let result = contain(&call.owner.bundle_id, || {
-        if let Some(scope) = call.scope {
-            lock(&call.owner.controls.scopes).remove(&scope);
+        if let Some(scope) = call.scope
+            && let Some(scope) = lock(&call.owner.controls.scopes).remove(&scope)
+            && let Some(tool) = scope.tool
+        {
+            tool.expired.cancel();
         }
         match &call.result {
             CompletionSink::Stream(send) => {

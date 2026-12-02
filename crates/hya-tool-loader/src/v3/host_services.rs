@@ -19,6 +19,7 @@ mod codec;
 mod model;
 mod session;
 mod storage;
+mod tool;
 mod turn;
 
 use codec::*;
@@ -53,7 +54,7 @@ struct Services {
     prepared_commit: std::sync::Mutex<()>,
 }
 
-/// Offer the seven runtime interfaces to a bundle. Build one dispatcher per
+/// Offer the runtime and tool interfaces to a bundle. Build one dispatcher per
 /// generation to bind requests to that generation's authenticated identity.
 pub fn runtime_host_rpc(
     bundle: &str,
@@ -100,8 +101,13 @@ pub fn runtime_host_rpc(
         EventBus => event_bus,
         CatalogReader => catalog_reader,
         ExtensionRegistry => extension_registry,
+        ToolHost => tool_host,
+        BusyLeases => busy_leases,
     }
 }
+
+// Inspection can negotiate lease support before a service runtime is attached.
+impl busy_leases::Handler<Incoming, Attachment> for Services {}
 
 fn bounded(packet: Encoded<Attachment>) -> Result<Encoded<Attachment>> {
     if packet.message.len() > HOST_MESSAGE_BYTES {
@@ -150,7 +156,7 @@ where
         .map_err(|err: T::Err| invalid(err.to_string()))
 }
 
-fn body<M>(packet: &Request<M>, value: &Option<w::AttachmentRef>) -> Result<Value> {
+pub(super) fn body<M>(packet: &Request<M>, value: &Option<w::AttachmentRef>) -> Result<Value> {
     decode_body(packet, value).map(|body| body.unwrap_or(Value::Null))
 }
 
@@ -180,7 +186,7 @@ fn attachment<'a, M>(
     })
 }
 
-fn json<M>(packet: &mut Request<M>, value: &impl Serialize) -> Result<w::AttachmentRef> {
+pub(super) fn json<M>(packet: &mut Request<M>, value: &impl Serialize) -> Result<w::AttachmentRef> {
     let data = serde_json::to_vec(value).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
     packet.attach(Attachment::Slab(Slab::new(
         MEDIA_JSON,

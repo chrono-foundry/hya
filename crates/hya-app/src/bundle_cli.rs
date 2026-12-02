@@ -105,7 +105,7 @@ fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
 /// route without starting `SessionEngine`, native services, provider cdylibs,
 /// or the `code-mode` subprocess.
 ///
-/// Returns `Ok(None)` when the target bundle is not a native ABI v2 bundle
+/// Returns `Ok(None)` when the target bundle is not a native bundle
 /// (for example a JS bundle whose `database: read` route needs the offline
 /// runtime fallback).
 ///
@@ -150,13 +150,67 @@ pub async fn invoke_read_only_bundle_api_for(
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
+    invoke_offline_bundle_api(
+        bundle_id,
+        api_id,
+        body,
+        cwd,
+        project_roots,
+        bare,
+        bundles,
+        pure,
+        true,
+    )
+    .await
+}
+
+/// Dispatch a native v3 API command declared with `database: false`.
+/// Session endpoints and other runtimes use the normal in-memory dispatch path.
+///
+/// # Errors
+/// Active bundle resolution, native library loading, or endpoint invocation fails.
+pub async fn invoke_stateless_bundle_api_for(
+    bundle_id: &str,
+    api_id: &str,
+    body: Value,
+    cwd: PathBuf,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Option<NativeBundleApiReply>> {
+    invoke_offline_bundle_api(
+        bundle_id,
+        api_id,
+        body,
+        cwd,
+        Vec::new(),
+        bare,
+        bundles,
+        pure,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_offline_bundle_api(
+    bundle_id: &str,
+    api_id: &str,
+    body: Value,
+    cwd: PathBuf,
+    project_roots: Vec<PathBuf>,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+    allow_v2: bool,
+) -> anyhow::Result<Option<NativeBundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
     // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
     // errors still surface.
     let selection = resolve_cli_selection(bare, bundles)?;
     let active = resolve_active_bundles(&selection, pure)
         .await
-        .context("resolve active bundles for read-only CLI command")?;
+        .context("resolve active bundles for offline CLI command")?;
 
     let target_bundle = active
         .installed
@@ -169,24 +223,32 @@ pub async fn invoke_read_only_bundle_api_for(
     let is_native_v2 = target_bundle
         .runtime()
         .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(2));
-    if !is_native_v2 && !is_native_v3 {
+    if !(is_native_v3 || allow_v2 && is_native_v2) {
         return Ok(None);
     }
 
     let snapshot =
         build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
-    if is_native_v3 {
-        hya_tool_loader::load_bundle_v3(target_bundle)?;
-        anyhow::bail!(
-            "bundle `{bundle_id}` negotiated ABI v3, but this host does not dispatch ABI v3 BundleApi calls"
-        );
-    }
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
         noop: hya_tool_loader::noop_host_runtime(),
         config_file: crate::config::active_config_path(),
         snapshot,
     });
 
+    if is_native_v3 {
+        #[cfg(unix)]
+        {
+            let loaded = crate::native_v3::load_read_only(target_bundle, host_runtime)?;
+            let result = invoke_v3_global(target_bundle, &loaded, api_id, body, !allow_v2).await;
+            loaded.shutdown().await;
+            return result;
+        }
+        #[cfg(not(unix))]
+        {
+            hya_tool_loader::load_bundle_v3(target_bundle)?;
+            unreachable!("the loader requires Unix");
+        }
+    }
     let regs = hya_tool_loader::load_installed_native_bundle(
         &hya_tool::ToolRegistry::default(),
         target_bundle,
@@ -225,6 +287,45 @@ pub async fn invoke_read_only_bundle_api_for(
         .await
         .map_err(|error| anyhow::anyhow!("{bundle_id} {api_id}: {error}"))?;
     Ok(Some(reply))
+}
+
+#[cfg(unix)]
+async fn invoke_v3_global(
+    bundle: &Bundle,
+    loaded: &hya_tool_loader::LoadedV3,
+    api_id: &str,
+    body: Value,
+    stateless: bool,
+) -> anyhow::Result<Option<NativeBundleApiReply>> {
+    let bundle_id = &bundle.identity().id;
+    let missing = || format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`");
+    let (apis, provider) = crate::native_v3::apis(bundle, loaded)?.with_context(missing)?;
+    let source = hya_engine::SourceApis::from_provider(apis, provider);
+    let endpoint = source
+        .apis()
+        .iter()
+        .find(|endpoint| endpoint.id == api_id)
+        .with_context(missing)?;
+    if endpoint.scope != ApiScope::Global {
+        if stateless {
+            return Ok(None);
+        }
+        anyhow::bail!("database: read route `{bundle_id}` `{api_id}` must be Global-scoped");
+    }
+    let reply = source
+        .invoke(hya_engine::BundleApiCall {
+            bundle: bundle_id.clone(),
+            method: endpoint.method,
+            session: None,
+            path: endpoint.path.as_str().into(),
+            query: BTreeMap::new(),
+            body,
+        })
+        .await?;
+    Ok(Some(NativeBundleApiReply {
+        status: reply.status,
+        body: reply.body,
+    }))
 }
 
 /// Assemble a read-only [`ScopeCatalogSnapshot`] for `(cwd, project_roots)`

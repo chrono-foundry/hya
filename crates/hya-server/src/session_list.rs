@@ -77,11 +77,12 @@ struct TrackedSession {
     run: bool,
     turn: bool,
     service: bool,
+    service_lease: bool,
 }
 
 impl TrackedSession {
     fn busy(&self) -> bool {
-        self.run || self.turn || self.service
+        self.run || self.turn || self.service || self.service_lease
     }
 
     fn busy_project(&self) -> Option<ProjectId> {
@@ -177,7 +178,9 @@ impl<'a> ServiceWaits<'a> {
         self.handles.entry(session).or_insert_with(|| {
             let (handle, registration) = AbortHandle::new_pair();
             let future: BoxFuture<'a, _> =
-                Box::pin(async move { (session, engine.wait_service_work_idle(session).await) });
+                Box::pin(
+                    async move { (session, engine.wait_legacy_service_work_idle(session).await) },
+                );
             self.pending.push(Abortable::new(future, registration));
             handle
         });
@@ -271,7 +274,7 @@ async fn run_tracker(
                         Err(error) => {
                             tracing::warn!(%session, %error, "native service idle wait failed");
                             // A future session event can restart a failed wait.
-                            let busy = state.engine.has_active_service_work(session);
+                            let busy = state.engine.has_legacy_service_work(session);
                             index.transition(state, session, |entry| entry.service = busy);
                         }
                     }
@@ -289,6 +292,9 @@ async fn run_tracker(
                 update_activity(state, &mut index, &mut waits, session, |entry| {
                     entry.turn = busy
                 });
+            }
+            Some(BusyUpdate::Engine(SessionActivity::ServiceLease(session, busy))) => {
+                index.transition(state, session, |entry| entry.service_lease = busy);
             }
             Some(BusyUpdate::Engine(SessionActivity::ServiceProbe(session))) => {
                 probe_service(state, &mut index, &mut waits, session);
@@ -344,7 +350,7 @@ fn update_activity<'a>(
         .sessions
         .get(&session)
         .is_some_and(|entry| entry.created);
-    let service = live && state.engine.has_active_service_work(session);
+    let service = live && state.engine.has_legacy_service_work(session);
     index.transition(state, session, |entry| {
         update(entry);
         entry.service = service;

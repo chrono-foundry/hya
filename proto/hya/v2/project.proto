@@ -124,8 +124,10 @@ message ProjectInfo {
   // Root sessions (not subagent sessions) of the Project that still exist,
   // archived ones included.
   uint32 session_count = 7;
-  // Whether a non-archived session of the Project is running a turn now
-  // (the same run state as `SessionInfo.busy`). Live changes arrive as
+  // Whether any unarchived session of the Project is busy with a server
+  // run, engine turn, or native service lease. Archiving removes the
+  // session’s contribution without cancelling its work. Unarchiving an
+  // active session restores its contribution. Live changes arrive as
   // `projectsUpdated` frames on the global event stream.
   bool busy = 8;
 }
