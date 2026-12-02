@@ -529,6 +529,8 @@ impl WriteQueue {
             return Err(StoreError::StoreDegraded { reason });
         }
         let tx = inner.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
+        #[cfg(test)]
+        read_in_code_tests::record_raw_acquired(deadline - inner.write_timeout);
         Ok((tx, guard))
     }
 
@@ -1099,7 +1101,11 @@ async fn verify_events_already_landed(
 }
 
 async fn execute_op_on_disk(pool: &SqlitePool, op: &QueuedOp) -> Result<OpOutcome, StoreError> {
+    #[cfg(test)]
+    let writer_start = Instant::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    #[cfg(test)]
+    read_in_code_tests::record_queued_acquired(writer_start, !op.blobs.is_empty());
     for (session, hash, content) in &op.blobs {
         sqlx::query(
             "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
@@ -1135,7 +1141,11 @@ async fn execute_op_on_disk(pool: &SqlitePool, op: &QueuedOp) -> Result<OpOutcom
             Err(error) => return Err(error),
         }
     }
+    #[cfg(test)]
+    let commit_start = Instant::now();
     tx.commit().await?;
+    #[cfg(test)]
+    read_in_code_tests::record_commit(writer_start, commit_start);
     Ok(OpOutcome::Committed)
 }
 
@@ -1164,3 +1174,7 @@ where
         .await
         .map_err(|_| StoreError::StorageTimeout { operation, timeout })?
 }
+
+#[cfg(test)]
+#[path = "read_in_code_tests.rs"]
+mod read_in_code_tests;

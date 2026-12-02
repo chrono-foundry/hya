@@ -369,6 +369,62 @@ mod tests {
         })
     }
 
+    #[test]
+    #[ignore = "serial release baseline"]
+    fn read_in_code_mirror() {
+        use std::{hint::black_box, time::Instant};
+
+        for parts in [16, 64, 256, 1024, 2560] {
+            for sample in 0..5 {
+                let mut mirror = SessionMirror::default();
+                assert!(!mirror.apply(&frame(
+                    0,
+                    P::MessageStarted(pb::MessageStarted {
+                        message: "m".into(),
+                        role: pb::Role::Assistant as i32,
+                        ..Default::default()
+                    })
+                )));
+                for i in 0..parts {
+                    mirror.apply(&frame(0, started(&format!("p{i}"))));
+                }
+                let update = frame(0, appended(&format!("p{}", parts - 1), "abcdefgh"));
+                let mut fold_seconds = 0.;
+                let mut flush_seconds = 0.;
+                for i in 0..1020 {
+                    let t = Instant::now();
+                    for _ in 0..16 {
+                        mirror.apply(black_box(&update));
+                    }
+                    let fold = t.elapsed();
+                    let t = Instant::now();
+                    // The SDK has no flush timer. Sample a borrowed view and
+                    // traverse its part lengths at a 16-delta client cadence.
+                    let view = mirror.messages();
+                    black_box(
+                        view.iter()
+                            .flat_map(|msg| &msg.parts)
+                            .map(|part| match &part.kind {
+                                Some(pb::part_info::Kind::Text(text)) => text.text.len(),
+                                _ => 0,
+                            })
+                            .sum::<usize>(),
+                    );
+                    if i >= 20 {
+                        fold_seconds += fold.as_secs_f64();
+                        flush_seconds += t.elapsed().as_secs_f64();
+                    }
+                }
+                assert_eq!(text_of(&mirror).last().unwrap().1.len(), 1020 * 16 * 8);
+                println!(
+                    "mirror sample={sample} parts={parts} fold_ns={:.3} flush_us={:.3}",
+                    fold_seconds * 1e9 / 16_000.,
+                    flush_seconds * 1e6 / 1000.
+                );
+            }
+        }
+    }
+
     fn text_of(mirror: &SessionMirror) -> Vec<(String, String)> {
         mirror.messages()[0]
             .parts

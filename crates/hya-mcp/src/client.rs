@@ -467,6 +467,77 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_mcp_transport() {
+        use std::time::Instant;
+        const CALLS: usize = 128;
+        let method = "tools/call";
+        for sample in 0..5 {
+            for concurrency in [1, 8, 32] {
+                let (client_io, server_io) = duplex(16384);
+                let (read, write) = tokio::io::split(client_io);
+                let (peer_read, mut peer_write) = tokio::io::split(server_io);
+                let client = McpClient::new(read, write);
+                let server = tokio::spawn(async move {
+                    let mut lines = BufReader::new(peer_read).lines();
+                    for _ in 0..concurrency * CALLS {
+                        let request: crate::protocol::JsonRpcRequest =
+                            serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                                .unwrap();
+                        assert_eq!(request.method, method);
+                        assert_eq!(
+                            request.params["arguments"]["text"].as_str().unwrap().len(),
+                            1024
+                        );
+                        let reply =
+                            json!({"jsonrpc":"2.0","id":request.id,"result":{"length":1024}});
+                        peer_write
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    // Keep the transport open until the client has decoded the final reply.
+                    assert!(lines.next_line().await.unwrap().is_none());
+                });
+                let mut workers = Vec::new();
+                let params = json!({"name":"fixture","arguments":{"text":"x".repeat(1024)}});
+                for _ in 0..concurrency {
+                    let client = client.clone();
+                    let params = params.clone();
+                    workers.push(tokio::spawn(async move {
+                        let mut latency = Vec::with_capacity(CALLS);
+                        for _ in 0..CALLS {
+                            let value = params.clone();
+                            let t = Instant::now();
+                            let result = client
+                                .call(method, value, Duration::from_secs(3))
+                                .await
+                                .unwrap();
+                            latency.push(t.elapsed().as_secs_f64() * 1e6);
+                            assert_eq!(result["length"], 1024);
+                        }
+                        latency
+                    }));
+                }
+                let mut latency = Vec::new();
+                for worker in workers {
+                    latency.extend(worker.await.unwrap());
+                }
+                latency.sort_by(f64::total_cmp);
+                let at = |pct: usize| latency[(latency.len() * pct).div_ceil(100) - 1];
+                println!(
+                    "mcp_stdio sample={sample} concurrency={concurrency} p50_us={:.3} p99_us={:.3}",
+                    at(50),
+                    at(99)
+                );
+                client.shutdown().await;
+                drop(client);
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_joins_idle_reader_while_client_clones_survive() {
         let (dropped, mut observed) = tokio::sync::oneshot::channel();
         let client = McpClient::new(PendingReader(Some(dropped)), tokio::io::sink());

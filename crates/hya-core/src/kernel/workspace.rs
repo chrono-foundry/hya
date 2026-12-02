@@ -426,6 +426,53 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "serial release baseline"]
+    #[allow(clippy::expect_used)]
+    fn read_in_code_watch_snapshots() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        for i in 0..16 {
+            let branch = dir.join(format!("src{i}"));
+            fs::create_dir(&branch)?;
+            for j in 0..64 {
+                fs::write(branch.join(format!("f{j}.rs")), "fn main() {}")?;
+            }
+        }
+        for sample in 0..5 {
+            let watch = WorkspaceWatches::default();
+            let root = watch.root(dir.clone(), None);
+            let session = SessionId::new();
+            let t = Instant::now();
+            let snapshot = root.snapshot(session, true)?.expect("watch is supported");
+            let cold_us = t.elapsed().as_secs_f64() * 1e6;
+            let batch = root.collect(snapshot, &BTreeMap::new())?;
+            assert_eq!(batch.files.len(), 1024);
+            batch.committed();
+            let mut warm = 0.;
+            let mut changed = 0.;
+            for i in 0..100 {
+                let t = Instant::now();
+                let snapshot = root.snapshot(session, false)?.expect("watch is supported");
+                warm += t.elapsed().as_secs_f64();
+                root.collect(snapshot, &BTreeMap::new())?.committed();
+                fs::write(dir.join("src0/f0.rs"), format!("fn edit{i}() {{}}"))?;
+                let t = Instant::now();
+                let snapshot = root.snapshot(session, false)?.expect("watch is supported");
+                let batch = root.collect(snapshot, &BTreeMap::new())?;
+                changed += t.elapsed().as_secs_f64();
+                assert_eq!(batch.files.len(), 1);
+                batch.committed();
+            }
+            println!(
+                "watch sample={sample} files=1024 cold_us={cold_us:.3} warm_us={:.3} changed_us={:.3}",
+                warm * 1e4,
+                changed * 1e4
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn collects_source_changes_and_polls_known_files_in_pruned_trees() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?;

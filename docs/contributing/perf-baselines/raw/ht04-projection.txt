@@ -1,0 +1,82 @@
+HT-0.4 projection base=002fa687 sample indices 0–4
+cache sample=0 sessions=128 zipf=false miss_pct=0.0000 p50_us=22.2910 p99_us=29.7500 hit_p50_us=22.2910 miss_p50_us=0.0000
+cache sample=0 sessions=128 zipf=true miss_pct=0.0250 p50_us=21.2310 p99_us=30.7610 hit_p50_us=21.2310 miss_p50_us=124.2920
+cache sample=0 sessions=256 zipf=false miss_pct=0.0250 p50_us=21.9400 p99_us=25.0010 hit_p50_us=21.9400 miss_p50_us=115.3620
+cache sample=0 sessions=256 zipf=true miss_pct=0.4750 p50_us=21.7700 p99_us=29.8010 hit_p50_us=21.7510 miss_p50_us=110.8920
+cache sample=0 sessions=512 zipf=false miss_pct=49.7750 p50_us=29.2000 p99_us=122.6620 hit_p50_us=19.9700 miss_p50_us=63.8510
+cache sample=0 sessions=512 zipf=true miss_pct=14.5000 p50_us=18.4500 p99_us=112.2420 hit_p50_us=17.7500 miss_p50_us=62.0320
+cache sample=0 sessions=1000 zipf=false miss_pct=75.2250 p50_us=58.7110 p99_us=127.8530 hit_p50_us=17.5600 miss_p50_us=61.2810
+cache sample=0 sessions=1000 zipf=true miss_pct=25.2250 p50_us=16.4000 p99_us=117.8430 hit_p50_us=14.9600 miss_p50_us=59.0220
+cache sample=1 sessions=128 zipf=false miss_pct=0.0000 p50_us=12.6510 p99_us=15.1010 hit_p50_us=12.6510 miss_p50_us=0.0000
+cache sample=1 sessions=128 zipf=true miss_pct=0.0750 p50_us=13.4500 p99_us=23.8200 hit_p50_us=13.4500 miss_p50_us=57.8110
+cache sample=1 sessions=256 zipf=false miss_pct=0.0250 p50_us=14.4400 p99_us=26.9310 hit_p50_us=14.4400 miss_p50_us=97.2320
+cache sample=1 sessions=256 zipf=true miss_pct=0.8000 p50_us=13.4500 p99_us=25.7310 hit_p50_us=13.4400 miss_p50_us=58.6210
+cache sample=1 sessions=512 zipf=false miss_pct=49.9000 p50_us=34.3210 p99_us=125.7030 hit_p50_us=19.3410 miss_p50_us=66.9810
+cache sample=1 sessions=512 zipf=true miss_pct=13.1750 p50_us=15.3100 p99_us=123.3030 hit_p50_us=14.8100 miss_p50_us=59.9110
+cache sample=1 sessions=1000 zipf=false miss_pct=74.8250 p50_us=58.0810 p99_us=135.8730 hit_p50_us=19.5700 miss_p50_us=62.1910
+cache sample=1 sessions=1000 zipf=true miss_pct=24.9750 p50_us=15.1700 p99_us=63.6320 hit_p50_us=14.5800 miss_p50_us=56.7210
+cache sample=2 sessions=128 zipf=false miss_pct=0.0000 p50_us=13.8900 p99_us=23.8810 hit_p50_us=13.8900 miss_p50_us=0.0000
+cache sample=2 sessions=128 zipf=true miss_pct=0.0500 p50_us=13.8200 p99_us=24.0900 hit_p50_us=13.8200 miss_p50_us=56.8810
+cache sample=2 sessions=256 zipf=false miss_pct=0.0000 p50_us=14.4510 p99_us=24.4100 hit_p50_us=14.4510 miss_p50_us=0.0000
+cache sample=2 sessions=256 zipf=true miss_pct=0.5000 p50_us=14.3700 p99_us=25.6010 hit_p50_us=14.3610 miss_p50_us=58.4710
+cache sample=2 sessions=512 zipf=false miss_pct=50.1000 p50_us=45.6610 p99_us=68.1310 hit_p50_us=14.5500 miss_p50_us=55.3210
+cache sample=2 sessions=512 zipf=true miss_pct=14.7250 p50_us=14.3600 p99_us=62.2010 hit_p50_us=14.1610 miss_p50_us=56.3420
+cache sample=2 sessions=1000 zipf=false miss_pct=74.4000 p50_us=54.4810 p99_us=65.1410 hit_p50_us=15.3510 miss_p50_us=56.2110
+cache sample=2 sessions=1000 zipf=true miss_pct=26.1000 p50_us=15.8500 p99_us=64.5320 hit_p50_us=14.9700 miss_p50_us=58.4610
+cache sample=3 sessions=128 zipf=false miss_pct=0.0000 p50_us=20.7310 p99_us=23.8410 hit_p50_us=20.7310 miss_p50_us=0.0000
+cache sample=3 sessions=128 zipf=true miss_pct=0.0250 p50_us=13.7200 p99_us=24.5910 hit_p50_us=13.7200 miss_p50_us=60.2410
+cache sample=3 sessions=256 zipf=false miss_pct=0.0000 p50_us=15.3300 p99_us=23.5810 hit_p50_us=15.3300 miss_p50_us=0.0000
+cache sample=3 sessions=256 zipf=true miss_pct=0.5000 p50_us=15.0800 p99_us=25.3700 hit_p50_us=15.0410 miss_p50_us=66.3420
+cache sample=3 sessions=512 zipf=false miss_pct=50.8000 p50_us=49.7610 p99_us=125.6130 hit_p50_us=17.5100 miss_p50_us=64.0720
+cache sample=3 sessions=512 zipf=true miss_pct=14.4250 p50_us=17.4200 p99_us=115.5020 hit_p50_us=15.7710 miss_p50_us=62.6410
+cache sample=3 sessions=1000 zipf=false miss_pct=73.7000 p50_us=59.6510 p99_us=128.8220 hit_p50_us=19.8910 miss_p50_us=64.4310
+cache sample=3 sessions=1000 zipf=true miss_pct=25.7500 p50_us=20.6710 p99_us=117.2820 hit_p50_us=17.9200 miss_p50_us=62.5610
+cache sample=4 sessions=128 zipf=false miss_pct=0.0000 p50_us=13.0800 p99_us=19.8700 hit_p50_us=13.0800 miss_p50_us=0.0000
+cache sample=4 sessions=128 zipf=true miss_pct=0.0250 p50_us=14.0510 p99_us=19.7800 hit_p50_us=14.0510 miss_p50_us=61.5610
+cache sample=4 sessions=256 zipf=false miss_pct=0.0000 p50_us=14.3100 p99_us=19.1810 hit_p50_us=14.3100 miss_p50_us=0.0000
+cache sample=4 sessions=256 zipf=true miss_pct=0.5000 p50_us=13.9610 p99_us=25.6510 hit_p50_us=13.9500 miss_p50_us=57.6920
+cache sample=4 sessions=512 zipf=false miss_pct=49.9750 p50_us=44.4010 p99_us=63.6510 hit_p50_us=14.9100 miss_p50_us=55.5110
+cache sample=4 sessions=512 zipf=true miss_pct=14.8500 p50_us=14.4100 p99_us=61.3120 hit_p50_us=14.2200 miss_p50_us=56.1210
+cache sample=4 sessions=1000 zipf=false miss_pct=74.8250 p50_us=56.6310 p99_us=66.3210 hit_p50_us=16.1610 miss_p50_us=57.9410
+cache sample=4 sessions=1000 zipf=true miss_pct=25.9750 p50_us=14.2200 p99_us=65.0310 hit_p50_us=13.7100 miss_p50_us=54.9310
+cow sample=0 text_bytes=8192 held=false ns=100.912 allocated_bytes=0.000
+cow sample=0 text_bytes=8192 held=true ns=331.136 allocated_bytes=9594.000
+cow sample=0 text_bytes=131072 held=false ns=102.043 allocated_bytes=0.000
+cow sample=0 text_bytes=131072 held=true ns=16323.743 allocated_bytes=132474.000
+cow sample=1 text_bytes=8192 held=false ns=102.622 allocated_bytes=0.000
+cow sample=1 text_bytes=8192 held=true ns=325.768 allocated_bytes=9594.000
+cow sample=1 text_bytes=131072 held=false ns=101.753 allocated_bytes=0.000
+cow sample=1 text_bytes=131072 held=true ns=16547.515 allocated_bytes=132474.000
+cow sample=2 text_bytes=8192 held=false ns=101.582 allocated_bytes=0.000
+cow sample=2 text_bytes=8192 held=true ns=318.895 allocated_bytes=9594.000
+cow sample=2 text_bytes=131072 held=false ns=103.202 allocated_bytes=0.000
+cow sample=2 text_bytes=131072 held=true ns=16477.188 allocated_bytes=132474.000
+cow sample=3 text_bytes=8192 held=false ns=101.712 allocated_bytes=0.000
+cow sample=3 text_bytes=8192 held=true ns=318.924 allocated_bytes=9594.000
+cow sample=3 text_bytes=131072 held=false ns=103.502 allocated_bytes=0.000
+cow sample=3 text_bytes=131072 held=true ns=16520.918 allocated_bytes=132474.000
+cow sample=4 text_bytes=8192 held=false ns=100.473 allocated_bytes=0.000
+cow sample=4 text_bytes=8192 held=true ns=318.666 allocated_bytes=9594.000
+cow sample=4 text_bytes=131072 held=false ns=101.052 allocated_bytes=0.000
+cow sample=4 text_bytes=131072 held=true ns=16507.227 allocated_bytes=132474.000
+project_list_plan sessions=100 [(11, 0, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (16, 0, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (25, 0, 0, "USE TEMP B-TREE FOR GROUP BY"), (78, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project_files_plan sessions=100 [(2, 0, 0, "CO-ROUTINE (subquery-1)"), (5, 2, 0, "CO-ROUTINE (subquery-3)"), (12, 5, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (17, 5, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (31, 5, 0, "SCAN f VIRTUAL TABLE INDEX 3:"), (52, 5, 0, "USE TEMP B-TREE FOR ORDER BY"), (71, 2, 0, "SCAN (subquery-3)"), (124, 0, 0, "SCAN (subquery-1)"), (143, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project_list_plan sessions=500 [(11, 0, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (16, 0, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (25, 0, 0, "USE TEMP B-TREE FOR GROUP BY"), (78, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project_files_plan sessions=500 [(2, 0, 0, "CO-ROUTINE (subquery-1)"), (5, 2, 0, "CO-ROUTINE (subquery-3)"), (12, 5, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (17, 5, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (31, 5, 0, "SCAN f VIRTUAL TABLE INDEX 3:"), (52, 5, 0, "USE TEMP B-TREE FOR ORDER BY"), (71, 2, 0, "SCAN (subquery-3)"), (124, 0, 0, "SCAN (subquery-1)"), (143, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project_list_plan sessions=1000 [(11, 0, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (16, 0, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (25, 0, 0, "USE TEMP B-TREE FOR GROUP BY"), (78, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project_files_plan sessions=1000 [(2, 0, 0, "CO-ROUTINE (subquery-1)"), (5, 2, 0, "CO-ROUTINE (subquery-3)"), (12, 5, 0, "SEARCH s USING INDEX session_project (project_id=?)"), (17, 5, 0, "SEARCH e USING INDEX event_log_session (session_id=?)"), (31, 5, 0, "SCAN f VIRTUAL TABLE INDEX 3:"), (52, 5, 0, "USE TEMP B-TREE FOR ORDER BY"), (71, 2, 0, "SCAN (subquery-3)"), (124, 0, 0, "SCAN (subquery-1)"), (143, 0, 0, "USE TEMP B-TREE FOR ORDER BY")]
+project sample=0 sessions=100 list_rows=100 file_rows=200 list_vm_steps=80431 file_vm_steps=64949 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=1347.932 files_us=2220.412
+project sample=0 sessions=500 list_rows=200 file_rows=200 list_vm_steps=400715 file_vm_steps=321434 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=8222.149 files_us=11742.042
+project sample=0 sessions=1000 list_rows=200 file_rows=200 list_vm_steps=799348 file_vm_steps=642934 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=16420.697 files_us=22941.745
+project sample=1 sessions=100 list_rows=100 file_rows=200 list_vm_steps=80431 file_vm_steps=64949 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=1369.988 files_us=2088.151
+project sample=1 sessions=500 list_rows=200 file_rows=200 list_vm_steps=400862 file_vm_steps=319289 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=7966.183 files_us=11002.602
+project sample=1 sessions=1000 list_rows=200 file_rows=200 list_vm_steps=799533 file_vm_steps=637789 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=16234.298 files_us=20925.676
+project sample=2 sessions=100 list_rows=100 file_rows=200 list_vm_steps=80431 file_vm_steps=64949 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=1385.024 files_us=2100.312
+project sample=2 sessions=500 list_rows=200 file_rows=200 list_vm_steps=400782 file_vm_steps=319289 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=7928.520 files_us=10647.037
+project sample=2 sessions=1000 list_rows=200 file_rows=200 list_vm_steps=799708 file_vm_steps=637789 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=16433.984 files_us=21502.198
+project sample=3 sessions=100 list_rows=100 file_rows=200 list_vm_steps=80431 file_vm_steps=64949 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=1391.275 files_us=2119.895
+project sample=3 sessions=500 list_rows=200 file_rows=200 list_vm_steps=400722 file_vm_steps=319289 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=7863.202 files_us=9928.944
+project sample=3 sessions=1000 list_rows=200 file_rows=200 list_vm_steps=799794 file_vm_steps=638499 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=16377.051 files_us=21980.104
+project sample=4 sessions=100 list_rows=100 file_rows=200 list_vm_steps=80432 file_vm_steps=65554 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=1383.910 files_us=2212.738
+project sample=4 sessions=500 list_rows=200 file_rows=200 list_vm_steps=400688 file_vm_steps=319289 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=8062.012 files_us=10805.280
+project sample=4 sessions=1000 list_rows=200 file_rows=200 list_vm_steps=799745 file_vm_steps=638279 list_fullscan_steps=0 file_fullscan_steps=0 list_sorts=2 file_sorts=2 list_us=16622.917 files_us=21636.831

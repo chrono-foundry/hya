@@ -310,6 +310,47 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_oauth_bearer() {
+        use std::time::Instant;
+        let flow = FakeFlow::new("openai-codex");
+        for entries in [1, 32] {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..entries - 1 {
+                save_token_in(dir.path(), &format!("provider-{i}"), &"x".repeat(512)).unwrap();
+            }
+            let credential = OAuthCredential {
+                oauth_type: "openai-codex".into(),
+                access_token: "x".repeat(512),
+                refresh_token: "r".repeat(128),
+                expires_at: (time::OffsetDateTime::now_utc() + time::Duration::hours(2))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+                account_id: Some("benchmark-account".into()),
+                id_token: None,
+            };
+            save_credential_in(dir.path(), "codex", &AuthCredential::OAuth(credential)).unwrap();
+            let file_bytes = std::fs::metadata(dir.path().join("auth.json"))
+                .unwrap()
+                .len();
+            for sample in 0..5 {
+                let t = Instant::now();
+                for _ in 0..1000 {
+                    let token = ensure_access_token_in(dir.path(), "codex", &flow)
+                        .await
+                        .unwrap();
+                    assert_eq!(token.expose_secret().len(), 512);
+                }
+                let us = t.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(flow.refresh_calls.load(Ordering::Relaxed), 0);
+                println!(
+                    "oauth sample={sample} entries={entries} file_bytes={file_bytes} us={us:.3}"
+                );
+            }
+        }
+    }
+
     /// A flow whose refresh rotates the tokens without any network.
     struct FakeFlow {
         oauth_type: &'static str,

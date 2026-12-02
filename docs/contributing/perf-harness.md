@@ -85,6 +85,13 @@ before-and-after snapshots to measure a sample in isolation.
 | `PERF_FRAMES` | E5. Positive frame count, default 200,000. |
 | `PERF_SUBS`, `PERF_EVENTS` | E6. Comma-separated positive subscriber counts (default `1,10,100,1000`) and a positive event count per run (default 100,000). Five repetitions per subscriber count. |
 
+## Read-in-code baselines
+
+The [HT-0.4 baseline](perf-baselines/read-in-code-baseline.md) records serial
+release measurements for the writer, projection cache, client folds, event
+publication, hook transports, and fixed round and tool costs. It includes
+reproduction commands and five measured samples per scenario.
+
 ## Whole-process load driver
 
 `xtask load-driver` launches a real Linux `hya` backend against a loopback

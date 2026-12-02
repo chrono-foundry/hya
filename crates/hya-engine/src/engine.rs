@@ -895,3 +895,6 @@ pub(crate) fn side_call_options_from_definition(
             .and_then(ReasoningEffort::parse),
     }
 }
+
+#[cfg(test)]
+mod read_in_code_tests;
