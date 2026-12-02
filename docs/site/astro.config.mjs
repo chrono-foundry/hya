@@ -76,6 +76,7 @@ export default defineConfig({
           { label: 'hyabundle Specification', slug: 'extend/hyabundle-spec' },
           { label: 'Open Static Registry Protocol v1', slug: 'extend/registry-protocol' },
           { label: 'Native Runtime ABI v2', slug: 'extend/native-abi' },
+          { label: 'Native ABI v2 Usage Inventory', slug: 'extend/abi-v2-inventory' },
           { label: 'Plugins, Tools & Hooks', slug: 'extend/plugins-and-hooks' },
           { label: 'TUI Extensions (@hya/tui-sdk v2)', slug: 'extend/tui-extensions' },
         ],
