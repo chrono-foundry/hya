@@ -422,26 +422,82 @@ async fn snapshot_persist_skips_without_waiting_when_writer_is_busy() {
     assert_eq!(count_busy, 0);
 
     drop(tx);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while store.writer_pool.num_idle() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("writer connection returns to idle");
-
-    let proj = store.read_projection(session).await.unwrap();
+    let proj = store.read_projection_shared(session).await.unwrap();
     assert_eq!(proj.last_seq, 1);
-    let count_idle: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_snapshot")
-        .fetch_one(&store.read_pool)
-        .await
-        .unwrap();
-    assert_eq!(count_idle, 1);
+    wait_for_snapshot(&store, session, 1).await;
+    assert!(Arc::ptr_eq(
+        &proj,
+        &store.read_projection_shared(session).await.unwrap()
+    ));
 
     store.writer_pool.close().await;
     store.read_pool.close().await;
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn wait_for_snapshot(store: &SessionStore, session: SessionId, expected: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let seq = sqlx::query_scalar::<_, i64>(
+                "SELECT last_seq FROM projection_snapshot WHERE session_id = ?",
+            )
+            .bind(session.storage_key())
+            .fetch_optional(&store.read_pool)
+            .await
+            .unwrap();
+            if seq == Some(expected as i64) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("periodic snapshot reached its expected sequence");
+}
+
+#[tokio::test]
+async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
+    let _lock = file_store_test_lock().await;
+    let _bench = crate::bench::enable();
+    let dir = std::env::temp_dir().join(format!("hya-warm-checkpoint-{}", SessionId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("sessions.db");
+    let store = SessionStore::connect(db.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_projection_snapshot_interval(2);
+    let session = SessionId::new();
+    let event = |title: &str| Event::SessionTitled {
+        session,
+        title: title.into(),
+    };
+    store.append_event(session, &event("warm")).await.unwrap();
+    store.read_projection_shared(session).await.unwrap();
+
+    for titles in [["two", "three"], ["four", "five"]] {
+        let envelopes = store
+            .append_events(session, titles.map(event).into())
+            .await
+            .unwrap();
+        let seq = envelopes.last().unwrap().seq.0;
+        wait_for_snapshot(&store, session, seq).await;
+        assert!(matches!(
+            store.drain_for_exit(Duration::from_secs(2)).await,
+            ExitDrainReport::Clean
+        ));
+        let statements = crate::bench::snapshot().statements;
+        for _ in 0..10 {
+            let projection = store.read_projection_shared(session).await.unwrap();
+            assert_eq!(projection.last_seq, seq);
+            assert_eq!(projection.session.title.as_deref(), Some(titles[1]));
+        }
+        assert_eq!(crate::bench::snapshot().statements, statements);
+    }
+    store.writer_pool.close().await;
+    store.read_pool.close().await;
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

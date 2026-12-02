@@ -5,8 +5,8 @@
 //! levels, both pure caches of the event log (never a source of truth):
 //!
 //! - an in-process map `session -> Arc<Projection>` shared by every clone of a
-//!   [`crate::SessionStore`], advanced on read by folding only the events
-//!   after the cached projection's `last_seq`;
+//!   [`crate::SessionStore`], advanced by writer publication and SQLite
+//!   folds of events after the cached projection's `last_seq`;
 //! - durable rows in `projection_snapshot`, written every
 //!   [`DEFAULT_SNAPSHOT_INTERVAL`] newly folded events, so a restarted process
 //!   folds only the tail instead of the whole log.
@@ -19,7 +19,7 @@
 //!   global AUTOINCREMENT assigned under SQLite's single writer, so commit
 //!   order equals `seq` order and every event with `seq <= last_seq` of a
 //!   session is visible once the event at `last_seq` is.
-//! - Every fold re-reads the base's anchor event (`seq = last_seq` of the same
+//! - Every SQLite fold re-reads the base's anchor event (`seq = last_seq` of the same
 //!   session). A missing anchor — deleted session, restored older database —
 //!   discards the base and folds the full log.
 //! - A durable snapshot is trusted only under the running
@@ -63,6 +63,8 @@ struct Entry {
     projection: Arc<Projection>,
     persisted_seq: u64,
     unpersisted: u64,
+    // None means no exact disk watermark. It is evicted with the projection.
+    committed_seq: Option<u64>,
     bytes: usize,
 }
 
@@ -93,18 +95,18 @@ impl Entries {
             .or_else(|| self.pinned.to_back(&session))
     }
 
-    fn remove(&mut self, session: SessionId) -> Option<Entry> {
+    fn remove(&mut self, session: SessionId, owned_refs: usize) -> Option<Entry> {
         let entry = self
             .idle
             .remove(&session)
             .or_else(|| self.pinned.remove(&session))?;
-        self.retire(&entry);
+        self.retire(&entry, owned_refs);
         Some(entry)
     }
 
-    fn retire(&mut self, entry: &Entry) {
+    fn retire(&mut self, entry: &Entry, owned_refs: usize) {
         self.bytes -= entry.bytes;
-        if Arc::strong_count(&entry.projection) > 1 {
+        if Arc::strong_count(&entry.projection) > owned_refs {
             let key = Arc::as_ptr(&entry.projection) as usize;
             if self
                 .retained
@@ -159,7 +161,7 @@ impl Entries {
             .or_else(|| self.pinned.pop_front())
             .or_else(|| self.oversized.pop_front())
         {
-            self.retire(&entry);
+            self.retire(&entry, 1);
         }
         self.pinned_bytes = 0;
         self.spill_target = None;
@@ -173,7 +175,7 @@ impl Entries {
             let Some((_, entry)) = self.idle.pop_front() else {
                 break;
             };
-            self.retire(&entry);
+            self.retire(&entry, 1);
         }
     }
 
@@ -184,7 +186,7 @@ impl Entries {
     }
 
     fn insert(&mut self, session: SessionId, entry: Entry) {
-        self.remove(session);
+        self.remove(session, 1);
         self.set_pinned_bytes(session, entry.bytes);
         if entry.bytes > self.budget {
             return;
@@ -354,7 +356,7 @@ impl ProjectionCache {
             let Some((_, entry)) = entries.pinned.pop_front() else {
                 break;
             };
-            entries.retire(&entry);
+            entries.retire(&entry, 1);
         }
         entries.budget = bytes;
         entries.spill_target = None;
@@ -463,7 +465,7 @@ impl ProjectionCache {
                     return false;
                 };
                 if entry.persisted_seq == entry.projection.last_seq {
-                    entries.remove(session);
+                    entries.remove(session, 1);
                     return true;
                 }
                 (
@@ -509,7 +511,7 @@ impl ProjectionCache {
             {
                 drop(projection);
                 if let Some(entry) = entries.oversized.remove(&session) {
-                    entries.retire(&entry);
+                    entries.retire(&entry, 1);
                 }
             }
         } else if let Some(entry) = entries.pinned.get_mut(&session)
@@ -526,7 +528,7 @@ impl ProjectionCache {
                         .get(&session)
                         .is_some_and(|entry| Arc::strong_count(&entry.projection) == 1)
                 {
-                    entries.remove(session);
+                    entries.remove(session, 1);
                 }
             }
         }
@@ -609,6 +611,41 @@ impl ProjectionCache {
         })
     }
 
+    pub(crate) fn verified_projection(
+        &self,
+        session: SessionId,
+        queued_seq: u64,
+    ) -> Option<Arc<Projection>> {
+        let mut entries = self.entries();
+        let entry = entries.get(session)?;
+        let visible_seq = entry.committed_seq?.max(queued_seq);
+        (entry.projection.last_seq == visible_seq).then(|| Arc::clone(&entry.projection))
+    }
+
+    // A periodic snapshot must describe committed rows only.
+    pub(crate) fn periodic_snapshot(&self, session: SessionId) -> Option<(Arc<Projection>, u64)> {
+        let entries = self.entries();
+        let entry = entries
+            .idle
+            .get(&session)
+            .or_else(|| entries.pinned.get(&session))?;
+        let seq = entry.projection.last_seq;
+        (entry.committed_seq == Some(seq)
+            && seq > entry.persisted_seq
+            && entry.unpersisted >= self.snapshot_interval())
+        .then(|| (Arc::clone(&entry.projection), self.reducers_epoch()))
+    }
+
+    pub(crate) fn invalidate_watermarks(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        let mut entries = self.entries();
+        let Entries { idle, pinned, .. } = &mut *entries;
+        for session in sessions {
+            if let Some(entry) = idle.get_mut(&session).or_else(|| pinned.get_mut(&session)) {
+                entry.committed_seq = None;
+            }
+        }
+    }
+
     /// Update snapshot durability counters only if `session` is still cached at `last_seq`.
     /// Never re-inserts a fold that was evicted or invalidated during snapshot encoding.
     pub(crate) fn mark_persisted(&self, session: SessionId, last_seq: u64, epoch: u64) {
@@ -626,24 +663,33 @@ impl ProjectionCache {
         }
     }
 
-    /// Advance an active cached fold (or initialize one from `SessionCreated`)
-    /// without holding the global cache mutex while cloning or running reducers.
-    pub(crate) fn apply_envelope(&self, session: SessionId, env: &Envelope, init_on_create: bool) {
+    /// Advance an active cached fold without holding the cache mutex while running reducers.
+    /// RAM acknowledgements may also initialize a provisional fold from `SessionCreated`.
+    pub(crate) fn apply_envelope(
+        &self,
+        session: SessionId,
+        env: &Envelope,
+        committed: bool,
+    ) -> bool {
         let reducers = self.reducers();
         let base = {
             let mut entries = self.entries();
             if let Some(entry) = entries.get(session) {
+                if committed && let Some(seq) = &mut entry.committed_seq {
+                    *seq = (*seq).max(env.seq.0);
+                }
                 if env.seq.0 <= entry.projection.last_seq {
-                    return;
+                    return committed
+                        && entry.committed_seq == Some(entry.projection.last_seq)
+                        && entry.unpersisted >= self.snapshot_interval();
                 }
                 // Temporarily take ownership so `Arc::make_mut` avoids cloning when
                 // no external reader holds an `Arc<Projection>`.
-                entries.remove(session)
-            } else if init_on_create && matches!(env.event, hya_proto::Event::SessionCreated { .. })
-            {
+                entries.remove(session, 1)
+            } else if !committed && matches!(env.event, hya_proto::Event::SessionCreated { .. }) {
                 None
             } else {
-                return;
+                return false;
             }
         };
         let (mut entry, base_seq) = match base {
@@ -660,6 +706,7 @@ impl ProjectionCache {
                         bytes,
                         persisted_seq: 0,
                         unpersisted: 0,
+                        committed_seq: None,
                     },
                     0,
                 )
@@ -674,27 +721,32 @@ impl ProjectionCache {
         entry.unpersisted += 1;
         let mut entries = self.entries();
         if !Arc::ptr_eq(&reducers, &self.reducers()) {
-            return;
+            return false;
         }
         if let Some(existing) = entries.get(session) {
             if existing.projection.last_seq >= entry.projection.last_seq {
-                return;
+                return false;
             }
             // If another thread raced and advanced the cache past `base_seq`
             // (but below `env.seq`), drop the entry so the next read folds from SQLite.
             if existing.projection.last_seq > base_seq {
-                entries.remove(session);
-                return;
+                entries.remove(session, 1);
+                return false;
             }
         }
-        if !init_on_create && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
+        let due = committed
+            && entry.committed_seq == Some(entry.projection.last_seq)
+            && entry.unpersisted >= self.snapshot_interval();
+        if committed && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
             entries.set_pinned_bytes(session, entry.bytes);
             entries.bytes += entry.bytes;
             if let Some(old) = entries.oversized.insert(session, entry) {
-                entries.retire(&old);
+                entries.retire(&old, 1);
             }
+            false
         } else {
             entries.insert(session, entry);
+            due
         }
     }
 
@@ -707,6 +759,7 @@ impl ProjectionCache {
         mut persisted_seq: u64,
         mut unpersisted: u64,
         tail: &[Envelope],
+        committed_seq: Option<u64>,
     ) -> (Folded, u64, u64) {
         {
             let mut entries = self.entries();
@@ -717,12 +770,14 @@ impl ProjectionCache {
                 if prepared.tail.is_empty()
                     && !tail.iter().any(|env| env.seq.0 > entry.projection.last_seq)
                 {
+                    entry.committed_seq = committed_seq;
                     let persisted = entry.persisted_seq;
                     let unpersisted = entry.unpersisted;
                     return (prepared.finish(), persisted, unpersisted);
                 }
                 prepared.bytes = Some(entry.bytes);
-                entries.remove(session);
+                // The cache and prepared fold both own the same allocation.
+                entries.remove(session, 2);
             }
         }
         let reducers = Arc::clone(&prepared.reducers);
@@ -754,7 +809,7 @@ impl ProjectionCache {
                 .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &anchor))
         {
             drop(anchor);
-            entries.remove(session);
+            entries.remove(session, 1);
             entries.set_pinned_bytes(session, 0);
         }
         if folded.projection.last_seq == 0 {
@@ -766,6 +821,9 @@ impl ProjectionCache {
         if let Some(existing) = entries.get(session)
             && existing.projection.last_seq >= folded.projection.last_seq
         {
+            if existing.projection.last_seq == folded.projection.last_seq {
+                existing.committed_seq = committed_seq;
+            }
             folded.projection = Arc::clone(&existing.projection);
             folded.applied = 0;
             folded.rebuilt = false;
@@ -777,6 +835,7 @@ impl ProjectionCache {
                 projection: Arc::clone(&folded.projection),
                 persisted_seq,
                 unpersisted,
+                committed_seq,
                 bytes,
             },
         );
@@ -803,9 +862,9 @@ impl ProjectionCache {
     pub(crate) fn remove_all(&self, sessions: impl IntoIterator<Item = SessionId>) {
         let mut entries = self.entries();
         for session in sessions {
-            entries.remove(session);
+            entries.remove(session, 1);
             if let Some(entry) = entries.oversized.remove(&session) {
-                entries.retire(&entry);
+                entries.retire(&entry, 1);
             }
             entries.set_pinned_bytes(session, 0);
         }

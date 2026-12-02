@@ -216,6 +216,7 @@ impl SessionStore {
         Ok(StoreTransaction {
             tx,
             committed_events: Vec::new(),
+            raw_sql: false,
             guard,
             _marker: std::marker::PhantomData,
         })
@@ -616,8 +617,10 @@ impl SessionStore {
         .bind(session.storage_key())
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        self.projections.remove_all(sessions.iter().copied());
+        let sessions = tx.commit_inner(sessions).await?;
+        if self.write_queue.is_none() {
+            self.projections.remove_all(sessions.iter().copied());
+        }
         Ok((deleted, sessions))
     }
 
@@ -881,6 +884,13 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError> {
+        if let Some(projection) = self
+            .write_queue
+            .as_ref()
+            .and_then(|queue| queue.cached_projection(session))
+        {
+            return Ok(projection);
+        }
         let reducers_epoch = self.projections.reducers_epoch();
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
@@ -889,13 +899,10 @@ impl SessionStore {
                         self.load_prepared_projection(conn, session, None).await
                     })
                     .await?;
-                let (folded, p, u) = self.projections.advance(session, prepared, p, u, &[]);
+                let (folded, p, u) = self.projections.advance(session, prepared, p, u, &[], None);
                 (folded.projection, p, u, true)
             }
             Some(queue) => {
-                if let Some(projection) = queue.degraded_cached_projection(session) {
-                    return Ok(projection);
-                }
                 let outcome = match self.fold_once_with_queue(queue, session, None, None).await {
                     Ok(cached @ write_queue::FoldOutcome::Cached { .. }) => cached,
                     Ok(write_queue::FoldOutcome::Uncached {
@@ -903,9 +910,6 @@ impl SessionStore {
                         persisted_seq,
                         unpersisted,
                     }) => {
-                        if let Some(projection) = queue.degraded_cached_projection(session) {
-                            return Ok(projection);
-                        }
                         let first_projection = Arc::clone(&folded.projection);
                         match self
                             .fold_once_with_queue(
@@ -928,7 +932,7 @@ impl SessionStore {
                             Err(error) => return Err(error),
                         }
                     }
-                    Err(error @ StoreError::StoreDegraded { .. }) => {
+                    Err(error) if error.is_storage_fault() => {
                         if let Some(projection) = queue.degraded_cached_projection(session) {
                             return Ok(projection);
                         }
@@ -1299,6 +1303,7 @@ pub(crate) async fn insert_event_in_tx(
 pub struct StoreTransaction<'a> {
     tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     committed_events: Vec<(SessionId, Envelope)>,
+    raw_sql: bool,
     guard: Option<write_queue::RawTxGuard>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
@@ -1322,6 +1327,7 @@ impl std::ops::Deref for StoreTransaction<'_> {
 
 impl std::ops::DerefMut for StoreTransaction<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.raw_sql = true;
         &mut self.tx
     }
 }
@@ -1332,6 +1338,9 @@ impl<'a> StoreTransaction<'a> {
     }
 
     pub(crate) fn record_event(&mut self, session: SessionId, envelope: Envelope) {
+        if let Some(guard) = &mut self.guard {
+            guard.record_session(session);
+        }
         self.committed_events.push((session, envelope));
     }
 
@@ -1340,11 +1349,7 @@ impl<'a> StoreTransaction<'a> {
     /// Resolves `tx.commit()` and releases the raw-transaction guard inside a spawned task so
     /// cancelling the caller's future never releases the guard while SQLite COMMIT is in flight.
     pub async fn commit(self) -> Result<(), StoreError> {
-        if self.guard.is_none() {
-            self.tx.commit().await?;
-            return Ok(());
-        }
-        self.commit_then(async {}).await
+        self.commit_inner(Vec::new()).await.map(drop)
     }
 
     /// Submit this transaction and run `on_commit` after SQLite and the warm
@@ -1357,14 +1362,58 @@ impl<'a> StoreTransaction<'a> {
         self,
         on_commit: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        self.commit_with_deleted_then(Vec::new(), on_commit)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    async fn commit_inner(self, deleted: Vec<SessionId>) -> Result<Vec<SessionId>, StoreError> {
+        self.commit_with_deleted_then(deleted, async {})
+            .await
+            .map(|(deleted, ())| deleted)
+    }
+
+    async fn commit_with_deleted_then<T: Send + 'static>(
+        self,
+        deleted: Vec<SessionId>,
+        on_commit: impl Future<Output = T> + Send + 'static,
+    ) -> Result<(Vec<SessionId>, T), StoreError> {
         let Self {
-            tx,
-            committed_events,
-            guard,
+            mut tx,
+            mut committed_events,
+            raw_sql,
+            mut guard,
             ..
         } = self;
         let handle = tokio::spawn(async move {
-            match (tx.commit().await, guard) {
+            let guard = guard.take();
+            if raw_sql && guard.is_some() {
+                // Savepoints can roll back registered appends and reuse their sequences.
+                let mut surviving = Vec::new();
+                for (session, env) in committed_events {
+                    let exists = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM event_log
+                         WHERE seq = ? AND session_id = ? AND ts = ? AND payload = ?)",
+                    )
+                    .bind(env.seq.0 as i64)
+                    .bind(session.storage_key())
+                    .bind(env.ts_millis)
+                    .bind(serde_json::to_string(&env.event)?)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if exists {
+                        surviving.push((session, env));
+                    }
+                }
+                committed_events = surviving;
+            }
+            let result = tx.commit().await;
+            // Publish deletion before releasing the writer barrier, even if COMMIT
+            // reports an ambiguous error. A rollback can only cause a cache miss.
+            if let Some(guard) = &guard {
+                guard.purge_deleted(&deleted);
+            }
+            match (result, guard) {
                 (Ok(()), Some(guard)) => guard.finish_commit(&committed_events),
                 (Ok(()), None) => {}
                 (Err(error), Some(guard)) => {
@@ -1374,14 +1423,14 @@ impl<'a> StoreTransaction<'a> {
                 }
                 (Err(error), None) => return Err(StoreError::from(error)),
             }
-            Ok(on_commit.await)
+            Ok((deleted, on_commit.await))
         });
         handle.await.map_err(|err| {
             StoreError::from(sqlx::Error::Protocol(format!("commit task failed: {err}")))
         })?
     }
 
-    /// Roll back the transaction and release the append-queue barrier without updating cache state.
+    /// Roll back the transaction and invalidate watermarks for sessions it touched.
     pub async fn rollback(mut self) -> Result<(), StoreError> {
         self.tx.rollback().await?;
         drop(self.guard.take());

@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -273,38 +274,6 @@ impl LaneBudget {
     }
 }
 
-const MAX_TRACKED_SESSIONS: usize = 4096;
-
-#[derive(Default)]
-struct SessionSeqMap {
-    seqs: HashMap<SessionId, u64>,
-    floor: u64,
-}
-
-impl SessionSeqMap {
-    fn get(&self, session: SessionId) -> u64 {
-        self.seqs.get(&session).copied().unwrap_or(self.floor)
-    }
-
-    fn record(&mut self, session: SessionId, seq: u64) {
-        if let Some(prev) = self.seqs.get_mut(&session) {
-            *prev = (*prev).max(seq);
-            return;
-        }
-        if self.seqs.len() >= MAX_TRACKED_SESSIONS
-            && let Some((evict_id, evict_seq)) = self
-                .seqs
-                .iter()
-                .min_by_key(|(_, s)| *s)
-                .map(|(k, s)| (*k, *s))
-        {
-            self.floor = self.floor.max(evict_seq);
-            self.seqs.remove(&evict_id);
-        }
-        self.seqs.insert(session, seq.max(self.floor));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
@@ -337,7 +306,9 @@ struct QueueState {
     next_seq: u64,
     raw_tx_waiters: usize,
     raw_tx_active: bool,
-    committed_seqs: SessionSeqMap,
+    commit_epoch: u64,
+    delete_epoch: u64,
+    pending_snapshots: HashSet<SessionId>,
     degraded: Option<String>,
     acknowledge_in_ram: bool,
     ever_degraded: Option<String>,
@@ -347,6 +318,7 @@ struct QueueState {
     dynamic_active: bool,
     // Active group and any numbered, RAM-acknowledged tail.
     publishing: bool,
+    publishing_events: bool,
     queue: VecDeque<QueueEntry>,
     bulk: VecDeque<QueueEntry>,
     interactive: VecDeque<QueueEntry>,
@@ -414,6 +386,7 @@ fn number_entry(next_seq: &mut u64, entry: &mut QueueEntry) {
 struct Inner {
     db_path: PathBuf,
     db_identity: FileIdentity,
+    identity_halted: AtomicBool,
     writer_pool: SqlitePool,
     wal: Arc<WalCheckpointer>,
     projections: Arc<ProjectionCache>,
@@ -439,16 +412,37 @@ pub(crate) struct RawTxGuard {
     inner: Arc<Inner>,
     active: bool,
     waiting_since: Option<Instant>,
+    touched: HashSet<SessionId>,
 }
 
 impl RawTxGuard {
-    pub(crate) fn finish_commit(self, committed: &[(SessionId, Envelope)]) {
+    pub(crate) fn record_session(&mut self, session: SessionId) {
+        self.touched.insert(session);
+    }
+
+    pub(crate) fn purge_deleted(&self, sessions: &[SessionId]) {
+        if !sessions.is_empty() {
+            let mut st = self.inner.state();
+            st.delete_epoch += 1;
+            for session in sessions {
+                st.pending_snapshots.remove(session);
+            }
+            self.inner.projections.remove_all(sessions.iter().copied());
+        }
+    }
+
+    pub(crate) fn finish_commit(mut self, committed: &[(SessionId, Envelope)]) {
         let mut st = self.inner.state();
+        if !committed.is_empty() {
+            st.commit_epoch += 1;
+        }
         for (session, env) in committed {
             st.next_seq = st.next_seq.max(env.seq.0);
-            st.committed_seqs.record(*session, env.seq.0);
-            self.inner.projections.apply_envelope(*session, env, false);
+            if self.inner.projections.apply_envelope(*session, env, true) {
+                st.pending_snapshots.insert(*session);
+            }
         }
+        self.touched.clear();
         drop(st);
         if !self.inner.wal.needs_truncate() {
             self.inner
@@ -509,6 +503,12 @@ impl Drop for RawTxGuard {
             st.metrics.raw_tx_wait += start.elapsed();
         }
         if self.active {
+            if !self.touched.is_empty() {
+                st.commit_epoch += 1;
+                self.inner
+                    .projections
+                    .invalidate_watermarks(self.touched.drain());
+            }
             st.raw_tx_active = false;
             st.interactive_streak = 0;
         } else {
@@ -519,10 +519,11 @@ impl Drop for RawTxGuard {
     }
 }
 
-/// Snapshot of per-session commit watermark and acknowledged queued tail captured at `begin_fold`.
+/// Publication epochs and acknowledged queued tail captured before the SQLite fold.
 pub(crate) struct FoldSnapshot {
     pub(crate) was_degraded: bool,
-    t0_committed: u64,
+    commit_epoch: u64,
+    delete_epoch: u64,
     pre_tail: Vec<Envelope>,
 }
 
@@ -580,6 +581,7 @@ impl WriteQueue {
         let inner = Arc::new(Inner {
             db_path,
             db_identity,
+            identity_halted: AtomicBool::new(false),
             writer_pool,
             wal,
             projections,
@@ -641,17 +643,37 @@ impl WriteQueue {
         metrics
     }
 
+    pub(crate) fn cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
+        let inner = &self.0.0;
+        let st = inner.state();
+        if inner.identity_halted.load(Ordering::Acquire)
+            || st.publishing_events
+            || st.flush_halted.is_some()
+        {
+            return None;
+        }
+        let queued_seq = if st.degraded.is_some() {
+            st.queue
+                .iter()
+                .rev()
+                .filter(|entry| entry.cache_applied)
+                .flat_map(|entry| entry.op.events.iter().rev())
+                .find(|(id, _, _)| *id == session)
+                .map_or(0, |(_, env, _)| env.seq.0)
+        } else {
+            0
+        };
+        inner.projections.verified_projection(session, queued_seq)
+    }
+
+    // Disk faults retain the degraded-mode fallback to the last cached view.
     pub(crate) fn degraded_cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
         let inner = &self.0.0;
         let st = inner.state();
-        st.degraded.as_ref()?;
-        let base = inner.projections.get(session)?;
-        // The commit watermark advances before the writer runs reducers.
-        // During that interval, a stale cached base needs a disk fold.
-        if st.publishing && base.projection.last_seq < st.committed_seqs.get(session) {
+        if st.degraded.is_none() || st.publishing {
             return None;
         }
-        Some(base.projection)
+        inner.projections.get(session).map(|base| base.projection)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -759,6 +781,7 @@ impl WriteQueue {
                 inner: Arc::clone(inner),
                 active: false,
                 waiting_since: Some(started),
+                touched: HashSet::new(),
             }
         };
         loop {
@@ -874,7 +897,8 @@ impl WriteQueue {
         let st = self.0.0.state();
         FoldSnapshot {
             was_degraded: st.degraded.is_some(),
-            t0_committed: st.committed_seqs.get(session),
+            commit_epoch: st.commit_epoch,
+            delete_epoch: st.delete_epoch,
             pre_tail: collect_queued(&st, session, 0),
         }
     }
@@ -908,9 +932,8 @@ impl WriteQueue {
         let degraded = st.degraded.is_some();
         let mut tail = snapshot.pre_tail;
         let pre_max = tail.last().map_or(0, |e| e.seq.0);
-        let covered_max = prepared.final_seq().max(pre_max);
-        let now_committed = st.committed_seqs.get(session);
-        if now_committed > snapshot.t0_committed && now_committed > covered_max {
+        let committed_seq = prepared.final_seq();
+        if st.delete_epoch != snapshot.delete_epoch || st.commit_epoch != snapshot.commit_epoch {
             let folded = inner.projections.finish_without_caching(prepared, &tail);
             let (next_persisted, next_unpersisted) = if folded.rebuilt {
                 (0, folded.applied)
@@ -926,10 +949,14 @@ impl WriteQueue {
         for env in collect_queued(&st, session, pre_max) {
             tail.push(env);
         }
-        let (folded, p, u) =
-            inner
-                .projections
-                .advance(session, prepared, persisted_seq, unpersisted, &tail);
+        let (folded, p, u) = inner.projections.advance(
+            session,
+            prepared,
+            persisted_seq,
+            unpersisted,
+            &tail,
+            Some(committed_seq),
+        );
         FoldOutcome::Cached {
             folded,
             persisted_seq: p,
@@ -1003,47 +1030,16 @@ impl WriteQueue {
         payload: Vec<u8>,
     ) -> Result<(), StoreError> {
         let inner = &self.0.0;
-        let budget = &inner.bulk_budget;
-        let bytes = payload.len();
-        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
-        let Ok(op_budget) = Arc::clone(&budget.ops).try_acquire_owned() else {
-            return Ok(());
-        };
-        let Ok(byte_budget) = Arc::clone(&budget.bytes).try_acquire_many_owned(charge) else {
-            return Ok(());
-        };
-        let (tx, rx) = oneshot::channel();
-        let wait = {
-            let mut st = inner.state();
-            if st.raw_tx_active || st.raw_tx_waiters != 0 || st.degraded.is_some() {
-                return Ok(());
+        match enqueue_snapshot(inner, session, seq, reducers_epoch, payload) {
+            Some(Some(rx)) => {
+                rx.await
+                    .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))??;
             }
-            let idle = st.is_empty();
-            st.bulk.push_back(QueueEntry {
-                op: Arc::new(QueuedOp {
-                    durable: Some(DurableWrite::Snapshot {
-                        session,
-                        seq,
-                        reducers_epoch,
-                        payload,
-                    }),
-                    events: Vec::new(),
-                    blobs: Vec::new(),
-                }),
-                waiter: idle.then_some(tx),
-                cache_applied: false,
-                submitted_at: Instant::now(),
-                bytes,
-                _op_budget: op_budget,
-                byte_budget,
-            });
-            idle
-        };
-        inner.wake.notify_one();
-        // A projection read is never held up by a busy writer.
-        if wait {
-            rx.await
-                .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))??;
+            Some(None) => {}
+            None => {
+                inner.state().pending_snapshots.insert(session);
+                inner.wake.notify_one();
+            }
         }
         Ok(())
     }
@@ -1182,6 +1178,9 @@ fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
     }
     while let Some(mut entry) = st.take_next() {
         if entry.op.durable.is_some() {
+            if let Some(DurableWrite::Snapshot { session, .. }) = &entry.op.durable {
+                st.pending_snapshots.insert(*session);
+            }
             if let Some(tx) = entry.waiter {
                 let Some(reason) = st.degraded.as_ref() else {
                     unreachable!("RAM acknowledgements require degradation");
@@ -1208,7 +1207,9 @@ fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
         }
         if !entry.cache_applied {
             entry.cache_applied = true;
-            apply_cache(&inner.projections, &entry.op, true);
+            for (session, env, _) in &entry.op.events {
+                inner.projections.apply_envelope(*session, env, false);
+            }
             entry.acknowledge(false, WriteResult::default());
         }
     }
@@ -1249,6 +1250,7 @@ fn halt_flusher_locked(inner: &Inner, st: &mut QueueState, reason: &str) {
 }
 
 fn halt_identity_locked<'a>(inner: &Inner, st: &'a mut QueueState, reason: &str) -> &'a str {
+    inner.identity_halted.store(true, Ordering::Release);
     halt_flusher_locked(inner, st, reason);
     st.identity_halted
         .get_or_insert_with(|| sanitize_reason(reason))
@@ -1330,12 +1332,6 @@ fn verify_file_identity(path: &Path, expected: FileIdentity) -> Result<(), Ident
     }
 }
 
-fn apply_cache(cache: &ProjectionCache, op: &QueuedOp, init_on_create: bool) {
-    for (session, env, _) in &op.events {
-        cache.apply_envelope(*session, env, init_on_create);
-    }
-}
-
 fn collect_queued(st: &QueueState, session: SessionId, after: u64) -> Vec<Envelope> {
     st.queue
         .iter()
@@ -1370,6 +1366,86 @@ enum BatchOutcome {
     Retry(String),
 }
 
+// The outer option indicates admission. The receiver is present only for an
+// idle writer, where a caller of the disk-fold path can wait for its checkpoint.
+fn enqueue_snapshot(
+    inner: &Inner,
+    session: SessionId,
+    seq: u64,
+    reducers_epoch: u64,
+    payload: Vec<u8>,
+) -> Option<Option<oneshot::Receiver<Result<WriteResult, StoreError>>>> {
+    let budget = &inner.bulk_budget;
+    let bytes = payload.len();
+    let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
+    let op_budget = Arc::clone(&budget.ops).try_acquire_owned().ok()?;
+    let byte_budget = Arc::clone(&budget.bytes)
+        .try_acquire_many_owned(charge)
+        .ok()?;
+    let mut st = inner.state();
+    if st.raw_tx_active || st.raw_tx_waiters != 0 || st.degraded.is_some() {
+        return None;
+    }
+    let (waiter, receiver) = if st.is_empty() {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    st.bulk.push_back(QueueEntry {
+        op: Arc::new(QueuedOp {
+            durable: Some(DurableWrite::Snapshot {
+                session,
+                seq,
+                reducers_epoch,
+                payload,
+            }),
+            events: Vec::new(),
+            blobs: Vec::new(),
+        }),
+        waiter,
+        cache_applied: false,
+        submitted_at: Instant::now(),
+        bytes,
+        _op_budget: op_budget,
+        byte_budget,
+    });
+    inner.wake.notify_one();
+    Some(receiver)
+}
+
+fn submit_pending_snapshot(inner: &Inner) {
+    loop {
+        let session = {
+            let mut st = inner.state();
+            if st.raw_tx_active || st.raw_tx_waiters != 0 || st.degraded.is_some() {
+                return;
+            }
+            let Some(&session) = st.pending_snapshots.iter().next() else {
+                return;
+            };
+            st.pending_snapshots.remove(&session);
+            session
+        };
+        let Some((projection, epoch)) = inner.projections.periodic_snapshot(session) else {
+            continue;
+        };
+        let reducers = inner.projections.reducers();
+        if inner.projections.reducers_epoch() != epoch {
+            continue;
+        }
+        match projection.encode_snapshot_with(&reducers.signature()) {
+            Ok(payload) => {
+                if enqueue_snapshot(inner, session, projection.last_seq, epoch, payload).is_none() {
+                    inner.state().pending_snapshots.insert(session);
+                }
+            }
+            Err(error) => tracing::debug!(%session, %error, "periodic snapshot not encoded"),
+        }
+        return;
+    }
+}
+
 async fn run_writer_task(inner: &Inner) {
     let mut backoff = RETRY_BASE;
     let mut ops = Vec::with_capacity(MAX_GROUP_OPS);
@@ -1378,6 +1454,7 @@ async fn run_writer_task(inner: &Inner) {
     loop {
         if ops.is_empty() {
             let notified = inner.wake.notified();
+            submit_pending_snapshot(inner);
             {
                 let mut st = inner.state();
                 if st.flush_halted.is_none() && !st.raw_tx_active {
@@ -1541,6 +1618,11 @@ fn retain_ordinary_for_retry(st: &mut QueueState, ops: &mut Vec<Arc<QueuedOp>>, 
     let mut retained = VecDeque::new();
     for mut entry in st.queue.drain(..count) {
         if entry.op.durable.is_some() {
+            if error.is_storage_fault()
+                && let Some(DurableWrite::Snapshot { session, .. }) = &entry.op.durable
+            {
+                st.pending_snapshots.insert(*session);
+            }
             if let Some(tx) = entry.waiter.take() {
                 let _ = tx.send(Err(error.clone()));
             }
@@ -1582,28 +1664,31 @@ fn halt_ambiguous_mixed_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, error
 }
 
 fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: BatchCompletion) {
-    let mut apply = [false; MAX_GROUP_OPS];
     {
         let mut st = inner.state();
         st.publishing = true;
-        for (i, (op, result)) in ops.iter().zip(&completion.results).enumerate() {
+        let mut has_events = false;
+        for (op, result) in ops.iter().zip(&completion.results) {
             if let Ok(result) = result {
                 st.acknowledge_in_ram = false;
-                apply[i] = !st.queue[i].cache_applied;
-                for (session, env) in committed_envelopes(op, result) {
+                for (_, env) in committed_envelopes(op, result) {
+                    has_events = true;
                     st.next_seq = st.next_seq.max(env.seq.0);
-                    st.committed_seqs.record(session, env.seq.0);
                 }
             }
         }
-        // Keep the active prefix in place until publication completes. Every
-        // read starting after these watermarks can see the committed rows.
+        // Once this epoch is visible, new folds can read the committed rows.
+        st.commit_epoch += u64::from(has_events);
+        st.publishing_events = has_events;
     }
     let apply_t = hya_proto::bench::phase::start();
-    for ((op, result), apply) in ops.iter().zip(&completion.results).zip(apply) {
-        if apply && let Ok(result) = result {
+    let mut due = Vec::new();
+    for (op, result) in ops.iter().zip(&completion.results) {
+        if let Ok(result) = result {
             for (session, env) in committed_envelopes(op, result) {
-                inner.projections.apply_envelope(session, env, false);
+                if inner.projections.apply_envelope(session, env, true) {
+                    due.push(session);
+                }
             }
             if result.snapshot_written
                 && let Some(DurableWrite::Snapshot {
@@ -1624,6 +1709,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
     ops.clear();
 
     let mut st = inner.state();
+    st.pending_snapshots.extend(due);
     let mut retained = Vec::new();
     for result in completion.results {
         let Some(mut entry) = st.queue.pop_front() else {
@@ -1646,6 +1732,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
         st.queue.push_front(entry);
     }
     st.publishing = false;
+    st.publishing_events = false;
     st.dynamic_active = false;
     if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
         halt_flusher_locked(inner, &mut st, &reason);

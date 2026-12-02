@@ -33,6 +33,16 @@ The first live subscriber allocates the `EventBus` ring. A subscription receives
 ### Projection cache budget
 
 Each open `SessionStore` shares one in-process projection cache with its clones.
+On a file-backed read-write store, the cache records the exact committed
+sequence for each verified entry. The writer advances it as commits publish.
+`read_projection_shared(session).await` returns the cached `Arc<Projection>`
+directly when its sequence matches the committed log plus any acknowledged
+in-memory tail. A cold or evicted entry and an entry invalidated by rollback
+must be verified by a SQLite fold. Session-tree deletion fences concurrent
+folds before they can repopulate the cache. Read-only connections always
+validate the anchor and read the tail from SQLite so they see commits made by
+the owning process.
+
 Idle projections are evicted in least recently used order. Turns and active
 services pin sessions through reference-counted guards. If an active projection
 cannot fit after idle eviction, the cache declines the insertion and attempts
@@ -181,11 +191,15 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
 - Snapshot writes coalesce by session within a group, keeping the
   greatest sequence and using the most recent submission to break ties. The
   upsert checks the event anchor and protects a newer row from older folds.
-  Projection reads can enqueue a snapshot and return while the writer
-  processes other work. They skip snapshots when queue capacity is unavailable
-  or a raw transaction has priority. Extension event lookups use the SQLite
-  read pool and return `StoreDegraded` while acknowledged events may still be
-  waiting for disk.
+  SQLite folds and committed appends request a checkpoint when the cached
+  projection reaches its snapshot interval. The writer coalesces deferred
+  requests by session and retries them when a raw transaction releases the
+  writer or queue capacity becomes available. Cache spills also checkpoint.
+  Extension event lookups use the SQLite read pool and return
+  `StoreDegraded` while acknowledged events may still be waiting for disk.
+- Raw transactions that access SQLite directly verify their recorded appends
+  before commit so savepoint rollbacks and reused sequences publish only
+  surviving events.
 - Session deletion, startup recovery, and Project CRUD use a raw writer
   barrier. Bulk submissions waiting behind a raw barrier return
   `StoreError::StorageTimeout` after a two-second admission deadline. This

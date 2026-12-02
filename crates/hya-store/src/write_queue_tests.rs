@@ -1591,3 +1591,163 @@ async fn extension_lookup_refuses_a_degraded_disk_only_view() {
         [session]
     );
 }
+
+#[tokio::test]
+async fn delete_epoch_rejects_an_in_flight_cold_fold() {
+    let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let queue = store.write_queue.as_ref().unwrap();
+    let session = SessionId::new();
+    let events = store
+        .append_events(session, title(session, "before deletion".into()))
+        .await
+        .unwrap();
+
+    // Pause the miss between fetching the SQLite rows and publishing them.
+    let snapshot = queue.begin_fold(session);
+    let (prepared, p, u) = store
+        .run_read_bounded("test_fold", async |conn| {
+            store.load_prepared_projection(conn, session, None).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.final_seq(), events[0].seq.0);
+    assert!(store.delete_session(session).await.unwrap());
+    assert!(matches!(
+        queue.finish_fold(session, snapshot, prepared, p, u),
+        FoldOutcome::Uncached { .. }
+    ));
+    assert!(store.projections.get(session).is_none());
+    assert_eq!(
+        store
+            .read_projection_shared(session)
+            .await
+            .unwrap()
+            .last_seq,
+        0
+    );
+}
+
+#[tokio::test]
+async fn cold_fold_and_rollback_keep_exact_watermarks_after_many_sessions() {
+    let (db, store, external) = Db::open(WRITE_TIMEOUT).await;
+    let session = SessionId::new();
+    let mut tx = store.begin_transaction().await.unwrap();
+    let event = |title: &str| Event::SessionTitled {
+        session,
+        title: title.into(),
+    };
+    let first = crate::append_event_in_transaction(&mut tx, session, event("committed"))
+        .await
+        .unwrap();
+    let history = (0..4100).map(|_| SessionId::new()).collect::<Vec<_>>();
+    for &historical in &history {
+        crate::append_event_in_transaction(
+            &mut tx,
+            historical,
+            Event::SessionTitled {
+                session: historical,
+                title: "historical".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    external.close().await.unwrap();
+    store.writer_pool.close().await;
+    drop(store);
+
+    let path = db.0.join("test.db");
+    let store = SessionStore::connect(path.to_str().unwrap()).await.unwrap();
+    let queue = store.write_queue.as_ref().unwrap();
+    let warm = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(warm.last_seq, first.seq.0);
+    for historical in history {
+        store.read_projection_shared(historical).await.unwrap();
+    }
+    assert!(Arc::ptr_eq(
+        &warm,
+        &queue.cached_projection(session).unwrap()
+    ));
+
+    for explicit in [true, false] {
+        let mut tx = store.begin_transaction().await.unwrap();
+        let pending = crate::append_event_in_transaction(&mut tx, session, event("rolled back"))
+            .await
+            .unwrap();
+        assert!(pending.seq > first.seq);
+        if explicit {
+            tx.rollback().await.unwrap();
+        } else {
+            drop(tx);
+        }
+        assert!(queue.cached_projection(session).is_none());
+        assert_eq!(store.read_projection_shared(session).await.unwrap(), warm);
+        assert!(queue.cached_projection(session).is_some());
+    }
+
+    let (seq, _) = store
+        .append_event(session, &event("writer batch"))
+        .await
+        .unwrap();
+    store.read_pool.close().await;
+    let visible = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(visible.last_seq, seq.0);
+    assert_eq!(visible.session.title.as_deref(), Some("writer batch"));
+}
+
+#[tokio::test]
+async fn savepoint_rollback_never_publishes_rolled_back_envelopes() {
+    let (db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let session = SessionId::new();
+    let titled = |title: &str| Event::SessionTitled {
+        session,
+        title: title.into(),
+    };
+    store
+        .append_event(session, &titled("initial"))
+        .await
+        .unwrap();
+    store.read_projection_shared(session).await.unwrap();
+    let reader = SessionStore::connect_read_only(db.0.join("test.db").to_str().unwrap())
+        .await
+        .unwrap();
+    reader.read_projection_shared(session).await.unwrap();
+
+    for reuse_sequence in [false, true] {
+        let mut tx = store.begin_transaction().await.unwrap();
+        let before = crate::append_event_in_transaction(&mut tx, session, titled("survives"))
+            .await
+            .unwrap();
+        sqlx::query("SAVEPOINT inner_append")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let phantom = crate::append_event_in_transaction(&mut tx, session, titled("rolled back"))
+            .await
+            .unwrap();
+        sqlx::query("ROLLBACK TO inner_append")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (expected, title) = if reuse_sequence {
+            let reused = crate::append_event_in_transaction(&mut tx, session, titled("reused"))
+                .await
+                .unwrap();
+            assert_eq!(reused.seq, phantom.seq);
+            (reused, "reused")
+        } else {
+            (before, "survives")
+        };
+        tx.commit().await.unwrap();
+        let rw = store.read_projection_shared(session).await.unwrap();
+        let ro = reader.read_projection_shared(session).await.unwrap();
+        assert_eq!(rw, ro);
+        assert_eq!(rw.last_seq, expected.seq.0);
+        assert_eq!(rw.session.title.as_deref(), Some(title));
+        assert!(Arc::ptr_eq(
+            &rw,
+            &store.read_projection_shared(session).await.unwrap()
+        ));
+    }
+}

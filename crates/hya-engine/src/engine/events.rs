@@ -244,6 +244,9 @@ impl SessionEngine {
             let deliveries = self.publish_committed(envelopes);
             drop(completion);
             self.deliver_committed(deliveries).await;
+            // A projection cache hit no longer suspends the turn, so yield here to let
+            // bus subscribers see the result before the next step reconciles the workspace.
+            tokio::task::yield_now().await;
         } else {
             let engine = self.clone();
             let activation = activation_hook_for(session);
