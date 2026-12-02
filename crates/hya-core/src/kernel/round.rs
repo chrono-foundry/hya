@@ -353,7 +353,8 @@ async fn drain(
     let mut checkpoint: Option<ReasoningTimer> = None;
     let mut expired = None;
     let mut live = LiveDeltas::default();
-    let mut batch = Vec::new().into_iter();
+    let mut incoming = Vec::new().into_iter();
+    let mut batch = Vec::new();
     loop {
         if drained.saw_text_part || drained.saw_tool_start || drained.finish.is_some() {
             checkpoint = None;
@@ -386,11 +387,11 @@ async fn drain(
             ready = async {
                 let next = async {
                     loop {
-                        if let Some(event) = batch.next() {
+                        if let Some(event) = incoming.next() {
                             return Some(Ok(event));
                         }
                         match stream.next().await? {
-                            Ok(events) => batch = events.into_iter(),
+                            Ok(events) => incoming = events.into_iter(),
                             Err(error) => return Some(Err(error)),
                         }
                     }
@@ -435,7 +436,10 @@ async fn drain(
             Err(error) => {
                 live.flush_all(emit);
                 // Keep what streamed before the failure.
-                persist_open(emit, session, message, drained).await?;
+                persist_open(session, message, drained, &mut batch);
+                if !batch.is_empty() {
+                    emit.emit(session, batch).await?;
+                }
                 return Err(error.into());
             }
         };
@@ -456,7 +460,8 @@ async fn drain(
             Event::TextStart { part, .. } => {
                 drained.saw_text_part = true;
                 drained.text.0.push((part, String::new()));
-                emit.live(event);
+                emit.live(event.clone());
+                batch.push(event);
             }
             Event::TextDelta {
                 part, ref delta, ..
@@ -488,20 +493,20 @@ async fn drain(
                     body = replacement;
                 }
                 emit.live(event);
-                emit.emit(session, text_events(session, message, part, body))
-                    .await?;
+                batch.extend(text_tail(session, message, part, body));
             }
             Event::ToolInputStart { .. } => {
-                // The durable append can suspend the drain past its timer.
                 live.flush_all(emit);
                 drained.saw_tool_start = true;
-                emit.emit(session, vec![event]).await?;
+                emit.live(event.clone());
+                batch.push(event);
             }
             Event::ToolInputDelta { .. } => live.push(emit, event),
             Event::ReasoningStart { part, .. } => {
                 live.flush_all(emit);
                 drained.reasoning.0.push((part, String::new()));
-                emit.emit(session, vec![event]).await?;
+                emit.live(event.clone());
+                batch.push(event);
             }
             Event::ReasoningDelta { part, delta, .. } => {
                 if !(delta.is_empty()
@@ -544,11 +549,13 @@ async fn drain(
                 if provider_data.is_some() {
                     drained.replayable.push(part);
                 }
-                emit.emit(
+                batch.extend(reasoning_events(
                     session,
-                    reasoning_events(session, message, part, body, provider_data),
-                )
-                .await?;
+                    message,
+                    part,
+                    body,
+                    provider_data,
+                ));
             }
             Event::ToolCallRequested {
                 part,
@@ -565,63 +572,52 @@ async fn drain(
                     name: name.to_string(),
                     input: input.clone(),
                 });
-                emit.emit(session, vec![event]).await?;
+                batch.push(event);
             }
             event => {
                 live.flush_all(emit);
-                emit.emit(session, vec![event]).await?;
+                batch.push(event);
             }
         }
     }
     live.flush_all(emit);
-    persist_open(emit, session, message, drained).await?;
+    persist_open(session, message, drained, &mut batch);
     if drained.deadline_cut.is_some() && !drained.replayable.is_empty() {
         // No answer or call of the cut step follows its reasoning, and a route
         // that replays the reasoning would pair it with a later step's: keep
         // the text, drop the replay data (docs/kernel.md).
-        let strip = drained
-            .replayable
-            .iter()
-            .map(|&part| Event::ReasoningEnd {
-                session,
-                message,
-                part,
-                provider_data: None,
-            })
-            .collect();
-        emit.emit(session, strip).await?;
-    }
-    Ok(())
-}
-
-/// Persist text and reasoning parts whose end never arrived.
-async fn persist_open(
-    emit: &dyn Emit,
-    session: SessionId,
-    message: MessageId,
-    drained: &mut Drained,
-) -> Result<(), CoreError> {
-    for (part, body) in std::mem::take(&mut drained.text.0) {
-        emit.emit(session, text_events(session, message, part, body))
-            .await?;
-    }
-    for (part, body) in std::mem::take(&mut drained.reasoning.0) {
-        emit.emit(
-            session,
-            reasoning_events(session, message, part, body, None),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-fn text_events(session: SessionId, message: MessageId, part: PartId, text: String) -> Vec<Event> {
-    vec![
-        Event::TextStart {
+        batch.extend(drained.replayable.iter().map(|&part| Event::ReasoningEnd {
             session,
             message,
             part,
-        },
+            provider_data: None,
+        }));
+    }
+    if !drained.tool_calls.is_empty() && drained.finish != Some(FinishReason::Cancelled) {
+        emit.emit_before_tools(session, batch).await?;
+    } else if !batch.is_empty() {
+        emit.emit(session, batch).await?;
+    }
+    Ok(())
+}
+
+/// Finish compacting text and reasoning parts whose end never arrived.
+fn persist_open(
+    session: SessionId,
+    message: MessageId,
+    drained: &mut Drained,
+    batch: &mut Vec<Event>,
+) {
+    for (part, body) in std::mem::take(&mut drained.text.0) {
+        batch.extend(text_tail(session, message, part, body));
+    }
+    for (part, body) in std::mem::take(&mut drained.reasoning.0) {
+        batch.extend(reasoning_events(session, message, part, body, None));
+    }
+}
+
+fn text_tail(session: SessionId, message: MessageId, part: PartId, text: String) -> Vec<Event> {
+    vec![
         Event::TextReplace {
             session,
             message,

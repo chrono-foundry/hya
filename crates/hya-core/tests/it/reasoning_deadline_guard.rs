@@ -202,6 +202,14 @@ impl Emit for Log {
         Ok(())
     }
 
+    async fn emit_before_tools(
+        &self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<(), CoreError> {
+        self.emit(session, events).await
+    }
+
     fn live(&self, event: Event) {
         self.0.lock().unwrap().push(event);
     }

@@ -1171,16 +1171,20 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
             .run_turn(session, &agent, CancellationToken::new())
             .await
     });
-    let delta = tokio::time::timeout(Duration::from_secs(5), async {
+    let (start, delta) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut start = None;
         loop {
             let env = live.recv().await.unwrap();
-            if matches!(env.event, Event::ToolInputDelta { .. }) {
-                break env;
+            match env.event {
+                Event::ToolInputStart { .. } => start = Some(env),
+                Event::ToolInputDelta { .. } => break (start.unwrap(), env),
+                _ => {}
             }
         }
     })
     .await
     .unwrap();
+    assert_eq!(start.seq.0, 0);
     assert_eq!(delta.seq.0, 0);
     assert!(
         matches!(&delta.event, Event::ToolInputDelta { delta, .. } if delta == &input.to_string())
@@ -1189,16 +1193,11 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
 
     let mut late = engine.bus().subscribe();
     let pending = engine.store().replay(session).await.unwrap();
-    assert_eq!(
-        pending
-            .iter()
-            .filter(|e| matches!(e.event, Event::ToolInputStart { .. }))
-            .count(),
-        1
-    );
     assert!(!pending.iter().any(|e| matches!(
         e.event,
-        Event::ToolInputDelta { .. } | Event::ToolCallRequested { .. }
+        Event::ToolInputStart { .. }
+            | Event::ToolInputDelta { .. }
+            | Event::ToolCallRequested { .. }
     )));
     resume.notify_one();
     assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Stop);
@@ -1209,6 +1208,7 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
             .iter()
             .any(|e| matches!(e.event, Event::ToolInputDelta { .. }))
     );
+    assert_eq!(replay.iter().filter(|e| e.event == start.event).count(), 1);
     let find_input = |events: &[Envelope]| {
         events.iter().find_map(|e| match &e.event {
             Event::ToolCallRequested { input, .. } => Some(input.clone()),

@@ -25,6 +25,7 @@ use crate::hooks::{
 };
 use crate::kernel::ToolCall;
 use crate::runtime_registry::CompiledResourceView;
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 
 /// One round's tool calls.
 pub(super) struct TurnToolGate<'a> {
@@ -133,11 +134,12 @@ impl TurnToolGate<'_> {
             }
         }
         if own_call {
-            engine
-                .emit_for_actor(
+            let envelopes = engine
+                .store
+                .commit_durable(
                     actor_claim,
                     session,
-                    Event::ToolCallRequested {
+                    vec![Event::ToolCallRequested {
                         session,
                         message,
                         part: tc.part,
@@ -145,9 +147,10 @@ impl TurnToolGate<'_> {
                         name: ToolName::new(tc.name.as_str()),
                         input: tc.input.clone(),
                         provider_data: None,
-                    },
+                    }],
                 )
                 .await?;
+            engine.emit_committed(envelopes).await;
         }
         let input_for_after = has_after_hooks.then(|| tc.input.clone());
         let started = std::time::Instant::now();
@@ -401,7 +404,7 @@ impl TurnToolGate<'_> {
         // the tool's own change, not an external one; the capture still sees
         // the tool's own result.
         let cap_t = hya_proto::bench::phase::start();
-        let (changed, stamps) = Box::pin(file_capture.finish(
+        let (blobs, changed, stamps) = Box::pin(file_capture.finish(
             &engine.store,
             session,
             message,
@@ -411,11 +414,27 @@ impl TurnToolGate<'_> {
         ))
         .await?;
         hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
-        if let Some(changed) = changed {
-            engine.emit_for_actor(actor_claim, session, changed).await?;
-        }
+        let mut events: Vec<_> = changed.into_iter().collect();
+        let replaced = replacement.is_some();
+        let mut result = replacement.unwrap_or(result);
         if hooks_unhealthy {
+            if !events.is_empty() {
+                engine
+                    .emit_tool_result_with_staged(
+                        actor_claim,
+                        session,
+                        ToolResultBatch {
+                            blobs,
+                            events,
+                            staged: Vec::new(),
+                        },
+                    )
+                    .await?;
+            }
             return Err(CoreError::Cancelled);
+        }
+        if let Ok(output) = &mut result {
+            artifact_guard.remove_unowned_path(output);
         }
         let mut stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
         stamps_by_path.extend(stamps.into_iter().map(|file| (file.path.clone(), file)));
@@ -424,34 +443,44 @@ impl TurnToolGate<'_> {
         // with it (an acknowledgement) is dropped, and the round's later
         // results get no notice of it either.
         let withheld = notices != hya_tool::Notices::Allowed;
-        if withheld && replacement.is_some() {
+        if withheld && replaced {
             staged.clear();
         }
-        state.defer_notices |=
-            notices == hya_tool::Notices::NotInRound || (withheld && replacement.is_some());
-        let result = replacement.unwrap_or(result);
-        let tool_succeeded = result.is_ok();
+        state.defer_notices |= notices == hya_tool::Notices::NotInRound || (withheld && replaced);
+        // Cap every tool after hooks, before durable publication. User-issued
+        // shell turns cap in place without spilling to the artifact store.
+        let result = result.map(|output| {
+            if own_call {
+                hya_core::output_cap::cap_tool_output_with_policy(output, result_policy)
+            } else {
+                hya_core::output_cap::cap_tool_output_spilling(
+                    output,
+                    result_policy,
+                    &engine.artifacts.store(binding.workdir()),
+                    tc.name.as_str(),
+                )
+            }
+        });
+        let retains_artifact = result
+            .as_ref()
+            .is_ok_and(|output| artifact_guard.retained_by(output));
+        let cleanup_error = if retains_artifact {
+            None
+        } else {
+            artifact_guard.discard().err()
+        };
+        let tool_succeeded = result.is_ok() && cleanup_error.is_none();
         let error_text = result.as_ref().err().map(ToString::to_string);
         state.done |= ends_turn && tool_succeeded;
-        let (event, retains_artifact) = match result {
-            Ok(mut output) => {
-                artifact_guard.remove_unowned_path(&mut output);
-                if !artifact_guard.retained_by(&output) {
-                    artifact_guard.discard()?;
-                }
-                // Cap every tool (builtin/MCP/plugin) after hooks and
-                // immediately before durable Event publication. User-issued
-                // shell turns cap in-place without spilling to `.hya/tool-output/`.
-                let mut output = if own_call {
-                    hya_core::output_cap::cap_tool_output_with_policy(output, result_policy)
-                } else {
-                    hya_core::output_cap::cap_tool_output_spilling(
-                        output,
-                        result_policy,
-                        &engine.artifacts.store(binding.workdir()),
-                        tc.name.as_str(),
-                    )
+        let event = match (cleanup_error.as_ref(), result) {
+            (Some(error), _) => {
+                let value = match error {
+                    CoreError::Tool(error) => Some(tool_error_value(error)),
+                    _ => None,
                 };
+                tc.error_event(session, message, error.to_string(), value)
+            }
+            (None, Ok(mut output)) => {
                 // Deadline notices ride the same result tail; after-hooks
                 // appended theirs during `apply_tool_execute_after_hooks`.
                 if !state.done
@@ -465,19 +494,14 @@ impl TurnToolGate<'_> {
                         append_steer_notice(&mut output, &format!("\n\n{clock}"));
                     }
                 }
-                let retains_artifact = artifact_guard.retained_by(&output);
-                (
-                    tc.result_event(session, message, output, time_ms),
-                    retains_artifact,
-                )
+                tc.result_event(session, message, output, time_ms)
             }
-            Err(e) => {
-                artifact_guard.discard()?;
-                (
-                    tc.error_event(session, message, e.to_string(), Some(tool_error_value(&e))),
-                    false,
-                )
-            }
+            (None, Err(error)) => tc.error_event(
+                session,
+                message,
+                error.to_string(),
+                Some(tool_error_value(&error)),
+            ),
         };
         // Staged events commit only with a successful result; dropped ones
         // take their callbacks with them.
@@ -489,7 +513,7 @@ impl TurnToolGate<'_> {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut events = vec![event];
+        events.push(event);
         events.extend(observation(
             session,
             false,
@@ -497,7 +521,15 @@ impl TurnToolGate<'_> {
         ));
         let emit_t = hya_proto::bench::phase::start();
         engine
-            .emit_tool_result_with_staged(actor_claim, session, events, extra)
+            .emit_tool_result_with_staged(
+                actor_claim,
+                session,
+                ToolResultBatch {
+                    blobs,
+                    events,
+                    staged: extra,
+                },
+            )
             .await?;
         hya_proto::bench::phase::end(hya_proto::bench::phase::EMIT_RESULT, emit_t);
         callbacks
@@ -506,8 +538,9 @@ impl TurnToolGate<'_> {
             .for_each(|on_commit| on_commit());
         if retains_artifact {
             artifact_guard.disarm();
-        } else {
-            artifact_guard.discard()?;
+        }
+        if let Some(error) = cleanup_error {
+            return Err(error);
         }
         Ok((tool_succeeded, error_text))
     }

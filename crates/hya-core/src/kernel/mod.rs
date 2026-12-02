@@ -219,7 +219,13 @@ fn replays_last_step_reasoning(
 pub trait Emit: Send + Sync {
     /// Append `events` to the session log as one batch, then publish them.
     async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError>;
-    /// Publish without persisting (text and reasoning deltas).
+    /// Commit the round's events durably before dispatching any tool.
+    async fn emit_before_tools(
+        &self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<(), CoreError>;
+    /// Publish without persisting (part starts and deltas).
     fn live(&self, event: Event);
 }
 
@@ -328,6 +334,9 @@ async fn execute_calls(
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
     for call in calls {
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Some(error) = invalid_tool_arguments(&call.input) {
             let outcome = Err(format!(
                 "arguments are not valid JSON: {error}. Nothing was run; call the tool \
@@ -361,9 +370,6 @@ async fn execute_calls(
             model_todo(scope, call).await?;
         } else {
             gate.call(call).await?;
-        }
-        if cancel.is_cancelled() {
-            break;
         }
     }
     Ok(())

@@ -9,7 +9,40 @@
 use hya_proto::{Envelope, Event, SessionId};
 use sqlx::Row;
 
-use crate::{SessionStore, StoreError};
+use crate::{SessionStore, StoreError, StoreTransaction};
+
+/// A content-addressed file blob, as (hash, bytes).
+pub type FileBlob = (String, Vec<u8>);
+
+impl StoreTransaction<'_> {
+    /// Store a blob in this transaction, alongside any events referencing it.
+    pub async fn put_file_blob(
+        &mut self,
+        session: SessionId,
+        hash: &str,
+        content: &[u8],
+    ) -> Result<(), StoreError> {
+        insert_file_blob(&mut **self, session, hash, content).await
+    }
+}
+
+pub(crate) async fn insert_file_blob<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+    session: SessionId,
+    hash: &'a str,
+    content: &'a [u8],
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
+    )
+    .bind(session.storage_key())
+    .bind(hash)
+    .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
+    .bind(content)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
 
 impl SessionStore {
     /// Store `content` under `hash` for `session`. Storing an existing hash
@@ -33,18 +66,7 @@ impl SessionStore {
                 .await
                 .map(drop);
         }
-        let size = i64::try_from(content.len()).unwrap_or(i64::MAX);
-        sqlx::query(
-            "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) \
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(session.storage_key())
-        .bind(hash)
-        .bind(size)
-        .bind(content)
-        .execute(&self.writer_pool)
-        .await?;
-        Ok(())
+        insert_file_blob(&self.writer_pool, session, hash, content).await
     }
 
     /// Store `blobs` (`(hash, content)`) and append `events` for `session` in
@@ -56,8 +78,22 @@ impl SessionStore {
     pub async fn append_events_with_blobs(
         &self,
         session: SessionId,
-        blobs: &[(String, Vec<u8>)],
+        blobs: &[FileBlob],
         events: Vec<Event>,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        let events = events.into_iter().map(|ev| (session, ev)).collect();
+        self.append_events_batch_with_blobs(session, blobs.to_vec(), events)
+            .await
+    }
+
+    /// Submit one atomic batch of blobs for `session` and events on their
+    /// respective sessions. Like other queued appends this can acknowledge
+    /// from memory during a storage stall.
+    pub async fn append_events_batch_with_blobs(
+        &self,
+        session: SessionId,
+        blobs: Vec<FileBlob>,
+        events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
         if let Some(queue) = &self.write_queue {
             queue.check_payload_bytes(
@@ -66,31 +102,19 @@ impl SessionStore {
                     .map(|(hash, content)| hash.len() + content.len())
                     .sum(),
             )?;
-            let blob_rows = blobs
-                .iter()
-                .map(|(hash, content)| (session, hash.clone(), content.clone()))
+            let blobs = blobs
+                .into_iter()
+                .map(|(hash, content)| (session, hash, content))
                 .collect();
-            let event_rows = events.into_iter().map(|ev| (session, ev)).collect();
-            return queue.submit(blob_rows, event_rows).await;
+            return queue.submit(blobs, events).await;
         }
-        let key = session.storage_key();
         let mut tx = self.begin_transaction().await?;
         for (hash, content) in blobs {
-            let size = i64::try_from(content.len()).unwrap_or(i64::MAX);
-            sqlx::query(
-                "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) \
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(&key)
-            .bind(hash)
-            .bind(size)
-            .bind(content.as_slice())
-            .execute(&mut *tx)
-            .await?;
+            tx.put_file_blob(session, &hash, &content).await?;
         }
         let mut envelopes = Vec::with_capacity(events.len());
-        for event in events {
-            envelopes.push(crate::append_event_in_transaction(&mut tx, session, event).await?);
+        for (target, event) in events {
+            envelopes.push(crate::append_event_in_transaction(&mut tx, target, event).await?);
         }
         tx.commit().await?;
         Ok(envelopes)

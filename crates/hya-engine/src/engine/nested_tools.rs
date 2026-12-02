@@ -30,6 +30,7 @@ use crate::TurnBinding;
 use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::hooks::HookChain;
 use crate::runtime_registry::CompiledResourceView;
+use crate::store_bridge::ToolResultBatch;
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -162,7 +163,7 @@ impl NestedTools for TurnNestedTools {
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
-        let (changed, stamps) = Box::pin(capture.finish(
+        let (blobs, changed, stamps) = Box::pin(capture.finish(
             &self.engine.store,
             self.session,
             self.message,
@@ -174,7 +175,15 @@ impl NestedTools for TurnNestedTools {
         .map_err(core_error)?;
         if let Some(changed) = changed {
             self.engine
-                .emit_for_actor(self.actor_claim.as_ref(), self.session, changed)
+                .emit_tool_result_with_staged(
+                    self.actor_claim.as_ref(),
+                    self.session,
+                    ToolResultBatch {
+                        blobs,
+                        events: vec![changed],
+                        staged: Vec::new(),
+                    },
+                )
                 .await
                 .map_err(core_error)?;
         }

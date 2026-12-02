@@ -3,8 +3,8 @@
 //! Before a file-changing tool runs, the kernel captures the prior content of
 //! the files it may change; after the call it compares, stores the prior
 //! content of every file that actually changed as a per-session
-//! content-addressed blob (`SessionStore::put_file_blob`), and appends one
-//! `FilesChanged` event naming the blobs.
+//! content-addressed blob, and prepares one `FilesChanged` event naming the
+//! blobs for the host to commit with the result.
 //!
 //! Coverage:
 //! - `write`, `edit`: the `path` (`file_path`) argument.
@@ -33,11 +33,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_proto::event::FileStamp;
 use hya_proto::{Event, FileChange, FileState, MessageId, SessionId, ToolCallId};
-use hya_store::SessionStore;
+use hya_store::{FileBlob, SessionStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
+
+/// Prepared blobs, revert event, and workspace observations for a completed tool.
+pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
 
 /// Largest file whose content is kept for revert.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -140,7 +143,7 @@ impl FileCapture {
         ))
     }
 
-    /// Return the revert snapshot and stamps once the tool has ended.
+    /// Prepare the revert snapshot and stamps once the tool has ended.
     /// A failed mutation can still leave changed files behind.
     pub async fn finish(
         self,
@@ -150,9 +153,9 @@ impl FileCapture {
         call: ToolCallId,
         output: Option<&Value>,
         workspace: (&super::WorkspaceWatches, &Path),
-    ) -> Result<(Option<Event>, Vec<FileStamp>), CoreError> {
+    ) -> Result<CapturedFiles, CoreError> {
         if matches!(self.0, Capture::None) {
-            return Ok((None, Vec::new()));
+            return Ok((Vec::new(), None, Vec::new()));
         }
         let (watches, workdir) = workspace;
         let mut watch = if matches!(self.0, Capture::Shell(_)) {
@@ -168,7 +171,7 @@ impl FileCapture {
         } else {
             watches.tool_cut(workdir, session).await
         };
-        let (event, stamps) = self
+        let (blobs, event, stamps) = self
             .finish_at(
                 store,
                 session,
@@ -179,7 +182,7 @@ impl FileCapture {
             )
             .await?;
         watch.tool_observed(&stamps);
-        Ok((event, stamps))
+        Ok((blobs, event, stamps))
     }
 
     async fn finish_at(
@@ -190,10 +193,10 @@ impl FileCapture {
         call: ToolCallId,
         output: Option<&Value>,
         shell_changes: Vec<FileStamp>,
-    ) -> Result<(Option<Event>, Vec<FileStamp>), CoreError> {
+    ) -> Result<CapturedFiles, CoreError> {
         let mut stamps = Vec::new();
         let (changed, observed) = match self.0 {
-            Capture::None => return Ok((None, stamps)),
+            Capture::None => return Ok((Vec::new(), None, stamps)),
             Capture::Read { path, grep_workdir } => {
                 if let Some(output) = output {
                     let mut paths: BTreeSet<PathBuf> = path.into_iter().collect();
@@ -217,7 +220,7 @@ impl FileCapture {
                         }
                     }
                 }
-                return Ok((None, stamps));
+                return Ok((Vec::new(), None, stamps));
             }
             Capture::Paths(paths) => {
                 let mut changed = Vec::new();
@@ -254,18 +257,20 @@ impl FileCapture {
             }
         };
         if changed.is_empty() {
-            return Ok((None, stamps));
+            return Ok((Vec::new(), None, stamps));
         }
         let mut budget = BlobBudget::lazy();
+        let mut blobs = Vec::new();
         let mut files = Vec::with_capacity(changed.len());
         for (path, prior) in changed {
             files.push(FileChange {
                 path: path.to_string_lossy().into_owned(),
-                before: budget.keep_prior(store, session, prior).await?,
+                before: budget.keep_prior(store, session, prior, &mut blobs).await?,
                 observed,
             });
         }
         Ok((
+            blobs,
             Some(Event::FilesChanged {
                 session,
                 message,
@@ -711,8 +716,14 @@ impl BlobBudget {
         session: SessionId,
         path: &Path,
     ) -> Result<FileState, CoreError> {
-        self.keep_prior(store, session, read_prior(path).await)
-            .await
+        let mut blobs = Vec::new();
+        let state = self
+            .keep_prior(store, session, read_prior(path).await, &mut blobs)
+            .await?;
+        if let Some((hash, content)) = blobs.pop() {
+            store.put_file_blob(session, &hash, &content).await?;
+        }
+        Ok(state)
     }
 
     async fn keep_prior(
@@ -720,6 +731,7 @@ impl BlobBudget {
         store: &SessionStore,
         session: SessionId,
         prior: Prior,
+        blobs: &mut Vec<FileBlob>,
     ) -> Result<FileState, CoreError> {
         let bytes = match prior {
             Prior::Absent | Prior::NotFile => return Ok(FileState::Absent),
@@ -769,8 +781,7 @@ impl BlobBudget {
             });
         }
         let hash = content_hash(&bytes);
-        // Blobs stay unreferenced until the corresponding event commits.
-        store.put_file_blob(session, &hash, &bytes).await?;
+        blobs.push((hash.clone(), bytes));
         self.state = BudgetState::Loaded(used.saturating_add(size));
         Ok(FileState::Stored { hash, size })
     }
@@ -969,7 +980,7 @@ mod tests {
         // `file_blob_bytes` query fails with SQLITE_CANTOPEN.
         std::fs::remove_file(&db).unwrap();
 
-        let (event, _stamps) = capture
+        let (blobs, event, _stamps) = capture
             .finish_at(
                 &store,
                 session,
@@ -980,6 +991,7 @@ mod tests {
             )
             .await
             .expect("edit must continue when initial blob-budget read fails");
+        assert!(blobs.is_empty());
         match event.expect("FilesChanged event") {
             Event::FilesChanged { files, .. } => {
                 assert_eq!(files.len(), 1);
@@ -1093,7 +1105,7 @@ mod tests {
         tokio::fs::write(&file, b"after").await.unwrap();
 
         let _stall = ShmReadStall::acquire(&db);
-        let (event, _stamps) = tokio::time::timeout(
+        let (blobs, event, _stamps) = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             capture.finish_at(
                 &store,
@@ -1107,6 +1119,7 @@ mod tests {
         .await
         .expect("stalled blob budget read must cut off at READ_TIMEOUT")
         .expect("stalled blob budget read must omit rather than abort");
+        assert!(blobs.is_empty());
         match event.expect("FilesChanged event") {
             Event::FilesChanged { files, .. } => {
                 assert_eq!(files.len(), 1);
@@ -1156,7 +1169,7 @@ mod tests {
 
         // Lock shm so any `file_blob_bytes` read would stall for `READ_TIMEOUT` (5s).
         let _stall = ShmReadStall::acquire(&db);
-        let (event, _stamps) = tokio::time::timeout(
+        let (blobs, event, _stamps) = tokio::time::timeout(
             std::time::Duration::from_millis(80),
             capture.finish_at(
                 &store,
@@ -1170,6 +1183,7 @@ mod tests {
         .await
         .expect("Prior::Absent must not query file_blob_bytes")
         .unwrap();
+        assert!(blobs.is_empty());
         match event.expect("FilesChanged event") {
             Event::FilesChanged { files, .. } => {
                 assert_eq!(files.len(), 1);

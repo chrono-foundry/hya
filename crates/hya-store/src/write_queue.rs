@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hya_proto::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
-use sqlx::{Connection as _, Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::StoreError;
@@ -399,27 +399,58 @@ struct DropStop(Arc<Inner>);
 pub(crate) struct RawTxGuard {
     inner: Arc<Inner>,
     active: bool,
-    max_seq: u64,
-    recorded_sessions: HashMap<SessionId, u64>,
-    confirmed_commit: bool,
 }
 
 impl RawTxGuard {
-    pub(crate) fn record_event(&mut self, session: SessionId, seq: u64) {
-        self.max_seq = self.max_seq.max(seq);
-        self.recorded_sessions
-            .entry(session)
-            .and_modify(|max| *max = (*max).max(seq))
-            .or_insert(seq);
+    pub(crate) fn finish_commit(self, committed: &[(SessionId, Envelope)]) {
+        let mut st = self.inner.state();
+        for (session, env) in committed {
+            st.next_seq = st.next_seq.max(env.seq.0);
+            st.committed_seqs.record(*session, env.seq.0);
+            self.inner.projections.apply_envelope(*session, env, false);
+        }
     }
 
-    pub(crate) fn finish_commit(mut self, committed: &[(SessionId, Envelope)]) {
-        self.confirmed_commit = true;
-        if !committed.is_empty() {
-            let mut st = self.inner.state();
-            for (session, env) in committed {
-                st.committed_seqs.record(*session, env.seq.0);
-                self.inner.projections.apply_envelope(*session, env, false);
+    // The single writer connection processes the dropped transaction's rollback
+    // before this read. The barrier still prevents queue sequence assignment.
+    pub(crate) async fn resolve_commit(
+        self,
+        committed: &[(SessionId, Envelope)],
+    ) -> Result<bool, StoreError> {
+        let Some((session, last)) = committed.last() else {
+            return Ok(false);
+        };
+        let result = run_with_timeout("resolve_raw_commit", self.inner.write_timeout, async {
+            let row = sqlx::query("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
+                .bind(last.seq.0 as i64)
+                .fetch_optional(&self.inner.writer_pool)
+                .await?;
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let matches = row.try_get::<Vec<u8>, _>(0)? == session.storage_key()
+                && row.try_get::<i64, _>(2)? == last.ts_millis
+                && serde_json::from_str::<Event>(&row.try_get::<String, _>(1)?)? == last.event;
+            if matches {
+                Ok(true)
+            } else {
+                Err(StoreError::InvalidEvent(format!(
+                    "conflicting raw commit at sequence {}",
+                    last.seq.0
+                )))
+            }
+        })
+        .await;
+        match result {
+            Ok(true) => {
+                self.finish_commit(committed);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                let mut st = self.inner.state();
+                halt_flusher_locked(&self.inner, &mut st, &error.to_string());
+                Err(error)
             }
         }
     }
@@ -428,15 +459,6 @@ impl RawTxGuard {
 impl Drop for RawTxGuard {
     fn drop(&mut self) {
         let mut st = self.inner.state();
-        st.next_seq = st.next_seq.max(self.max_seq);
-        if !self.confirmed_commit && !self.recorded_sessions.is_empty() {
-            for (&session, &seq) in &self.recorded_sessions {
-                st.committed_seqs.record(session, seq);
-            }
-            self.inner
-                .projections
-                .remove_all(self.recorded_sessions.keys().copied());
-        }
         if self.active {
             st.raw_tx_active = false;
             st.interactive_streak = 0;
@@ -686,9 +708,6 @@ impl WriteQueue {
             RawTxGuard {
                 inner: Arc::clone(inner),
                 active: false,
-                max_seq: 0,
-                recorded_sessions: HashMap::new(),
-                confirmed_commit: false,
             }
         };
         loop {
@@ -1691,15 +1710,7 @@ async fn write_submission(
             .await?;
     }
     for (session, hash, content) in &op.blobs {
-        sqlx::query(
-            "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
-        )
-        .bind(session.storage_key())
-        .bind(hash)
-        .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
-        .bind(content.as_slice())
-        .execute(&mut **tx)
-        .await?;
+        crate::file_blob::insert_file_blob(&mut **tx, *session, hash, content).await?;
     }
     for (session, envelope, payload) in &op.events {
         crate::insert_event_in_tx(

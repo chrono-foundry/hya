@@ -45,6 +45,7 @@ use runtime_owner::RuntimeOwnerState;
 pub use bundle_claim::BundleClaim;
 pub use bundle_state::BundleStateEntry;
 pub use error::StoreError;
+pub use file_blob::FileBlob;
 pub use handoff::PendingResume;
 pub use hya_proto::OwnerRunId;
 pub use paths::user_cache_dir;
@@ -1259,9 +1260,6 @@ impl<'a> StoreTransaction<'a> {
     }
 
     pub(crate) fn record_event(&mut self, session: SessionId, envelope: Envelope) {
-        if let Some(guard) = &mut self.guard {
-            guard.record_event(session, envelope.seq.0);
-        }
         self.committed_events.push((session, envelope));
     }
 
@@ -1287,8 +1285,11 @@ impl<'a> StoreTransaction<'a> {
                     Ok(())
                 }
                 Err(error) => {
-                    drop(guard);
-                    Err(StoreError::from(error))
+                    if guard.resolve_commit(&committed_events).await? {
+                        Ok(())
+                    } else {
+                        Err(StoreError::from(error))
+                    }
                 }
             }
         });

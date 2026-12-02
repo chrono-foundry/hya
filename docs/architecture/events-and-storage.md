@@ -167,3 +167,39 @@ The queue includes both lanes and the active batch. An oversized payload can
 make actual bytes exceed charged bytes.
 `append_interactive_event(session: SessionId, event: Event) -> Result<Vec<Envelope>, StoreError>`
 uses the reserved lane when the store has a file-backed writer.
+
+### Tool request and result transactions
+
+The kernel publishes tool input starts and deltas at `seq = 0` as the model
+streams arguments. The server sends the durable start and request with the
+same part ID, so clients can update the live part in place. The kernel
+records part starts in arrival order and compacts text and reasoning,
+then commits the round's events as one ordered batch before executing a
+tool. Cancellation at the commit barrier leaves the requests for turn
+finalization to close. A cancelled or failed stream
+flushes the events and partial text and reasoning it collected. The
+dispatch path waits for SQLite commit even when the append queue can
+acknowledge other events in memory.
+
+For example, when a model requests `edit` and then `read` in one round, the
+two requests commit together. The edit's original file blob,
+`FilesChanged`, `ToolResult` (or `ToolError`), any `FilesObserved`, and any
+after-hook events staged with a successful result commit together before the
+read runs. Staged callbacks run after commit and event publication. Each
+serial call completes this sequence before the next begins. If Bash artifact
+cleanup fails, the snapshot and observations commit with the cleanup
+`ToolError`. The failure drops staged events and callbacks.
+
+The engine implements `Emit::emit_before_tools(session: SessionId, events:
+Vec<Event>) -> Result<(), CoreError>` via a durable store transaction.
+For results, `SessionStoreExt::commit_tool_results(claim: Option<&ActorClaim>,
+session: SessionId, results: Vec<ToolResultBatch>) -> Result<Vec<Envelope>,
+CoreError>` commits all supplied batches atomically. Each
+`ToolResultBatch` has `blobs: Vec<FileBlob>` (hash and bytes),
+`events: Vec<Event>` for the source session, and `staged: Vec<Event>` for the
+sessions named in the events. Envelopes follow batch order, with the
+source session's events preceding each batch's staged events. An optional
+actor claim is checked in the same transaction. Fenced and staged batches
+wait for SQLite commit. Other batches use the append queue's normal
+acknowledgment policy during storage faults. The caller publishes the
+returned envelopes and runs the corresponding callbacks.
