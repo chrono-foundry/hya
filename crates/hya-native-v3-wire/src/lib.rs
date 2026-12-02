@@ -1,6 +1,7 @@
 //! Native ABI v3 wire types and C layouts for host and bundle implementations.
 
 pub mod ffi;
+pub mod handles;
 
 /// Assignments from the protobuf service and method options.
 pub mod dispatch {

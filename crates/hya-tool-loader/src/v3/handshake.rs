@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use hya_native_v3_wire::{dispatch, wire};
 use sha2::{Digest as _, Sha256};
 
+use super::generation::{Anchor, Lifecycle};
+use super::rpc::{HostRpc, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
 use wire::handshake::{
     DescribeResponse, InterfaceGrant, NegotiateRequest, UnavailableInterface, UnavailableReason,
@@ -16,7 +18,6 @@ use wire::handshake::{
 
 static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
-static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn load(
     payload: &[u8],
@@ -24,6 +25,7 @@ pub(super) fn load(
     bundle_id: &str,
     version: &str,
     providers: bool,
+    rpc: HostRpc,
 ) -> Result<LoadedV3, V3Failure> {
     let digest: [u8; 32] = Sha256::digest(payload).into();
     let actual = digest
@@ -40,19 +42,7 @@ pub(super) fn load(
     let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
     // SAFETY: v3 libraries export this symbol with the EntryFn signature.
     let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
-    let host = bootstrap_host(bundle_id);
-    // SAFETY: the host table is kept in a static allocation for this identity.
-    unsafe {
-        handshake(
-            entry,
-            &raw const host.0,
-            size_of::<ffi::HostTable>(),
-            bundle_id,
-            version,
-            providers,
-            BOOTSTRAP_TIMEOUT,
-        )
-    }
+    load_entry(entry, bundle_id, version, providers, rpc, BOOTSTRAP_TIMEOUT)
 }
 
 fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
@@ -101,71 +91,60 @@ fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> 
     result
 }
 
-struct BootstrapHost(ffi::HostTable);
-
-// SAFETY: the table is immutable and ctx refers to its immutable bundle id.
-unsafe impl Sync for BootstrapHost {}
-
-fn bootstrap_host(bundle_id: &str) -> &'static BootstrapHost {
-    static HOSTS: OnceLock<Mutex<HashMap<&'static str, &'static BootstrapHost>>> = OnceLock::new();
-    let mut hosts = HOSTS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(host) = hosts.get(bundle_id) {
-        return host;
-    }
-    // A bundle may retain the host table and log from its own threads even
-    // after a failed handshake. Intern one stable table per bundle identity.
-    let identity: &'static String = Box::leak(Box::new(bundle_id.to_owned()));
-    let host: &'static BootstrapHost = Box::leak(Box::new(BootstrapHost(ffi::HostTable {
-        ctx: ptr::from_ref(identity).cast_mut().cast(),
-        ..HOST_TABLE
-    })));
-    hosts.insert(identity, host);
-    host
-}
-
-const HOST_TABLE: ffi::HostTable = ffi::HostTable {
-    abi_major: ffi::ABI_MAJOR,
-    struct_size: size_of::<ffi::HostTable>() as u32,
-    ctx: ptr::null_mut(),
-    call: Some(host_call),
-    cancel: None,
-    alloc_batch_buf: None,
-    release_batch_buf: None,
-    conduit_open: None,
-    conduit_push: None,
-    conduit_drain: None,
-    conduit_close: None,
-    log: Some(host_log),
-};
-
-const EMPTY_BYTES: ffi::Bytes = ffi::Bytes {
-    ptr: ptr::null(),
-    len: 0,
-};
-
-unsafe extern "C" fn host_call(
-    _: *mut c_void,
-    header: *const ffi::CallHeader,
-    complete: ffi::CompleteFn,
-    user: *mut c_void,
-    _: Option<ffi::FrameFn>,
-    out_cancel: *mut ffi::Cancel,
-) {
-    if !out_cancel.is_null() {
-        // SAFETY: the ABI supplies writable storage for the cancel handle.
-        unsafe { out_cancel.write(0) };
-    }
-    // SAFETY: valid calls provide the full header prefix and a callback.
-    let call_id = unsafe { (*header).call_id };
-    let status = ffi::Status {
-        code: ffi::STATUS_UNIMPLEMENTED,
-        message: bytes(b"host RPC is unavailable during ABI v3 bootstrap"),
-        detail: EMPTY_BYTES,
+fn load_entry(
+    entry: ffi::EntryFn,
+    bundle_id: &str,
+    version: &str,
+    providers: bool,
+    rpc: HostRpc,
+    timeout: Duration,
+) -> Result<LoadedV3, V3Failure> {
+    let (anchor, inbound, generation) = Anchor::new(bundle_id, host_log)?;
+    // SAFETY: the lease keeps the native table live, even on handshake failure.
+    let negotiated = unsafe {
+        handshake(
+            entry,
+            &anchor.get().table,
+            size_of::<ffi::HostTable>(),
+            bundle_id,
+            version,
+            providers,
+            timeout,
+            &rpc.interfaces,
+        )?
     };
-    unsafe { complete(user, call_id, &status, EMPTY_BYTES, ptr::null()) };
+    let Negotiated {
+        table,
+        call,
+        description,
+        registrations,
+        request,
+    } = negotiated;
+    inbound.activate(
+        rpc.dispatch,
+        request
+            .granted
+            .iter()
+            .map(|grant| grant.interface_id)
+            .collect(),
+        request.encodings.clone(),
+    );
+    anchor.get().allocating.store(true, Ordering::Release);
+    let lifecycle = Lifecycle::new(
+        anchor,
+        inbound,
+        table,
+        call,
+        generation,
+        &registrations,
+        &request,
+    );
+    Ok(LoadedV3 {
+        description,
+        encoding: request.encoding(),
+        registrations,
+        lifecycle,
+    })
 }
 
 unsafe extern "C" fn host_log(
@@ -175,8 +154,8 @@ unsafe extern "C" fn host_log(
     message: ffi::Bytes,
     fields: ffi::Bytes,
 ) {
-    // SAFETY: bootstrap_host interns the context for the process lifetime.
-    let bundle_id = unsafe { &*ctx.cast::<String>() }.as_str();
+    // SAFETY: the native table retains its anchor until quiescence.
+    let bundle_id = unsafe { &*ctx.cast::<Anchor>() }.bundle_id.as_str();
     // SAFETY: the caller lends these slices for the duration of this callback.
     let (Some(target), Some(message), Some(fields)) = (
         unsafe { borrowed(target, |s| String::from_utf8_lossy(s).into_owned()) },
@@ -251,7 +230,7 @@ unsafe fn enter(
         });
     }
     // SAFETY: output has a fully initialized v3.0 prefix.
-    let table = unsafe { output.read() };
+    let mut table = unsafe { output.read() };
     if table.abi_major != ffi::ABI_MAJOR {
         return Err(V3Failure::Major {
             table: "bundle",
@@ -264,9 +243,34 @@ unsafe fn enter(
         ffi::BUNDLE_TABLE_V3_0_SIZE,
         capacity,
     )?;
+    // Ignore tail fields even if a peer accidentally wrote past its prefix.
+    macro_rules! optional {
+        ($field:ident, $kind:ty) => {
+            if (table.struct_size as usize)
+                < std::mem::offset_of!(ffi::BundleTable, $field) + size_of::<Option<$kind>>()
+            {
+                table.$field = None;
+            }
+        };
+    }
+    optional!(grant, ffi::GrantFn);
+    optional!(release_handles, ffi::ReleaseHandlesFn);
+    optional!(finish, ffi::FinishFn);
+    optional!(invoke, ffi::InvokeFn);
+    optional!(cancel_call, ffi::CancelCallFn);
     Ok(table)
 }
 
+#[derive(Debug)]
+struct Negotiated {
+    table: ffi::BundleTable,
+    call: ffi::CallFn,
+    description: DescribeResponse,
+    registrations: Vec<(u32, u64)>,
+    request: NegotiateRequest,
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn handshake(
     entry: ffi::EntryFn,
     host: *const ffi::HostTable,
@@ -275,7 +279,8 @@ unsafe fn handshake(
     version: &str,
     providers: bool,
     timeout: Duration,
-) -> Result<LoadedV3, V3Failure> {
+    host_interfaces: &[(&str, u32, u32)],
+) -> Result<Negotiated, V3Failure> {
     let mut output = ffi::BundleTable {
         abi_major: 0,
         struct_size: size_of::<ffi::BundleTable>() as u32,
@@ -284,6 +289,11 @@ unsafe fn handshake(
         call: None,
         cancel: None,
         conduit_notify: None,
+        grant: None,
+        release_handles: None,
+        finish: None,
+        invoke: None,
+        cancel_call: None,
     };
     // SAFETY: the caller supplies a live host allocation and entry point.
     // The bundle output allocation is initialized and advertised in full.
@@ -326,9 +336,7 @@ unsafe fn handshake(
             ),
         ));
     }
-    // The bootstrap service is bundle-provided. The host implements no
-    // reverse RPC services at this milestone.
-    let request = negotiate(&describe, &[])?;
+    let request = negotiate(&describe, host_interfaces)?;
     let registrations = registrations(&describe, providers)?;
     let _: wire::Empty = exchange(
         &table,
@@ -339,11 +347,12 @@ unsafe fn handshake(
         &request,
         timeout,
     )?;
-    Ok(LoadedV3 {
+    Ok(Negotiated {
+        table,
+        call,
         description: describe,
-        encoding: request.encoding(),
         registrations,
-        _table: table,
+        request,
     })
 }
 
@@ -598,7 +607,7 @@ where
     let completion = Arc::new(Completion {
         header: ffi::CallHeader {
             struct_size: size_of::<ffi::CallHeader>() as u32,
-            call_id: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+            call_id: next_call_id().ok_or_else(|| manifest(method, "call IDs exhausted"))?,
             interface_id: dispatch::INTERFACE_HANDSHAKE,
             method_id,
             encoding: encoding as u32,
@@ -641,9 +650,16 @@ where
         .ready
         .wait_timeout_while(slot, timeout, |slot| slot.is_none())
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let response = slot
-        .take()
-        .ok_or(V3Failure::Timeout { method, timeout })??;
+    let result = slot.take();
+    drop(slot);
+    let Some(response) = result else {
+        if let Some(signal) = table.cancel.filter(|_| cancel != 0) {
+            // Advisory only. The terminal callback retains the request.
+            unsafe { signal(table.ctx, cancel) };
+        }
+        return Err(V3Failure::Timeout { method, timeout });
+    };
+    let response = response?;
     if encoding == wire::Encoding::Protobuf {
         Reply::decode(response.as_slice()).map_err(|error| manifest(method, error.to_string()))
     } else {

@@ -16,7 +16,14 @@ fn digest(payload: &[u8]) -> String {
 
 fn load_fixture(mode: u32) -> Result<LoadedV3, V3Failure> {
     let payload = fixture(mode);
-    load(&payload, &digest(&payload), "acme/v3-demo", "1.0.0", false)
+    load(
+        &payload,
+        &digest(&payload),
+        "acme/v3-demo",
+        "1.0.0",
+        false,
+        HostRpc::default(),
+    )
 }
 
 #[test]
@@ -115,28 +122,31 @@ fn offered_revision_must_meet_the_minimum() {
 }
 
 fn fixture_entry(mode: u32) -> ffi::EntryFn {
-    let payload = fixture(mode);
-    let handle = pinned_library(&payload, Sha256::digest(&payload).into()).unwrap();
+    entry_from_fixture(fixture_library(mode))
+}
+
+fn entry_from_fixture(handle: usize) -> ffi::EntryFn {
     let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").unwrap();
     unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) }
 }
 
+fn fixture_library(mode: u32) -> usize {
+    let payload = fixture(mode);
+    pinned_library(&payload, Sha256::digest(&payload).into()).unwrap()
+}
+
 #[test]
 fn missing_terminal_callbacks_time_out_in_both_bootstrap_calls() {
-    let host = bootstrap_host("acme/v3-demo");
     let timeout = Duration::from_millis(10);
     for (mode, expected) in [(10, "Describe"), (11, "Negotiate")] {
-        let error = unsafe {
-            handshake(
-                fixture_entry(mode),
-                &raw const host.0,
-                size_of::<ffi::HostTable>(),
-                "acme/v3-demo",
-                "1.0.0",
-                false,
-                timeout,
-            )
-        }
+        let error = load_entry(
+            fixture_entry(mode),
+            "acme/v3-demo",
+            "1.0.0",
+            false,
+            HostRpc::default(),
+            timeout,
+        )
         .unwrap_err();
         assert!(
             matches!(error, V3Failure::Timeout { method, timeout: elapsed }
@@ -153,7 +163,8 @@ fn rejects_sha256_mismatch_before_attempting_to_load() {
             &"0".repeat(64),
             "acme/v3-demo",
             "1.0.0",
-            false
+            false,
+            HostRpc::default(),
         ),
         Err(V3Failure::Sha256 { .. }),
     ));
@@ -183,8 +194,9 @@ fn append_only_tables_work_in_both_directions() {
         prefix: ffi::HostTable,
         extra: Option<ffi::CancelFn>,
     }
+    let (anchor, _inbound, _) = Anchor::open("acme/v3-demo", host_log).unwrap();
     let mut host = WiderHost {
-        prefix: bootstrap_host("acme/v3-demo").0,
+        prefix: anchor.get().table,
         extra: None,
     };
     host.prefix.struct_size = size_of::<WiderHost>() as u32;
@@ -198,11 +210,12 @@ fn append_only_tables_work_in_both_directions() {
             "1.0.0",
             false,
             BOOTSTRAP_TIMEOUT,
+            &[],
         )
     }
     .unwrap();
     assert_eq!(
-        loaded._table.struct_size as usize,
+        loaded.table.struct_size as usize,
         ffi::BUNDLE_TABLE_V3_0_SIZE
     );
     host.prefix.struct_size = (ffi::HOST_TABLE_V3_0_SIZE - 1) as u32;
@@ -216,6 +229,7 @@ fn append_only_tables_work_in_both_directions() {
                 "1.0.0",
                 false,
                 BOOTSTRAP_TIMEOUT,
+                &[],
             )
         },
         Err(V3Failure::TableSize { table: "host", .. }),
@@ -238,14 +252,19 @@ fn old_bundle_writes_only_its_prefix_into_wider_output() {
             call: None,
             cancel: None,
             conduit_notify: None,
+            grant: None,
+            release_handles: None,
+            finish: None,
+            invoke: None,
+            cancel_call: None,
         },
         tail: 42,
     };
-    let host = bootstrap_host("acme/v3-demo");
+    let (anchor, _inbound, _) = Anchor::open("acme/v3-demo", host_log).unwrap();
     let table = unsafe {
         enter(
             fixture_entry(0),
-            &raw const host.0,
+            &anchor.get().table,
             size_of::<ffi::HostTable>(),
             (&raw mut output).cast(),
             size_of::<WiderOutput>(),
@@ -268,9 +287,13 @@ fn reuses_sha256_mapping_after_failed_negotiation() {
             &format!("{:x}", Sha256::digest(&payload)),
             "acme/v3-demo",
             "1.0.0",
-            false
+            false,
+            HostRpc::default(),
         )
         .is_err()
     );
     assert_eq!(handle, pinned_library(&payload, digest).unwrap());
 }
+
+#[path = "tests/rpc.rs"]
+mod rpc;

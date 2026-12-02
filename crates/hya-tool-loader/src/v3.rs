@@ -1,15 +1,30 @@
 //! Native ABI v3 library staging and bootstrap negotiation.
 
-use hya_bundle::{Bundle, PreparedNativeCapability, PreparedRuntimeKind};
+#[cfg(unix)]
+use hya_bundle::PreparedNativeCapability;
+use hya_bundle::{Bundle, PreparedRuntimeKind};
 use thiserror::Error;
 
 use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
+
+#[cfg(unix)]
+mod generation;
+#[cfg(unix)]
+mod payload;
+#[cfg(unix)]
+mod rpc;
+
+#[cfg(unix)]
+pub use generation::{ShutdownReport, V3Client};
+#[cfg(unix)]
+pub use payload::{Attachment, Payload, Slab};
+#[cfg(unix)]
+pub use rpc::{Call, CallOptions, Frame, HostDispatch, HostRpc, Incoming, Reply};
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;
 
 /// A successfully negotiated bundle generation.
-#[derive(Debug)]
 pub struct LoadedV3 {
     /// The bundle's manifest, including descriptors and concurrency metadata.
     pub description: DescribeResponse,
@@ -18,14 +33,18 @@ pub struct LoadedV3 {
     /// Negotiated interface and handle pairs, in declaration order.
     pub registrations: Vec<(u32, u64)>,
     #[cfg(unix)]
-    _table: ffi::BundleTable,
+    lifecycle: std::sync::Arc<generation::Lifecycle>,
 }
 
-// SAFETY: The table is immutable after entry. Its context is opaque to Rust
-// and the native ABI requires that the table can be used across threads.
-unsafe impl Send for LoadedV3 {}
-// SAFETY: Same invariant as Send.
-unsafe impl Sync for LoadedV3 {}
+impl std::fmt::Debug for LoadedV3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedV3")
+            .field("description", &self.description)
+            .field("encoding", &self.encoding)
+            .field("registrations", &self.registrations)
+            .finish_non_exhaustive()
+    }
+}
 
 /// A v3 library failed to load or negotiate with this host.
 #[derive(Debug, Error)]
@@ -143,6 +162,21 @@ pub fn is_v3_bundle(bundle: &Bundle) -> bool {
 /// The library is missing or incompatible, its digest differs, or the
 /// bootstrap exchange is invalid.
 pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
+    #[cfg(unix)]
+    return load_bundle_v3_with_host(bundle, HostRpc::default());
+    #[cfg(not(unix))]
+    Err(V3LoadError {
+        bundle: bundle.identity().id.clone(),
+        failure: V3Failure::Library("ABI v3 dynamic loading requires Unix".into()),
+    })
+}
+
+/// Stage and negotiate a bundle with application-supplied reverse RPCs.
+///
+/// # Errors
+/// Loading or handshake negotiation fails, or a required interface is absent.
+#[cfg(unix)]
+pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV3, V3LoadError> {
     let identity = bundle.identity();
     let load = || {
         let runtime = bundle.runtime().filter(|_| is_v3_bundle(bundle));
@@ -181,29 +215,13 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
                     .capabilities
                     .contains(&PreparedNativeCapability::Providers)
             }),
+            rpc,
         )
     };
     load().map_err(|failure| V3LoadError {
         bundle: identity.id.clone(),
         failure,
     })
-}
-
-#[cfg(not(unix))]
-mod platform {
-    use super::*;
-
-    pub(super) fn load(
-        _: &[u8],
-        _: &str,
-        _: &str,
-        _: &str,
-        _: bool,
-    ) -> Result<LoadedV3, V3Failure> {
-        Err(V3Failure::Library(
-            "ABI v3 dynamic loading requires Unix".into(),
-        ))
-    }
 }
 
 #[cfg(unix)]

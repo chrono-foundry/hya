@@ -432,17 +432,17 @@ A bundle reads the last 20 messages of a session with a field mask, then the
 host completes the call. In C:
 
 ```c
-static void on_done(void *user, uint64_t call_id, const hya_v3_status *st,
-                    hya_v3_bytes response, const hya_v3_attachments *att) {
+static void on_done(void *user, uint64_t call_id, const hya_v3_status_t *st,
+                    hya_v3_bytes_t response, const hya_v3_attachments_t *att) {
     /* Runs exactly once. `response` and `att` are valid until return;
        copy what must outlive this callback. */
     struct reader *r = user;
-    if (st->code == HYA_V3_OK) decode_messages(r, response);
+    if (st->code == HYA_V3_STATUS_OK) decode_messages(r, response);
     else log_status(r, st);              /* st->message names the callee */
     signal_done(r);
 }
 
-hya_v3_call_header h = {
+hya_v3_call_header_t h = {
     .struct_size      = sizeof h,
     .call_id          = next_call_id(),
     .interface_id     = r->ids.session_store,   /* from Negotiate */
@@ -456,14 +456,16 @@ hya_v3_call_header h = {
                                                    range { tail: 20 } */
     .attachments      = { NULL, 0 },
 };
-hya_v3_cancel cancel;
-host->call(host->ctx, &h, on_done, r, &cancel);
+host->invoke(host->ctx, &h, on_done, r, NULL);
 /* req_buf stays valid until on_done returns (D9). */
 ```
 
+This example uses the sized invocation tail. A bundle that only has the
+v3.0 prefix uses `call` and saves the opaque cancel token it returns.
+
 The call completes with one of: `OK` and a `ReadProjectionResponse` with the
 projection revision; `DEADLINE_EXCEEDED` when `deadline_mono_ns` passes;
-`CANCELLED` after `host->cancel(host->ctx, cancel)`; `PERMISSION_DENIED`
+`CANCELLED` after `host->cancel_call(host->ctx, h.call_id)`; `PERMISSION_DENIED`
 when the context token's scope does not cover the session; `UNIMPLEMENTED`
 when the method is unknown to this host revision.
 
@@ -541,14 +543,22 @@ Disabling or reloading a v3 bundle runs, in order:
 1. Stop admitting new calls to the bundle; new calls complete with
    `UNAVAILABLE`.
 2. Cancel the bundle's in-flight calls in both directions and wait for
-   every terminal completion.
+   every terminal completion. Reverse RPC admission is closed during
+   teardown. Logging and release of existing host resources are still
+   available to the bundle's stop methods.
 3. Call `Service.Stop` on each exported service and wait for completion.
+   Stop is idempotent and also accepts a service that never started.
 4. Close every conduit the bundle owns or reads. Pending lossless items are
    reported in the close status.
-5. Release every slab buffer and `StateHandle` the bundle owns; release its
-   busy leases.
-6. Drop the bundle table. The library stays mapped (D8). A reload loads the
-   new build from its own content-addressed path.
+5. Release known bundle exports in a batch and call the optional
+   `finish(ctx)`. The bundle returns `OK` after disposing of its context and
+   quiescing all threads that might use the host table. The host counts and
+   reclaims outstanding host handles and slabs. When a peer cannot
+   acknowledge quiescence, the host drops its RPC dispatcher and retains
+   the C table anchor, outstanding handles, and any still-borrowed slab
+   storage, so the peer can release them later.
+6. The library stays mapped (D8). A reload gets a new generation ID and a
+   separate table context. A new build loads from its own content-addressed path.
 
 ## 3. Interface contract overview
 
@@ -606,9 +616,11 @@ Host table functions:
 
 | Function | Purpose |
 | --- | --- |
-| `call` | Start a control call to a host interface (D2) |
-| `cancel` | Request cancellation of a call this side started |
-| `alloc_batch_buf` / `release_batch_buf` | Host slab buffers by handle ID (D9) |
+| `call`, `cancel` | v3.0 prefix call and advisory cancellation by opaque token |
+| `invoke`, `cancel_call(ctx, call_id)` | Start or cancel a counted bundle-to-host call |
+| `grant(ctx, call_id, credits) -> status` | Add item credits to a bundle-to-host stream |
+| `release_handles(ctx, ids, len)` | Release host-owned instance handles |
+| `alloc_batch_buf` / `release_batch_buf` / `release_batch_bufs` | Host slab allocation and single or batched release by ID (D9) |
 | `conduit_open`, `conduit_push`, `conduit_drain`, `conduit_close` | Conduit operations (D3) |
 | `log` | Structured log line with bundle identity; callable from any thread |
 
@@ -616,11 +628,16 @@ Bundle table functions:
 
 | Function | Purpose |
 | --- | --- |
-| `call` | Dispatch a host-originated call to a bundle interface; `Describe`, `Negotiate`, services, hooks, drivers, BundleApi, URI handlers and `StateHandle` operations are all methods |
-| `cancel` | Request cancellation of a host-originated call |
+| `call`, `cancel` | v3.0 prefix call and advisory cancellation by opaque token. Bootstrap uses `call` |
+| `invoke`, `cancel_call(ctx, call_id)` | Start or cancel a counted host-to-bundle call |
+| `grant(ctx, call_id, credits) -> status` | Add item credits to a host-to-bundle stream |
+| `release_handles(ctx, ids, len)` | Release bundle-owned instance handles |
+| `finish(ctx) -> status` | Acknowledge generation quiescence and dispose of bundle context |
 | `conduit_notify` | Edge notification for a conduit the bundle reads or writes |
 
-Adding a function appends a field; it never changes `abi_major`.
+Adding a function appends a field. Before reading an optional tail field in
+C, use `HYA_V3_HAS_FIELD(table, table_type, field)` and check that its function
+pointer is present.
 
 ### 3.3 Call header and completion
 
@@ -637,18 +654,63 @@ Adding a function appends a field; it never changes `abi_major`.
 | `request` | `hya_v3_bytes` | Encoded request message, borrowed until terminal completion |
 | `attachments` | `hya_v3_attachments` | Borrowed byte slices or slab IDs, valid until terminal completion |
 
-The call function also takes `complete_cb`, its `user` pointer, an optional
-`frame_cb` for streaming responses, and an out-parameter for the cancel
-handle. Completion rules (D9):
+The sized tail supplies `invoke(ctx, header, complete_cb, user, frame_cb)`
+and `cancel_call(ctx, call_id)` in either direction. The v3.0 prefix keeps
+`call(ctx, header, complete_cb, user, frame_cb, out_cancel)`, the four-argument
+uncounted frame callback, and `cancel(ctx, token)`. A caller saves the
+opaque token returned by `call` for cancellation. Zero means the call
+cannot be cancelled through that slot. The Rust client uses the sized
+tail for credited streams.
 
-- `complete_cb` runs exactly once per accepted call, on any thread.
-- For a streaming call, every `frame_cb` returns before `complete_cb` runs.
-  No frame is delivered after `complete_cb`.
-- Response bytes and attachments passed to a callback are valid only until
-  it returns. Data to keep is copied or held via a slab ID.
-- A call that cannot be accepted (bad header, unknown `interface_id`)
-  still completes through `complete_cb`, never through a return value
-  plus a callback.
+The header itself is borrowed through dispatch. The request and its
+attachment table, `user`, and context token remain live through terminal
+completion. Dispatch schedules work without waiting for a response. A reverse RPC can invoke the bundle
+again and asynchronously await that result. Each side runs its own executor.
+
+- Rejection completes through `complete_cb`. Every accepted call also
+  completes exactly once, including when the caller drops its waiter.
+- `cancel_call(ctx, call_id)` and prefix `cancel(ctx, token)` are idempotent
+  advisory signals. If cancellation
+  wins the race with terminal status selection, completion reports
+  `CANCELLED` after the handler stops using the request. A frame already
+  admitted before cancellation may finish. A late cancel has no effect.
+- Counted streams start with zero credits. `frame_cb(user, call_id, bytes,
+  attachments, item_count)` delivers a nonempty batch and consumes
+  `item_count` credits. Grants are additive. A grant for a missing or
+  terminal call returns `NOT_FOUND`, a cancelled call returns
+  `CANCELLED`, a unary call returns `FAILED_PRECONDITION`, and arithmetic
+  overflow returns `OUT_OF_RANGE` without changing credits.
+- Frame delivery is sequential per call ID. Every frame callback returns
+  before the terminal callback starts. Terminal status `OK` signals clean
+  end-of-stream. A non-OK status delivers the application or transport
+  error, including any detail. Neither terminal outcome consumes credit
+  or waits for more credit. Response slices and attachment descriptors last
+  through the receiving callback. Copy borrowed data or accept a transferred
+  slab to retain it.
+- A frame callback may grant more credit or schedule another RPC. It must
+  return promptly. Cancel, grant, release, and finish must never invoke a
+  callback inline. Work already running elsewhere may complete concurrently.
+
+For example, a Rust host installs a `HostRpc` with its offered interfaces
+and async dispatcher using `load_bundle_v3_with_host`. The dispatcher
+receives `Incoming` with the full call options and the encoded `Payload`.
+It returns a `Reply`, can await `Incoming::cancelled()`, and uses
+`Incoming::send_frame(count, payload).await` for a stream. A caller obtains
+a `V3Client` from `loaded.client()`:
+
+```rust,ignore
+let call = client.invoke(options, payload, Some(Box::new(consume_batch)))?;
+client.grant(call.id(), 16);
+let reply = call.wait().await;
+let report = loaded.shutdown().await;
+```
+
+Re-entry does not grant additional authority. A callback with a file
+reservation may use only effects scoped to that reservation and must avoid
+operations that reacquire it. The PostWrite adapter defines those effects
+in HT-14.3 and HT-15.5. A callback under a turn lease may use scoped storage
+within that lease. It must avoid operations that acquire or await the same
+turn lease. The admission adapter defines those routes in HT-14.2.
 
 ### 3.4 Status
 
@@ -670,7 +732,9 @@ completes with `INTERNAL`, message `panic in bundle <bundle_id>: <payload>`.
 | --- | --- |
 | `hya_v3_bytes { const uint8_t *ptr; size_t len; }` | Borrowed from the side that passed it, for the documented lifetime |
 | `hya_v3_attachment { uint32_t kind; hya_v3_bytes bytes; uint64_t slab_id; uint32_t media; }` | `kind` is borrowed bytes or slab; `media` tags raw UTF-8 JSON, UTF-8 text or opaque bytes |
-| Slab buffer | Allocated by `alloc_batch_buf(size, &slab_id, &ptr)`; owned by the allocating side until passed in a call, after which the receiver owns its release; released once by `release_batch_buf(slab_id)` |
+| Slab buffer | Allocated by `alloc_batch_buf(ctx, size, &slab_id, &ptr) -> status`. The allocating side owns it until it hands it off in a call, frame, or reply. The receiver owns release even on rejection. `bytes` names the initialized range within the allocation. |
+| Slab release | `release_batch_buf(ctx, slab_id)` releases one. `release_batch_bufs(ctx, ids, len)` releases a batch. An ID must appear at most once in a transfer. Rust receivers take ownership of the allocation and release it when the returned `Slab` drops. |
+| Instance handle | Each exporting side assigns 64-bit IDs without reuse within a generation. A proxy uses `(bundle_generation, handle_id)` as its identity within the exporting side's registry. Call `release_handles(ctx, ids, len)` in the exporting table, using `len = 1` for a single release. Unknown or previously released IDs have no effect. The Rust client reserves registered service handles for `Service.Stop` and rejects a direct release batch containing any of them. The Rust host reports outstanding host-owned handles and slabs through `ShutdownReport`. |
 
 No pointer obtained from the other side is ever passed to `free`.
 

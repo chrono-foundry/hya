@@ -147,6 +147,11 @@ impl Endpoint {
                 conduit_drain: Some(hya_v3_conduit_drain),
                 conduit_close: Some(hya_v3_conduit_close),
                 log: None,
+                grant: None,
+                release_handles: None,
+                release_batch_bufs: None,
+                invoke: None,
+                cancel_call: None,
             };
             let mut bundle = BundleTable {
                 abi_major: 0,
@@ -156,6 +161,11 @@ impl Endpoint {
                 call: None,
                 cancel: None,
                 conduit_notify: None,
+                grant: None,
+                release_handles: None,
+                finish: None,
+                invoke: None,
+                cancel_call: None,
             };
             let entry: EntryFn = hya_v3_entry;
             assert_eq!(unsafe { entry(&host, &mut bundle) }, STATUS_OK);
@@ -375,6 +385,11 @@ unsafe extern "C" fn hya_v3_entry(host: *const HostTable, bundle: *mut BundleTab
             call: Some(call),
             cancel: Some(cancel),
             conduit_notify: Some(notify),
+            grant: None,
+            release_handles: None,
+            finish: None,
+            invoke: None,
+            cancel_call: None,
         });
     }
     STATUS_OK

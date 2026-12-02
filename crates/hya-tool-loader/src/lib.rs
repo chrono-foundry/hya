@@ -15,3 +15,8 @@ pub use library::PREBUILT_BUNDLES_DIR_ENV;
 pub use v2::{MinimalHostRuntime, load_v2, load_v2_from_path, noop_host_runtime};
 pub use v2_tools::{LoadError, load_installed_native_bundle, load_native_bundle};
 pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};
+#[cfg(unix)]
+pub use v3::{
+    Attachment, Call, CallOptions, Frame, HostDispatch, HostRpc, Incoming, Payload, Reply,
+    ShutdownReport, Slab, V3Client, load_bundle_v3_with_host,
+};
