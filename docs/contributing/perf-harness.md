@@ -1,5 +1,7 @@
 # Performance Bottleneck Harness
 
+See [Performance SLOs and Regression Gates](perf-slos.md) for the PR gate, release profiles, and milestone baselines.
+
 ## Introduction
 
 The harness measures tool dispatch, SQLite writes, projection cache misses,

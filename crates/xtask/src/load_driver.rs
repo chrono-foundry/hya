@@ -154,7 +154,7 @@ fn check_nofile(soft: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn preflight() -> anyhow::Result<()> {
+pub(super) fn preflight() -> anyhow::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

@@ -27,6 +27,7 @@ hya-proto = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-provider = { workspace = true }
 hya-provider-test-support = { workspace = true }
+hya-server = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }
 hya-version = { workspace = true }

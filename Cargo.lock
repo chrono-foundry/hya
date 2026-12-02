@@ -6102,6 +6102,7 @@ dependencies = [
  "hya-provider",
  "hya-provider-test-support",
  "hya-runtime-abi",
+ "hya-server",
  "hya-store",
  "hya-tool",
  "hya-version",

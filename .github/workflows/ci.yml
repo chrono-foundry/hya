@@ -138,6 +138,9 @@ jobs:
           test -x target/debug/hya
           test -x target/debug/hya-migration
           test -x target/debug/xtask
+      - name: deterministic performance gate
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        run: target/debug/xtask perf-gate --structural
       # Frontend-only changes still need the core binaries for the PTY gate.
       - name: build hya and xtask binaries
         id: build-only
