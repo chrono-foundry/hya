@@ -78,6 +78,8 @@ export default defineConfig({
           { label: 'Native Runtime ABI v2', slug: 'extend/native-abi' },
           { label: 'Native ABI v2 Usage Inventory', slug: 'extend/abi-v2-inventory' },
           { label: 'Native ABI v3 conformance kit', slug: 'extend/native-v3-kit' },
+          { label: 'Rust bundle SDK', slug: 'extend/rust-bundle-sdk' },
+          { label: 'Migrating Rust native bundles to ABI v3', slug: 'extend/native-v2-to-v3-rust' },
           { label: 'Native ABI v3 batch conduits', slug: 'extend/native-v3-conduits' },
           { label: 'Native ABI v3 projection reducers', slug: 'extend/native-v3-reducers' },
           { label: 'Native ABI v3 hooks and stream admission', slug: 'extend/native-v3-hooks' },

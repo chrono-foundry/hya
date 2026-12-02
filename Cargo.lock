@@ -1677,6 +1677,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-bundle-sdk"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hya-native-v3-wire",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "hya-bundle-tooling"
 version = "0.0.0"
 dependencies = [
@@ -6267,6 +6283,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "serde_norway",

@@ -138,6 +138,16 @@ jobs:
           test -x target/debug/hya
           test -x target/debug/hya-migration
           test -x target/debug/xtask
+      - name: load Rust SDK example built with the SDK MSRV
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          HYA_V3_CONFORMANCE_LIBRARY: ${{ github.workspace }}/target/debug/examples/libnative_v3.so
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
+          cargo run --locked -p hya-tool-loader --bin hya-abi-v3-conformance -- "$HYA_V3_CONFORMANCE_LIBRARY"
+          cargo test --locked -p hya-tool-loader --lib sdk_example_uses_real_tool_conduit -- --ignored
       - name: deterministic performance gate
         if: ${{ needs.changes.outputs.rust == 'true' }}
         run: target/debug/xtask perf-gate --structural

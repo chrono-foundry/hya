@@ -55,6 +55,8 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Native Bundle Runtime ABI v2](extend/native-abi.md)** — Writing compiled Rust `cdylib` bundles with `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, `NativeRegistrations`, and `ExtensionPlanes`.
 - **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.
+- **[Rust bundle SDK](extend/rust-bundle-sdk.md)** — Write a Rust bundle against the ABI v3 C boundary.
+- **[Migrating Rust native bundles to ABI v3](extend/native-v2-to-v3-rust.md)** — Map v2 authoring interfaces to the SDK.
 - **[Native ABI v3 batch conduits](extend/native-v3-conduits.md)** — Batch transfer, delivery classes, readiness, and slab ownership.
 - **[Native ABI v3 projection reducers](extend/native-v3-reducers.md)** — Bundle-owned state, batch folds, and checkpoints.
 - **[Native ABI v3 hooks and stream admission](extend/native-v3-hooks.md)** — Filtered observations, typed intercepts, and depth-reserved stream capacity.

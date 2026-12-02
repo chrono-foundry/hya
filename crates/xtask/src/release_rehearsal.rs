@@ -324,7 +324,7 @@ fn validate_release_metadata(root: &Path, version: &str, target: &str) -> Result
         manifest_version == version,
         "versions.toml version `{manifest_version}` does not match `{version}`"
     );
-    validate_lockfile_versions(&read_text(root, "Cargo.lock")?, version)?;
+    validate_lockfile_versions(root, &read_text(root, "Cargo.lock")?, version)?;
     validate_newest_changelog(&read_text(root, "CHANGELOG.md")?, "CHANGELOG.md", version)?;
     crate::abi_lock::check(root)?;
     let readme = read_text(root, "README.md")?;
@@ -349,7 +349,7 @@ fn validate_newest_changelog(source: &str, path: &str, version: &str) -> Result<
 }
 
 /// Validate the aggregate backend package and placeholder component versions.
-fn validate_lockfile_versions(lockfile: &str, version: &str) -> Result<()> {
+fn validate_lockfile_versions(root: &Path, lockfile: &str, version: &str) -> Result<()> {
     let mut found = false;
     for package in lockfile.split("[[package]]").skip(1) {
         let Some(name) = lockfile_field(package, "name") else {
@@ -361,6 +361,14 @@ fn validate_lockfile_versions(lockfile: &str, version: &str) -> Result<()> {
         found = true;
         let package_version = lockfile_field(package, "version")
             .with_context(|| format!("Cargo.lock package {name} has no version"))?;
+        if name == "hya-bundle-sdk" {
+            let sdk_version = crate::abi_lock::bundle_sdk_version(root)?;
+            ensure!(
+                package_version == sdk_version,
+                "Cargo.lock SDK version disagrees with its manifest"
+            );
+            continue;
+        }
         let expected = if name == "hya-backend" {
             version
         } else {

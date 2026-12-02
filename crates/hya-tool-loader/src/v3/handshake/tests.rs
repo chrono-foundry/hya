@@ -306,3 +306,5 @@ mod rpc;
 
 #[path = "tests/conduit.rs"]
 mod conduit;
+#[path = "tests/sdk.rs"]
+mod sdk;

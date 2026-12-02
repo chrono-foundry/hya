@@ -12,6 +12,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+semver = "1"
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
