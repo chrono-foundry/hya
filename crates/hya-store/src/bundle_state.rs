@@ -56,16 +56,15 @@ impl SessionStore {
         key: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let key = key.to_owned();
-        self.run_read_bounded("get_bundle_state", async move {
+        self.run_read_bounded("get_bundle_state", async |conn| {
             let value = sqlx::query_scalar::<_, Vec<u8>>(
                 "SELECT value FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
             )
             .bind(bundle)
             .bind(key)
-            .fetch_optional(pool)
+            .fetch_optional(conn)
             .await?;
             Ok(value)
         })
@@ -96,11 +95,10 @@ impl SessionStore {
         key: &str,
     ) -> Result<Option<BundleStateEntry>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let pool = self.read_pool_checked()?;
         let bundle_owned = bundle.to_owned();
         let scope_owned = scope.to_owned();
         let key_owned = key.to_owned();
-        self.run_read_bounded("get_scoped_bundle_state_entry", async move {
+        self.run_read_bounded("get_scoped_bundle_state_entry", async |conn| {
             let row = sqlx::query(
                 "SELECT bundle, scope, key, value, version, updated_at \
                  FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?",
@@ -108,7 +106,7 @@ impl SessionStore {
             .bind(bundle_owned)
             .bind(scope_owned)
             .bind(key_owned)
-            .fetch_optional(pool)
+            .fetch_optional(conn)
             .await?;
             row.map(decode_entry).transpose()
         })
@@ -404,10 +402,9 @@ impl SessionStore {
         prefix: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
         validate_bundle(bundle)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
-        self.run_read_bounded("list_bundle_state_keys", async move {
+        self.run_read_bounded("list_bundle_state_keys", async |conn| {
             let keys = match prefix {
                 Some(prefix) => {
                     sqlx::query_scalar::<_, String>(
@@ -416,7 +413,7 @@ impl SessionStore {
                     )
                     .bind(bundle)
                     .bind(prefix)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?
                 }
                 None => {
@@ -425,7 +422,7 @@ impl SessionStore {
                          WHERE bundle = ? AND scope = '' ORDER BY key",
                     )
                     .bind(bundle)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?
                 }
             };
@@ -458,11 +455,10 @@ impl SessionStore {
         prefix: Option<&str>,
     ) -> Result<Vec<BundleStateEntry>, StoreError> {
         validate_bundle(bundle)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let scope = scope.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
-        self.run_read_bounded("list_scoped_bundle_state", async move {
+        self.run_read_bounded("list_scoped_bundle_state", async |conn| {
             let rows =
                 match prefix {
                     Some(prefix) => sqlx::query(
@@ -472,7 +468,7 @@ impl SessionStore {
                     .bind(bundle)
                     .bind(scope)
                     .bind(prefix)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?,
                     None => sqlx::query(
                         "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
@@ -480,7 +476,7 @@ impl SessionStore {
                     )
                     .bind(bundle)
                     .bind(scope)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?,
                 };
             rows.into_iter().map(decode_entry).collect()

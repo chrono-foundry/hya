@@ -173,13 +173,15 @@ async fn read_in_code_wal_tail() {
                 )
                 .await
                 .unwrap();
+            // This historical experiment compares the old autocheckpoint modes
+            // in isolation from the production background worker.
+            store.write_queue.as_ref().unwrap().0.0.wal.stop();
             let mut conn = store.writer_pool.acquire().await.unwrap();
-            let default: i32 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
-                .fetch_one(&mut *conn)
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&mut *conn)
                 .await
                 .unwrap();
-            assert_eq!(default, 1000);
-            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            sqlx::query(&format!("PRAGMA wal_autocheckpoint = {limit}"))
                 .execute(&mut *conn)
                 .await
                 .unwrap();

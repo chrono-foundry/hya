@@ -25,6 +25,7 @@ mod project;
 mod projection_cache;
 mod recovery;
 mod runtime_owner;
+mod wal;
 mod write_queue;
 
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ use hya_proto::{
     SessionId, now_millis,
 };
 use projection_cache::ProjectionCache;
-use sqlx::Row;
+use sqlx::{Connection as _, Row, SqliteConnection};
 
 use connect::MemoryFallbackInfo;
 pub(crate) use connect::run_on_detached_thread;
@@ -266,8 +267,8 @@ impl SessionStore {
             .map(|q| q.acknowledged_batches())
             .unwrap_or_default();
         let (rows, mut known_sessions) = self
-            .run_read_bounded("replay_tree", async {
-                let mut read = self.read_pool_checked()?.begin().await?;
+            .run_read_bounded("replay_tree", async |conn| {
+                let mut read = conn.begin().await?;
                 let rows = sqlx::query(
                     "WITH RECURSIVE tree(id) AS (
                 SELECT ? UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id
@@ -370,11 +371,8 @@ impl SessionStore {
         .bind(i64::try_from(after).unwrap_or(i64::MAX))
         .bind(if limit == 0 { -1 } else { i64::from(limit) });
         let rows = self
-            .run_read_bounded("replay_page", async {
-                query
-                    .fetch_all(self.read_pool_checked()?)
-                    .await
-                    .map_err(StoreError::from)
+            .run_read_bounded("replay_page", async |conn| {
+                query.fetch_all(conn).await.map_err(StoreError::from)
             })
             .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -451,12 +449,12 @@ impl SessionStore {
             .map(|q| q.acknowledged_batches())
             .unwrap_or_default();
         let rows = self
-            .run_read_bounded("list_child_sessions", async {
+            .run_read_bounded("list_child_sessions", async |conn| {
                 sqlx::query_scalar::<_, Vec<u8>>(
                     "SELECT id FROM session WHERE parent_id = ? ORDER BY rowid",
                 )
                 .bind(parent.storage_key())
-                .fetch_all(self.read_pool_checked()?)
+                .fetch_all(conn)
                 .await
                 .map_err(StoreError::from)
             })
@@ -700,10 +698,10 @@ impl SessionStore {
 
     async fn load_prepared_projection(
         &self,
+        conn: &mut SqliteConnection,
         session: SessionId,
         base_override: Option<projection_cache::Base>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let mut conn = self.read_pool_checked()?.acquire().await?;
         let reducers = self.projections.reducers();
         let signature = reducers.signature();
         let base = match base_override {
@@ -712,7 +710,7 @@ impl SessionStore {
                 Some(base) => Some(base),
                 None => {
                     hya_proto::bench::phase::count(hya_proto::bench::phase::CACHE_MISS, 1);
-                    projection_cache::load_snapshot(&mut conn, session, &signature)
+                    projection_cache::load_snapshot(conn, session, &signature)
                         .await?
                         .map(|projection| projection_cache::Base {
                             persisted_seq: projection.last_seq,
@@ -725,13 +723,9 @@ impl SessionStore {
         let (persisted_seq, unpersisted) = base
             .as_ref()
             .map_or((0, 0), |base| (base.persisted_seq, base.unpersisted));
-        let prepared = projection_cache::fold(
-            &mut conn,
-            session,
-            base.map(|base| base.projection),
-            reducers,
-        )
-        .await?;
+        let prepared =
+            projection_cache::fold(conn, session, base.map(|base| base.projection), reducers)
+                .await?;
         Ok((prepared, persisted_seq, unpersisted))
     }
 
@@ -763,19 +757,55 @@ impl SessionStore {
         })
     }
 
-    pub(crate) async fn run_read_bounded<F, T>(
+    pub(crate) async fn run_read_bounded<T>(
         &self,
         operation: &'static str,
-        fut: F,
-    ) -> Result<T, StoreError>
-    where
-        F: std::future::Future<Output = Result<T, StoreError>>,
-    {
-        let degraded = self
+        read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let limit = self
             .write_queue
             .as_ref()
-            .is_some_and(write_queue::WriteQueue::is_degraded);
-        self.run_bounded(operation, degraded, fut).await
+            .map_or(self.read_timeout, |queue| {
+                if queue.is_degraded() {
+                    self.read_timeout.min(queue.write_timeout())
+                } else {
+                    self.read_timeout
+                }
+            });
+        self.run_read_with_timeout(operation, limit, read).await
+    }
+
+    async fn run_read_with_timeout<T>(
+        &self,
+        operation: &'static str,
+        timeout: Duration,
+        read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut conn = self.read_pool_checked()?.acquire().await?;
+            if self.write_queue.is_some() || self.read_only {
+                // Cancelling an async wait does not stop SQLite's worker in
+                // the middle of a long step. Interrupt VM work at the same deadline.
+                conn.lock_handle()
+                    .await?
+                    .set_progress_handler(1_000, move || tokio::time::Instant::now() < deadline);
+            }
+            read(&mut conn).await
+        })
+        .await;
+        match result {
+            Err(_) => Err(StoreError::StorageTimeout { operation, timeout }),
+            Ok(Err(StoreError::Sqlite(error)))
+                if error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .is_some_and(|code| code.parse() == Ok(libsqlite3_sys::SQLITE_INTERRUPT)) =>
+            {
+                Err(StoreError::StorageTimeout { operation, timeout })
+            }
+            Ok(result) => result,
+        }
     }
 
     async fn fold_once_with_queue(
@@ -786,12 +816,19 @@ impl SessionStore {
         timeout: Option<Duration>,
     ) -> Result<write_queue::FoldOutcome, StoreError> {
         let snapshot = queue.begin_fold(session);
-        let limit = timeout.or_else(|| snapshot.was_degraded.then(|| queue.write_timeout()));
-        let load = self.load_prepared_projection(session, base_override);
-        let (prepared, p, u) = match limit {
-            Some(limit) => write_queue::run_with_timeout("read_projection", limit, load).await?,
-            None => load.await?,
-        };
+        let limit = timeout.unwrap_or_else(|| {
+            if snapshot.was_degraded {
+                self.read_timeout.min(queue.write_timeout())
+            } else {
+                self.read_timeout
+            }
+        });
+        let (prepared, p, u) = self
+            .run_read_with_timeout("read_projection", limit, async |conn| {
+                self.load_prepared_projection(conn, session, base_override)
+                    .await
+            })
+            .await?;
         Ok(queue.finish_fold(session, snapshot, prepared, p, u))
     }
 
@@ -812,7 +849,11 @@ impl SessionStore {
     ) -> Result<Arc<Projection>, StoreError> {
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
-                let (prepared, p, u) = self.load_prepared_projection(session, None).await?;
+                let (prepared, p, u) = self
+                    .run_read_bounded("read_projection", async |conn| {
+                        self.load_prepared_projection(conn, session, None).await
+                    })
+                    .await?;
                 let (folded, p, u) = self.projections.advance(session, prepared, p, u, &[]);
                 (folded.projection, p, u, true)
             }
@@ -887,7 +928,12 @@ impl SessionStore {
             let signature = self.projections.reducers().signature();
             match projection.encode_snapshot_with(&signature) {
                 Ok(payload) => {
-                    if let Some(mut wconn) = self.writer_pool.try_acquire() {
+                    if let Some(mut wconn) = self.writer_pool.try_acquire()
+                        && !self
+                            .write_queue
+                            .as_ref()
+                            .is_some_and(write_queue::WriteQueue::wal_needs_truncate)
+                    {
                         // Best effort: a busy writer or failed write only means a later read folds more.
                         let persist_res = self
                             .run_bounded(

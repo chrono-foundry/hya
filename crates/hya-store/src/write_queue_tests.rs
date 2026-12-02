@@ -430,7 +430,7 @@ async fn queued_sessions_share_one_commit_with_interactive_priority() {
     .execute(&mut external)
     .await
     .unwrap();
-    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
         .await
         .unwrap();
     let before = crate::bench::snapshot();
@@ -489,7 +489,7 @@ async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() 
     .execute(&mut external)
     .await
     .unwrap();
-    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
         .await
         .unwrap();
     let before = crate::bench::snapshot();
@@ -648,7 +648,7 @@ async fn ambiguous_commit_verifies_landed_prefix_and_replays_suffix() {
 #[tokio::test]
 async fn full_append_group_uses_one_insert_and_counts_each_payload() {
     let (_db, store, _) = Db::open_with_ops(WRITE_TIMEOUT, MAX_GROUP_OPS as u16).await;
-    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
         .await
         .unwrap();
     let before = crate::bench::snapshot();
@@ -835,4 +835,382 @@ async fn causal_rejection_ends_at_the_group_cap() {
     let later_group = results.last().unwrap().unwrap();
     assert_eq!(later_group[0].seq, EventSeq(MAX_GROUP_OPS as u64 + 1));
     assert_eq!(store.replay(session).await.unwrap(), later_group);
+}
+
+#[tokio::test]
+async fn wal_ceiling_with_overlapping_read_pools() {
+    exercise_wal_ceiling(0..4).await;
+}
+
+#[tokio::test]
+#[ignore = "30-minute WAL ceiling acceptance run"]
+async fn sustained_wal_ceiling_with_overlapping_read_pools() {
+    let deadline = Instant::now() + Duration::from_secs(30 * 60);
+    exercise_wal_ceiling(std::iter::repeat(()).take_while(|_| Instant::now() < deadline)).await;
+}
+
+async fn exercise_wal_ceiling(rounds: impl Iterator) {
+    let (_db, store, reader) = open_with_small_wal().await;
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let wal_path = inner.db_path.with_extension("db-wal");
+    let wal_bytes = || std::fs::metadata(&wal_path).unwrap().len();
+    let session = SessionId::new();
+
+    for _ in rounds {
+        let mut local = store.read_pool.begin().await.unwrap();
+        sqlx::query("SELECT * FROM event_log LIMIT 1")
+            .fetch_optional(&mut *local)
+            .await
+            .unwrap();
+        store
+            .append_events(session, title(session, "start".into()))
+            .await
+            .unwrap();
+        let mut remote = reader.read_pool.begin().await.unwrap();
+        sqlx::query("SELECT * FROM event_log LIMIT 1")
+            .fetch_optional(&mut *remote)
+            .await
+            .unwrap();
+
+        let mut writes = 0;
+        while !inner.wal.needs_truncate() {
+            let (append, fold, replay) = tokio::join!(
+                store.append_events(session, title(session, "x".repeat(16 * 1024))),
+                reader.read_projection(session),
+                store.replay_page(session, 0, 1),
+            );
+            append.unwrap();
+            fold.unwrap();
+            replay.unwrap();
+            assert!(wal_bytes() < wal::TEST_CEILING);
+            writes += 1;
+            assert!(
+                writes <= 40,
+                "pinned readers should force checkpoint pressure"
+            );
+        }
+        let before = wal_bytes();
+        let mut pending = Box::pin(store.append_events(session, title(session, "after".into())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(wal_bytes(), before);
+
+        local.rollback().await.unwrap();
+        remote.rollback().await.unwrap();
+        pending.await.unwrap();
+        assert!(wal_bytes() < before);
+        assert_eq!(store.health(), StoreHealth::Healthy);
+    }
+}
+
+#[tokio::test]
+async fn raw_wal_ceiling_recovers_after_reader_releases_snapshot() {
+    for spill in [false, true] {
+        let (_db, store, reader) = open_with_small_wal().await;
+        let snapshot = pin_wal_snapshot(&store, &reader).await;
+        let session = SessionId::new();
+        store
+            .put_file_blob(session, "seed", &[1; 280 * 1024])
+            .await
+            .unwrap();
+        let inner = &store.write_queue.as_ref().unwrap().0.0;
+        assert!(!inner.wal.needs_truncate());
+
+        let put = || {
+            sqlx::query(
+                "INSERT INTO file_blob (session_id, hash, size, content)
+                 VALUES (?, 'raw', 290 * 1024, zeroblob(290 * 1024))",
+            )
+            .bind(session.storage_key())
+        };
+        let mut tx = store.begin_transaction().await.unwrap();
+        if spill {
+            sqlx::query("PRAGMA cache_size = 8")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let error = match put().execute(&mut *tx).await {
+            Ok(_) => {
+                assert!(!spill, "expected a WAL spill before COMMIT");
+                tx.commit().await.unwrap_err()
+            }
+            Err(error) => {
+                assert!(spill, "expected to reach COMMIT before hitting the ceiling");
+                drop(tx);
+                error.into()
+            }
+        };
+        assert!(wal::hit_ceiling(&error), "{error:?}");
+        snapshot.rollback().await.unwrap();
+
+        let mut retry = store.begin_transaction().await.unwrap();
+        put().execute(&mut *retry).await.unwrap();
+        retry.commit().await.unwrap();
+        assert_eq!(
+            store
+                .file_blob(session, "raw")
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            290 * 1024
+        );
+        assert_eq!(store.health(), StoreHealth::Healthy);
+    }
+}
+
+#[tokio::test]
+async fn pinned_reader_does_not_allow_oversized_write_ram_ack() {
+    let write_timeout = Duration::from_millis(80);
+    let (_db, store, reader) = open_with_small_wal_and_timeout(write_timeout).await;
+    let snapshot = pin_wal_snapshot(&store, &reader).await;
+    let session = SessionId::new();
+    store
+        .put_file_blob(session, "seed", &[1; 400 * 1024])
+        .await
+        .unwrap();
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    assert!(inner.wal.needs_truncate());
+
+    // This submission cannot fit even without WAL frame and row overhead.
+    let oversized = vec![1; wal::TEST_CEILING as usize];
+    let error = tokio::time::timeout(
+        write_timeout,
+        store.put_file_blob(session, "oversized", &oversized),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(error, StoreError::WalPayloadTooLarge { ceiling } if ceiling == wal::TEST_CEILING)
+    );
+    assert_eq!(store.write_queue_metrics().unwrap().depth, 0);
+    assert_eq!(store.health(), StoreHealth::Healthy);
+
+    // This payload passes the raw byte check but exceeds the ceiling with
+    // SQLite overhead. Keep its receipt pending through the write timeout.
+    let near_limit = vec![1; wal::TEST_CEILING as usize - 1024];
+    let mut pending = Box::pin(store.put_file_blob(session, "near-limit", &near_limit));
+    assert!(
+        tokio::time::timeout(write_timeout * 2, &mut pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.file_blob(session, "near-limit").await.unwrap(), None);
+    snapshot.rollback().await.unwrap();
+
+    let error = pending.await.unwrap_err();
+    assert!(
+        matches!(error, StoreError::WalPayloadTooLarge { ceiling } if ceiling == wal::TEST_CEILING)
+    );
+    assert!(!inner.state().acknowledge_in_ram);
+    assert_eq!(store.health(), StoreHealth::Healthy);
+    store.put_file_blob(session, "small", b"ok").await.unwrap();
+    assert!(matches!(
+        store.drain_for_exit(READ_TIMEOUT).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+    assert_eq!(
+        reader.file_blob(session, "small").await.unwrap().as_deref(),
+        Some(b"ok".as_slice())
+    );
+    assert_eq!(store.health(), StoreHealth::Healthy);
+    assert_eq!(store.write_queue_metrics().unwrap().depth, 0);
+}
+
+#[tokio::test]
+async fn pinned_reader_does_not_ram_ack_many_small_blobs_exceeding_empty_wal() {
+    let write_timeout = Duration::from_millis(80);
+    let (_db, store, reader) = open_with_small_wal_and_timeout(write_timeout).await;
+    let snapshot = pin_wal_snapshot(&store, &reader).await;
+    let session = SessionId::new();
+    store
+        .put_file_blob(session, "seed", &[1; 400 * 1024])
+        .await
+        .unwrap();
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    assert!(inner.wal.needs_truncate());
+
+    // Raw bytes are below TEST_CEILING/2 (256 KiB), but non-sequential SHA-256-like
+    // keys trigger B-tree leaf splits + WAL frame overhead exceeding an empty
+    // TEST_CEILING (512 KiB) WAL.
+    let blobs: Vec<(String, Vec<u8>)> = (0u64..205)
+        .map(|i| {
+            let mixed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i.rotate_left(27));
+            (format!("{mixed:016x}{i:048x}"), vec![b'b'; 1150])
+        })
+        .collect();
+    let raw_bytes: usize = blobs.iter().map(|(h, c)| h.len() + c.len()).sum();
+    assert!(raw_bytes < (wal::TEST_CEILING as usize) / 2);
+
+    let mut pending = Box::pin(store.append_events_with_blobs(session, &blobs, Vec::new()));
+    assert!(
+        tokio::time::timeout(write_timeout * 2, &mut pending)
+            .await
+            .is_err(),
+        "many-row batch must wait for durable result instead of RAM ack"
+    );
+    snapshot.rollback().await.unwrap();
+
+    let error = pending.await.unwrap_err();
+    assert!(
+        matches!(error, StoreError::WalPayloadTooLarge { ceiling } if ceiling == wal::TEST_CEILING),
+        "expected WalPayloadTooLarge, got {error:?}"
+    );
+    assert!(!inner.state().acknowledge_in_ram);
+    assert_eq!(store.health(), StoreHealth::Healthy);
+    store.put_file_blob(session, "after", b"ok").await.unwrap();
+    assert_eq!(
+        reader.file_blob(session, "after").await.unwrap().as_deref(),
+        Some(b"ok".as_slice())
+    );
+    assert_eq!(store.health(), StoreHealth::Healthy);
+}
+
+async fn pin_wal_snapshot(
+    store: &SessionStore,
+    reader: &SessionStore,
+) -> Transaction<'static, Sqlite> {
+    let writer = store.writer_pool.acquire().await.unwrap();
+    store
+        .write_queue
+        .as_ref()
+        .unwrap()
+        .0
+        .0
+        .wal
+        .prepare_write(true)
+        .await
+        .unwrap();
+    drop(writer);
+    let mut snapshot = reader.read_pool.begin().await.unwrap();
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_blob")
+        .fetch_one(&mut *snapshot)
+        .await
+        .unwrap();
+    snapshot
+}
+
+#[tokio::test]
+async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
+    let (_db, store, _reader) = open_with_small_wal().await;
+    let session = SessionId::new();
+    store
+        .append_events(session, title(session, "before".into()))
+        .await
+        .unwrap();
+    let result = store
+        .run_read_bounded("long_select", async |conn| {
+            let mut tx = conn.begin().await?;
+            sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n WHERE i < 1000000000)
+             SELECT sum(i) FROM n CROSS JOIN event_log",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::StorageTimeout { operation: "long_select", timeout })
+        if timeout == store.read_timeout())
+    );
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    store
+        .append_events(session, title(session, "after".into()))
+        .await
+        .unwrap();
+    let _writer = store.writer_pool.acquire().await.unwrap();
+    inner.wal.prepare_write(true).await.unwrap();
+    assert_eq!(store.health(), StoreHealth::Healthy);
+}
+
+#[tokio::test]
+async fn off_path_checkpoint_and_clean_shutdown() {
+    let (_db, store, reader) = open_with_small_wal().await;
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let checkpointer = Arc::downgrade(&inner.wal);
+    let db_path = inner.db_path.clone();
+    let mut writer = store.writer_pool.acquire().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA wal_autocheckpoint")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA journal_size_limit")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap(),
+        (wal::TEST_CEILING / 4) as i64
+    );
+    inner.wal.prepare_write(true).await.unwrap();
+    let initial = std::fs::metadata(&db_path).unwrap().len();
+    drop(writer);
+
+    store
+        .put_file_blob(SessionId::new(), "blob", &[1; 96 * 1024])
+        .await
+        .unwrap();
+    // Even while the writer checkout is unavailable, PASSIVE must copy the
+    // committed blob pages to the main database.
+    let writer = store.writer_pool.acquire().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::metadata(&db_path).unwrap().len() <= initial {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(writer);
+    assert_eq!(
+        store.drain_for_exit(Duration::ZERO).await,
+        ExitDrainReport::Clean
+    );
+    drop(reader);
+    drop(store);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while checkpointer.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn open_with_small_wal() -> (Db, SessionStore, SessionStore) {
+    open_with_small_wal_and_timeout(WRITE_TIMEOUT).await
+}
+
+async fn open_with_small_wal_and_timeout(
+    write_timeout: Duration,
+) -> (Db, SessionStore, SessionStore) {
+    let guard = crate::file_store_test_lock().await;
+    let db = Db(
+        std::env::temp_dir().join(format!("hya-wal-{}", SessionId::new())),
+        guard,
+    );
+    std::fs::create_dir(&db.0).unwrap();
+    let path = db.0.join("test.db");
+    let path = path.to_str().unwrap();
+    let store = SessionStore::connect_file(
+        crate::database_paths(path).unwrap().unwrap(),
+        None,
+        true,
+        write_timeout,
+        Duration::from_millis(300),
+        WriteQueueConfig::default(),
+        wal::TEST_CEILING,
+    )
+    .await
+    .unwrap();
+    let reader = SessionStore::connect_read_only(path).await.unwrap();
+    (db, store, reader)
 }

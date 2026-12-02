@@ -64,6 +64,36 @@ Before opening SQLite in read-write mode, a server or headless writer acquires a
 
 For a new database path, the writer applies its `synchronous=NORMAL` setting before enabling WAL. The runtime owner lock covers creation and the schema is initialized in a WAL transaction.
 
+### WAL maintenance and read deadlines
+
+Opening a file-backed writer with `SessionStore::connect(path)` or
+`hya --db sessions.db server run` enables WAL maintenance automatically.
+The writer uses `wal_autocheckpoint=0` and a 64 MiB
+`journal_size_limit` for WAL reuse. A dedicated read-write connection runs
+`PASSIVE` checkpoints in the background as committed WAL frames accumulate
+in roughly 4 MiB increments.
+
+When the active WAL reaches 192 MiB, the next writer checkout pauses before
+starting its transaction while the checkpointer attempts `TRUNCATE`.
+SQLite bounds lock waits for that attempt by the read timeout (5s by default).
+The writer rejects file writes that would reach 256 MiB, even if a
+transaction spills before commit. A queued group that reaches the ceiling can
+retry after truncation in smaller ordered groups. A raw write that reaches
+the ceiling also requests truncation before the next writer transaction.
+The queue rejects oversized input before admission and waits for a durable
+result on large submissions that may exceed the limit after SQLite overhead.
+A submission that cannot fit in an empty WAL fails atomically with
+`StoreError::WalPayloadTooLarge { ceiling: u64 }`. A reader that keeps
+truncation busy can delay durability, using the storage-stall behavior below.
+
+Projection folds, event replays, and the bounded blob and bundle-state reads
+use `SessionStore::read_timeout() -> Duration` even with a healthy writer
+or a read-only store. A missed deadline returns
+`StoreError::StorageTimeout { operation: &'static str, timeout: Duration }`.
+While the append queue is degraded, these reads also respect the write
+timeout. The checkpoint policy uses internal constants and requires no
+configuration.
+
 ### Bounded append queue & graceful exit drain
 
 Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock contention) should not panic an active turn:
@@ -92,7 +122,8 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
   A conflicting row halts writes. The 2s `WRITE_TIMEOUT`
   monitors the active group. A healthy backlog can take longer to drain.
   While recovering from a storage fault, admitted events are acknowledged
-  from memory under the same limits. A successful commit restores post-commit
+  from memory under the same limits, up to the first submission that requires
+  a durable result. A successful commit restores post-commit
   acknowledgments for new appends. Health becomes healthy once the previously
   acknowledged batches are durable, even with new work in the queue.
   Fenced writes wait for the queue to drain and return a storage error if

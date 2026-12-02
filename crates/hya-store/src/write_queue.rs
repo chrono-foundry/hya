@@ -18,6 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::StoreError;
 use crate::projection_cache::{Folded, PreparedFold, ProjectionCache};
+use crate::wal::{self, WalCheckpointer};
 
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,7 +26,7 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time with an active write and no SQLite commit progress before degrading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum wait for fallback-guarded store reads regardless of write health.
+/// Maximum wait for bounded store reads regardless of write health.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum wait for the append queue to drain to disk on process exit.
@@ -375,6 +376,7 @@ struct Inner {
     db_path: PathBuf,
     db_identity: FileIdentity,
     writer_pool: SqlitePool,
+    wal: Arc<WalCheckpointer>,
     projections: Arc<ProjectionCache>,
     write_timeout: Duration,
     bulk_budget: LaneBudget,
@@ -471,6 +473,7 @@ pub(crate) enum FoldOutcome {
 impl Drop for DropStop {
     fn drop(&mut self) {
         self.0.shutdown.notify_one();
+        self.0.wal.stop();
     }
 }
 
@@ -486,15 +489,28 @@ impl WriteQueue {
         projections: Arc<ProjectionCache>,
         write_timeout: Duration,
         config: WriteQueueConfig,
+        wal: Arc<WalCheckpointer>,
     ) -> Result<Self, StoreError> {
         let id_path = db_path.clone();
-        let db_identity =
-            crate::run_on_detached_thread(move || FileIdentity::read(&id_path)).await?;
+        let (db_identity, wal_bytes) = crate::run_on_detached_thread(move || {
+            let identity = FileIdentity::read(&id_path)?;
+            let mut wal_path = id_path.into_os_string();
+            wal_path.push("-wal");
+            let bytes = match std::fs::metadata(wal_path) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(sqlx::Error::Io(error).into()),
+            };
+            Ok((identity, bytes))
+        })
+        .await?;
+        wal.initialize(wal_bytes).await?;
         let next_seq = read_disk_high_water(&writer_pool).await?;
         let inner = Arc::new(Inner {
             db_path,
             db_identity,
             writer_pool,
+            wal,
             projections,
             write_timeout,
             bulk_budget: LaneBudget::new(
@@ -510,6 +526,7 @@ impl WriteQueue {
             wake: Notify::new(),
             queue_progress: Notify::new(),
         });
+        inner.wal.start();
         let writer = Arc::clone(&inner);
         tokio::spawn(async move {
             tokio::select! {
@@ -519,6 +536,10 @@ impl WriteQueue {
             }
         });
         Ok(Self(Arc::new(DropStop(inner))))
+    }
+
+    pub(crate) fn wal_needs_truncate(&self) -> bool {
+        self.0.0.wal.needs_truncate()
     }
 
     pub(crate) fn write_timeout(&self) -> Duration {
@@ -708,9 +729,9 @@ impl WriteQueue {
             return Err(StoreError::StoreDegraded { reason });
         }
         let tx = run_with_timeout("begin_transaction", inner.write_timeout, async {
-            inner
-                .writer_pool
-                .begin_with("BEGIN IMMEDIATE")
+            let conn = inner.writer_pool.acquire().await?;
+            inner.wal.prepare_write(false).await?;
+            Transaction::begin(conn, Some("BEGIN IMMEDIATE".into()))
                 .await
                 .map_err(StoreError::from)
         })
@@ -848,6 +869,14 @@ impl WriteQueue {
     }
 
     /// Submit one bulk blob+event append batch.
+    pub(crate) fn check_payload_bytes(&self, bytes: usize) -> Result<(), StoreError> {
+        let ceiling = self.0.0.wal.ceiling();
+        if bytes as u64 >= ceiling {
+            return Err(StoreError::WalPayloadTooLarge { ceiling });
+        }
+        Ok(())
+    }
+
     pub(crate) async fn submit(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
@@ -899,6 +928,8 @@ impl WriteQueue {
             serde_json::to_writer(&mut count, event)?;
         }
         let bytes = count.0;
+        let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
+        self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
         let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
         let byte_budget = Arc::clone(&budget.bytes)
             .acquire_many_owned(charge)
@@ -966,12 +997,29 @@ fn sanitize_reason(reason: &str) -> String {
     reason.replace(['\n', '\r'], " ").trim().to_string()
 }
 
+fn estimated_wal_footprint(entry: &QueueEntry) -> u64 {
+    const PER_ROW_WAL_OVERHEAD: u64 = 4096;
+    let hash_bytes: usize = entry.op.blobs.iter().map(|(_, hash, _)| hash.len()).sum();
+    let rows = (entry.op.blobs.len() + entry.op.events.len()) as u64;
+    let payload = (entry.bytes + hash_bytes) as u64;
+    payload
+        .saturating_mul(2)
+        .saturating_add(rows.saturating_mul(PER_ROW_WAL_OVERHEAD))
+}
+
 fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
     if st.publishing {
         return;
     }
     while st.number_next() {}
     for entry in &mut st.queue {
+        // Leave room for WAL frame and B-tree page/index overhead. Large
+        // submissions need a durable result before publishing their effects
+        // or the tail so they can never be RAM-acknowledged and later fail
+        // to fit in an empty WAL.
+        if estimated_wal_footprint(entry) >= inner.wal.ceiling() / 2 {
+            break;
+        }
         if !entry.cache_applied {
             entry.cache_applied = true;
             apply_cache(&inner.projections, &entry.op, true);
@@ -1168,7 +1216,7 @@ async fn run_writer_task(inner: &Inner) {
         let executed = {
             let execute = async {
                 match verify_file_identity(&inner.db_path, inner.db_identity) {
-                    Ok(()) => execute_batch_on_disk(&inner.writer_pool, &ops)
+                    Ok(()) => execute_with_wal_limit(inner, &ops)
                         .await
                         .map(BatchOutcome::Complete),
                     Err(IdentityFault::Halted(reason)) => Ok(BatchOutcome::IdentityHalted(reason)),
@@ -1273,6 +1321,9 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
     st.publishing = false;
     if let Some(reason) = completion.halt {
         halt_flusher_locked(inner, &mut st, &reason);
+    } else if st.is_empty() && st.flush_halted.is_none() {
+        st.acknowledge_in_ram = false;
+        st.degraded = None;
     } else if st.acknowledge_in_ram {
         acknowledge_degraded(inner, &mut st);
     } else if st.queue.is_empty() && st.flush_halted.is_none() {
@@ -1348,11 +1399,43 @@ enum BatchAttempt {
     Conflict { prefix: usize, seq: u64 },
 }
 
-async fn execute_batch_on_disk(
-    pool: &SqlitePool,
+async fn execute_with_wal_limit(
+    inner: &Inner,
     ops: &[Arc<QueuedOp>],
 ) -> Result<BatchCompletion, StoreError> {
+    let mut count = ops.len();
+    let mut force = false;
+    loop {
+        match execute_batch_on_disk(&inner.writer_pool, &inner.wal, &ops[..count], force).await {
+            // A single submission that can't fit in an empty WAL is rejected
+            // atomically. Smaller prefixes preserve the order of the queue.
+            Err(error) if wal::hit_ceiling(&error) => {
+                if force {
+                    if count == 1 {
+                        return Ok(BatchCompletion {
+                            results: vec![Err(StoreError::WalPayloadTooLarge {
+                                ceiling: inner.wal.ceiling(),
+                            })],
+                            halt: None,
+                        });
+                    }
+                    count /= 2;
+                }
+                force = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn execute_batch_on_disk(
+    pool: &SqlitePool,
+    wal: &WalCheckpointer,
+    ops: &[Arc<QueuedOp>],
+    force: bool,
+) -> Result<BatchCompletion, StoreError> {
     let mut conn = pool.acquire().await?;
+    wal.prepare_write(force).await?;
     let mut verify = false;
     let mut optimistic = ops.len() > 1;
     let mut aborted = HashMap::new();

@@ -2,6 +2,7 @@
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use libsqlite3_sys as ffi;
 
@@ -86,11 +87,56 @@ pub fn snapshot() -> Counts {
     }
 }
 
+static COMMIT_TIMING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable writer COMMIT timing on file stores opened after this call.
+pub fn set_commit_timing(enabled: bool) {
+    COMMIT_TIMING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn commit_timing_enabled() -> bool {
+    COMMIT_TIMING_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Cumulative SQLite worker time spent executing writer COMMIT statements.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommitTiming {
+    /// Number of measured COMMIT statements.
+    pub commits: u64,
+    /// Number of COMMIT statements that took strictly over 1 ms.
+    pub slow_commits: u64,
+    /// Total elapsed nanoseconds across COMMIT statements.
+    pub nanos: u64,
+    /// Nanoseconds spent in the COMMIT statements that took over 1 ms.
+    pub slow_nanos: u64,
+}
+
+static COMMIT_TIMING: Mutex<CommitTiming> = Mutex::new(CommitTiming {
+    commits: 0,
+    slow_commits: 0,
+    nanos: 0,
+    slow_nanos: 0,
+});
+
+/// Snapshot the writer timers without querying SQLite.
+pub fn commit_timing() -> CommitTiming {
+    *COMMIT_TIMING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct TraceState {
+    lifecycle: bool,
+    time_commit: bool,
+    pending: Mutex<Pending>,
+}
+
 #[derive(Default)]
 struct Pending {
     events: u64,
     bytes: u64,
     savepoint: (u64, u64),
+    commit_started: Option<Instant>,
 }
 
 // SQLite invokes this on its connection worker, serially. The commit-hook closure
@@ -102,7 +148,8 @@ unsafe extern "C" fn trace(
     detail: *mut c_void,
 ) -> i32 {
     unsafe {
-        let pending = &*context.cast::<Mutex<Pending>>();
+        let state = &*context.cast::<TraceState>();
+        let pending = &state.pending;
         let statement = statement.cast::<ffi::sqlite3_stmt>();
         let sql = ffi::sqlite3_sql(statement);
         if sql.is_null() {
@@ -110,6 +157,30 @@ unsafe extern "C" fn trace(
         }
         let sql = CStr::from_ptr(sql).to_bytes();
         let sql = sql.strip_suffix(b";").unwrap_or(sql);
+        if state.time_commit && sql == b"COMMIT" {
+            let mut p = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kind == ffi::SQLITE_TRACE_STMT as u32 {
+                p.commit_started = Some(Instant::now());
+            } else if kind == ffi::SQLITE_TRACE_PROFILE as u32
+                && let Some(started) = p.commit_started.take()
+            {
+                let nanos = started.elapsed().as_nanos() as u64;
+                let mut times = COMMIT_TIMING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                times.commits += 1;
+                times.nanos += nanos;
+                if nanos > 1_000_000 {
+                    times.slow_commits += 1;
+                    times.slow_nanos += nanos;
+                }
+            }
+        }
+        if !state.lifecycle {
+            return 0;
+        }
         if kind == ffi::SQLITE_TRACE_STMT as u32 {
             TOTAL
                 .lock()
@@ -191,24 +262,42 @@ fn count_insert(pending: &Mutex<Pending>, statement: *mut ffi::sqlite3_stmt) {
     }
 }
 
-pub(crate) async fn install(connection: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+pub(crate) async fn install(
+    connection: &mut sqlx::SqliteConnection,
+    lifecycle: bool,
+    time_commit: bool,
+) -> Result<(), sqlx::Error> {
     let mut handle = connection.lock_handle().await?;
-    let pending = Arc::new(Mutex::new(Pending::default()));
-    let pointer = Arc::as_ptr(&pending).cast_mut().cast();
-    let rollback = pending.clone();
-    handle.set_rollback_hook(move || {
-        *rollback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Pending::default();
+    let state = Arc::new(TraceState {
+        lifecycle,
+        time_commit,
+        pending: Mutex::new(Pending::default()),
     });
+    let pointer = Arc::as_ptr(&state).cast_mut().cast();
+    if lifecycle {
+        let rollback = Arc::clone(&state);
+        handle.set_rollback_hook(move || {
+            let mut pending = rollback
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.events = 0;
+            pending.bytes = 0;
+            pending.savepoint = (0, 0);
+        });
+    }
     handle.set_commit_hook(move || {
-        let _keep_alive = &pending;
+        let _keep_alive = &state;
         true
     });
+    let mut mask = ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE;
+    if lifecycle {
+        mask |= ffi::SQLITE_TRACE_ROW;
+    }
     unsafe {
         ffi::sqlite3_trace_v2(
             handle.as_raw_handle().as_ptr(),
-            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE | ffi::SQLITE_TRACE_ROW) as u32,
+            mask as u32,
             Some(trace),
             pointer,
         );

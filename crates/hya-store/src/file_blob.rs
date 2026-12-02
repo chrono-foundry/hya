@@ -24,6 +24,7 @@ impl SessionStore {
         content: &[u8],
     ) -> Result<(), StoreError> {
         if let Some(queue) = &self.write_queue {
+            queue.check_payload_bytes(content.len().saturating_add(hash.len()))?;
             return queue
                 .submit(
                     vec![(session, hash.to_string(), content.to_vec())],
@@ -59,6 +60,12 @@ impl SessionStore {
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, StoreError> {
         if let Some(queue) = &self.write_queue {
+            queue.check_payload_bytes(
+                blobs
+                    .iter()
+                    .map(|(hash, content)| hash.len() + content.len())
+                    .sum(),
+            )?;
             let blob_rows = blobs
                 .iter()
                 .map(|(hash, content)| (session, hash.clone(), content.clone()))
@@ -103,13 +110,12 @@ impl SessionStore {
         {
             return Ok(Some(content));
         }
-        let pool = self.read_pool_checked()?;
-        self.run_read_bounded("file_blob", async {
+        self.run_read_bounded("file_blob", async |conn| {
             let row =
                 sqlx::query("SELECT content FROM file_blob WHERE session_id = ? AND hash = ?")
                     .bind(session.storage_key())
                     .bind(hash)
-                    .fetch_optional(pool)
+                    .fetch_optional(conn)
                     .await?;
             Ok(row.map(|row| row.get::<Vec<u8>, _>(0)))
         })
@@ -119,33 +125,29 @@ impl SessionStore {
     /// Total bytes of every blob stored for `session`.
     ///
     /// Queries SQLite (`SUM(size)`) plus acknowledged queued blobs whose hash is
-    /// not yet on disk in one read transaction, bounded only while degraded
-    /// (`run_read_bounded`). Fallback-guarded callers enforce `read_timeout()`
-    /// themselves.
+    /// not yet on disk in one read transaction, bounded by `read_timeout()`.
     ///
     /// # Errors
     /// Returns the SQLite error or `StorageTimeout` when the query fails or
-    /// stalls past `write_timeout()` while degraded.
+    /// stalls past the read deadline.
     pub async fn file_blob_bytes(&self, session: SessionId) -> Result<u64, StoreError> {
         let queued_sizes = self
             .write_queue
             .as_ref()
             .map(|queue| queue.queued_blob_sizes(session))
             .unwrap_or_default();
-        let pool = self.read_pool_checked()?;
-        self.run_read_bounded("file_blob_bytes", async {
+        self.run_read_bounded("file_blob_bytes", async |conn| {
             let key = session.storage_key();
             if queued_sizes.is_empty() {
                 let total: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(SUM(size), 0) FROM file_blob WHERE session_id = ?",
                 )
                 .bind(key)
-                .fetch_one(pool)
+                .fetch_one(conn)
                 .await?;
                 return Ok(u64::try_from(total).unwrap_or(0));
             }
-            let mut conn = pool.acquire().await?;
-            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            let mut tx = sqlx::Connection::begin(conn).await?;
             let disk_total: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(size), 0) FROM file_blob WHERE session_id = ?",
             )

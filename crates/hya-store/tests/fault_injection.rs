@@ -1060,9 +1060,10 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
                 prior.append_events(s, events).await.unwrap();
             }
         }
-        let store = SessionStore::connect_with_write_timeout(
+        let store = SessionStore::connect_with_timeouts(
             db.to_str().unwrap(),
             Duration::from_millis(50),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -1123,9 +1124,10 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
     {
         let case = FaultCase::new("cold-fold-straddling-degradation");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
+        let store = SessionStore::connect_with_timeouts(
             db.to_str().unwrap(),
             Duration::from_millis(60),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -1972,12 +1974,12 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
 }
 
 #[tokio::test]
-async fn read_timeouts_healthy_blob_waits_while_degraded_cold_read_times_out() {
+async fn read_timeouts_bound_healthy_blob_and_degraded_cold_reads() {
     let _gate = clock_gate().read().await;
 
-    // 1. Healthy file_blob_bytes waits past read_timeout (30ms) across a 90ms read stall.
+    // 1. Healthy file_blob_bytes returns a timeout during a longer read stall.
     {
-        let case = FaultCase::new("healthy-blob-read-waits");
+        let case = FaultCase::new("healthy-blob-read-timeout");
         let db = case.db_path("hya.db");
         let cold = SessionId::new();
         {
@@ -1993,19 +1995,20 @@ async fn read_timeouts_healthy_blob_waits_while_degraded_cold_read_times_out() {
         )
         .await
         .unwrap();
-        case.policy.stall_main_reads_ms.store(90, Ordering::Relaxed);
-        let started = Instant::now();
-        let bytes = tokio::time::timeout(Duration::from_secs(2), store.file_blob_bytes(cold))
-            .await
-            .unwrap()
-            .unwrap();
-        let elapsed = started.elapsed();
+        case.policy
+            .stall_main_reads_ms
+            .store(300, Ordering::Relaxed);
+        let error = store.file_blob_bytes(cold).await.unwrap_err();
         case.policy.stall_main_reads_ms.store(0, Ordering::Relaxed);
-        assert!(
-            elapsed >= Duration::from_millis(70),
-            "expected healthy stall wait, got {elapsed:?}"
-        );
-        assert_eq!(bytes, 0);
+        assert!(matches!(
+            error,
+            StoreError::StorageTimeout {
+                operation: "file_blob_bytes",
+                timeout,
+            } if timeout == Duration::from_millis(30)
+        ));
+        assert_eq!(store.health(), StoreHealth::Healthy);
+        assert_eq!(store.file_blob_bytes(cold).await.unwrap(), 0);
     }
 
     // 2. Fresh store degraded cold read times out with StorageTimeout("read_projection").
