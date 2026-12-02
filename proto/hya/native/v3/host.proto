@@ -675,7 +675,8 @@ message ModelCatalogResponse {
 
 // A supplied cursor replays later durable stream.ObserverEvent records before
 // tailing live events. Without a cursor, start at the current live edge.
-// Counted transport uses one item credit per observer event.
+// Unary Subscribe returns a host-to-bundle conduit. Counted transport uses
+// one item credit per observer event.
 service EventBus {
   option (hya.native.v3.interface_id) = 5;
 

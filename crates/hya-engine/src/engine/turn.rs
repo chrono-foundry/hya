@@ -813,7 +813,7 @@ impl SessionEngine {
         } = request;
         self.validate_actor_claim(actor_claim).await?;
         let router = self.provider_router();
-        let mut projection = self.store.read_projection_shared(session).await?;
+        let mut projection = self.store.read_projection_core(session).await?;
         let workdir = session_workdir(agent, &projection);
         // Uncomposed base spec, captured before the prepared agent shadows it
         // below; round-boundary rebinds re-materialize from this.
@@ -840,7 +840,7 @@ impl SessionEngine {
                             )
                             .await?
                     {
-                        projection = self.store.read_projection_shared(session).await?;
+                        projection = self.store.read_projection_core(session).await?;
                     }
                     let stable_id = user_agent_override
                         .as_ref()
@@ -1149,7 +1149,7 @@ impl SessionEngine {
         agent: &AgentSpec,
         router: &ProviderRouter,
     ) -> Result<ModelRef, CoreError> {
-        let projection = self.store.read_projection_shared(session).await?;
+        let projection = self.store.read_projection_core(session).await?;
         let workdir = session_workdir(agent, &projection);
         let binding = self
             .bind_session_runtime_with_router(session, &workdir, router)

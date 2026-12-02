@@ -1,14 +1,15 @@
 //! The test client and endpoint use the published v3 bundle runtime and C ABI.
 #![allow(missing_docs, clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
     dispatch::{
         self,
-        bundle::{admission, bundle_api, commit_observer},
+        bundle::{admission, bundle_api, commit_observer, reducer},
         host::{bundle_storage, event_bus, model_caller, turn_runner},
     },
     ffi::*,
@@ -31,16 +32,35 @@ pub unsafe extern "C" fn hya_v3_entry(
     host: *const HostTable,
     bundle: *mut BundleTable,
 ) -> StatusCode {
-    unsafe {
-        bundle_runtime::enter(ID, host, bundle, || Config {
-            concurrency: hs::Concurrency::Concurrent,
-            bootstrap_encoding: ENCODING_PROTOBUF,
-            dispatch: Box::new(|request| Box::pin(serve(request))),
+    let status = unsafe {
+        let conduits = PeerConduits {
+            ctx: (*host).ctx as usize,
+            drain: (*host).conduit_drain_batch.unwrap(),
+            close: (*host).conduit_close.unwrap(),
+            release: (*host).release_batch_buf.unwrap(),
+        };
+        bundle_runtime::enter(ID, host, bundle, || {
+            let states = Arc::new(Mutex::new(ReducerFixture::default()));
+            Config {
+                concurrency: hs::Concurrency::Concurrent,
+                bootstrap_encoding: ENCODING_PROTOBUF,
+                dispatch: Box::new(move |request| {
+                    Box::pin(serve(request, states.clone(), conduits))
+                }),
+            }
         })
+    };
+    if status == STATUS_OK {
+        unsafe { (*bundle).conduit_notify = Some(conduit_notify) };
     }
+    status
 }
 
-async fn serve(mut req: Request<'_>) -> Response {
+async fn serve(
+    mut req: Request<'_>,
+    states: Arc<Mutex<ReducerFixture>>,
+    conduits: PeerConduits,
+) -> Response {
     let encoding = req.context.encoding;
     match (req.interface, req.method) {
         (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_DESCRIBE) => {
@@ -73,25 +93,90 @@ async fn serve(mut req: Request<'_>) -> Response {
                 concurrency: hs::Concurrency::Concurrent as i32,
                 requires,
                 exports,
-                registrations: vec![hs::Registration {
-                    interface_id: bundle_api::ID,
-                    handle: 43,
-                    descriptor: Some(hs::registration::Descriptor::Api(b::ApiRegistration {
-                        endpoints: vec![b::Endpoint {
-                            id: "offer".into(),
-                            path: "/offer".into(),
-                            method: w::HttpMethod::Post as i32,
-                            scope: b::ApiScope::Session as i32,
-                            ..Default::default()
-                        }],
-                    })),
-                }],
+                registrations: vec![
+                    hs::Registration {
+                        handle: 44,
+                        interface_id: reducer::ID,
+                        descriptor: Some(hs::registration::Descriptor::Reducer(
+                            b::ReducerRegistration {
+                                owner_bundle: ID.into(),
+                                schema_version: 1,
+                                observed_bundles: vec![],
+                            },
+                        )),
+                    },
+                    hs::Registration {
+                        interface_id: bundle_api::ID,
+                        handle: 43,
+                        descriptor: Some(hs::registration::Descriptor::Api(b::ApiRegistration {
+                            endpoints: vec![b::Endpoint {
+                                id: "offer".into(),
+                                path: "/offer".into(),
+                                method: w::HttpMethod::Post as i32,
+                                scope: b::ApiScope::Session as i32,
+                                ..Default::default()
+                            }],
+                        })),
+                    },
+                ],
                 ..Default::default()
             })
             .encode(encoding)
             .into()
         }
         (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_NEGOTIATE) => Response::ok(Vec::new()),
+        (reducer::ID, method) => {
+            states
+                .lock()
+                .unwrap()
+                .dispatch(method, encoding, req.take_packet())
+        }
+        (702, 8) => {
+            let reply = req
+                .take_packet()
+                .decode::<h::SubscribeResponse>(encoding)
+                .unwrap()
+                .message;
+            conduits.read(reply.conduit.unwrap().id).await
+        }
+        (702, 9) => {
+            let reply = req
+                .take_packet()
+                .decode::<h::SubscribeResponse>(encoding)
+                .unwrap()
+                .message;
+            let mut closed = ConduitCloseResult {
+                undelivered_lossless: 0,
+            };
+            let status = unsafe {
+                (conduits.close)(
+                    conduits.ctx as *mut _,
+                    reply.conduit.unwrap().id,
+                    &mut closed,
+                )
+            };
+            assert_eq!(closed.undelivered_lossless, 0);
+            Response::status(status)
+        }
+        (702, 10) => {
+            let stats = states.lock().unwrap();
+            let resident = stats
+                .active
+                .values()
+                .map(|state| state.bytes())
+                .sum::<usize>();
+            Response::ok(
+                serde_json::to_vec(&[
+                    stats.active.len(),
+                    resident,
+                    stats.applies,
+                    stats.reads,
+                    stats.restores,
+                    stats.releases,
+                ])
+                .unwrap(),
+            )
+        }
         (admission::ID, _) => {
             let request = req
                 .take_packet()
@@ -256,5 +341,211 @@ async fn first_frame<I: WireMessage, O: WireMessage, F: WireMessage>(
     tokio::select! {
         result = stream => Err(result.err().unwrap_or_else(|| STATUS_DATA_LOSS.into())),
         item = frame => item.unwrap().encode(encoding),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PeerConduits {
+    ctx: usize,
+    drain: ConduitDrainBatchFn,
+    close: ConduitCloseFn,
+    release: ReleaseBatchBufFn,
+}
+
+static CONDUIT_EDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+unsafe extern "C" fn conduit_notify(_: *mut std::ffi::c_void, _: u64, _: u32) {
+    CONDUIT_EDGE.notify_waiters();
+}
+
+impl PeerConduits {
+    async fn read(self, id: u64) -> Response {
+        loop {
+            let notified = CONDUIT_EDGE.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut row = std::mem::MaybeUninit::<ConduitRead>::uninit();
+                let mut read = 0;
+                let status = unsafe {
+                    (self.drain)(self.ctx as *mut _, id, 0, row.as_mut_ptr(), 1, &mut read)
+                };
+                if status != STATUS_OK {
+                    return Response::status(status);
+                }
+                if read != 0 {
+                    let row = unsafe { row.assume_init() };
+                    let data =
+                        unsafe { std::slice::from_raw_parts(row.payload.ptr, row.payload.len) }
+                            .to_vec();
+                    unsafe { (self.release)(self.ctx as *mut _, row.header.slab_id) };
+                    return Response::ok(data);
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FixtureState {
+    count: usize,
+    padding: Arc<[u8]>,
+}
+
+impl FixtureState {
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.padding.len()
+    }
+}
+
+#[derive(Default)]
+struct ReducerFixture {
+    active: BTreeMap<u64, FixtureState>,
+    next: u64,
+    applies: usize,
+    reads: usize,
+    restores: usize,
+    releases: usize,
+}
+
+impl ReducerFixture {
+    fn save(&mut self, state: FixtureState, watermark: u64) -> b::StateHandle {
+        self.next += 1;
+        let handle = b::StateHandle {
+            id: self.next,
+            retained_bytes: state.bytes() as u64,
+            watermark,
+        };
+        self.active.insert(handle.id, state);
+        handle
+    }
+
+    fn dispatch(
+        &mut self,
+        method: u32,
+        encoding: u32,
+        request: Encoded<AttachmentData>,
+    ) -> Response {
+        use hya_native_v3_wire::wire::event::Payload;
+        match method {
+            1 => {
+                let packet = request.decode::<b::InitRequest>(encoding).unwrap();
+                assert_eq!(packet.message.handle, 44);
+                let mut state = FixtureState::default();
+                if let Some(snapshot) = &packet.message.snapshot {
+                    let view: serde_json::Value =
+                        serde_json::from_slice(&packet.attachment(snapshot).unwrap().bytes)
+                            .unwrap();
+                    state.count = view["count"].as_u64().unwrap() as usize;
+                    state.padding = view["padding"].as_str().unwrap().as_bytes().into();
+                    self.restores += 1;
+                }
+                let state = self.save(state, packet.message.watermark);
+                Packet::<_, AttachmentData>::new(b::InitResponse { state: Some(state) })
+                    .encode(encoding)
+                    .into()
+            }
+            2 => {
+                let packet = request.decode::<b::ApplyRequest>(encoding).unwrap();
+                let base = packet.message.state_id;
+                let mut state = self.active[&base].clone();
+                let mut dirty = false;
+                let mut overrides = Vec::new();
+                assert!(!packet.message.events.is_empty() && packet.message.events.len() <= 32);
+                assert!(
+                    packet
+                        .message
+                        .events
+                        .windows(2)
+                        .all(|pair| pair[0].seq < pair[1].seq)
+                );
+                for event in &packet.message.events {
+                    let Some(Payload::Extension(extension)) =
+                        &event.event.as_ref().unwrap().payload
+                    else {
+                        panic!("expected extension");
+                    };
+                    match extension.kind.as_str() {
+                        "tick" => {
+                            dirty = true;
+                            state.count += 1;
+                            if let Some(payload) = &extension.payload {
+                                let value: serde_json::Value = serde_json::from_slice(
+                                    &packet.attachment(payload).unwrap().bytes,
+                                )
+                                .unwrap();
+                                if let Some(size) = value.as_u64() {
+                                    state.padding = vec![b'x'; size as usize].into();
+                                }
+                            }
+                        }
+                        "override" => {
+                            let value: serde_json::Value = serde_json::from_slice(
+                                &packet
+                                    .attachment(extension.payload.as_ref().unwrap())
+                                    .unwrap()
+                                    .bytes,
+                            )
+                            .unwrap();
+                            overrides.push(b::ToolOutputOverride {
+                                part_id: value["part"].as_str().unwrap().into(),
+                                output: value["text"].as_str().unwrap().into(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                self.applies += 1;
+                let handle = if dirty {
+                    self.save(state, packet.message.through_seq)
+                } else {
+                    b::StateHandle {
+                        id: base,
+                        retained_bytes: state.bytes() as u64,
+                        watermark: packet.message.through_seq,
+                    }
+                };
+                Packet::<_, AttachmentData>::new(b::ApplyResponse {
+                    state: Some(handle),
+                    dirty,
+                    tool_output_overrides: overrides,
+                })
+                .encode(encoding)
+                .into()
+            }
+            3 => {
+                let packet = request.decode::<b::ReducerReadRequest>(encoding).unwrap();
+                let state = &self.active[&packet.message.state_id];
+                self.reads += 1;
+                let mut reply = Packet::new(b::ReducerReadResponse::default());
+                reply.message.view = Some(
+                    reply
+                        .attach(AttachmentData {
+                            media: MEDIA_JSON,
+                            bytes: serde_json::to_vec(&serde_json::json!({
+                                "count": state.count,
+                                "padding": std::str::from_utf8(&state.padding).unwrap(),
+                            }))
+                            .unwrap(),
+                        })
+                        .unwrap(),
+                );
+                reply.encode(encoding).into()
+            }
+            4 => {
+                let packet = request.decode::<b::ReleaseRequest>(encoding).unwrap();
+                assert!(!packet.message.state_ids.is_empty());
+                for id in packet.message.state_ids {
+                    assert!(
+                        self.active.remove(&id).is_some(),
+                        "releasing an unknown generation {id}"
+                    );
+                }
+                self.releases += 1;
+                Response::ok(Vec::new())
+            }
+            _ => Response::status(STATUS_UNIMPLEMENTED),
+        }
     }
 }

@@ -49,9 +49,17 @@ pub(crate) fn load_scoped(
     if let Some(generation) = host.native_generation(bundle) {
         return Ok(generation);
     }
+    let events = Arc::clone(host);
     let loaded = hya_tool_loader::load_bundle_v3_with_host(
         bundle,
-        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host.clone(), Some(host.clone())),
+        hya_tool_loader::runtime_host_rpc_with_events(
+            &bundle.identity().id,
+            host.clone(),
+            Some(host.clone()),
+            Some(Arc::new(move |interest| {
+                events.subscribe_native_events(interest)
+            })),
+        ),
     )?;
     loaded.manage_services_externally();
     Ok(Arc::new(loaded))
@@ -66,8 +74,15 @@ pub(crate) fn load(
     Vec<Arc<Service>>,
 )> {
     let leases = Arc::new(exports::Leases::default());
-    let rpc =
-        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host.clone(), Some(host.clone()));
+    let events = Arc::clone(host);
+    let rpc = hya_tool_loader::runtime_host_rpc_with_events(
+        &bundle.identity().id,
+        host.clone(),
+        Some(host.clone()),
+        Some(Arc::new(move |interest| {
+            events.subscribe_native_events(interest)
+        })),
+    );
     let loaded =
         hya_tool_loader::load_bundle_v3_with_host(bundle, leases.offer(rpc, host.clone()))?;
     loaded.manage_services_externally();

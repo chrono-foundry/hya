@@ -1253,6 +1253,7 @@ async fn catalogs_hooks_and_event_observation_round_trip() {
         2,
         Packet::new(h::SubscribeRequest {
             after_seq: Some(0),
+            delivery_class: w::DeliveryClass::LosslessOrdered as i32,
             filter: Some(stream::EventFilter {
                 sessions: vec![f.session()],
                 owner_bundles: vec![ID.into()],
@@ -1831,4 +1832,419 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     assert_eq!(stale.status, 204);
     assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
     Ok(())
+}
+
+fn reducer_event(session: SessionId, kind: &str, payload: Value) -> Event {
+    Event::Extension {
+        session,
+        bundle: ID.to_owned(),
+        kind: kind.to_owned(),
+        payload,
+    }
+}
+
+async fn reducer_stats(peer: &V3Client) -> [usize; 6] {
+    let call = peer
+        .invoke(
+            options(702, 10, ENCODING_PROTOBUF),
+            Packet::new(Vec::new()),
+            None,
+        )
+        .unwrap();
+    let reply = call.wait().await;
+    assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+    serde_json::from_slice(&reply.payload.message).unwrap()
+}
+
+async fn await_resident(peer: &V3Client, handles: usize, bytes: usize) -> [usize; 6] {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = reducer_stats(peer).await;
+            if (stats[0], stats[1]) == (handles, bytes) {
+                return stats;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction() {
+    use std::num::NonZeroUsize;
+    use std::time::Instant;
+
+    let loaded = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let peer = loaded.client();
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("reducers.db");
+    // Keep slow commits from degrading the store during reducer assertions.
+    let store = SessionStore::connect_with_write_timeout(
+        database.to_str().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+    .with_projection_snapshot_interval(u64::MAX);
+    store
+        .set_stateful_reducers(vec![loaded.stateful_reducer().unwrap().unwrap()])
+        .unwrap();
+    let mut timings = [Vec::new(), Vec::new()];
+    let mut warm_ns = [Vec::new(), Vec::new()];
+    for round in 0..5 {
+        for index in [round % 2, 1 - round % 2] {
+            let size = [1024, 1024 * 1024][index];
+            let session = SessionId::new();
+            let batch = (0..2300)
+                .map(|i| {
+                    reducer_event(
+                        session,
+                        "tick",
+                        if i == 0 { json!(size) } else { Value::Null },
+                    )
+                })
+                .collect();
+            let written = store.append_events(session, batch).await.unwrap();
+            let before = reducer_stats(&peer).await;
+
+            let start = Instant::now();
+            let core = store.read_projection_core(session).await.unwrap();
+            timings[index].push(start.elapsed().as_micros());
+            assert_eq!(core.last_seq, written.last().unwrap().seq.0);
+            let after = reducer_stats(&peer).await;
+            assert_eq!(after[2] - before[2], 2300usize.div_ceil(32));
+            assert_eq!(
+                after[3], before[3],
+                "replay never serializes the bundle state"
+            );
+            let resident = size + size_of::<(usize, Arc<[u8]>)>();
+            await_resident(&peer, 1, resident).await;
+            assert!(store.projection_cache_bytes() >= resident);
+
+            let confirmed = store.read_projection_shared(session).await.unwrap();
+            assert_eq!(confirmed.extensions[ID]["count"], 2300);
+            assert_eq!(
+                confirmed.extensions[ID]["padding"].as_str().unwrap().len(),
+                size
+            );
+            let read_count = reducer_stats(&peer).await[3];
+            let start = Instant::now();
+            for _ in 0..2_000 {
+                assert!(Arc::ptr_eq(
+                    &confirmed,
+                    &store.read_projection_shared(session).await.unwrap()
+                ));
+            }
+            warm_ns[index].push(start.elapsed().as_nanos() / 2_000);
+            store
+                .append_event(session, &reducer_event(session, "clean", Value::Null))
+                .await
+                .unwrap();
+            let clean = store.read_projection_shared(session).await.unwrap();
+            assert!(clean.last_seq > confirmed.last_seq);
+            assert_eq!(clean.extensions, confirmed.extensions);
+            assert_eq!(reducer_stats(&peer).await[3], read_count);
+            drop((core, clean, confirmed));
+
+            if round == 0 {
+                let historical = store
+                    .read_projection_at(session, written[31].seq)
+                    .await
+                    .unwrap();
+                assert_eq!(historical.extensions[ID]["count"], 32);
+                let stable = store.read_projection_shared(session).await.unwrap();
+                assert_eq!(stable.extensions[ID]["count"], 2300);
+
+                let mut tx = store.begin_transaction().await.unwrap();
+                let pending = hya_store::append_event_in_transaction(
+                    &mut tx,
+                    session,
+                    reducer_event(session, "tick", Value::Null),
+                )
+                .await
+                .unwrap();
+                let inside = store
+                    .replay_projection_in_transaction(&mut tx, session)
+                    .await
+                    .unwrap();
+                assert_eq!(inside.last_seq, pending.seq.0);
+                assert_eq!(inside.extensions[ID]["count"], 2301);
+                tx.rollback().await.unwrap();
+                await_resident(&peer, 1, resident).await;
+                assert_eq!(store.read_projection_shared(session).await.unwrap(), stable);
+            }
+
+            if index == 1 {
+                // Keep the session's log intact and force eviction on heap size.
+                let _ = store
+                    .clone()
+                    .with_projection_cache_budget(NonZeroUsize::new(512 * 1024).unwrap());
+                await_resident(&peer, 0, 0).await;
+                assert_eq!(store.replay(session).await.unwrap().len(), 2301);
+                let _ = store.clone().with_projection_cache_budget(
+                    NonZeroUsize::new(hya_store::DEFAULT_PROJECTION_CACHE_BYTES).unwrap(),
+                );
+                store.read_projection_core(session).await.unwrap();
+                await_resident(&peer, 1, resident).await;
+            }
+            assert!(store.delete_session(session).await.unwrap());
+            await_resident(&peer, 0, 0).await;
+        }
+    }
+    for (index, size) in ["1 KiB", "1 MiB"].into_iter().enumerate() {
+        timings[index].sort_unstable();
+        warm_ns[index].sort_unstable();
+        eprintln!(
+            "2300-event SQLite + C ABI replay at {size}: samples_us={:?}, median_us={}",
+            timings[index], timings[index][2]
+        );
+        eprintln!(
+            "warm shared projection at {size}: samples_ns={:?}, median_ns={}",
+            warm_ns[index], warm_ns[index][2]
+        );
+    }
+    loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use hya_proto::{MessageId, PartId, PartProjection, Role, ToolCallId};
+    use tower::ServiceExt;
+
+    let fixture = Fixture::new(vec![], None).await;
+    let store = fixture.engine.store();
+    let session = fixture.root;
+    let part = PartId::new();
+    let message = MessageId::new();
+    let call = ToolCallId::new();
+    store
+        .append_events(
+            session,
+            vec![
+                Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: "read".into(),
+                    input: Value::Null,
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: json!("original"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+                reducer_event(session, "tick", json!(1024)),
+            ],
+        )
+        .await
+        .unwrap();
+
+    struct Legacy;
+    impl hya_proto::ProjectionReducer for Legacy {
+        fn bundle_id(&self) -> &str {
+            ID
+        }
+        fn fold_extension(
+            &self,
+            projection: &mut hya_proto::Projection,
+            _: SessionId,
+            kind: &str,
+            _: &Value,
+        ) {
+            if kind == "tick" {
+                projection
+                    .extensions
+                    .insert(ID.into(), json!({"count": 1, "padding": "x".repeat(1024)}));
+            }
+        }
+    }
+    store.register_projection_reducer(Arc::new(Legacy));
+    let app = hya_server::router(hya_server::AppState::new(
+        fixture.engine.clone(),
+        Arc::new(AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: fixture._dir.path().into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        }),
+    ));
+    let get = || async {
+        let reply = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v2/sessions/{session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(reply.status().is_success());
+        serde_json::from_slice::<Value>(&reply.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+    };
+    let legacy = get().await;
+
+    store.set_projection_reducers(hya_proto::ProjectionReducerRegistry::new());
+    let native = || fixture.loaded.stateful_reducer().unwrap().unwrap();
+    store.set_stateful_reducers(vec![native()]).unwrap();
+    let _ = store.clone().with_projection_snapshot_interval(1);
+    assert_eq!(get().await["extensions"], legacy["extensions"]);
+    let before = store.read_projection_core(session).await.unwrap();
+    let mut transcript = store.track_transcript(session);
+    store
+        .append_event(
+            session,
+            &reducer_event(
+                session,
+                "override",
+                json!({"part": part.to_string(), "text": "compacted"}),
+            ),
+        )
+        .await
+        .unwrap();
+    let current = store.read_projection_core(session).await.unwrap();
+    assert!(
+        matches!(&current.session.messages[0].parts[0], PartProjection::Tool { eviction_notice: Some(text), .. } if text == "compacted")
+    );
+    assert!(matches!(
+        &before.session.messages[0].parts[0],
+        PartProjection::Tool {
+            eviction_notice: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        transcript
+            .take(before.last_seq, current.last_seq)
+            .unwrap()
+            .as_slice(),
+        [hya_store::TranscriptChange::Extension]
+    ));
+    let before_restore = reducer_stats(&fixture.loaded.client()).await[4];
+    store.set_stateful_reducers(vec![native()]).unwrap();
+    let restored = get().await;
+    assert_eq!(restored["extensions"], legacy["extensions"]);
+    assert_eq!(
+        reducer_stats(&fixture.loaded.client()).await[4],
+        before_restore + 1
+    );
+    store.delete_session(session).await.unwrap();
+    await_resident(&fixture.loaded.client(), 0, 0).await;
+    fixture.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn unary_event_subscription_filters_replay_and_live_before_crossing_c_abi() {
+    let fixture = Fixture::new(vec![], None).await;
+    let client = fixture.loaded.client();
+    let store = fixture.engine.store();
+    store
+        .append_events(
+            fixture.root,
+            vec![
+                Event::SessionTitled {
+                    session: fixture.root,
+                    title: "filtered history".into(),
+                },
+                reducer_event(fixture.root, "replayed", json!("from history")),
+            ],
+        )
+        .await
+        .unwrap();
+    let subscription = fixture
+        .rpc(
+            event_bus::SUBSCRIBE,
+            h::SubscribeRequest {
+                after_seq: Some(0),
+                delivery_class: w::DeliveryClass::LosslessOrdered as i32,
+                filter: Some(stream::EventFilter {
+                    sessions: vec![fixture.session()],
+                    event_kinds: vec!["extension".into()],
+                    owner_bundles: vec![ID.into()],
+                }),
+                session_byte_cap: 4096,
+            },
+        )
+        .await
+        .message;
+    let read = || {
+        relay::<_, stream::ObserverRecord>(
+            &client,
+            702,
+            8,
+            Packet::new(subscription),
+            ENCODING_PROTOBUF,
+        )
+    };
+    let observe = |record: stream::ObserverRecord| {
+        let envelope = record.event.unwrap().envelope.unwrap();
+        let Some(w::event::Payload::Extension(event)) = envelope.event.unwrap().payload else {
+            panic!("expected extension");
+        };
+        let attachment = &record.attachments[event.payload.unwrap().index as usize];
+        assert_eq!(attachment.media, MEDIA_JSON);
+        (
+            event.kind,
+            serde_json::from_slice::<Value>(&attachment.data).unwrap(),
+        )
+    };
+    assert_eq!(
+        observe(read().await.unwrap().message),
+        ("replayed".into(), json!("from history"))
+    );
+    let bus = fixture.engine.bus();
+    let other = SessionId::new();
+    for event in [
+        reducer_event(other, "filtered session", Value::Null),
+        Event::SessionTitled {
+            session: fixture.root,
+            title: "filtered kind".into(),
+        },
+        Event::Extension {
+            session: fixture.root,
+            bundle: "test/other".into(),
+            kind: "filtered owner".into(),
+            payload: Value::Null,
+        },
+        reducer_event(fixture.root, "live", json!("from live bus")),
+    ] {
+        bus.publish(hya_proto::Envelope {
+            seq: EventSeq(0),
+            ts_millis: 0,
+            event,
+        });
+    }
+    assert_eq!(
+        observe(read().await.unwrap().message),
+        ("live".into(), json!("from live bus"))
+    );
+    relay::<_, w::Empty>(
+        &client,
+        702,
+        9,
+        Packet::new(subscription),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await.unwrap_err().code, STATUS_CLOSED);
+    fixture.loaded.shutdown().await;
 }

@@ -36,6 +36,17 @@ message ObserverEvent {
   Envelope envelope = 1;
 }
 
+// One ObserverEvent and its attachment table in a single conduit slab.
+message ObserverRecord {
+  ObserverEvent event = 1;
+  repeated ObserverAttachment attachments = 2;
+}
+
+message ObserverAttachment {
+  uint32 media = 1;
+  bytes data = 2;
+}
+
 message SessionLifecycle {
   string session = 1;
   bundle.HookPoint point = 2;

@@ -204,6 +204,7 @@ struct Credit {
     cancelled: bool,
     terminal: bool,
     provisional: Vec<ffi::Handle>,
+    provisional_conduits: Vec<ffi::ConduitHandle>,
 }
 
 struct InboundCall {
@@ -258,6 +259,27 @@ impl Incoming {
     /// Call ID chosen by the bundle.
     pub fn call_id(&self) -> u64 {
         self.inner.id
+    }
+
+    pub(super) fn start_event_conduit<F, Fut>(
+        &self,
+        config: ffi::ConduitConfig,
+        produce: F,
+    ) -> Result<ffi::ConduitHandle, ffi::StatusCode>
+    where
+        F: FnOnce(super::Conduit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut state = lock(&self.inner.state);
+        if state.cancelled || state.terminal {
+            return Err(ffi::STATUS_CANCELLED);
+        }
+        let id = self
+            .endpoint
+            .conduits
+            .spawn_host(config, &self.endpoint.runtime, produce)?;
+        state.provisional_conduits.push(id);
+        Ok(id)
     }
 
     pub(super) fn require_counted(&self) -> Result<(), CallError> {
@@ -410,14 +432,22 @@ impl Incoming {
 
     async fn complete(&self, mut reply: Reply, endpoint: &Inbound) {
         let _delivery = self.inner.delivery.lock().await;
-        let provisional = {
+        let (provisional, provisional_conduits) = {
             let mut state = lock(&self.inner.state);
             state.terminal = true;
             if state.cancelled && reply.code != ffi::STATUS_INTERNAL {
                 reply = Reply::status(ffi::STATUS_CANCELLED);
             }
-            std::mem::take(&mut state.provisional)
+            (
+                std::mem::take(&mut state.provisional),
+                std::mem::take(&mut state.provisional_conduits),
+            )
         };
+        if reply.code != ffi::STATUS_OK {
+            for id in provisional_conduits {
+                let _ = endpoint.conduits.close(id);
+            }
+        }
         if reply.code != ffi::STATUS_OK && !provisional.is_empty() {
             let handles = Arc::clone(&self.inner.handles);
             let bundle_id = Arc::clone(&endpoint.bundle_id);

@@ -447,6 +447,9 @@ pub struct InitRequest {
     pub session: ::prost::alloc::string::String,
     #[prost(uint64, tag = "3")]
     pub watermark: u64,
+    /// Restore this JSON snapshot, or create an empty generation when absent.
+    #[prost(message, optional, tag = "4")]
+    pub snapshot: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct InitResponse {
@@ -470,6 +473,9 @@ pub struct ApplyResponse {
     pub state: ::core::option::Option<StateHandle>,
     #[prost(message, repeated, tag = "2")]
     pub tool_output_overrides: ::prost::alloc::vec::Vec<ToolOutputOverride>,
+    /// True when Read returns different JSON from the base generation.
+    #[prost(bool, tag = "3")]
+    pub dirty: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReducerReadRequest {
@@ -485,12 +491,14 @@ pub struct ReducerReadResponse {
     #[prost(message, optional, tag = "1")]
     pub view: ::core::option::Option<super::AttachmentRef>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReleaseRequest {
     #[prost(uint64, tag = "1")]
     pub handle: u64,
     #[prost(uint64, tag = "2")]
     pub state_id: u64,
+    #[prost(uint64, repeated, tag = "3")]
+    pub state_ids: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolRegistration {

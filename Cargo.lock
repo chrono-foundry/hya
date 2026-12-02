@@ -2224,6 +2224,7 @@ dependencies = [
  "hya-provider",
  "hya-provider-test-support",
  "hya-runtime-abi",
+ "hya-store",
  "hya-tool",
  "hya-version",
  "libc",

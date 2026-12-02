@@ -22,5 +22,5 @@ pub use v3::{
     Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,
     HOST_MESSAGE_BYTES, HostDispatch, HostRpc, Incoming, Payload, PreparedApi, PreparedApiReply,
     Reply, ShutdownReport, Slab, V3Client, load_bundle_v3_with_host, register_v3_tools,
-    runtime_host_rpc, wire_actor_claim,
+    runtime_host_rpc, runtime_host_rpc_with_events, wire_actor_claim,
 };

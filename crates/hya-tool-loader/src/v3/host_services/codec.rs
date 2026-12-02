@@ -1135,61 +1135,6 @@ pub(super) fn decode_event<M>(
     })
 }
 
-pub(super) fn event_kind(event: &w::Event) -> &str {
-    use w::event::Payload;
-    match event
-        .payload
-        .as_ref()
-        .unwrap_or_else(|| unreachable!("encoded event"))
-    {
-        Payload::SessionCreated(_) => "session_created",
-        Payload::InitialContextRecorded(_) => "initial_context_recorded",
-        Payload::InitialContextInvalidated(_) => "initial_context_invalidated",
-        Payload::SessionAgentModelOverrideSet(_) => "session_agent_model_override_set",
-        Payload::SessionPermissionModeSet(_) => "session_permission_mode_set",
-        Payload::SessionTitled(_) => "session_titled",
-        Payload::SessionMetadataSet(_) => "session_metadata_set",
-        Payload::SessionArchived(_) => "session_archived",
-        Payload::SessionUnarchived(_) => "session_unarchived",
-        Payload::SessionEphemeralSet(_) => "session_ephemeral_set",
-        Payload::AgentSwitched(_) => "agent_switched",
-        Payload::ModelSwitched(_) => "model_switched",
-        Payload::CommandExecuted(_) => "command_executed",
-        Payload::MessageStarted(_) => "message_started",
-        Payload::TurnBindingRecorded(_) => "turn_binding_recorded",
-        Payload::UserPromptContextRecorded(_) => "user_prompt_context_recorded",
-        Payload::MessageFinished(_) => "message_finished",
-        Payload::PartDeleted(_) => "part_deleted",
-        Payload::StepStarted(_) => "step_started",
-        Payload::StepFinished(_) => "step_finished",
-        Payload::TextStart(_) => "text_start",
-        Payload::TextDelta(_) => "text_delta",
-        Payload::TextReplace(_) => "text_replace",
-        Payload::TextEnd(_) => "text_end",
-        Payload::ReasoningStart(_) => "reasoning_start",
-        Payload::ReasoningDelta(_) => "reasoning_delta",
-        Payload::ReasoningEnd(_) => "reasoning_end",
-        Payload::ReasoningReplace(_) => "reasoning_replace",
-        Payload::ToolInputStart(_) => "tool_input_start",
-        Payload::ToolInputDelta(_) => "tool_input_delta",
-        Payload::ToolCallRequested(_) => "tool_call_requested",
-        Payload::ToolResult(_) => "tool_result",
-        Payload::ToolError(_) => "tool_error",
-        Payload::ToolPartUpdated(_) => "tool_part_updated",
-        Payload::ContextCompacted(_) => "context_compacted",
-        Payload::SessionForked(_) => "session_forked",
-        Payload::UsageRecorded(_) => "usage_recorded",
-        Payload::TodosUpdated(_) => "todos_updated",
-        Payload::FilesChanged(_) => "files_changed",
-        Payload::FilesObserved(_) => "files_observed",
-        Payload::SessionReverted(_) => "session_reverted",
-        Payload::SessionUnreverted(_) => "session_unreverted",
-        Payload::Error(_) => "error",
-        Payload::Extension(_) => "extension",
-        Payload::AttachedEvent(event) => &event.kind,
-    }
-}
-
 enum_codec!(
     todo_status,
     decode_todo_status,

@@ -571,12 +571,18 @@ impl serde::Serialize for ApplyResponse {
         if !self.tool_output_overrides.is_empty() {
             len += 1;
         }
+        if self.dirty {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.ApplyResponse", len)?;
         if let Some(v) = self.state.as_ref() {
             struct_ser.serialize_field("state", v)?;
         }
         if !self.tool_output_overrides.is_empty() {
             struct_ser.serialize_field("toolOutputOverrides", &self.tool_output_overrides)?;
+        }
+        if self.dirty {
+            struct_ser.serialize_field("dirty", &self.dirty)?;
         }
         struct_ser.end()
     }
@@ -591,12 +597,14 @@ impl<'de> serde::Deserialize<'de> for ApplyResponse {
             "state",
             "tool_output_overrides",
             "toolOutputOverrides",
+            "dirty",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             State,
             ToolOutputOverrides,
+            Dirty,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -621,6 +629,7 @@ impl<'de> serde::Deserialize<'de> for ApplyResponse {
                         match value {
                             "state" => Ok(GeneratedField::State),
                             "toolOutputOverrides" | "tool_output_overrides" => Ok(GeneratedField::ToolOutputOverrides),
+                            "dirty" => Ok(GeneratedField::Dirty),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -642,6 +651,7 @@ impl<'de> serde::Deserialize<'de> for ApplyResponse {
             {
                 let mut state__ = None;
                 let mut tool_output_overrides__ = None;
+                let mut dirty__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::State => {
@@ -656,6 +666,12 @@ impl<'de> serde::Deserialize<'de> for ApplyResponse {
                             }
                             tool_output_overrides__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Dirty => {
+                            if dirty__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dirty"));
+                            }
+                            dirty__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -664,6 +680,7 @@ impl<'de> serde::Deserialize<'de> for ApplyResponse {
                 Ok(ApplyResponse {
                     state: state__,
                     tool_output_overrides: tool_output_overrides__.unwrap_or_default(),
+                    dirty: dirty__.unwrap_or_default(),
                 })
             }
         }
@@ -3223,6 +3240,9 @@ impl serde::Serialize for InitRequest {
         if self.watermark != 0 {
             len += 1;
         }
+        if self.snapshot.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.InitRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -3237,6 +3257,9 @@ impl serde::Serialize for InitRequest {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("watermark", ToString::to_string(&self.watermark).as_str())?;
         }
+        if let Some(v) = self.snapshot.as_ref() {
+            struct_ser.serialize_field("snapshot", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -3250,6 +3273,7 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
             "handle",
             "session",
             "watermark",
+            "snapshot",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -3257,6 +3281,7 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
             Handle,
             Session,
             Watermark,
+            Snapshot,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -3282,6 +3307,7 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
                             "handle" => Ok(GeneratedField::Handle),
                             "session" => Ok(GeneratedField::Session),
                             "watermark" => Ok(GeneratedField::Watermark),
+                            "snapshot" => Ok(GeneratedField::Snapshot),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -3304,6 +3330,7 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
                 let mut handle__ = None;
                 let mut session__ = None;
                 let mut watermark__ = None;
+                let mut snapshot__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -3328,6 +3355,12 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::Snapshot => {
+                            if snapshot__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("snapshot"));
+                            }
+                            snapshot__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -3337,6 +3370,7 @@ impl<'de> serde::Deserialize<'de> for InitRequest {
                     handle: handle__.unwrap_or_default(),
                     session: session__.unwrap_or_default(),
                     watermark: watermark__.unwrap_or_default(),
+                    snapshot: snapshot__,
                 })
             }
         }
@@ -4965,6 +4999,9 @@ impl serde::Serialize for ReleaseRequest {
         if self.state_id != 0 {
             len += 1;
         }
+        if !self.state_ids.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.ReleaseRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -4975,6 +5012,9 @@ impl serde::Serialize for ReleaseRequest {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("stateId", ToString::to_string(&self.state_id).as_str())?;
+        }
+        if !self.state_ids.is_empty() {
+            struct_ser.serialize_field("stateIds", &self.state_ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
         }
         struct_ser.end()
     }
@@ -4989,12 +5029,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseRequest {
             "handle",
             "state_id",
             "stateId",
+            "state_ids",
+            "stateIds",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Handle,
             StateId,
+            StateIds,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -5019,6 +5062,7 @@ impl<'de> serde::Deserialize<'de> for ReleaseRequest {
                         match value {
                             "handle" => Ok(GeneratedField::Handle),
                             "stateId" | "state_id" => Ok(GeneratedField::StateId),
+                            "stateIds" | "state_ids" => Ok(GeneratedField::StateIds),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -5040,6 +5084,7 @@ impl<'de> serde::Deserialize<'de> for ReleaseRequest {
             {
                 let mut handle__ = None;
                 let mut state_id__ = None;
+                let mut state_ids__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -5058,6 +5103,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseRequest {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::StateIds => {
+                            if state_ids__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("stateIds"));
+                            }
+                            state_ids__ =
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -5066,6 +5120,7 @@ impl<'de> serde::Deserialize<'de> for ReleaseRequest {
                 Ok(ReleaseRequest {
                     handle: handle__.unwrap_or_default(),
                     state_id: state_id__.unwrap_or_default(),
+                    state_ids: state_ids__.unwrap_or_default(),
                 })
             }
         }

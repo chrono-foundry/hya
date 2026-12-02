@@ -18,6 +18,8 @@ mod host_services;
 #[cfg(unix)]
 mod payload;
 #[cfg(unix)]
+mod reducer;
+#[cfg(unix)]
 mod rpc;
 #[cfg(unix)]
 mod tool;
@@ -29,7 +31,10 @@ pub use conduit::{Conduit, ConduitItem};
 #[cfg(unix)]
 pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]
-pub use host_services::{HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, runtime_host_rpc};
+pub use host_services::{
+    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, runtime_host_rpc,
+    runtime_host_rpc_with_events,
+};
 #[cfg(unix)]
 pub use payload::{Attachment, Payload, Slab};
 #[cfg(unix)]

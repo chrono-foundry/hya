@@ -106,7 +106,8 @@
   },
   "hya.native.v3.bundle.ReleaseRequest": {
     "handle": "18446744073709551615",
-    "stateId": "18446744073709551615"
+    "stateId": "18446744073709551615",
+    "stateIds": ["9007199254740993", "18446744073709551615"]
   },
   "hya.native.v3.bundle.RewriteContext": {
     "maxContext": "18446744073709551615",

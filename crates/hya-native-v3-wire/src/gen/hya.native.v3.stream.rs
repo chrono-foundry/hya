@@ -45,6 +45,21 @@ pub struct ObserverEvent {
     #[prost(message, optional, tag = "1")]
     pub envelope: ::core::option::Option<super::Envelope>,
 }
+/// One ObserverEvent and its attachment table in a single conduit slab.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObserverRecord {
+    #[prost(message, optional, tag = "1")]
+    pub event: ::core::option::Option<ObserverEvent>,
+    #[prost(message, repeated, tag = "2")]
+    pub attachments: ::prost::alloc::vec::Vec<ObserverAttachment>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObserverAttachment {
+    #[prost(uint32, tag = "1")]
+    pub media: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionLifecycle {
     #[prost(string, tag = "1")]

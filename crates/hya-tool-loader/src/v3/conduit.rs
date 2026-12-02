@@ -112,14 +112,30 @@ impl Conduit {
     /// # Errors
     /// Returns `INVALID_ARGUMENT` for an invalid record, `CLOSED` for a closed conduit
     /// or `FAILED_PRECONDITION` for the wrong direction.
-    pub async fn wait_writable(&self, item: &ConduitItem) -> Result<(), StatusCode> {
+    pub fn wait_writable<'a>(
+        &'a self,
+        item: &ConduitItem,
+    ) -> impl std::future::Future<Output = Result<(), StatusCode>> + Send + 'a {
         let candidate = self.queue.candidate(
             item.header,
             item.payload.as_ref().map_or(0, |s| s.data.len()),
-        )?;
-        self.queue
-            .wait(HOST_TO_BUNDLE, |state| self.queue.fits(state, candidate))
-            .await
+        );
+        async move {
+            let candidate = candidate?;
+            self.queue
+                .wait(HOST_TO_BUNDLE, |state| self.queue.fits(state, candidate))
+                .await
+        }
+    }
+
+    pub(super) async fn wait_closed(&self) {
+        loop {
+            let changed = self.queue.changed.notified();
+            if lock(&self.queue.state).closed {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Close the conduit and return the number of lossless records still queued.
@@ -199,6 +215,22 @@ impl Conduits {
         Ok(id)
     }
 
+    pub(super) fn spawn_host<F, Fut>(
+        self: &Arc<Self>,
+        config: ConduitConfig,
+        runtime: &tokio::runtime::Handle,
+        produce: F,
+    ) -> Result<ConduitHandle, StatusCode>
+    where
+        F: FnOnce(Conduit) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.open(config, runtime)?;
+        let conduit = self.take(id)?;
+        self.workers.spawn_on(produce(conduit), runtime);
+        Ok(id)
+    }
+
     fn get(&self, id: ConduitHandle) -> Result<Arc<ConduitQueue>, StatusCode> {
         lock(&self.state)
             .queues
@@ -225,7 +257,7 @@ impl Conduits {
         })
     }
 
-    fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
+    pub(super) fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
         let mut state = lock(&self.state);
         let queue = state.queues.remove(&id).ok_or(STATUS_CLOSED)?;
         Ok(queue.close())

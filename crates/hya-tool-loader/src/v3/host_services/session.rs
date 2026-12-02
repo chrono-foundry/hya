@@ -606,7 +606,7 @@ fn check_write_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn bounded_envelope<M>(
+pub(in crate::v3) fn bounded_envelope<M>(
     packet: &mut Request<M>,
     item: &p::Envelope,
 ) -> Result<w::Envelope> {
@@ -620,12 +620,7 @@ pub(super) fn bounded_envelope<M>(
             > INLINE_TEXT_BYTES
     {
         packet.attachments.truncate(checkpoint);
-        let kind = event_kind(
-            result
-                .event
-                .as_ref()
-                .unwrap_or_else(|| unreachable!("encoded event")),
-        );
+        let kind = events::kind(&item.event);
         result.event = Some(attached_event(packet, kind, &item.event)?);
     }
     Ok(result)

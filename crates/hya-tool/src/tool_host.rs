@@ -1,7 +1,7 @@
 //! Host-only tool execution metadata that does not cross the Rust ABI.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use hya_proto::{Event, MessageId};
 use tokio_util::task::TaskTracker;

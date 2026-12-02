@@ -157,12 +157,10 @@ pub(super) fn dispatch(
         }
         RELEASE => {
             let request: bundle::ReleaseRequest = input.decode()?;
-            endpoint
-                .state
-                .borrow_mut()
-                .generations
-                .remove(&request.state_id)
-                .ok_or(STATUS_NOT_FOUND)?;
+            let mut state = endpoint.state.borrow_mut();
+            for id in request.state_ids {
+                state.generations.remove(&id).ok_or(STATUS_NOT_FOUND)?;
+            }
             Ok(Packet::encoded(encoding, &wire::Empty {}))
         }
         OPEN_DECODER => {
@@ -417,6 +415,7 @@ fn apply(endpoint: &Endpoint, input: Incoming<'_>) -> Reply {
         &bundle::ApplyResponse {
             state: Some(next),
             tool_output_overrides: Vec::new(),
+            dirty: true,
         },
     ))
 }

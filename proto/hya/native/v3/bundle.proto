@@ -433,6 +433,8 @@ message InitRequest {
   uint64 handle = 1;
   string session = 2;
   uint64 watermark = 3;
+  // Restore this JSON snapshot, or create an empty generation when absent.
+  AttachmentRef snapshot = 4;
 }
 
 message InitResponse {
@@ -449,6 +451,8 @@ message ApplyRequest {
 message ApplyResponse {
   StateHandle state = 1;
   repeated ToolOutputOverride tool_output_overrides = 2;
+  // True when Read returns different JSON from the base generation.
+  bool dirty = 3;
 }
 
 message ReducerReadRequest {
@@ -464,6 +468,7 @@ message ReducerReadResponse {
 message ReleaseRequest {
   uint64 handle = 1;
   uint64 state_id = 2;
+  repeated uint64 state_ids = 3;
 }
 
 enum ToolResultPolicy {

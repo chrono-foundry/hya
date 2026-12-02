@@ -168,6 +168,14 @@ impl AppHostRuntime {
             .map(|engine| engine.store().pin_projection(session))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn subscribe_native_events(
+        &self,
+        interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
+    ) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        Ok(self.engine()?.bus().subscribe_filtered(interest))
+    }
+
     /// Attach the constructed [`SessionEngine`] via a weak reference (avoiding
     /// an `Arc` cycle while enabling turn execution, hooks, catalog, and bus).
     pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {

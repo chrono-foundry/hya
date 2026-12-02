@@ -11,6 +11,9 @@ use hya_proto::{ProjectId, SessionId};
 /// All errors returned by [`crate::SessionStore`].
 #[derive(Clone, Error, Debug)]
 pub enum StoreError {
+    /// A bundle-owned projection reducer failed.
+    #[error("projection reducer: {0}")]
+    Reducer(String),
     /// Underlying sqlx/SQLite I/O or query error.
     #[error("sqlite: {0}")]
     Sqlite(#[source] Arc<sqlx::Error>),

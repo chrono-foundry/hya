@@ -553,7 +553,8 @@ fn reducer_release(endpoint: &Endpoint, encoding: Encoding, id: u64) {
         RELEASE,
         &bundle::ReleaseRequest {
             handle: 1,
-            state_id: id,
+            state_id: 0,
+            state_ids: vec![id],
         },
         &[],
     );
@@ -594,6 +595,7 @@ fn reducer_case(path: Path) -> Sample {
                     handle: 1,
                     session: SESSION.into(),
                     watermark: 0,
+                    snapshot: None,
                 },
                 &[],
             );

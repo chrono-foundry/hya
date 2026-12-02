@@ -1613,7 +1613,9 @@ async fn delete_epoch_rejects_an_in_flight_cold_fold() {
     assert_eq!(prepared.final_seq(), events[0].seq.0);
     assert!(store.delete_session(session).await.unwrap());
     assert!(matches!(
-        queue.finish_fold(session, snapshot, prepared, p, u),
+        queue
+            .finish_fold(session, snapshot, prepared, p, u)
+            .unwrap(),
         FoldOutcome::Uncached { .. }
     ));
     assert!(store.projections.get(session).is_none());
@@ -2002,7 +2004,10 @@ mod projection_contention {
         let mut append = append;
         let result = tokio::time::timeout(Duration::from_secs(1), &mut append).await;
         resume.send(()).unwrap();
-        assert!(matches!(fold.await.unwrap(), FoldOutcome::Uncached { .. }));
+        assert!(matches!(
+            fold.await.unwrap().unwrap(),
+            FoldOutcome::Uncached { .. }
+        ));
         let events = result
             .expect("append completed while fold was paused")
             .unwrap()

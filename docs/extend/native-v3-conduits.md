@@ -209,3 +209,54 @@ queued records independently.
 
 See the [Native ABI v3 ADR](../architecture/native-abi-v3.md#36-conduits) for
 the transport's place in the ABI lifecycle.
+
+## Filtered host event subscriptions
+
+Use a unary `hya.native.v3.host.EventBus.Subscribe` (interface 5, method 1)
+to receive selected live events in a host-to-bundle conduit. The app filters
+before buffering for the subscriber. For example, to observe only
+`example/inbox` extension events in one session, send this request in
+protojson and replace the session value with the actual session ID.
+
+```json
+{
+  "filter": {
+    "sessions": ["hysec_ABCDEFGHIJKLMNOPQRST"],
+    "eventKinds": ["extension"],
+    "ownerBundles": ["example/inbox"]
+  },
+  "deliveryClass": "DELIVERY_CLASS_LOSSLESS_ORDERED",
+  "sessionByteCap": "65536"
+}
+```
+
+Values within one selector are alternatives. Populated selectors are
+combined with AND. Empty selectors match any value. `event_kinds` uses
+the original event kind, such as `session_titled` or `extension`.
+`owner_bundles` matches extension-event owners. Omit `after_seq` to start
+at the live edge. Supply `after_seq` with exactly one session to replay
+durable records above that sequence and then tail live events. A zero
+sequence in a record denotes a transient event.
+
+The response contains `ConduitRef { id, conduit_cap, max_record_bytes }`.
+A zero `session_byte_cap` requests 1 MiB. Explicit caps range from 4 KiB
+to 16 MiB and include headers. The conduit has four times the session byte
+cap globally and limits of 256 records per session and 1,024 globally.
+
+The payload of each `HYA_V3_CONDUIT_RECORD_DATA` slab is a
+`hya.native.v3.stream.ObserverRecord` in the Subscribe call's encoding.
+`event.envelope` carries the full session ID, sequence, timestamp, and event.
+Resolve attachment references by index into `ObserverRecord.attachments`,
+whose entries contain the media tag and bytes. The header's numeric
+`session_id` is a subscription-local routing key. Drain once after receiving
+the handle and again on `HYA_V3_CONDUIT_READABLE` using
+`hya_v3_conduit_drain_batch_fn`. Release each returned slab and close the
+subscription with `hya_v3_conduit_close_fn` when finished.
+
+`LOSSLESS_ORDERED` preserves FIFO order within each session and backpressures
+the producer when the conduit fills. `CONFLATABLE` replaces pending records
+with the same session and event kind. `DROPPABLE` skips records that exceed
+available capacity. If the bounded live source overruns or a record exceeds
+the advertised cap, ordered and conflatable subscriptions close. For durable
+recovery, resubscribe using the last processed sequence. The counted RPC
+form continues to deliver one `ObserverEvent` per credit.

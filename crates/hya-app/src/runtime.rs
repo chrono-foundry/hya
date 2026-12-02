@@ -1291,6 +1291,18 @@ async fn build_session_engine_with_mcp_defer(
     app_host_runtime.attach_engine(&engine);
     native.register_with(&engine)?;
     #[cfg(unix)]
+    {
+        let mut reducers = Vec::new();
+        for loaded in &native_v3 {
+            if let Some(reducer) = loaded.stateful_reducer()? {
+                reducers.push(reducer);
+            }
+        }
+        if !reducers.is_empty() {
+            engine.store().set_stateful_reducers(reducers)?;
+        }
+    }
+    #[cfg(unix)]
     for (bundle, apis) in native_v3_apis {
         engine
             .runtime_registry()
