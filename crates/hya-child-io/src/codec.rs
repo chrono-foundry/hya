@@ -16,48 +16,192 @@ pub enum FrameError {
     /// The bounded priority reply lane is full.
     #[error("stdio reply queue full")]
     ReplyQueueFull,
-    /// Input exceeded the shared byte limit.
-    #[error("line exceeded 1048576 bytes")]
-    OversizedLine,
+    /// Input exceeded the applicable byte limit.
+    #[error("line exceeded {limit} bytes")]
+    OversizedLine {
+        /// Byte ceiling including the newline.
+        limit: usize,
+        /// Numeric JSON-RPC response ID, if present.
+        id: Option<u64>,
+    },
 }
-/// Maximum line length, including the newline (1 MiB).
+
+/// Maximum ordinary line length, including the newline (1 MiB).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// Read one line, rejecting excess bytes before growing the frame buffer.
-///
-/// # Errors
-/// Returns an I/O error or `FrameError::OversizedLine`.
-pub async fn read_bounded_line<R>(
+
+/// Read one line at the ordinary byte limit.
+pub async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
-) -> Result<usize, FrameError>
-where
-    R: AsyncRead + Unpin,
-{
+) -> Result<usize, FrameError> {
+    read_line_with_limit(reader, buf, || MAX_LINE_BYTES).await
+}
+
+/// Read one line without retaining bytes past the ceiling. Drain an oversized
+/// line through its delimiter and recover its response ID for the caller.
+pub async fn read_line_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max_limit: impl Fn() -> usize,
+) -> Result<usize, FrameError> {
     buf.clear();
+    let mut oversized = None::<ResponseId>;
+    let mut limit = MAX_LINE_BYTES;
     loop {
-        let (take, has_newline) = {
-            let available = reader
-                .fill_buf()
-                .await
-                .map_err(|error| FrameError::Io(error.to_string()))?;
-            if available.is_empty() {
-                return Ok(buf.len());
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let take = newline.map_or(available.len(), |index| index + 1);
-            let next_len = buf
-                .len()
-                .checked_add(take)
-                .ok_or(FrameError::OversizedLine)?;
-            if next_len > MAX_LINE_BYTES {
-                return Err(FrameError::OversizedLine);
-            }
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|error| FrameError::Io(error.to_string()))?;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if oversized.is_none() && buf.len() + take > limit {
+            limit = max_limit();
+        }
+        if let Some(scan) = &mut oversized {
+            scan.feed(&available[..take]);
+        } else if buf.len() + take > limit {
+            let mut scan = ResponseId::default();
+            scan.feed(buf);
+            scan.feed(&available[..take]);
+            *buf = Vec::new();
+            oversized = Some(scan);
+        } else {
             buf.extend_from_slice(&available[..take]);
-            (take, newline.is_some())
-        };
+        }
         reader.consume(take);
-        if has_newline {
-            return Ok(buf.len());
+        if take == 0 || newline.is_some() {
+            return match oversized {
+                Some(scan) => Err(FrameError::OversizedLine {
+                    limit,
+                    id: scan.id(),
+                }),
+                None => Ok(buf.len()),
+            };
+        }
+    }
+}
+
+/// Extract a response ID without materializing any of its JSON payload.
+#[must_use]
+pub fn response_id(line: &[u8]) -> Option<u64> {
+    let mut scan = ResponseId::default();
+    scan.feed(line);
+    scan.id()
+}
+
+#[derive(Default, PartialEq)]
+enum Field {
+    #[default]
+    Other,
+    Id,
+    Method,
+}
+
+/// A depth-one lexer. Only a candidate property name or numeric ID needs
+/// storage. Even those tokens have a fixed bound (including escaped keys).
+#[derive(Default)]
+struct ResponseId {
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    key: bool,
+    field: Field,
+    token: Vec<u8>,
+    id: Option<u64>,
+    has_id: bool,
+    has_method: bool,
+    reading_id: bool,
+    id_ended: bool,
+    root_object: bool,
+    finished: bool,
+}
+
+impl ResponseId {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.finished {
+                break;
+            }
+            if self.in_string {
+                if self.key && self.token.len() <= 44 {
+                    self.token.push(byte);
+                }
+                if self.escape {
+                    self.escape = false;
+                } else if byte == b'\\' {
+                    self.escape = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                    if self.key {
+                        self.field = match serde_json::from_slice::<String>(&self.token).as_deref()
+                        {
+                            Ok("id") => Field::Id,
+                            Ok("method") => Field::Method,
+                            _ => Field::Other,
+                        };
+                        self.key = false;
+                    }
+                }
+                continue;
+            }
+            if self.reading_id {
+                match byte {
+                    b',' | b'}' => self.id = serde_json::from_slice(&self.token).ok(),
+                    byte if byte.is_ascii_whitespace() => {
+                        self.id_ended = !self.token.is_empty();
+                        continue;
+                    }
+                    b'0'..=b'9' if !self.id_ended => {
+                        if self.token.len() <= 20 {
+                            self.token.push(byte);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                self.reading_id = false;
+            }
+            match byte {
+                b'{' | b'[' => {
+                    if self.depth == 0 {
+                        self.root_object = byte == b'{';
+                        self.key = self.root_object;
+                    }
+                    self.depth += 1;
+                }
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.finished = self.depth == 0;
+                }
+                b',' if self.depth == 1 && self.root_object => self.key = true,
+                b'"' => {
+                    self.in_string = true;
+                    if self.key {
+                        self.token.clear();
+                        self.token.push(byte);
+                    }
+                }
+                b':' if self.depth == 1 && self.root_object => {
+                    match std::mem::take(&mut self.field) {
+                        Field::Id if !self.has_id => {
+                            self.has_id = true;
+                            self.reading_id = true;
+                            self.token.clear();
+                        }
+                        Field::Id | Field::Method => self.has_method = true,
+                        Field::Other => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn id(&self) -> Option<u64> {
+        if self.finished && !self.has_method {
+            self.id
+        } else {
+            None
         }
     }
 }

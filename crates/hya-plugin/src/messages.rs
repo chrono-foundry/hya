@@ -3,6 +3,7 @@
 //! These types are the ABI an external plugin author serializes on stdio.
 //! Keep them aligned with `docs/plugin-protocol.md`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hya_proto::{
@@ -268,6 +269,14 @@ impl PluginContributionSet {
 
         let mut hook_names = BTreeSet::new();
         for hook in &self.hooks {
+            if hook.scope != ChatParamsScope::ParamsOnly
+                && hook.name != HookId::Core(HookName::ChatParams)
+            {
+                return Err(PluginError::Json(format!(
+                    "hook {} does not accept a chat.params scope",
+                    hook.name.as_str()
+                )));
+            }
             if !hook_names.insert(hook.name.clone()) {
                 return Err(PluginError::DuplicateContribution {
                     plugin: plugin.to_string(),
@@ -475,12 +484,37 @@ pub enum PluginKindWire {
     Other,
 }
 
+/// History visible to a chat-params hook.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatParamsScope {
+    /// Scalar request parameters only.
+    #[default]
+    ParamsOnly,
+    /// Scalar parameters and at most one conversation message.
+    LastMessage,
+    /// Scalar parameters, all messages, and tools.
+    FullHistory,
+}
+
+impl ChatParamsScope {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Maximum NDJSON frame length for a declared full-history chat-params call.
+pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// One hook entry in the initialize declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookRegistration {
     /// Hook identity.
     pub name: HookId,
+    /// Conversation history requested by `chat.params`.
+    #[serde(default, skip_serializing_if = "ChatParamsScope::is_default")]
+    pub scope: ChatParamsScope,
 }
 
 /// A hook a plugin registers: a core [`HookName`], or a bundle-declared hook
@@ -676,28 +710,92 @@ pub struct EventNotificationParams {
 
 /// Completion request shape embedded in chat-params hooks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WireCompletionRequest {
+pub struct WireCompletionRequest<'a> {
     /// Model ref for the upcoming completion.
     pub model: ModelRef,
     /// Optional system prompt.
+    #[serde(default)]
+    pub system: Option<Cow<'a, str>>,
+    /// Scope-selected conversation messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
-    /// Conversation messages for the provider.
-    pub messages: Vec<Message>,
-    /// Tool schemas available for this turn.
-    pub tools: Vec<ToolSchema>,
+    pub messages: Option<Cow<'a, [Message]>>,
+    /// Tool schemas, visible only to full-history hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Cow<'a, [ToolSchema]>>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub temperature: Option<f32>,
+    /// Optional nucleus sampling parameter shared between hooks.
+    #[serde(default)]
+    pub top_p: Option<f32>,
     /// Optional max output tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_output_tokens: Option<u32>,
     /// Optional reasoning-effort label.
+    #[serde(default)]
+    pub reasoning_effort: Option<Cow<'a, str>>,
+    /// Extra request headers.
+    #[serde(default)]
+    pub extra: Cow<'a, BTreeMap<String, String>>,
+}
+
+/// Sparse replacement fields for chat-params hooks.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatParamsPatch {
+    /// Model ref.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,
-    /// Extra request headers (plugin may adjust via `chat.params`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
+    pub model: Option<ModelRef>,
+    /// System prompt, or null to clear it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system: Option<Option<String>>,
+    /// Replacement for the messages visible to the hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Message>>,
+    /// Replacement for the full-history tool list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolSchema>>,
+    /// Sampling temperature, or null to clear it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub temperature: Option<Option<f32>>,
+    /// Nucleus sampling parameter, or null to clear it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub top_p: Option<Option<f32>>,
+    /// Max output tokens, or null to clear it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_output_tokens: Option<Option<u32>>,
+    /// Reasoning effort, or null to clear it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<Option<String>>,
+    /// Replacement extra request headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<BTreeMap<String, String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// Tool execution result on the wire (after hooks / tool body).
@@ -805,7 +903,7 @@ pub struct TextCompleteParams {
 
 /// Params for `hook/chat.params`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatParamsParams {
+pub struct ChatParamsParams<'a> {
     /// Session for the upcoming completion.
     pub session: SessionId,
     /// Root of the session's spawn tree (the request chain); equals `session`
@@ -817,8 +915,11 @@ pub struct ChatParamsParams {
     pub agent: Option<AgentName>,
     /// Assistant message id being prepared.
     pub message: MessageId,
-    /// Full completion request the host intends to send.
-    pub request: WireCompletionRequest,
+    /// Negotiated input scope and frame ceiling.
+    #[serde(default)]
+    pub scope: ChatParamsScope,
+    /// The scoped view of the completion request.
+    pub request: WireCompletionRequest<'a>,
 }
 
 /// Params for `hook/tool.execute.before`.
@@ -919,14 +1020,64 @@ pub enum TextCompleteOutcomeWire {
 }
 
 /// Outcome for `chat.params`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ChatParamsOutcomeWire {
     /// Proceed with the (possibly rewritten) completion request.
     Continue {
-        /// Next completion request.
-        request: WireCompletionRequest,
+        /// Fields explicitly replaced by the hook.
+        patch: ChatParamsPatch,
     },
+}
+
+impl<'de> Deserialize<'de> for ChatParamsOutcomeWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "outcome", rename_all = "snake_case")]
+        enum Reply {
+            Continue {
+                patch: Option<ChatParamsPatch>,
+                request: Option<serde_json::Map<String, Value>>,
+            },
+        }
+        let Reply::Continue { patch, request } = Reply::deserialize(deserializer)?;
+        let patch = match (patch, request) {
+            (Some(patch), None) => patch,
+            (None, Some(mut request)) => {
+                // A legacy handler can spread the current view before editing
+                // an old field name. Its legacy field takes precedence.
+                if let Some(reasoning) = request.remove("reasoning")
+                    && !reasoning.is_null()
+                {
+                    request.insert("reasoning_effort".into(), reasoning);
+                }
+                if let Some(headers) = request.remove("headers") {
+                    request.insert("extra".into(), headers);
+                }
+                request.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "model"
+                            | "system"
+                            | "messages"
+                            | "tools"
+                            | "temperature"
+                            | "top_p"
+                            | "max_output_tokens"
+                            | "reasoning_effort"
+                            | "extra"
+                    )
+                });
+                serde_json::from_value(Value::Object(request)).map_err(serde::de::Error::custom)?
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "chat.params reply requires either patch or request",
+                ));
+            }
+        };
+        Ok(Self::Continue { patch })
+    }
 }
 
 /// Outcome for `tool.execute.before`.

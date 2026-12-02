@@ -69,6 +69,11 @@ impl PreparedPlugin {
         self.conn.has_hook(hook)
     }
 
+    /// Scope declared by this plugin's chat-params hook.
+    pub fn chat_params_scope(&self) -> crate::messages::ChatParamsScope {
+        self.conn.chat_params_scope()
+    }
+
     /// The hooks the plugin registered during initialization.
     pub fn hook_ids(&self) -> impl Iterator<Item = &crate::messages::HookId> {
         self.conn.hooks.iter()
@@ -285,14 +290,30 @@ impl PluginConn {
             .contains(&crate::messages::HookId::Declared(point.to_string()))
     }
 
+    fn chat_params_scope(&self) -> crate::messages::ChatParamsScope {
+        self.contributions
+            .hooks
+            .iter()
+            .find(|hook| hook.name == HookName::ChatParams.into())
+            .map_or_else(Default::default, |hook| hook.scope)
+    }
+
     pub(crate) async fn call_hook(
         &self,
         hook: impl Into<crate::messages::HookId>,
         params: Value,
     ) -> Result<Value, PluginError> {
+        let hook = hook.into();
+        let limit = if hook == HookName::ChatParams.into()
+            && self.chat_params_scope() == crate::messages::ChatParamsScope::FullHistory
+        {
+            crate::messages::FULL_HISTORY_FRAME_BYTES
+        } else {
+            crate::codec::MAX_LINE_BYTES
+        };
         let client = self.ensure_client().await?;
         match client
-            .call(&hook.into().method(), params, self.timeout)
+            .call_with_limit(&hook.method(), params, self.timeout, limit)
             .await
         {
             Ok(value) => Ok(value),
@@ -1085,9 +1106,11 @@ for line in sys.stdin:
             contributions: PluginContributionSet {
                 hooks: vec![
                     HookRegistration {
+                        scope: Default::default(),
                         name: HookName::PermissionAsk.into(),
                     },
                     HookRegistration {
+                        scope: Default::default(),
                         name: HookName::CommandExecuteBefore.into(),
                     },
                 ],

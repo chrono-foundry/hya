@@ -1098,7 +1098,7 @@ async fn build_session_engine_with_mcp_defer(
                 }
                 Err(error) => return Err(error.into()),
             };
-            native.add(&app_host_runtime, &bundle_id, regs);
+            native.add(&app_host_runtime, bundle, regs)?;
         }
     }
 
@@ -1205,7 +1205,7 @@ async fn build_session_engine_with_mcp_defer(
     engine.configure_stream_governor(settings.admission())?;
     let engine_builder = engine
         .with_pure_context(options.pure)
-        .with_hook_list(std::mem::take(&mut native.registrations.hooks))
+        .with_hook_chain(std::mem::take(&mut native.hooks))
         .with_uri_schema_handlers(
             std::mem::take(&mut native.registrations.uri_schema_handlers),
             Arc::clone(&host_runtime),

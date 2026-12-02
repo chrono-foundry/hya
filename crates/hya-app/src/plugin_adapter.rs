@@ -73,6 +73,10 @@ impl BundleApiProvider for PluginHostAdapter {
 }
 
 impl RuntimeSourceOwner for PluginHostAdapter {
+    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
+        Some(self)
+    }
+
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             if let Err(error) = self.host.terminate().await {

@@ -7,19 +7,21 @@ use async_trait::async_trait;
 use hya_engine::{HookPoint, NativeHook};
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{
-    HostError, NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeMessageUserBeforeInput, NativeModelFallbackInput,
-    NativePermissionApproveInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
-    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeToolResult,
+    HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
+    NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
+    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
+    NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_tool::{Action, Decision, Resource};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::borrow::Cow;
 
+use hya_engine::hooks::{ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState};
 use hya_plugin::PreparedPlugin;
+use hya_plugin::messages::ChatParamsScope as WireScope;
 use hya_plugin::messages::{
     ChatParamsOutcomeWire, ChatParamsParams, CommandBeforeOutcomeWire, CommandExecuteBeforeParams,
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams, HookId, HookName,
@@ -29,6 +31,7 @@ use hya_plugin::messages::{
     ToolBeforeOutcomeWire, ToolExecuteAfterParams, ToolExecuteBeforeParams, WireCompletionRequest,
     WireToolResult,
 };
+use hya_provider::ReasoningEffort;
 
 use super::PluginHostAdapter;
 
@@ -167,28 +170,6 @@ impl NativeHook for PluginHostAdapter {
             }
         }
         Ok(text)
-    }
-
-    async fn chat_params(&self, input: NativeChatParamsInput) -> Result<Value, HostError> {
-        let mut request: WireCompletionRequest = serde_json::from_value(input.params)
-            .map_err(|error| HostError::InvalidInput(format!("chat.params request: {error}")))?;
-        for conn in self.with_hook(HookName::ChatParams) {
-            let params = ChatParamsParams {
-                session: input.session,
-                root_session: Some(input.root_session),
-                agent: input.agent.clone(),
-                message: input.message,
-                request: request.clone(),
-            };
-            if let Some(ChatParamsOutcomeWire::Continue { request: next }) =
-                enrich(conn, HookName::ChatParams, &params).await
-            {
-                // A reply without a reasoning effort keeps the current one.
-                let reasoning = next.reasoning.clone().or(request.reasoning.take());
-                request = WireCompletionRequest { reasoning, ..next };
-            }
-        }
-        serde_json::to_value(request).map_err(|error| HostError::Internal(error.to_string()))
     }
 
     async fn tool_execute_before(
@@ -401,6 +382,92 @@ impl NativeHook for PluginHostAdapter {
             }
         }
         Ok(None)
+    }
+}
+
+#[async_trait]
+impl ChatParamsHook for PluginHostAdapter {
+    async fn patch_chat_params(
+        &self,
+        context: &ChatParamsContext,
+        state: &mut ChatParamsState<'_>,
+    ) {
+        for conn in self.with_hook(HookName::ChatParams) {
+            let wire_scope = conn.chat_params_scope();
+            let scope = match wire_scope {
+                WireScope::ParamsOnly => ChatParamsScope::ParamsOnly,
+                WireScope::LastMessage => ChatParamsScope::LastMessage,
+                WireScope::FullHistory => ChatParamsScope::FullHistory,
+            };
+            let request = &mut state.request;
+            let params = ChatParamsParams {
+                session: context.session,
+                root_session: Some(context.root_session),
+                agent: context.agent.clone(),
+                message: context.message,
+                scope: wire_scope,
+                request: WireCompletionRequest {
+                    model: request.model.clone(),
+                    system: request.system.as_deref().map(Cow::Borrowed),
+                    messages: scope.messages(&request.messages).map(Cow::Borrowed),
+                    tools: scope.tools(&request.tools).map(Cow::Borrowed),
+                    temperature: request.temperature,
+                    top_p: state.top_p,
+                    max_output_tokens: request.max_output_tokens,
+                    reasoning_effort: request
+                        .reasoning
+                        .map(|effort| Cow::Borrowed(effort.as_str())),
+                    extra: Cow::Borrowed(&request.headers),
+                },
+            };
+            let Some(ChatParamsOutcomeWire::Continue { patch }) =
+                enrich(conn, HookName::ChatParams, &params).await
+            else {
+                continue;
+            };
+            if scope == ChatParamsScope::LastMessage
+                && patch
+                    .messages
+                    .as_ref()
+                    .is_some_and(|messages| messages.len() > 1)
+            {
+                tracing::warn!(plugin = %conn.id(), "chat.params patch exceeds declared scope");
+                continue;
+            }
+            let reasoning = match patch.reasoning_effort {
+                Some(Some(label)) => {
+                    let Some(effort) = ReasoningEffort::parse(&label) else {
+                        tracing::warn!(plugin = %conn.id(), %label, "invalid chat.params reasoning_effort");
+                        continue;
+                    };
+                    Some(effort)
+                }
+                Some(None) => None,
+                None => request.reasoning,
+            };
+            if let Some(model) = patch.model {
+                request.model = model;
+            }
+            if let Some(system) = patch.system {
+                request.system = system;
+            }
+            request.temperature = patch.temperature.unwrap_or(request.temperature);
+            state.top_p = patch.top_p.unwrap_or(state.top_p);
+            request.max_output_tokens =
+                patch.max_output_tokens.unwrap_or(request.max_output_tokens);
+            request.reasoning = reasoning;
+            if let Some(extra) = patch.extra {
+                request.headers = extra;
+            }
+            if let Some(messages) = patch.messages {
+                scope.replace_messages(&mut request.messages, messages);
+            }
+            if scope == ChatParamsScope::FullHistory
+                && let Some(tools) = patch.tools
+            {
+                request.tools = tools;
+            }
+        }
     }
 }
 

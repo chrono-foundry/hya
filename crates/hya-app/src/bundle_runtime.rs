@@ -114,19 +114,23 @@ impl Drop for MaterializedRoot {
 
 struct BundleOwner {
     // Drop clients before removing their restart files.
-    _host: Option<Arc<PluginHost>>,
+    plugin: Option<Arc<PluginHostAdapter>>,
     _native_v3: Option<hya_tool_loader::LoadedV3>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
     _root: Option<MaterializedRoot>,
 }
 
 impl hya_engine::RuntimeSourceOwner for BundleOwner {
+    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
+        self.plugin
+            .as_deref()
+            .map(|plugin| plugin as &dyn hya_engine::hooks::ChatParamsHook)
+    }
+
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            if let Some(host) = &self._host
-                && let Err(error) = host.terminate().await
-            {
-                tracing::warn!(%error, "stop bundle process");
+            if let Some(plugin) = &self.plugin {
+                plugin.shutdown().await;
             }
             for server in &self._mcp {
                 server.shutdown().await;
@@ -416,7 +420,7 @@ pub(crate) async fn prepare_source(
         .map_err(|error| invalid("prepare bundle schema claims", error))?;
     let mut exports = Vec::new();
     let mut owner = BundleOwner {
-        _host: None,
+        plugin: None,
         _native_v3: hya_tool_loader::is_v3_bundle(bundle)
             .then(|| hya_tool_loader::load_bundle_v3(bundle))
             .transpose()
@@ -577,8 +581,8 @@ pub(crate) async fn prepare_source(
             for plugin in host.prepared_plugins() {
                 declaration.update(plugin.canonical_declaration());
             }
-            hooks = Some(adapter);
-            owner._host = Some(host);
+            hooks = Some(adapter.clone());
+            owner.plugin = Some(adapter);
         }
         for resource in bundle.mcp() {
             let mut config: McpServerConfig = serde_json::from_str(&resource.content)

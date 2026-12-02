@@ -1588,9 +1588,11 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
         "build",
         &[
             HookRegistration {
+                scope: Default::default(),
                 name: HookName::Event.into(),
             },
             HookRegistration {
+                scope: Default::default(),
                 name: HookName::Event.into(),
             },
         ],
@@ -1857,9 +1859,11 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let ord_binding = ord_rt.bind_turn(&turn_dir).unwrap();
     let regs = [
         HookRegistration {
+            scope: Default::default(),
             name: HookName::ToolExecuteBefore.into(),
         },
         HookRegistration {
+            scope: Default::default(),
             name: HookName::Event.into(),
         },
     ];
@@ -1893,6 +1897,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let (h_ho, p_ho) = prepared_sidecar_plugin(
         &[],
         &[HookRegistration {
+            scope: Default::default(),
             name: HookName::Event.into(),
         }],
     )

@@ -58,8 +58,8 @@ pub(crate) fn framing_error(error: hya_child_io::codec::FrameError) -> PluginErr
         hya_child_io::codec::FrameError::Closed => PluginError::Closed,
         hya_child_io::codec::FrameError::Io(message) => PluginError::Io(message),
         hya_child_io::codec::FrameError::Json(message) => PluginError::Json(message),
-        hya_child_io::codec::FrameError::OversizedLine => {
-            PluginError::OversizedLine(MAX_LINE_BYTES)
+        hya_child_io::codec::FrameError::OversizedLine { limit, .. } => {
+            PluginError::OversizedLine(limit)
         }
     }
 }

@@ -88,7 +88,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 ## Core JSON-RPC 2.0 Wire Methods
 
-One JSON object per line on `stdin`/`stdout` (max 1 MiB per frame; write debug logs only to `stderr`!):
+Use one JSON object per line on `stdin` and `stdout`. Send debug logs to `stderr`.
 
 | Method | Direction | Purpose |
 | --- | --- | --- |
@@ -123,10 +123,15 @@ host sends 64 calls and then `shutdown`, the adapter finishes the earlier
 handlers and writes their replies before handling `shutdown`. These limits
 apply automatically in the managed Bun and Claude plugin modes.
 
-Each inbound NDJSON line may contain up to 16 MiB before its LF delimiter
-(including any preceding CR). An oversized line or stdout pipe failure
-terminates the adapter transport. Replies use the original JSON-RPC
-request IDs, and independent calls can reply out of admission order.
+Ordinary plugin request and reply frames may use up to 1 MiB. A
+`hook/chat.params` call negotiated at `full_history` may use up to 16 MiB in
+each direction. These UTF-8 byte limits include the line ending. The Bun and
+Claude adapters replace an oversized serialized reply with a JSON-RPC
+`-32603` error for that ID. They apply a 16 MiB hard cap to inbound framing.
+When an external child writes an oversized reply, Hya drains it through the
+line ending and fails the matching pending request, even if its top-level
+numeric `id` follows the payload. An oversized frame without a matching
+response ID is discarded. Other pending calls continue on the same connection.
 
 Each connection admits up to 64 concurrent ordinary requests. Excess
 calls fail immediately with `PluginError::Overloaded` or `McpError::Overloaded`.
@@ -182,9 +187,84 @@ Register only the hooks you use in `initialize` (`hooks: [{ name: "..." }]`):
 | `tool.execute.after` | Enrichment (fail-open) | Inspect or transform `{ status: "ok" \| "err", output }` before the model sees it. |
 | `permission.ask` | Permission chain | Auto-answer prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
 | `permission.approve` | Mode approver | Answers prompts when the user selects your bundle's custom `permission_modes:` mode. |
-| `chat.params` | Enrichment (fail-open) | Rewrite `request` (`model`, `system`, `temperature`, `reasoning`, extra HTTP `headers`) before a provider round starts. |
+| `chat.params` | Enrichment (fail-open) | Patch scoped request fields before a provider round starts. |
 | `model.fallback` | Failover | Pick `{ outcome: "retry", model: "provider/model" }` or `{ outcome: "give_up" }` when a model fails before streaming. |
 | `message.user.before` / `command.execute.before` | Enrichment (fail-open) | Rewrite incoming user prompt or slash-command text before admission. Only a native hook can claim and run a command: `hya/direct-shell` claims a `!` shell turn (`command: "!"`, `text` is the command line), and only native hooks registered before it can rewrite that line. While a native hook claims `!`, JSON-RPC plugins do not see it. |
 | `compaction.before` / `compaction.after` | Observation | Notified in a balanced 1:1 pair before and after automatic 80% context window reductions (whether resolved by an extension or by kernel rewrite) and manual `/summarize` reductions. |
 | `<bundle-id>:<point>` (for example `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, `hya/multi-agent:spawn`) | Bundle-declared point | Answer a hook point another bundle declares; the declaring bundle defines the JSON payloads. The first plugin that returns a non-`null` reply wins; a failing plugin is skipped, and an observer that replies `null` lets the next one run. |
 | `session.start`, `session.end`, `event` | Observation | Observe session lifecycle or receive best-effort event envelopes. |
+
+
+### Chat parameters
+
+Use `chat.params` to adjust an upcoming provider call. The default scope
+lets system-prompt and sampling hooks run on long conversations without
+copying the transcript or tool list. Choose the scope in the plugin's
+`initialize` reply, for example `hooks: [{ name: "chat.params", scope:
+"last_message" }]`. Managed Bun extensions set
+`"chat.params.scope"` next to their handler. Omit it for a system-only
+extension.
+
+```ts
+export default {
+  id: "prompt-prefix",
+  server: async () => ({
+    "chat.params": ({ request }) => ({
+      system: `Use concise answers.\n${request.system ?? ""}`,
+    }),
+  }),
+}
+```
+
+| Scope | Extra fields in `request` | Frame limit |
+| --- | --- | --- |
+| `params_only` (default) | No history fields | 1 MiB |
+| `last_message` | `messages` contains the final message, or `[]` for an empty history | 1 MiB |
+| `full_history` | `messages` contains the full conversation and `tools` contains all available tool schemas | 16 MiB |
+
+The host sends `hook/chat.params` with `{ session, root_session?, agent?,
+message, scope, request }`. Session, lineage, agent and message IDs are
+strings. Each request includes the string `model`, nullable string `system`,
+nullable numbers `temperature` and `top_p`, nullable unsigned integer
+`max_output_tokens`, nullable string `reasoning_effort`, and `extra`, an
+object of string-valued request headers. The scoped arrays contain canonical
+`Message` and `ToolSchema` values. `top_p` is carried between hooks in the
+same round. The current native provider ABI has no field to send it to a
+provider.
+
+The JSON-RPC result is `{ outcome: "continue", patch: { ... } }`. Omitted keys
+retain their current values, and `null` clears an optional scalar. A patch
+to `extra` replaces the header map. A `last_message` patch may replace its
+one visible message or remove it with `messages: []`. Only `full_history`
+can replace `tools` or the complete `messages` array. An empty patch keeps
+the request unchanged. Hooks fold in load order, and a failed hook leaves
+the request available to the next hook. The host also accepts protocol v1
+`{ outcome: "continue", request: { ... } }` replies and treats supplied
+request fields as replacements, including the legacy `reasoning` and
+`headers` names. History replacements still follow the negotiated scope.
+
+Bun handlers return the patch object directly or return `undefined` for no
+changes. Bun also accepts the legacy `headers` field and a `request` wrapper.
+Each handler gets its own request object and header map. Messages and tools
+in scope are read-only. Return replacement arrays to change history or tools.
+A throwing handler's edits are discarded. When multiple Bun extensions share
+a child, the child registers the widest requested scope and supplies each
+extension with its own view.
+
+Native ABI v2 hooks receive the same scoped fields in `input.params` and
+default to `params_only`, including the workspace references hook.
+An installed bundle can opt into `last_message` or `full_history` by setting
+`chat_params_scope` in the JSON or YAML descriptor referenced by its
+`resources.hooks` entry with `id: chat.params`. For example, in that descriptor:
+
+```yaml
+schema_version: 1
+chat_params_scope: last_message
+hooks:
+  - event: chat.params
+    handler: { kind: native, target: adjust-prompt }
+```
+
+The scope applies to the bundle's native ABI v2 chat-params hooks. A native
+hook may return a sparse patch or edit and return `input.params`. The host
+skips decoding any unchanged history fields in the returned object.

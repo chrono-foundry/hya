@@ -34,8 +34,12 @@ impl WriterLane {
     /// # Errors
     /// Returns serialization or writer I/O errors, or `Closed` after shutdown.
     pub async fn send(&self, frame: &impl Serialize) -> Result<(), FrameError> {
+        self.send_bytes(encode_frame(frame)?).await
+    }
+
+    async fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), FrameError> {
         let (flushed, receipt) = oneshot::channel();
-        self.enqueue(frame, Some(flushed)).await?;
+        self.enqueue(bytes, Some(flushed)).await?;
         receipt.await.map_err(|_| self.stopped())
     }
 
@@ -47,12 +51,17 @@ impl WriterLane {
         &self,
         frame: &impl Serialize,
         mut response: oneshot::Receiver<Result<T, E>>,
+        limit: usize,
         map_error: impl Fn(FrameError) -> E,
     ) -> Result<T, E> {
+        let bytes = encode_frame(frame).map_err(&map_error)?;
+        if bytes.len() > limit {
+            return Err(map_error(FrameError::OversizedLine { limit, id: None }));
+        }
         tokio::select! {
             biased;
             result = &mut response => return result.map_err(|_| map_error(FrameError::Closed))?,
-            sent = self.send(frame) => match sent {
+            sent = self.send_bytes(bytes) => match sent {
                 Ok(()) | Err(FrameError::Closed) => {}
                 Err(error) => return Err(map_error(error)),
             }
@@ -94,15 +103,14 @@ impl WriterLane {
     /// # Errors
     /// Returns a serialization error or `Closed` if the writer stops.
     pub async fn reply(&self, frame: &impl Serialize) -> Result<(), FrameError> {
-        self.enqueue(frame, None).await
+        self.enqueue(encode_frame(frame)?, None).await
     }
 
     async fn enqueue(
         &self,
-        frame: &impl Serialize,
+        bytes: Vec<u8>,
         flushed: Option<oneshot::Sender<()>>,
     ) -> Result<(), FrameError> {
-        let bytes = encode_frame(frame)?;
         let queued_at = Instant::now();
         let slot = self.sender.reserve().await.map_err(|_| self.stopped())?;
         self.queue(

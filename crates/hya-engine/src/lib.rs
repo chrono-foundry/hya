@@ -79,10 +79,7 @@ pub use engine::{
     StreamGovernorPolicy, TurnDrainReport, TurnLease, advertise_tool, fork_cut,
 };
 pub use error::CoreError;
-pub use hooks::{
-    HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook, apply_chat_params,
-    chat_params_value,
-};
+pub use hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook};
 pub use permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode};
 pub use prompt::{
     ContextFileEntry, PromptEnv, context_file_entries, discover_context_files,

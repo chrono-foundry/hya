@@ -39,6 +39,11 @@ pub struct RuntimeSourceId {
 /// Connection owner retained by a published runtime source.
 /// Shutdown stops and joins connection tasks even while bindings retain the source.
 pub trait RuntimeSourceOwner: Send + Sync {
+    /// Host-side chat-params dispatcher for retained process hooks.
+    fn chat_params_hook(&self) -> Option<&dyn crate::hooks::ChatParamsHook> {
+        None
+    }
+
     /// Static sources have no connection work to stop.
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})

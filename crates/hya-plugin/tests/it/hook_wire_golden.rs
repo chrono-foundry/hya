@@ -71,3 +71,29 @@ fn bundle_declared_hook_points_are_registered_by_name() {
         );
     }
 }
+
+#[test]
+fn legacy_chat_params_request_normalizes_to_current_patch() {
+    use serde_json::json;
+
+    let legacy = json!({
+        "outcome": "continue",
+        "request": {
+            "model": "routed/echo", "system": "rewritten", "temperature": 0.5,
+            "reasoning": "low", "headers": {"x-test": "live"},
+            "reasoning_effort": "medium", "extra": {}, "old_extension": true,
+            "messages": [], "tools": []
+        }
+    });
+    let current = json!({
+        "outcome": "continue",
+        "patch": {
+            "model": "routed/echo", "system": "rewritten", "temperature": 0.5,
+            "reasoning_effort": "low", "extra": {"x-test": "live"},
+            "messages": [], "tools": []
+        }
+    });
+    let decoded = serde_json::from_value::<ChatParamsOutcomeWire>(legacy).unwrap();
+    assert_eq!(decoded, serde_json::from_value(current.clone()).unwrap());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), current);
+}

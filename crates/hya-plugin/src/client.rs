@@ -20,7 +20,6 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::codec::read_bounded_line;
 use crate::error::PluginError;
 use crate::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, HostCapabilityParams, HostInfo,
@@ -31,6 +30,7 @@ use crate::messages::{
 use crate::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
+use hya_child_io::codec::{FrameError, MAX_LINE_BYTES, read_line_with_limit, response_id};
 use hya_child_io::rpc::{PendingReplies, RequestAdmission, scope_reverse_rpc};
 use hya_child_io::writer::{self, WriterLane};
 use hya_proto::{SessionId, ToolCallId};
@@ -546,6 +546,17 @@ impl PluginClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, PluginError> {
+        self.call_with_limit(method, params, timeout, MAX_LINE_BYTES)
+            .await
+    }
+
+    pub(crate) async fn call_with_limit(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<Value, PluginError> {
         let operation = async {
             if self.is_closed() {
                 return Err(PluginError::Closed);
@@ -561,11 +572,11 @@ impl PluginClient {
             let _pending = self
                 .inner
                 .pending
-                .register(id, tx)
+                .register_with_limit(id, tx, limit)
                 .ok_or(PluginError::Closed)?;
             self.inner
                 .writer
-                .request(&request, rx, crate::codec::framing_error)
+                .request(&request, rx, limit, crate::codec::framing_error)
                 .await
         };
         match tokio::time::timeout(timeout, operation).await {
@@ -812,13 +823,32 @@ where
             let next = tokio::select! {
                 biased;
                 () = closed_token.cancelled() => break,
-                next = read_bounded_line(&mut reader, &mut buf) => next,
+                next = read_line_with_limit(&mut reader, &mut buf, || pending.max_reply_limit()) => next,
             };
             match next {
                 Ok(0) => break,
+                Ok(size) if size > MAX_LINE_BYTES => {
+                    let id = response_id(&buf);
+                    let limit = id.map_or(MAX_LINE_BYTES, |id| pending.reply_limit(id));
+                    if size > limit {
+                        fail_oversized_reply(&pending, id, limit);
+                        buf = Vec::new();
+                        continue;
+                    }
+                }
                 Ok(_) => {}
+                Err(FrameError::OversizedLine { id, limit }) => {
+                    let limit = id.map_or(limit, |id| pending.reply_limit(id));
+                    fail_oversized_reply(&pending, id, limit);
+                    continue;
+                }
                 Err(error) => {
-                    close_transport(&closed, &closed_token, &pending, error);
+                    close_transport(
+                        &closed,
+                        &closed_token,
+                        &pending,
+                        crate::codec::framing_error(error),
+                    );
                     break;
                 }
             }
@@ -846,7 +876,11 @@ where
                 }
                 continue;
             }
-            match Frame::parse(line) {
+            let frame = Frame::parse(line);
+            if buf.capacity() > MAX_LINE_BYTES {
+                buf = Vec::new();
+            }
+            match frame {
                 Ok(Frame::Response(resp)) => {
                     if let Some(tx) = pending.take(resp.id) {
                         let result = match (resp.result, resp.error) {
@@ -907,6 +941,18 @@ where
         requests.abort_all();
         while requests.join_next().await.is_some() {}
     })
+}
+
+fn fail_oversized_reply(pending: &Pending, id: Option<u64>, limit: usize) {
+    if let Some(tx) = id.and_then(|id| pending.take(id)) {
+        let _ = tx.send(Err(PluginError::OversizedLine(limit)));
+    } else {
+        tracing::warn!(
+            ?id,
+            limit,
+            "discarding oversized plugin frame without a pending reply"
+        );
+    }
 }
 
 async fn dispatch_host_capability(
@@ -1013,6 +1059,106 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
     use super::PluginClient;
+
+    #[tokio::test]
+    async fn oversized_tail_id_fails_only_its_pipelined_plugin_call() {
+        use std::time::{Duration, Instant};
+
+        use crate::messages::FULL_HISTORY_FRAME_BYTES;
+        use crate::protocol::JsonRpcRequest;
+        use hya_child_io::codec::{MAX_LINE_BYTES, write_frame};
+
+        for large_peer in [false, true] {
+            let (client_io, server_io) = duplex(8192);
+            let (read, write) = tokio::io::split(client_io);
+            let client = PluginClient::new(read, write);
+            let (peer_read, mut peer_write) = tokio::io::split(server_io);
+            let server = tokio::spawn(async move {
+                let mut lines = BufReader::new(peer_read).lines();
+                let first: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let second: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let (big, peer) = if first.method == "big" {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                peer_write
+                    .write_all(br#"{"jsonrpc":"2.0","result":{"id":9999,"text":""#)
+                    .await
+                    .unwrap();
+                peer_write.write_all(&vec![b'x'; 2_410_000]).await.unwrap();
+                peer_write
+                    .write_all(format!("\"}},\"id\":{}}}\n", big.id).as_bytes())
+                    .await
+                    .unwrap();
+
+                let result = if large_peer {
+                    json!("x".repeat(2_410_000))
+                } else {
+                    json!(true)
+                };
+                write_frame(
+                    &mut peer_write,
+                    &json!({"jsonrpc":"2.0","id":peer.id,"result":result}),
+                )
+                .await
+                .unwrap();
+
+                let next: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                write_frame(
+                    &mut peer_write,
+                    &json!({"jsonrpc":"2.0","id":next.id,"result":true}),
+                )
+                .await
+                .unwrap();
+            });
+            let start = Instant::now();
+            let deadline = Duration::from_secs(30);
+            let big = async {
+                let result = client.call("big", json!({}), deadline).await;
+                println!(
+                    "plugin oversized tail-ID recovery (full-history peer={large_peer}): {:.2?}",
+                    start.elapsed()
+                );
+                result
+            };
+            let limit = if large_peer {
+                FULL_HISTORY_FRAME_BYTES
+            } else {
+                MAX_LINE_BYTES
+            };
+            let (big, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    big,
+                    client.call_with_limit("peer", json!({}), deadline, limit)
+                )
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(big, Err(PluginError::OversizedLine(MAX_LINE_BYTES))),
+                "{big:?}"
+            );
+            let peer = peer.unwrap();
+            if large_peer {
+                assert_eq!(peer.as_str().unwrap().len(), 2_410_000);
+            } else {
+                assert_eq!(peer, json!(true));
+            }
+            assert_eq!(
+                client
+                    .call("next", json!({}), Duration::from_secs(3))
+                    .await
+                    .unwrap(),
+                json!(true)
+            );
+            server.await.unwrap();
+            client.shutdown().await;
+        }
+    }
 
     struct PendingReader(Option<tokio::sync::oneshot::Sender<()>>);
 

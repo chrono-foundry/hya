@@ -73,7 +73,7 @@ export type Action = string
 export type AgentName = string
 
 export type ChatParamsOutcomeWire = ({ readonly outcome: "continue" } & {
-  readonly request: WireCompletionRequest
+  readonly patch: ChatParamsPatch
 })
 
 export type ChatParamsParams = {
@@ -81,8 +81,25 @@ export type ChatParamsParams = {
   readonly root_session?: SessionId | null
   readonly agent?: AgentName | null
   readonly message: MessageId
+  readonly scope?: ChatParamsScope
   readonly request: WireCompletionRequest
 }
+
+export type ChatParamsPatch = {
+  readonly model?: ModelRef | null
+  readonly system?: string | null | null
+  readonly messages?: ReadonlyArray<Message> | null
+  readonly tools?: ReadonlyArray<ToolSchema> | null
+  readonly temperature?: number | null | null
+  readonly top_p?: number | null | null
+  readonly max_output_tokens?: number | null | null
+  readonly reasoning_effort?: string | null | null
+  readonly extra?: Readonly<Record<string, string>> | null
+}
+
+export type ChatParamsScope = ("params_only") |
+("last_message") |
+("full_history")
 
 export type CommandBeforeOutcomeWire = ({ readonly outcome: "continue" } & {
   readonly text: string
@@ -443,6 +460,7 @@ export type HookId = HookName | `${string}:${string}`
 
 export type HookRegistration = {
   readonly name: HookId
+  readonly scope?: ChatParamsScope
 }
 
 export type MemberId = string
@@ -685,12 +703,13 @@ export type ViewRef = {
 export type WireCompletionRequest = {
   readonly model: ModelRef
   readonly system?: string | null
-  readonly messages: ReadonlyArray<Message>
-  readonly tools: ReadonlyArray<ToolSchema>
+  readonly messages?: ReadonlyArray<Message> | null
+  readonly tools?: ReadonlyArray<ToolSchema> | null
   readonly temperature?: number | null
+  readonly top_p?: number | null
   readonly max_output_tokens?: number | null
-  readonly reasoning?: string | null
-  readonly headers?: Readonly<Record<string, string>>
+  readonly reasoning_effort?: string | null
+  readonly extra?: Readonly<Record<string, string>>
 }
 
 export type WireResource = ({ readonly type: "tool" } & {
@@ -736,11 +755,21 @@ export function isAction(value: unknown): value is Action { return typeof value 
 export function isAgentName(value: unknown): value is AgentName { return typeof value === "string" }
 
 export function isChatParamsOutcomeWire(value: unknown): value is ChatParamsOutcomeWire {
-  return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("request" in value && isWireCompletionRequest(value["request"])))
+  return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("patch" in value && isChatParamsPatch(value["patch"])))
 }
 
 export function isChatParamsParams(value: unknown): value is ChatParamsParams {
-  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && (value["root_session"] === undefined || (value["root_session"] === null || isSessionId(value["root_session"]))) && (value["agent"] === undefined || (value["agent"] === null || isAgentName(value["agent"]))) && ("message" in value && isMessageId(value["message"])) && ("request" in value && isWireCompletionRequest(value["request"]))
+  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && (value["root_session"] === undefined || (value["root_session"] === null || isSessionId(value["root_session"]))) && (value["agent"] === undefined || (value["agent"] === null || isAgentName(value["agent"]))) && ("message" in value && isMessageId(value["message"])) && (value["scope"] === undefined || isChatParamsScope(value["scope"])) && ("request" in value && isWireCompletionRequest(value["request"]))
+}
+
+export function isChatParamsPatch(value: unknown): value is ChatParamsPatch {
+  return isRecord(value) && (value["model"] === undefined || (value["model"] === null || isModelRef(value["model"]))) && (value["system"] === undefined || (value["system"] === null || (value["system"] === null || typeof value["system"] === "string"))) && (value["messages"] === undefined || (value["messages"] === null || (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item))))) && (value["tools"] === undefined || (value["tools"] === null || (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item))))) && (value["temperature"] === undefined || (value["temperature"] === null || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"]))))) && (value["top_p"] === undefined || (value["top_p"] === null || (value["top_p"] === null || (typeof value["top_p"] === "number" && Number.isFinite(value["top_p"]))))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0)))) && (value["reasoning_effort"] === undefined || (value["reasoning_effort"] === null || (value["reasoning_effort"] === null || typeof value["reasoning_effort"] === "string"))) && (value["extra"] === undefined || (value["extra"] === null || (isRecord(value["extra"]) && Object.entries(value["extra"]).every(([key, item]) => typeof key === "string" && typeof item === "string"))))
+}
+
+export function isChatParamsScope(value: unknown): value is ChatParamsScope {
+  return (value === "params_only") ||
+    (value === "last_message") ||
+    (value === "full_history")
 }
 
 export function isCommandBeforeOutcomeWire(value: unknown): value is CommandBeforeOutcomeWire {
@@ -882,7 +911,7 @@ export function isHookId(value: unknown): value is HookId { return typeof value 
 export function isHookName(value: unknown): value is HookName { return typeof value === "string" && HOOK_NAMES.includes(value as HookName) }
 
 export function isHookRegistration(value: unknown): value is HookRegistration {
-  return isRecord(value) && ("name" in value && isHookId(value["name"]))
+  return isRecord(value) && ("name" in value && isHookId(value["name"])) && (value["scope"] === undefined || isChatParamsScope(value["scope"]))
 }
 
 export function isMemberId(value: unknown): value is MemberId { return typeof value === "string" }
@@ -1048,7 +1077,7 @@ export function isViewRef(value: unknown): value is ViewRef {
 }
 
 export function isWireCompletionRequest(value: unknown): value is WireCompletionRequest {
-  return isRecord(value) && ("model" in value && isModelRef(value["model"])) && (value["system"] === undefined || (value["system"] === null || typeof value["system"] === "string")) && ("messages" in value && (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item)))) && ("tools" in value && (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item)))) && (value["temperature"] === undefined || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"])))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0))) && (value["reasoning"] === undefined || (value["reasoning"] === null || typeof value["reasoning"] === "string")) && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string")))
+  return isRecord(value) && ("model" in value && isModelRef(value["model"])) && (value["system"] === undefined || (value["system"] === null || typeof value["system"] === "string")) && (value["messages"] === undefined || (value["messages"] === null || (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item))))) && (value["tools"] === undefined || (value["tools"] === null || (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item))))) && (value["temperature"] === undefined || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"])))) && (value["top_p"] === undefined || (value["top_p"] === null || (typeof value["top_p"] === "number" && Number.isFinite(value["top_p"])))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0))) && (value["reasoning_effort"] === undefined || (value["reasoning_effort"] === null || typeof value["reasoning_effort"] === "string")) && (value["extra"] === undefined || (isRecord(value["extra"]) && Object.entries(value["extra"]).every(([key, item]) => typeof key === "string" && typeof item === "string")))
 }
 
 export function isWireResource(value: unknown): value is WireResource {

@@ -158,16 +158,12 @@ fn read_in_code_canonical_path() {
     }
 }
 
-fn hook_input(
-    session: hya_proto::SessionId,
-    params: serde_json::Value,
-) -> hya_runtime_abi::NativeChatParamsInput {
-    hya_runtime_abi::NativeChatParamsInput {
+fn hook_context(session: hya_proto::SessionId) -> hya_engine::hooks::ChatParamsContext {
+    hya_engine::hooks::ChatParamsContext {
         session,
         root_session: session,
         agent: Some(hya_proto::AgentName::new("build")),
         message: hya_proto::MessageId::new(),
-        params,
     }
 }
 
@@ -175,12 +171,9 @@ fn hook_input(
 #[ignore = "serial release baseline; requires HYA_BENCH_WORKSPACE_LIB"]
 async fn read_in_code_workspace_chat_params() {
     use crate::host_runtime::AppHostRuntime;
-    use hya_engine::{
-        AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine, chat_params_value,
-    };
+    use hya_engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
     use hya_proto::{Event, OwnerRunId, SessionId, SessionKind};
     use hya_tool::{PermissionPlane, PermissionRules};
-    use std::hint::black_box;
     use std::path::PathBuf;
 
     let library = PathBuf::from(std::env::var_os("HYA_BENCH_WORKSPACE_LIB").unwrap());
@@ -236,35 +229,11 @@ async fn read_in_code_workspace_chat_params() {
     assert!(chain.handles(hya_engine::HookPoint::ChatParams));
 
     for bytes in [1_200_000, 2_400_000] {
-        let request = context(bytes);
-        let input = hook_input(session, chat_params_value(&request));
-        let json_bytes = serde_json::to_vec(&input).unwrap().len();
-        let warm = chain.chat_params(input.clone()).await;
-        assert!(
-            warm["system"]
-                .as_str()
-                .unwrap()
-                .contains("<available_references>")
-        );
+        let request = Arc::new(context(bytes));
+        let mut warm = (*request).clone();
+        chain.chat_params(hook_context(session), &mut warm).await;
+        assert!(warm.system.unwrap().contains("<available_references>"));
         for sample in 0..5 {
-            let mut prepare = 0.;
-            let mut encode = 0.;
-            for _ in 0..32 {
-                let t = Instant::now();
-                let input = hook_input(session, chat_params_value(&request));
-                prepare += t.elapsed().as_secs_f64();
-                let t = Instant::now();
-                black_box(serde_json::to_vec(&input).unwrap());
-                encode += t.elapsed().as_secs_f64();
-            }
-            let us = 1e6 / 32.;
-            println!(
-                "native sample={sample} text_bytes={bytes} json_bytes={json_bytes} prepare_us={:.3} diagnostic_encode_us={:.3}",
-                prepare * us,
-                encode * us,
-            );
-
-            let input = Arc::new(input.clone());
             for concurrency in [1, 32] {
                 const CALLS: usize = 32;
                 let ready = Arc::new(tokio::sync::Barrier::new(concurrency + 1));
@@ -272,18 +241,20 @@ async fn read_in_code_workspace_chat_params() {
                 for _ in 0..concurrency {
                     let ready = Arc::clone(&ready);
                     let chain = Arc::clone(&chain);
-                    let input = Arc::clone(&input);
+                    let mut request = (*request).clone();
+                    let system = request.system.clone();
                     workers.push(tokio::spawn(async move {
                         let mut latencies = Vec::with_capacity(CALLS);
                         ready.wait().await;
                         for _ in 0..CALLS {
-                            let input = (*input).clone();
+                            request.system.clone_from(&system);
                             let start = Instant::now();
-                            let reply = chain.chat_params(input).await;
+                            chain.chat_params(hook_context(session), &mut request).await;
                             latencies.push(start.elapsed().as_secs_f64() * 1e6);
                             assert!(
-                                reply["system"]
-                                    .as_str()
+                                request
+                                    .system
+                                    .as_deref()
                                     .unwrap()
                                     .contains("<available_references>")
                             );
@@ -310,140 +281,170 @@ async fn read_in_code_workspace_chat_params() {
     }
 }
 
-#[tokio::test]
-#[ignore = "serial release baseline; requires python3"]
-async fn read_in_code_plugin_chat_params() {
-    use crate::plugin_adapter::PluginHostAdapter;
-    use hya_engine::{HookChain, chat_params_value};
-    use hya_plugin::config::PluginSpec;
-    use hya_plugin::messages::{
-        ChatParamsOutcomeWire, ChatParamsParams, HookName, HostInfo, PluginKindWire,
-        WireCompletionRequest,
-    };
-    use hya_plugin::protocol::JsonRpcRequest;
-    use hya_proto::SessionId;
-    use std::hint::black_box;
+fn chat_context(bytes: usize) -> hya_provider::CompletionRequest {
+    let mut request = context(bytes);
+    request.tools.push(hya_proto::ToolSchema {
+        name: "read".into(),
+        description: "Read a file".into(),
+        input_schema: serde_json::json!({"type":"object"}),
+        output_schema: None,
+    });
+    request
+}
 
-    // Both adapter kinds use the same typed wire path. The child verifies
-    // that shape and returns a full rewritten request over real stdio.
+#[tokio::test]
+async fn native_params_only_keeps_large_context_in_place() {
+    use async_trait::async_trait;
+    use hya_engine::{HookChain, HookPoint, NativeHook};
+    use hya_runtime_abi::{HostError, NativeChatParamsInput};
+    use serde_json::{Value, json};
+
+    struct References;
+    #[async_trait]
+    impl NativeHook for References {
+        fn id(&self) -> &str {
+            "references-test"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ChatParams]
+        }
+
+        async fn chat_params(&self, mut input: NativeChatParamsInput) -> Result<Value, HostError> {
+            assert!(input.params.get("messages").is_none());
+            assert!(input.params.get("tools").is_none());
+            let incoming = serde_json::to_vec(&input.params).unwrap().len();
+            // workspace-files uses this ABI pattern, updating system on the input object.
+            input.params["system"] = json!("<available_references>docs</available_references>");
+            let outgoing = serde_json::to_vec(&input.params).unwrap().len();
+            println!("native params_only payload bytes={incoming}/{outgoing}");
+            assert!(incoming < 4096 && outgoing < 4096);
+            Ok(input.params)
+        }
+    }
+
+    let chain = HookChain::of_hooks([Arc::new(References) as Arc<dyn NativeHook>]);
+    for bytes in [640_000, 1_310_000, 2_410_000] {
+        let mut request = chat_context(bytes);
+        let messages = request.messages.as_ptr();
+        let tools = request.tools.as_ptr();
+        print!("transcript_bytes={bytes} ");
+        chain
+            .chat_params(hook_context(hya_proto::SessionId::new()), &mut request)
+            .await;
+        assert_eq!(request.messages.as_ptr(), messages);
+        assert_eq!(request.tools.as_ptr(), tools);
+        assert_eq!(
+            request.system.as_deref(),
+            Some("<available_references>docs</available_references>")
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_chat_params_scopes_over_stdio() {
+    use crate::plugin_adapter::PluginHostAdapter;
+    use hya_engine::{HookChain, HookEntry};
+    use hya_plugin::config::PluginSpec;
+    use hya_plugin::messages::{HostInfo, PluginKindWire};
+    use hya_proto::{Message, Part, SessionId};
+
     const PEER: &str = r#"import json, sys
-kind, mode = sys.argv[1:]
+scope = sys.argv[1]
+def frame(id, result):
+    return json.dumps({'jsonrpc':'2.0','id':id,'result':result}, separators=(',',':')) + '\n'
 for line in sys.stdin:
     r = json.loads(line)
     if 'id' not in r:
         continue
     if r['method'] == 'initialize':
-        result = {'protocol_version':1,'plugin':{'id':'baseline','version':'1','kind':kind},'hooks':[{'name':'chat.params'}]}
+        result = {'protocol_version':1,'plugin':{'id':'scoped','version':'1','kind':'rust'},'hooks':[{'name':'chat.params','scope':scope}]}
     elif r['method'] == 'hook/chat.params':
-        request = r['params']['request']
-        assert len(request['messages']) == 200
-        request['system'] += '\npeer verified'
-        if mode == 'compact':
-            request['messages'] = []
-        result = {'outcome':'continue', 'request':request}
+        params = r['params']
+        req = params['request']
+        assert params['scope'] == scope
+        patch = {'system': None, 'extra': {'x-test': 'scoped'}}
+        if scope == 'params_only':
+            assert 'messages' not in req and 'tools' not in req
+        elif scope == 'last_message':
+            assert len(req['messages']) == 1 and 'tools' not in req
+            patch['messages'] = []
+        else:
+            assert len(req['messages']) == 200 and len(req['tools']) == 1
+            req['messages'][0]['parts'][0]['text'] += ' [rewritten]'
+            patch['messages'] = req['messages']
+        result = {'outcome':'continue', 'patch':patch}
+        incoming, outgoing = len(line.encode()), len(frame(r['id'],result).encode())
+        if scope == 'params_only':
+            assert incoming < 4096 and outgoing < 4096
+        if scope == 'full_history':
+            assert incoming >= 2410000 and outgoing >= 2410000
+        patch['extra']['x-wire-bytes'] = f'{incoming}/{outgoing}'
+        # Count the exact frame, including the diagnostic itself.
+        outgoing = len(frame(r['id'],result).encode())
+        patch['extra']['x-wire-bytes'] = f'{incoming}/{outgoing}'
     else:
         result = {}
-    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}, separators=(',',':')), flush=True)
+    print(frame(r['id'],result), end='', flush=True)
 "#;
 
-    let session = SessionId::new();
-    for (name, kind) in [
-        ("bun", PluginKindWire::Bun),
-        ("claude", PluginKindWire::Claude),
+    for (scope, sizes) in [
+        ("params_only", &[640_000, 1_310_000, 2_410_000][..]),
+        ("last_message", &[2_410_000][..]),
+        ("full_history", &[2_410_000][..]),
     ] {
-        let connect = async |mode: &str| {
-            let spec = PluginSpec {
-                id: "baseline".into(),
-                kind,
-                command: vec![
-                    "python3".into(),
-                    "-c".into(),
-                    PEER.into(),
-                    name.into(),
-                    mode.into(),
-                ],
-                timeout_ms: Some(10000),
-                env: Default::default(),
-                config: Default::default(),
-                plugin_dir: None,
-                launch: Default::default(),
-            };
-            Arc::new(
-                hya_plugin::PluginHost::connect(
-                    spec,
-                    HostInfo {
-                        name: "baseline".into(),
-                        version: "1".into(),
-                    },
-                    None,
-                )
-                .await
-                .unwrap(),
-            )
+        let spec = PluginSpec {
+            id: "scoped".into(),
+            kind: PluginKindWire::Rust,
+            command: vec!["python3".into(), "-c".into(), PEER.into(), scope.into()],
+            timeout_ms: Some(10_000),
+            env: Default::default(),
+            config: Default::default(),
+            plugin_dir: None,
+            launch: Default::default(),
         };
-        let host = connect("compact").await;
-        let adapter: Arc<dyn hya_engine::NativeHook> =
-            Arc::new(PluginHostAdapter::new(host.clone()));
-        let chain = HookChain::of_hooks([adapter]);
-        for bytes in [1_200_000, 2_400_000] {
-            let request = context(bytes);
-            let input = hook_input(session, chat_params_value(&request));
-            let mut rpc_bytes = 0;
-            for sample in 0..5 {
-                let mut build = 0.;
-                let mut encode = 0.;
-                let mut roundtrip = 0.;
-                for _ in 0..16 {
-                    let ctrl = input.clone();
-                    let t = Instant::now();
-                    let request: WireCompletionRequest =
-                        serde_json::from_value(ctrl.params).unwrap();
-                    let params = ChatParamsParams {
-                        session: ctrl.session,
-                        root_session: Some(ctrl.root_session),
-                        agent: ctrl.agent,
-                        message: ctrl.message,
-                        request: request.clone(),
-                    };
-                    let frame = JsonRpcRequest::new(
-                        1,
-                        HookName::ChatParams.method(),
-                        serde_json::to_value(params).unwrap(),
-                    );
-                    build += t.elapsed().as_secs_f64();
-                    let t = Instant::now();
-                    let decoded = black_box(serde_json::to_vec(&frame).unwrap());
-                    encode += t.elapsed().as_secs_f64();
-                    rpc_bytes = decoded.len() + 1;
-                    let next = input.clone();
-                    let t = Instant::now();
-                    let reply = chain.chat_params(next).await;
-                    roundtrip += t.elapsed().as_secs_f64();
-                    assert!(reply["system"].as_str().unwrap().ends_with("peer verified"));
-                }
-                let echo = connect("echo").await;
-                let plugin = echo.prepared_plugins().pop().unwrap();
-                let params = ChatParamsParams {
-                    session,
-                    root_session: Some(session),
-                    agent: input.agent.clone(),
-                    message: input.message,
-                    request: serde_json::from_value(input.params.clone()).unwrap(),
+        let host = Arc::new(
+            hya_plugin::PluginHost::connect(
+                spec,
+                HostInfo {
+                    name: "test".into(),
+                    version: "1".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
+        let chain = HookChain::new(vec![HookEntry::retaining(adapter.clone(), adapter)]);
+        for &bytes in sizes {
+            let mut request = chat_context(bytes);
+            let messages = request.messages.as_ptr();
+            let tools = request.tools.as_ptr();
+            chain
+                .chat_params(hook_context(SessionId::new()), &mut request)
+                .await;
+            assert!(request.system.is_none());
+            assert_eq!(request.headers["x-test"], "scoped");
+            println!(
+                "plugin {scope} transcript_bytes={bytes} frame bytes={}",
+                request.headers["x-wire-bytes"]
+            );
+            assert_eq!(request.tools.as_ptr(), tools);
+            if scope == "full_history" {
+                let Message::User { parts, .. } = &request.messages[0] else {
+                    panic!("first message")
                 };
-                let t = Instant::now();
-                let failure = plugin
-                    .call_hook::<_, ChatParamsOutcomeWire>(HookName::ChatParams, &params)
-                    .await
-                    .unwrap_err();
-                let oversized_us = t.elapsed().as_secs_f64() * 1e6;
-                assert!(failure.contains("1048576"), "{failure}");
-                echo.terminate().await.unwrap();
-                let us = 1e6 / 16.;
-                println!(
-                    "plugin_context sample={sample} kind={name} text_bytes={bytes} rpc_bytes={rpc_bytes} build_us={:.3} encode_us={:.3} compact_reply_us={:.3} oversized_reply_us={oversized_us:.3}",
-                    build * us,
-                    encode * us,
-                    roundtrip * us
+                let Part::Text { text, .. } = &parts[0] else {
+                    panic!("first part")
+                };
+                assert!(text.ends_with(" [rewritten]"));
+                assert_eq!(request.messages.len(), 200);
+            } else {
+                assert_eq!(request.messages.as_ptr(), messages);
+                assert_eq!(
+                    request.messages.len(),
+                    if scope == "last_message" { 199 } else { 200 }
                 );
             }
         }

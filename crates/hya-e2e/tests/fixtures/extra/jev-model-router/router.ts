@@ -58,13 +58,14 @@ export type ConfigResult = { ok: true; config: RouterConfig } | { ok: false; err
 /** The `request` field of `hook/chat.params` (hya `WireCompletionRequest`). */
 export interface WireRequest {
   model: string;
-  system?: string;
+  system?: string | null;
   messages: unknown[];
   tools: unknown[];
-  temperature?: number;
-  max_output_tokens?: number;
-  reasoning?: string;
-  headers?: Record<string, string>;
+  temperature?: number | null;
+  top_p?: number | null;
+  max_output_tokens?: number | null;
+  reasoning_effort?: string | null;
+  extra?: Record<string, string>;
   [field: string]: unknown;
 }
 
@@ -437,13 +438,14 @@ export async function handleMessage(message: RpcMessage, router: Router): Promis
         protocol_version: 1,
         plugin: { id: PLUGIN_ID, version: PLUGIN_VERSION, kind: "bun" },
         tools: [],
-        hooks: [{ name: "chat.params" }],
+        hooks: [{ name: "chat.params", scope: "full_history" }],
         skills: [],
       });
     case "hook/chat.params": {
       const params = message.params as ChatParams;
-      if (!isRecord(params) || !isRecord(params.request)) return reply({ outcome: "continue", request: params?.request });
-      return reply({ outcome: "continue", request: await router.route(params) });
+      if (!isRecord(params) || !isRecord(params.request)) return reply({ outcome: "continue", patch: {} });
+      const { model } = await router.route(params);
+      return reply({ outcome: "continue", patch: model === params.request.model ? {} : { model } });
     }
     default:
       return reply({});

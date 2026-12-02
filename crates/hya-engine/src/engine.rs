@@ -381,8 +381,14 @@ impl SessionEngine {
 
     /// Replace the process-wide chain with the hooks of the enabled sources.
     #[must_use]
-    pub fn with_hook_list(mut self, hooks: Vec<Arc<dyn hya_runtime_abi::NativeHook>>) -> Self {
-        self.hooks = Arc::new(crate::hooks::HookChain::of_hooks(hooks));
+    pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_runtime_abi::NativeHook>>) -> Self {
+        self.with_hook_chain(crate::hooks::HookChain::of_hooks(hooks))
+    }
+
+    /// Replace the process-wide chain with prepared hook entries.
+    #[must_use]
+    pub fn with_hook_chain(mut self, hooks: crate::hooks::HookChain) -> Self {
+        self.hooks = Arc::new(hooks);
         self
     }
 

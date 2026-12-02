@@ -133,6 +133,7 @@ fn initialize_result_roundtrip() {
         },
         contributions: PluginContributionSet {
             hooks: vec![HookRegistration {
+                scope: Default::default(),
                 name: HookName::Event.into(),
             }],
             tools: vec![ToolInfo {
@@ -305,6 +306,7 @@ fn event_notification_roundtrip() {
 #[test]
 fn hook_registration_contains_only_a_name() {
     let hook = HookRegistration {
+        scope: Default::default(),
         name: HookName::ToolExecuteBefore.into(),
     };
     assert_eq!(

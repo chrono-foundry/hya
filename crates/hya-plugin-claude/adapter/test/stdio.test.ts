@@ -19,6 +19,7 @@ function fixture() {
     stdout: { write: (line: string) => { responses.push(JSON.parse(line)) } },
     stderr: { write: (line: string) => { errors.push(line) } },
     send: (id: number | undefined, method: string) => controller.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", id, method, params: {} }) + "\n")),
+    sendRaw: (line: string) => controller.enqueue(new TextEncoder().encode(line)),
     close: () => controller.close(),
   }
 }
@@ -57,6 +58,52 @@ test("initialization is a barrier, shutdown drains calls and notifications befor
   await running
   expect(invoked).toEqual(["initialize", "held", "event", "quick", "shutdown"])
   expect(f.responses.map((r) => r.id)).toEqual([1, 3, 2, 4])
+})
+
+test("an oversized UTF-8 reply returns one RPC error and keeps pipelined peers", async () => {
+  const f = fixture()
+  const running = runStdio(f, (request) => ({
+    response: okResponse(request.id!, request.method === "oversized" ? "é".repeat(530_000) : true),
+    ok: true,
+  }))
+  f.send(1, "initialize")
+  f.send(2, "oversized")
+  f.send(3, "peer")
+  f.send(4, "shutdown")
+  f.close()
+  await running
+  expect(f.responses.find((reply) => reply.id === 2)).toMatchObject({
+    error: { code: -32603, message: "frame exceeds 1048576 bytes" },
+  })
+  expect(f.responses.find((reply) => reply.id === 3)?.result).toBe(true)
+  expect(f.responses.find((reply) => reply.id === 4)?.result).toBe(true)
+})
+
+test("ordinary request limit counts both CRLF bytes", async () => {
+  const f = fixture()
+  const invoked: number[] = []
+  const running = runStdio(f, (request) => {
+    invoked.push(request.id!)
+    return { response: okResponse(request.id!, true), ok: true }
+  })
+  const limit = 1024 * 1024
+  const prefix = (id: number) => JSON.stringify({ jsonrpc: "2.0", id, method: "ordinary", params: {} })
+  const frame = (id: number, bytes: number) => {
+    const json = prefix(id)
+    return json + " ".repeat(bytes - json.length - 2) + "\r\n"
+  }
+  f.send(1, "initialize")
+  f.sendRaw(frame(2, limit))
+  f.sendRaw(frame(3, limit + 1))
+  f.send(4, "ordinary")
+  f.close()
+  await running
+  expect(invoked).toEqual([1, 2, 4])
+  expect(f.responses.find((reply) => reply.id === 2)?.result).toBe(true)
+  expect(f.responses.find((reply) => reply.id === 3)).toMatchObject({
+    error: { code: -32603, message: "frame exceeds 1048576 bytes" },
+  })
+  expect(f.responses.find((reply) => reply.id === 4)?.result).toBe(true)
 })
 
 test("a rejected request returns its own error and other requests still complete", async () => {
@@ -194,7 +241,7 @@ test("line reader preserves split UTF-8, CRLF, and an unterminated final line", 
   })
   const lines = []
   for await (const line of readLines(input)) lines.push(line)
-  expect(lines).toEqual(["é", "", "尾"])
+  expect(lines).toEqual([{ line: "é", bytes: 4 }, { line: "", bytes: 1 }, { line: "尾", bytes: 3 }])
 })
 
 test("stdout drain holds admission slots and resumes input in order", async () => {

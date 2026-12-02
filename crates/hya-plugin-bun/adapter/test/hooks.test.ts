@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
 
+import { runChatParamsHooks } from "../src/chat_params_hooks"
 import { runToolExecuteAfterHooks, runToolExecuteBeforeHooks } from "../src/hooks"
 import { loadExtensionContributions } from "../src/loader/init"
 import type { ExtensionHooks } from "../src/loader/init"
@@ -193,7 +194,7 @@ test("wire hook methods dispatch through the adapter process", async () => {
       '    "message.user.before": async (params) => `${params.text} (checked)`,',
       '    "experimental.text.complete": async (params) => `${params.text}!`,',
       '    "command.execute.before": async () => "rewritten",',
-      '    "chat.params": async (params) => ({ ...params.request, temperature: 0, headers: { ...params.request.headers, "x-plugin": "live" } }),',
+      '    "chat.params": async (params) => ({ ...params.request, temperature: 0, extra: { ...params.request.extra, "x-plugin": "live" } }),',
       "  }),",
       "}",
     ].join("\n"),
@@ -230,7 +231,7 @@ test("wire hook methods dispatch through the adapter process", async () => {
         params: {
           session: "s",
           message: "m",
-          request: { model: "test-model", messages: [], tools: [], temperature: 1, headers: { "x-host": "kept" } },
+          request: { model: "test-model", temperature: 1, extra: { "x-host": "kept" } },
         },
       },
       shutdownRequest(6),
@@ -243,12 +244,9 @@ test("wire hook methods dispatch through the adapter process", async () => {
   expect(responses[3]?.result).toEqual({ outcome: "continue", text: "rewritten" })
   expect(responses[4]?.result).toEqual({
     outcome: "continue",
-    request: {
-      model: "test-model",
-      messages: [],
-      tools: [],
+    patch: {
       temperature: 0,
-      headers: { "x-host": "kept", "x-plugin": "live" },
+      extra: { "x-host": "kept", "x-plugin": "live" },
     },
   })
 })
@@ -286,7 +284,7 @@ test("chat.params handlers receive the request lineage (root_session, agent)", a
           root_session: "root",
           agent: "explore",
           message: "m",
-          request: { model: "test-model", messages: [], tools: [] },
+          request: { model: "test-model" },
         },
       },
       {
@@ -296,7 +294,7 @@ test("chat.params handlers receive the request lineage (root_session, agent)", a
         params: {
           session: "legacy",
           message: "m",
-          request: { model: "test-model", messages: [], tools: [] },
+          request: { model: "test-model" },
         },
       },
       {
@@ -307,7 +305,7 @@ test("chat.params handlers receive the request lineage (root_session, agent)", a
           session: "s",
           root_session: 7,
           message: "m",
-          request: { model: "test-model", messages: [], tools: [] },
+          request: { model: "test-model" },
         },
       },
       shutdownRequest(5),
@@ -317,11 +315,11 @@ test("chat.params handlers receive the request lineage (root_session, agent)", a
 
   expect(responses[1]?.result).toEqual({
     outcome: "continue",
-    request: { model: "explore@root", messages: [], tools: [] },
+    patch: { model: "explore@root" },
   })
   expect(responses[2]?.result).toEqual({
     outcome: "continue",
-    request: { model: "none@none", messages: [], tools: [] },
+    patch: { model: "none@none" },
   })
   expect(responses[3]?.error?.message).toBe("invalid chat.params params")
 })
@@ -351,4 +349,124 @@ test("tool hooks receive one wire argument regardless of declared arity and fold
   ]
   expect(await runToolExecuteAfterHooks(after, { ...afterBase, result: { status: "ok", output: 3 } }))
     .toEqual({ outcome: "continue", result: { status: "ok", output: 8 } })
+})
+
+
+test("full_history negotiates a 2.41 MB rewrite over Bun adapter stdio", async () => {
+  const root = await makeTempDir()
+  const extension = path.join(root, "history.ts")
+  await writeFile(extension, `
+    export default {
+      id: "history",
+      server: async () => ({
+        "chat.params.scope": "full_history",
+        "chat.params": ({ request }) => ({
+          ...request,
+          messages: request.messages.map((message) => ({
+            ...message,
+            parts: message.parts.map((part) => ({ ...part, text: part.text + " rewritten" })),
+          })),
+        }),
+      }),
+    }
+  `)
+  const text = "x".repeat(2_410_000)
+  const replies = await runAdapterProcess([
+    initializeRequest(1, { activation_id: "activation-history", lifecycle: "transient" }),
+    {
+      jsonrpc: "2.0", id: 2, method: "hook/chat.params",
+      params: {
+        session: "s", message: "m", scope: "full_history",
+        request: {
+          model: "model", tools: [],
+          messages: [{ id: "user", role: "user", parts: [{ id: "part", type: "text", text }] }],
+        },
+      },
+    },
+    shutdownRequest(3),
+  ], { argv: ["--bundle-extension", extension] })
+
+  expect(replies[0]?.result).toMatchObject({ hooks: [{ name: "chat.params", scope: "full_history" }] })
+  expect(replies[1]?.result).toEqual({
+    outcome: "continue",
+    patch: {
+      messages: [{ id: "user", role: "user", parts: [{ id: "part", type: "text", text: text + " rewritten" }] }],
+    },
+  })
+})
+
+
+test("a throwing last_message handler cannot mutate the next full_history view", async () => {
+  const first = { role: "user", id: "first", parts: [{ type: "text", id: "p1", text: "first" }] } as const
+  const last = { role: "user", id: "last", parts: [{ type: "text", id: "p2", text: "original" }] } as const
+  const reply = await runChatParamsHooks([
+    {
+      "chat.params.scope": "last_message",
+      "chat.params": ({ request }: { request: { messages: { parts: { text: string }[] }[] } }) => {
+        request.messages[0]!.parts[0]!.text = "leaked"
+        throw new Error("discard this view")
+      },
+    },
+    {
+      "chat.params.scope": "full_history",
+      "chat.params": ({ request }: { request: { messages: (typeof first | typeof last)[] } }) => ({
+        ...request,
+        system: request.messages.map((message) => message.parts[0].text).join(", "),
+      }),
+    },
+  ], {
+    session: "s", message: "m", scope: "full_history",
+    request: { model: "model", tools: [], messages: [first, last] },
+  })
+  expect(reply).toEqual({ outcome: "continue", patch: { system: "first, original" } })
+  expect(last.parts[0].text).toBe("original")
+})
+
+
+test("legacy headers and wrapped requests preserve scalar edits", async () => {
+  for (const [returned, extra] of [
+    [{ system: "edited", headers: { "x-legacy": "yes" } }, { "x-legacy": "yes" }],
+    [{
+      outcome: "continue",
+      request: { system: "wrapped", messages: [], tools: [], headers: { "x-legacy": "yes" } },
+      system: "edited",
+    }, { "x-legacy": "yes" }],
+    [{
+      request: { headers: { "x-legacy": "yes" } },
+      system: "edited",
+      extra: { "x-explicit": "yes" },
+    }, { "x-explicit": "yes" }],
+  ] as const) {
+    const reply = await runChatParamsHooks([{ "chat.params": () => returned }], {
+      session: "s", message: "m", request: { model: "model" },
+    })
+    expect(reply).toEqual({
+      outcome: "continue", patch: { system: "edited", extra },
+    })
+  }
+})
+
+test("a scalar-only full_history hook shares read-only history and gets a private header map", async () => {
+  const message = { role: "user", id: "u", parts: [{ type: "text", id: "p", text: "original" }] } as const
+  const messages = [message]
+  const tools = [{ name: "lookup", description: "Lookup", input_schema: { type: "object" } }]
+  const extra = { "x-test": "original" }
+  type View = { messages: typeof messages; tools: typeof tools; extra: typeof extra }
+  let seen: View | undefined
+  const reply = await runChatParamsHooks([{
+    "chat.params.scope": "full_history",
+    "chat.params": ({ request }: { request: View }) => {
+      seen = request
+      request.extra["x-test"] = "local"
+      return { system: "edited" }
+    },
+  }], {
+    session: "s", message: "m", scope: "full_history", request: { model: "model", messages, tools, extra },
+  })
+  expect(seen?.messages).toBe(messages)
+  expect(seen?.tools).toBe(tools)
+  expect(Object.isFrozen(seen?.messages[0]?.parts[0])).toBe(true)
+  expect(Object.isFrozen(seen?.tools[0]?.input_schema)).toBe(true)
+  expect(extra["x-test"]).toBe("original")
+  expect(reply).toEqual({ outcome: "continue", patch: { system: "edited" } })
 })

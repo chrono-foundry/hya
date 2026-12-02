@@ -87,18 +87,20 @@
         ],
         "temperature": 0.5,
         "max_output_tokens": 128,
-        "reasoning": "high",
-        "headers": {
+        "reasoning_effort": "high",
+        "extra": {
           "x-test": "live"
-        }
-      }
+        },
+        "top_p": null
+      },
+      "scope": "full_history"
     },
     "replies": [
       {
         "outcome": "continue",
-        "request": {
-          "model": "dev/echo",
-          "system": "system",
+        "patch": {
+          "system": null,
+          "temperature": 0.0,
           "messages": [
             {
               "role": "user",
@@ -111,23 +113,12 @@
                 }
               ]
             }
-          ],
-          "tools": [
-            {
-              "name": "echo",
-              "description": "Echo",
-              "input_schema": {
-                "type": "object"
-              }
-            }
-          ],
-          "temperature": 0.5,
-          "max_output_tokens": 128,
-          "reasoning": "high",
-          "headers": {
-            "x-test": "live"
-          }
+          ]
         }
+      },
+      {
+        "outcome": "continue",
+        "patch": {}
       }
     ],
     "other_params": [
@@ -135,30 +126,15 @@
         "session": "hysec_00000000000000000000",
         "message": "00000000-0000-0000-0000-000000000001",
         "request": {
+          "system": null,
+          "temperature": null,
+          "top_p": null,
+          "max_output_tokens": null,
+          "reasoning_effort": null,
           "model": "dev/echo",
-          "messages": [
-            {
-              "role": "user",
-              "id": "00000000-0000-0000-0000-000000000001",
-              "parts": [
-                {
-                  "type": "text",
-                  "id": "00000000-0000-0000-0000-000000000001",
-                  "text": "hi"
-                }
-              ]
-            }
-          ],
-          "tools": [
-            {
-              "name": "echo",
-              "description": "Echo",
-              "input_schema": {
-                "type": "object"
-              }
-            }
-          ]
-        }
+          "extra": {}
+        },
+        "scope": "params_only"
       }
     ]
   },

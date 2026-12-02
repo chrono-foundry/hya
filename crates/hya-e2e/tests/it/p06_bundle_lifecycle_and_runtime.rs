@@ -599,7 +599,7 @@ for line in sys.stdin:
  elif m == 'hook/chat.params':
   p=r['params']; q=p['request']
   q['system']=(q.get('system') or '')+' LINEAGE agent=%s root_is_self=%s' % (p.get('agent'), p.get('root_session')==p['session'])
-  result={'outcome':'continue','request':q}
+  result={'outcome':'continue','patch':{'system':q['system']}}
  else: result={}
  if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 "#,
@@ -666,7 +666,7 @@ for line in sys.stdin:
  elif m == 'hook/chat.params':
   q=r['params']['request']; orig=q['model']; q['model']='ghost/unrouted'
   q['system']=(q.get('system') or '')+' ORIGINAL_MODEL='+orig
-  result={'outcome':'continue','request':q}
+  result={'outcome':'continue','patch':{'model':q['model'],'system':q['system']}}
  elif m == 'hook/model.fallback':
   p=r['params']
   if p['model']=='ghost/unrouted' and p['error']['class']=='unknown_model' and p['attempt']==1 and p['tried']==['ghost/unrouted']:

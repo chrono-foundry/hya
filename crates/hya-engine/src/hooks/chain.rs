@@ -18,6 +18,8 @@ pub struct HookEntry {
     events: bool,
     live_events: bool,
     _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
+    chat_params_scope: ChatParamsScope,
+    chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
 }
 
 impl HookEntry {
@@ -30,6 +32,8 @@ impl HookEntry {
             events: true,
             live_events: false,
             _owner: None,
+            chat_params_scope: ChatParamsScope::default(),
+            chat_params_hook: None,
         }
     }
 
@@ -74,6 +78,20 @@ impl HookEntry {
             admits: narrowed,
             ..self
         }
+    }
+
+    /// Select the history visible to a native chat-params hook.
+    #[must_use]
+    pub fn with_chat_params_scope(mut self, scope: ChatParamsScope) -> Self {
+        self.chat_params_scope = scope;
+        self
+    }
+
+    /// Use host-side dispatch for a process hook that negotiates its own scope.
+    #[must_use]
+    pub fn with_chat_params_hook(mut self, hook: Arc<dyn ChatParamsHook>) -> Self {
+        self.chat_params_hook = Some(hook);
+        self
     }
 
     /// Include transient stream envelopes for process hooks.
@@ -350,15 +368,50 @@ impl HookChain {
         Ok(steering)
     }
 
-    /// `chat.params`: rewrites the request payload ([`chat_params_value`]).
-    pub async fn chat_params(&self, mut input: NativeChatParamsInput) -> Value {
-        for hook in self.matching(HookPoint::ChatParams) {
-            match hook.chat_params(input.clone()).await {
-                Ok(params) => input.params = params,
-                Err(error) => warn(hook.as_ref(), "chat.params", &error),
+    /// Apply each chat-params hook to the upcoming completion in dispatch order.
+    pub async fn chat_params(
+        &self,
+        context: ChatParamsContext,
+        request: &mut hya_provider::CompletionRequest,
+    ) {
+        let mut state = ChatParamsState {
+            request,
+            top_p: None,
+        };
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.handles(HookPoint::ChatParams))
+        {
+            if let Some(hook) = entry.chat_params_hook.as_deref().or_else(|| {
+                entry
+                    ._owner
+                    .as_deref()
+                    .and_then(|owner| owner.chat_params_hook())
+            }) {
+                hook.patch_chat_params(&context, &mut state).await;
+                continue;
+            }
+            let scope = entry.chat_params_scope;
+            let scalars = state.scalar_params();
+            let mut params = scalars.clone();
+            state.add_history(scope, &mut params);
+            let input = NativeChatParamsInput {
+                session: context.session,
+                root_session: context.root_session,
+                agent: context.agent.clone(),
+                message: context.message,
+                params: Value::Object(params),
+            };
+            let result = entry
+                .hook
+                .chat_params(input)
+                .await
+                .and_then(|outcome| state.apply_native_patch(scope, &scalars, outcome));
+            if let Err(error) = result {
+                warn(entry.hook.as_ref(), "chat.params", &error);
             }
         }
-        input.params
     }
 
     /// `tool.execute.before`: rewrites arguments; the first veto wins.

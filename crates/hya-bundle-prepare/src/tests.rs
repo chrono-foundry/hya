@@ -9,6 +9,42 @@ use hya_bundle::{
 use crate::{package_closure, prepare_package};
 
 #[test]
+fn native_chat_params_scope_requires_the_resource_runtime_reads() {
+    let source = BundleSource::new(
+        "wrong-hook-resource",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/wrong-hook-resource, version: 1.0.0, publisher: acme }
+runtime: { kind: native, abi_version: 2, capabilities: [hooks] }
+resources:
+  hooks: [{ id: session.start, path: hooks.json }]
+"#
+                .as_slice(),
+            ),
+            SourceFile::new(
+                "hooks.json",
+                br#"{
+  "chat_params_scope": "full_history",
+  "hooks": [
+    {"event":"session.start","handler":{"kind":"native","target":"start"}},
+    {"event":"chat.params","handler":{"kind":"native","target":"adjust"}}
+  ]
+}"#
+                .as_slice(),
+            ),
+        ],
+    );
+    assert!(matches!(
+        prepare_package(source),
+        Err(BundleError::InvalidManifest { detail, .. })
+            if detail.contains("`chat_params_scope` requires the `chat.params` resource ID")
+    ));
+}
+
+#[test]
 fn standardized_v2_js_process_bundle_prepares_and_round_trips() -> Result<(), BundleError> {
     let source = BundleSource::new(
         "v2-js",

@@ -28,8 +28,8 @@ use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::TurnBinding;
 use crate::error::CoreError;
 use crate::hooks::{
-    HookChain, HookPoint, NativeChatParamsInput, NativeStreamPermit, NativeStreamPermitInput,
-    activation_hook_for, apply_chat_params, chat_params_value, replace_activation_hooks,
+    ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
+    activation_hook_for, replace_activation_hooks,
 };
 use crate::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
@@ -834,35 +834,32 @@ impl Harness for EngineHarness<'_> {
                 },
                 |(_, messages)| messages,
             );
-        let request = kernel::request::request_with_messages(
+        let mut request = kernel::request::request_with_messages(
             &self.prompt.system,
             self.prompt.tools.clone(),
             &self.model,
             messages,
             effort,
         );
-        let request = if let Some(hooks) = engine
+        if let Some(hooks) = engine
             .active_hook_dispatcher(session)
             .filter(|hooks| hooks.handles(HookPoint::ChatParams))
         {
             let root_session = engine
                 .request_root_session(session, &mut self.root_session_cache)
                 .await;
-            let params = hooks
-                .chat_params(NativeChatParamsInput {
-                    session,
-                    root_session,
-                    agent: Some(AgentName::new(self.stable_id.as_str())),
-                    message: self.message,
-                    params: chat_params_value(&request),
-                })
+            hooks
+                .chat_params(
+                    ChatParamsContext {
+                        session,
+                        root_session,
+                        agent: Some(AgentName::new(self.stable_id.as_str())),
+                        message: self.message,
+                    },
+                    &mut request,
+                )
                 .await;
-            let mut request = request;
-            apply_chat_params(&mut request, params);
-            request
-        } else {
-            request
-        };
+        }
         self.offered = request.tools.clone();
         Ok(request)
     }
