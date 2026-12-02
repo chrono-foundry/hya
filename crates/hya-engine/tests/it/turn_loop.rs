@@ -354,105 +354,6 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     }
 }
 
-/// A reducer's tool-output overrides become the tool part's eviction notice,
-/// whichever bundle registered the reducer.
-#[tokio::test]
-async fn reducer_tool_output_overrides_replace_the_tool_output() {
-    struct NoteReducer;
-    impl hya_runtime_abi::ProjectionReducer for NoteReducer {
-        fn bundle_id(&self) -> &str {
-            "acme/notes"
-        }
-        fn apply(
-            &self,
-            _state: &mut serde_json::Value,
-            _event: &hya_runtime_abi::ExtensionEventContext,
-        ) -> Result<(), hya_runtime_abi::HostError> {
-            Ok(())
-        }
-        fn tool_output_overrides(
-            &self,
-            event: &hya_runtime_abi::ExtensionEventContext,
-        ) -> Vec<hya_runtime_abi::ToolOutputOverride> {
-            vec![hya_runtime_abi::ToolOutputOverride {
-                part: serde_json::from_value(event.payload["part"].clone()).unwrap(),
-                output: "[noted]".into(),
-            }]
-        }
-    }
-
-    let dir = support::TestDir::new("turn-output-override");
-    let file = dir.path().join("note.txt");
-    tokio::fs::write(&file, "hello\n").await.unwrap();
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({ "path": file.to_string_lossy() }),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("read it".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-        ])),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
-    )
-    .await;
-    engine
-        .register_native_projection_reducers(vec![Arc::new(NoteReducer)])
-        .unwrap();
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read the note".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let tool_part = |projection: &Projection| {
-        projection
-            .session
-            .messages
-            .iter()
-            .flat_map(|row| row.parts.iter())
-            .find_map(|part| match part {
-                PartProjection::Tool {
-                    id,
-                    eviction_notice,
-                    ..
-                } => Some((*id, eviction_notice.clone())),
-                _ => None,
-            })
-            .unwrap()
-    };
-    let (part, notice) = tool_part(&engine.read_projection(session).await.unwrap());
-    assert_eq!(notice, None);
-
-    engine
-        .store()
-        .append_events(
-            session,
-            vec![Event::Extension {
-                session,
-                bundle: "acme/notes".into(),
-                kind: "noted".into(),
-                payload: json!({ "part": part }),
-            }],
-        )
-        .await
-        .unwrap();
-    let (_, notice) = tool_part(&engine.read_projection(session).await.unwrap());
-    assert_eq!(notice.as_deref(), Some("[noted]"));
-}
-
 struct OpaqueReasoningRoute {
     inner: FakeProvider,
     blob: String,
@@ -1587,180 +1488,6 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
 }
 
 #[tokio::test]
-async fn enabling_observed_reducer_or_bumping_schema_invalidates_snapshots_with_real_seq_and_ts() {
-    use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
-    use serde_json::Value;
-
-    struct ObserverOnly;
-    impl ProjectionReducer for ObserverOnly {
-        fn bundle_id(&self) -> &str {
-            "acme/observer"
-        }
-        fn observed_bundles(&self) -> &[&str] {
-            &["acme/observed"]
-        }
-        fn initial_state(&self) -> Value {
-            json!({ "seen": [] })
-        }
-        fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-            state["seen"].as_array_mut().unwrap().push(json!({
-                "bundle": event.bundle,
-                "seq": event.seq.0,
-                "ts_positive": event.ts_millis > 0,
-            }));
-            Ok(())
-        }
-    }
-
-    struct ObservedOwner {
-        version: u32,
-    }
-    impl ProjectionReducer for ObservedOwner {
-        fn bundle_id(&self) -> &str {
-            "acme/observed"
-        }
-        fn schema_version(&self) -> u32 {
-            self.version
-        }
-        fn initial_state(&self) -> Value {
-            json!({ "schema": self.version, "events": [] })
-        }
-        fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-            state["events"].as_array_mut().unwrap().push(json!({
-                "seq": event.seq.0,
-                "ts_positive": event.ts_millis > 0,
-                "n": event.payload["n"],
-            }));
-            Ok(())
-        }
-    }
-
-    let db_path = std::env::temp_dir()
-        .join(format!("hya-snap-invalidation-{}.db", SessionId::new()))
-        .to_string_lossy()
-        .into_owned();
-    let make_engine = |store: SessionStore| {
-        let (perm, _asks) = PermissionPlane::new(PermissionRules::default());
-        SessionEngine::new(
-            store,
-            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
-            support::builtin_test_runtime(),
-            perm,
-            EventBus::default(),
-        )
-    };
-
-    // 1. Engine #1: observer enabled, observed owner ABSENT -> writes durable snapshot.
-    let store1 = SessionStore::connect(&db_path).await.unwrap();
-    let engine1 = make_engine(store1);
-    engine1
-        .register_native_projection_reducers(vec![Arc::new(ObserverOnly)])
-        .unwrap();
-    let session = support::create_root_session(&engine1, "hya-main", "fake", Path::new(".")).await;
-    let committed = engine1
-        .host_runtime()
-        .session_store()
-        .append_extension_event(session, "acme/observed", "tick", json!({ "n": 42 }), None)
-        .await
-        .unwrap();
-    let warm1 = engine1.read_projection(session).await.unwrap();
-    assert!(!warm1.extensions.contains_key("acme/observed"));
-    assert_eq!(
-        warm1.extensions["acme/observer"],
-        json!({ "seen": [{ "bundle": "acme/observed", "seq": committed.seq.0, "ts_positive": true }] })
-    );
-    drop(engine1);
-
-    // 2. Engine #2 on SAME DB: enable owner (v1). Stale snapshot MUST invalidate so warm == cold.
-    let store2 = SessionStore::connect(&db_path).await.unwrap();
-    let engine2 = make_engine(store2);
-    engine2
-        .register_native_projection_reducers(vec![
-            Arc::new(ObserverOnly),
-            Arc::new(ObservedOwner { version: 1 }),
-        ])
-        .unwrap();
-    let warm2 = engine2.read_projection(session).await.unwrap();
-    assert_eq!(
-        warm2.extensions["acme/observed"],
-        json!({ "schema": 1, "events": [{ "seq": committed.seq.0, "ts_positive": true, "n": 42 }] })
-    );
-    let cold_store = SessionStore::connect(&db_path).await.unwrap();
-    let cold_engine = make_engine(cold_store);
-    cold_engine
-        .register_native_projection_reducers(vec![
-            Arc::new(ObserverOnly),
-            Arc::new(ObservedOwner { version: 1 }),
-        ])
-        .unwrap();
-    let cold_envelopes = cold_engine.replay(session).await.unwrap();
-    let cold_proj = cold_engine.read_projection(session).await.unwrap();
-    assert_eq!(warm2.last_seq, cold_envelopes.last().unwrap().seq.0);
-    assert_eq!(
-        serde_json::to_value(&warm2).unwrap(),
-        serde_json::to_value(&cold_proj).unwrap(),
-        "warm snapshot read and cold replay must match bit-for-bit"
-    );
-    drop(cold_engine);
-    drop(engine2);
-
-    // 3. Engine #3 on SAME DB: bump schema_version to 2 -> invalidates v1 snapshot.
-    let store3 = SessionStore::connect(&db_path).await.unwrap();
-    let engine3 = make_engine(store3);
-    engine3
-        .register_native_projection_reducers(vec![
-            Arc::new(ObserverOnly),
-            Arc::new(ObservedOwner { version: 2 }),
-        ])
-        .unwrap();
-    let warm3 = engine3.read_projection(session).await.unwrap();
-    assert_eq!(
-        warm3.extensions["acme/observed"],
-        json!({ "schema": 2, "events": [{ "seq": committed.seq.0, "ts_positive": true, "n": 42 }] })
-    );
-    drop(engine3);
-
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{db_path}{suffix}"));
-    }
-}
-
-#[tokio::test]
-async fn duplicate_projection_reducer_owner_is_rejected() {
-    use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
-    use serde_json::Value;
-
-    struct DupReducer;
-    impl ProjectionReducer for DupReducer {
-        fn bundle_id(&self) -> &str {
-            "acme/dup"
-        }
-        fn initial_state(&self) -> Value {
-            json!({})
-        }
-        fn apply(&self, _: &mut Value, _: &ExtensionEventContext) -> Result<(), HostError> {
-            Ok(())
-        }
-    }
-
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::default(),
-    )
-    .await;
-    engine
-        .register_native_projection_reducers(vec![Arc::new(DupReducer)])
-        .unwrap();
-    let err = engine
-        .register_native_projection_reducers(vec![Arc::new(DupReducer)])
-        .expect_err("duplicate ProjectionReducer owner must fail");
-    assert!(
-        err.to_string().contains("acme/dup"),
-        "expected duplicate owner diagnostic: {err}"
-    );
-}
-
-#[tokio::test]
 async fn slow_event_observer_does_not_block_append_events() {
     use std::sync::mpsc;
 
@@ -1774,8 +1501,8 @@ async fn slow_event_observer_does_not_block_append_events() {
         fn id(&self) -> &str {
             "blocking-observer"
         }
-        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-            &[hya_runtime_abi::HookPoint::EventObserve]
+        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+            &[hya_tool::host_runtime::HookPoint::EventObserve]
         }
         fn on_event(&self, envelope: &hya_proto::Envelope) {
             if matches!(envelope.event, Event::Extension { .. })
@@ -1843,7 +1570,7 @@ async fn slow_event_observer_does_not_block_append_events() {
 
 #[tokio::test]
 async fn active_sessions_keeps_known_native_work_when_persistence_or_listing_is_stalled() {
-    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+    use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use sqlx::{Connection as _, sqlite::SqliteConnectOptions};
 
     struct BusyService(SessionId);

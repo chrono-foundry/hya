@@ -266,7 +266,7 @@ impl HeadlessRuntime {
         // A headless run drives its root itself: bundles hold back autonomous
         // root turns before recovered work starts at `runtime.restored`.
         engine
-            .headless_run_lines(session, hya_runtime_abi::HeadlessRunPhase::Start)
+            .headless_run_lines(session, hya_tool::host_runtime::HeadlessRunPhase::Start)
             .await;
         self.session = Some(session);
         engine
@@ -358,7 +358,7 @@ impl HeadlessSession {
 async fn end_headless_run(built: &BuiltSessionEngine, session: SessionId) {
     built
         .engine()
-        .headless_run_lines(session, hya_runtime_abi::HeadlessRunPhase::End)
+        .headless_run_lines(session, hya_tool::host_runtime::HeadlessRunPhase::End)
         .await;
 }
 
@@ -396,10 +396,6 @@ mod tests {
                 ])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env(
-                    "HYA_PREBUILT_BUNDLES_DIR",
-                    std::env::var_os("HYA_PREBUILT_BUNDLES_DIR").unwrap_or_default(),
-                )
                 .env("HOME", &root)
                 .env("HYA_HOME", root.join("hya"))
                 .env("HYA_TEST_SHUTDOWN_CHILD", "1")

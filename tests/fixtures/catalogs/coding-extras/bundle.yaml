@@ -21,4 +21,4 @@ resources:
     path: tools/lsp.json
   - id: project_activity
     path: tools/project_activity.json
-runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }
+runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }

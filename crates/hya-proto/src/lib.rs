@@ -4,9 +4,6 @@
 //! a newtype per id. This crate is dependency-light (serde / uuid / time) so the
 //! TUI can share types without pulling sqlx/tokio into its build graph.
 
-/// Deterministic Rust source normalizer shared by ABI digest computation.
-#[doc(hidden)]
-pub mod abi_norm;
 /// Runtime-gated lifecycle copy counters (disabled by default).
 pub mod bench;
 /// Reasoning replay and compacted-context markers shared by token accounting
@@ -90,10 +87,3 @@ pub mod bundle;
 pub mod context_tokens;
 pub mod tool_error;
 pub use tool_error::{Action, PermissionError, Resource, ToolError};
-
-/// SHA-256 of the curated protocol sources crossing Native ABI v2.
-pub const NATIVE_ABI_DIGEST: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/native_abi_digest.rs"));
-
-/// Crate name and source-relative path of each hashed ABI file.
-pub const NATIVE_ABI_SOURCES: &[(&str, &str)] =
-    include!(concat!(env!("OUT_DIR"), "/native_abi_sources.rs"));

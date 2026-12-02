@@ -46,7 +46,7 @@ impl PermissionInterceptor for BundlePermissionInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_runtime_abi::{HookPoint, HostError, NativeHook};
+    use hya_tool::host_runtime::{HookPoint, HostError, NativeHook};
 
     struct PermissionHook(Option<Decision>);
 

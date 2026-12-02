@@ -124,8 +124,6 @@ HYA_BUILTIN_BUNDLES=workflow,tui hya bundle list
 | --- | --- | --- |
 | `HYA_BUILTIN_BUNDLES` | `<SPEC>` | Bundle selection spec (same grammar as `--bundles`; overridden by `--bare` or `--bundles`). |
 | `HYA_RELAY_LINK` | `hya://...` | Default secret relay link consumed once by `hya attach` / `hya relay bridge`. |
-| `HYA_PREBUILT_BUNDLES_DIR` | `<DIR>[:<DIR>...]` | Fallback search directories for prebuilt native bundle shared libraries (`.so`/`.dylib`), verified against lockstep `abi_digest_v2()`. |
-| `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` \| `true` | **Dev-only opt-in** (ignored under `<prefix>/bin/`). Skips missing engine native bundles with a warning instead of failing closed. |
 
 ---
 
@@ -352,7 +350,7 @@ All relay infrastructure and daemon relay-control commands live under `hya relay
 
 ### `hya workflow` (`[from: hya/workflow]`)
 
-Contributed by the installed ABI v2 native bundle `hya/workflow` (`cli:` in its `bundle.yaml`); each subcommand calls one of the bundle's `cli_*` endpoints and prints its reply. Under `--bare`, or with `hya/workflow` disabled in `config.toml`, there is no `workflow` command: `hya` reports `unrecognized subcommand 'workflow'` and exits `2`.
+Contributed by the installed ABI v3 native bundle `hya/workflow` (`cli:` in its `bundle.yaml`); each subcommand calls one of the bundle's `cli_*` endpoints and prints its reply. Under `--bare`, or with `hya/workflow` disabled in `config.toml`, there is no `workflow` command: `hya` reports `unrecognized subcommand 'workflow'` and exits `2`.
 
 `list` and `info` (`database: read`) only read `--db`: they never take its lock or go through its server; an existing database is opened read-only to find the working directory's Project, and `hya` invokes `hya/workflow`'s handler directly without starting `SessionEngine`, native services, provider libraries, or Code Mode, while honoring `config.toml` `bundles.builtin`. User-tier Workflows use the resolved config root, including the Workflow-only fallback described in [Environment Variables & File Paths](env-and-paths.md). Installed bundles that cannot be read and project bundles that fail to load are printed as `warning: …` lines on stderr. `use`, `run`, and `state` (`database: true`) hold the database lock or go through the server that owns `--db`; a routed `run` forwards `--revision` to the server and exits `75` with `--pure` or `--yolo`.
 
@@ -437,8 +435,8 @@ self-check flow as a local package. Registry installs resolve transitive
 | `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
 | `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Resolve and install a named profile. Choose one install source from a positional target, `--profile`, or `--claude`. |
 | `hya bundle install 'git:<url>[?subdir=<path>]#<ref>' [--registry <NAME>] [--auto-toolchain] [--scope user\|project] [--overwrite] [-y]` | Build and install a native bundle from the Git commit resolved by the ref. |
-| `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for compatible releases or a preferred native ABI major at the installed version, then install their closures. |
-| `hya bundle mirror --profile <NAME> --target <TRIPLE> [--abi-digest <HEX>] --out <DIR> [--registry <NAME>]` | Export a profile and its dependency closure from its source registry. The ABI digest defaults to the running host's digest. Use an absent or empty output directory. |
+| `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for compatible releases or an ABI v3 replacement for a retired native bundle at the installed version, then install their closures. |
+| `hya bundle mirror --profile <NAME> --target <TRIPLE> --out <DIR> [--registry <NAME>]` | Export a profile and its dependency closure from its source registry. Use an absent or empty output directory. |
 
 The default `official` root is
 `https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`.
@@ -453,17 +451,12 @@ installation gives the selected profile's registry first priority for its
 bundle lookups. Registry roots use HTTPS, loopback HTTP, or a local `file://`
 URL. `--registry` also accepts a direct `file://` mirror URL.
 
-Discovery first requests `/.well-known/hya-registry-v2.json` (protocol 2)
-for the `/v2/` routes. If absent, Hya uses deprecated
-`/.well-known/hya-registry.json` and its `/v1/` routes. Commands warn on
-stderr when they use or mirror deprecated Registry v1. Its
-[sunset schedule](../extend/registry-protocol.md#registry-v1-deprecation-and-sunset)
-preserves Schema v1 through the ABI v2 coexistence window. The index is
-cached with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/`.
-Portable archives use `target: "any"`. Native archives match the Rust
-target triple. Selection prefers ABI v3 when its required interfaces and
-minimum revisions are available, then ABI v2 when the lockstep digest
-matches. Downloads
+Official discovery uses `/.well-known/hya-registry-v2.json` and `/v2/**`.
+Hya warns on stderr when using a deprecated Registry v1 community catalog
+or offline URL. Official static v1 files sunset with the HT-19.2 release.
+The index is cached with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/`.
+Portable archives use `target: "any"`. Native archives must match the host
+target triple and the required ABI v3 interface revisions. Downloads
 must match the manifest's byte size and SHA-256. Official releases require
 detached Sigstore proof. Published proofs are verified before installation,
 and verified user-scope installs persist their provenance. Signed advisory lists block yanked bundle IDs and archive digests. Official
@@ -499,17 +492,15 @@ Before Cargo runs, Hya prints the resolved commit, target, and exact
 `rustc -V` string and asks for confirmation. Cargo build scripts can execute
 code as your user. For automation, `-y` (`--yes`) supplies consent. Use
 `--auto-toolchain` to install and select the pinned compiler with Rustup.
-For ABI v2, Hya checks the resolved Cargo lock against `Cargo.lock.abi`
-and verifies the exported ABI digest. For ABI v3, Hya checks the declared
-interfaces and uses the Rust v3 SDK selected by `compatible_abi_sdk` or
-the local override. Both source builds install at local trust.
+For native builds, Hya checks the declared interfaces and uses the Rust v3
+SDK selected by `compatible_abi_sdk` or the local override. Source builds
+install at local trust.
 
-Hya caches extracted SDKs under `$XDG_CACHE_HOME/hya/abi-sdk/<digest>/` and
-Cargo artifacts under `$XDG_CACHE_HOME/hya/native-build-target/<digest>/`
-(default `$HOME/.cache/hya/`). Set `HYA_ABI_SDK_DIR` to an extracted SDK or
-`HYA_ABI_SDK_ARCHIVE` to a local SDK archive path or `file://` URL.
-The extracted directory takes precedence over the cache, which takes
-precedence over the archive override and registry download.
+Hya caches SDK archive downloads under `$XDG_CACHE_HOME/hya/abi-sdk/v3/`
+and Cargo artifacts under `$XDG_CACHE_HOME/hya/native-build-target/v3/`.
+Set `HYA_ABI_SDK_DIR` to an extracted SDK or `HYA_ABI_SDK_ARCHIVE` to a
+SDK archive path or `file://` URL. The directory takes precedence over the
+archive, and either local override takes precedence over the registry.
 `HYA_NATIVE_BUILD_TARGET_DIR` overrides the Cargo target directory.
 
 Use a detached Sigstore bundle to install an official release that requests
@@ -574,13 +565,10 @@ JSON output shape (`hya doctor --json`):
 hya abi info [--json]
 ```
 
-Reports the running host's Native ABI v3 interface IDs and revisions
-alongside its lockstep ABI v2 identity. JSON has numeric `abi_major`,
-`interfaces` (qualified name to `u32` ID), and `revisions` (qualified
-name to `u32` revision). Legacy fields include `hya_version`, `target`,
-`rustc`, numeric `abi_version: 2`, `abi_semver`, `abi_contract_digest`,
-`abi_digest` and `abi_id`. Text output prints the same fields as
-`key=value` lines, with the maps encoded as JSON.
+Reports the running host's `hya_version`, `target`, `abi_semver` (strings)
+and numeric `abi_major` (3). The JSON `interfaces` and `revisions` fields
+map qualified names to unsigned 32-bit interface IDs and revisions. Text
+output prints `key=value` lines with the maps encoded as JSON.
 
 ```sh
 hya abi info --json | jq '.interfaces["hya.native.v3.host.SessionStore"],

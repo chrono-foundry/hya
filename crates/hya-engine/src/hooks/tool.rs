@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
-use hya_runtime_abi::HostError;
+use hya_tool::host_runtime::HostError;
 use hya_tool::{effects::EffectClass, project_scope::resolve_path};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::task::task_tracker::TaskTrackerToken;

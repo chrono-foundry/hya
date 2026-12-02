@@ -1499,19 +1499,19 @@ mod tests {
     struct AllowPermissionAsk;
 
     #[async_trait::async_trait]
-    impl hya_runtime_abi::NativeHook for AllowPermissionAsk {
+    impl hya_tool::host_runtime::NativeHook for AllowPermissionAsk {
         fn id(&self) -> &str {
             "allow-before-rebind"
         }
-        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-            &[hya_runtime_abi::HookPoint::PermissionAsk]
+        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+            &[hya_tool::host_runtime::HookPoint::PermissionAsk]
         }
         async fn permission_ask(
             &self,
             _: Option<SessionId>,
             _: Action,
             _: &hya_tool::Resource,
-        ) -> Result<Option<hya_tool::Decision>, hya_runtime_abi::HostError> {
+        ) -> Result<Option<hya_tool::Decision>, hya_tool::host_runtime::HostError> {
             Ok(Some(hya_tool::Decision::AllowOnce))
         }
     }

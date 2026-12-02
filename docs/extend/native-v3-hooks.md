@@ -111,9 +111,7 @@ three `StreamTier` records for depths `0..=0`, `1..=1`, and `2+`.
 The last tier omits `max_depth`. Each positive `capacity` equals its
 `reserved` count. `total_capacity` equals their sum. A second
 configuration request returns `ALREADY_EXISTS`. An explicit
-`[admission].streams` setting supplies the effective capacities and selects
-host-owned admission even when an older bundle exports a stream-permit hook.
+`[admission].streams` setting supplies the effective capacities.
 
-`model.stream.permit` is a legacy native ABI v2 hook resource. Its wire ID
-remains reserved in ABI v3. A configured host acquires and releases its permits in the
-stream path with zero FFI calls for stream admission.
+The retired `model.stream.permit` hook wire ID remains reserved. The host
+acquires and releases its own stream permits.

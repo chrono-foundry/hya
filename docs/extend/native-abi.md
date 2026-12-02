@@ -10,12 +10,12 @@ conduits backed by host-managed slabs. The library and host can use different
 compilers and private executors. The library still has to match the host
 target and runs with the host process's privileges.
 
-ABI v2 depended on matching Rust object layouts, dependency features and
+Retired ABI v2 depended on matching Rust object layouts, dependency features and
 Tokio runtime state across the library boundary. Both loaders coexist during
 the transition. For new Rust bundles use `hya-bundle-sdk`, which wraps the C
 boundary and exposes generated messages, typed handlers and a scoped host
 client. C and other languages with C FFI can use `hya_bundle.h` and the same
-wire schemas. Existing v2 bundles can follow the [Native ABI migration
+wire schemas. To port a retired v1 or v2 bundle or replace an installed copy, follow the [Native ABI migration
 guide](native-abi-migration.md).
 
 ## Usage

@@ -731,9 +731,9 @@ impl SessionEngine {
             if let Some(route) = explicit_route.as_ref() {
                 let failure = match &outcome {
                     Ok(FinishReason::Cancelled) => Some(if cancel.is_cancelled() {
-                        hya_runtime_abi::TurnRouteFailureClass::Cancelled
+                        hya_tool::host_runtime::TurnRouteFailureClass::Cancelled
                     } else {
-                        hya_runtime_abi::TurnRouteFailureClass::Aborted
+                        hya_tool::host_runtime::TurnRouteFailureClass::Aborted
                     }),
                     Err(error) => Some(core_route_failure_class(error, &cancel)),
                     Ok(_) => None,

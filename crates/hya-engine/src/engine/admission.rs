@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId};
-use hya_runtime_abi::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
+use hya_tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
@@ -564,7 +564,7 @@ mod tests {
 
     use super::*;
     use crate::{CreateSession, EventBus};
-    use hya_runtime_abi::{NativeHook, NativeTurnAdmitOutcome};
+    use hya_tool::host_runtime::{NativeHook, NativeTurnAdmitOutcome};
 
     struct TestAdmissionHook {
         outcome: std::sync::Mutex<Option<NativeTurnAdmitOutcome>>,

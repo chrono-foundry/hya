@@ -15,7 +15,7 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b, host as h},
 };
 use hya_proto::SessionId;
-use hya_runtime_abi::{
+use hya_tool::host_runtime::{
     DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, ServiceHealth, UriContent,
     UriResolveCtx, UriSchemaHandler,
 };
@@ -439,8 +439,8 @@ pub(super) fn exports(
     loaded: &LoadedV3,
     leases: &Arc<Leases>,
     rewrites: &Arc<super::rewrite::Scopes>,
-) -> Result<(hya_runtime_abi::NativeRegistrations, Vec<Arc<Service>>), HostError> {
-    let mut registrations = hya_runtime_abi::NativeRegistrations::default();
+) -> Result<(super::Registrations, Vec<Arc<Service>>), HostError> {
+    let mut registrations = super::Registrations::default();
     let mut services = Vec::new();
     let mut names = HashSet::new();
     let peer = Peer::new(loaded);

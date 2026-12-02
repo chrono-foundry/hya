@@ -11,7 +11,7 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b},
 };
 use hya_proto::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
-use hya_runtime_abi::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
+use hya_tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use hya_tool::{Action, Decision, Resource, glob_match};
 use hya_tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
 use serde::{Serialize, de::DeserializeOwned};

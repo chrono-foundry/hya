@@ -54,7 +54,7 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Open Static Registry Protocol](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
 - **[Native Runtime ABI v3](extend/native-abi.md)** — Build and install a Rust SDK example and use the C entry, versioned RPC interfaces and batched conduits.
 - **[Native ABI v2 → v3 Migration Guide](extend/native-abi-migration.md)** — Port lockstep native bundles and publish v3 artifacts to Registry v2.
-- **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
+- **[Historical Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.
 - **[Rust bundle SDK](extend/rust-bundle-sdk.md)** — Write a Rust bundle against the ABI v3 C boundary.
 - **[Migrating Rust native bundles to ABI v3](extend/native-v2-to-v3-rust.md)** — Map v2 authoring interfaces to the SDK.
@@ -78,7 +78,7 @@ Working inside the `hya` repository or exploring how the runtime is built?
 - **[Architecture Overview](architecture/overview.md)** — Event-sourced truth (`Event::Extension`), `hya-bare` 3-primitive Kernel + 21 modular built-in bundles, persistent daemon, single-port `hya.v2`, and system diagrams.
 - **[Repository & Crate Map](architecture/codebase-map.md)** — Workspace crates, native tool bundles, frontend packages, and where to make a change.
 - **[Kernel & Context Engine](architecture/kernel-and-context.md)** · **[Event Model & Storage](architecture/events-and-storage.md)** · **[Session Engine, Subagents & Channels](architecture/engine-and-subagents.md)** · **[Providers, Tool Plane & Scoping](architecture/providers-and-tools.md)** · **[Server, Relay & Frontend Internals](architecture/server-relay-and-tui.md)** · **[Domain Glossary](architecture/glossary.md)**
-- **[Native ABI v3 (ADR)](architecture/native-abi-v3.md)** — C-only boundary, in-process control RPC, batched `hya_v3_conduit_*` conduits, versioning, ABI v2 coexistence, and the replacement for every v2 mechanism.
+- **[Native ABI v3 (ADR)](architecture/native-abi-v3.md)** — C-only boundary, in-process control RPC, batched `hya_v3_conduit_*` conduits, versioning, the ABI v2 retirement, and the replacement for every v2 mechanism.
 - **[Permissions & Execution v2 (ADR)](architecture/permissions-and-execution-v2.md)** — Pure compiled permission decisions, grouped approval, scoped grants with use budgets, effect classes for parallel execution, and the single ABI `2.1.0` bump.
 - **[Development & Coding Standards](contributing/development.md)** · **[Plan Template](templates/plan.md)** · **[Testing & Verification](contributing/testing.md)** · **[Dev Tooling (`xtask`) & Docs Site](contributing/tooling-and-docs-site.md)** · **[Versioning & Release Guide](contributing/release.md)**
 - **[Performance Bottleneck Harness](contributing/perf-harness.md)** · **[Read-in-code Baseline](contributing/perf-baselines/read-in-code-baseline.md)**

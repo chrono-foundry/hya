@@ -7,42 +7,23 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use flate2::{Compression, GzBuilder};
-use hya_runtime_abi::{
-    ABI_SEMVER, ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_contract_digest_v2_hex,
-    abi_digest_v2_hex, abi_id_v2,
-};
+use hya_version::TARGET;
 use toml::{Table, Value};
 
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
-const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
-
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
-    run_for(args, false)
-}
-
-pub(crate) fn run_v3(args: Vec<String>) -> Result<()> {
-    run_for(args, true)
-}
-
-fn run_for(args: Vec<String>, v3: bool) -> Result<()> {
     let [flag, out] = args.as_slice() else {
-        bail!(
-            "usage: cargo run -p xtask -- package-abi-{}sdk --out <dir>",
-            if v3 { "v3-" } else { "" }
-        );
+        bail!("usage: cargo run -p xtask -- package-abi-v3-sdk --out <dir>");
     };
     ensure!(flag == "--out", "expected --out <dir>");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    package(&root, Path::new(out), v3)?;
+    package(&root, Path::new(out))?;
     Ok(())
 }
 
-pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
-    let (crates, primary) = if v3 {
-        (V3_CRATES, "hya-bundle-sdk")
-    } else {
-        (CRATES.as_slice(), "hya-runtime-abi")
-    };
+pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
+    let crates = V3_CRATES;
+    let primary = "hya-bundle-sdk";
     let mut sdk_version = String::new();
     let staging = tempfile::tempdir().context("create SDK staging directory")?;
     let sdk = staging.path();
@@ -55,7 +36,7 @@ pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
         let manifest = fs::read_to_string(source.join("Cargo.toml"))?;
         let mut table: Table = toml::from_str(&manifest)?;
         table.remove("dev-dependencies");
-        if v3 && name == primary {
+        if name == primary {
             sdk_version = table["package"]["version"]
                 .as_str()
                 .context("missing Rust SDK version")?
@@ -68,10 +49,10 @@ pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
         }
         fs::write(destination.join("Cargo.toml"), toml::to_string(&table)?)?;
         copy_tree(&source.join("src"), &destination.join("src"))?;
-        if v3 && source.join("examples").is_dir() {
+        if source.join("examples").is_dir() {
             copy_tree(&source.join("examples"), &destination.join("examples"))?;
         }
-        if v3 && source.join("include").is_dir() {
+        if source.join("include").is_dir() {
             copy_tree(&source.join("include"), &destination.join("include"))?;
         }
         if source.join("build.rs").is_file() {
@@ -121,7 +102,7 @@ pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
             "never",
             "--offline",
             "--target",
-            TARGET_TRIPLE,
+            TARGET,
             "-p",
             primary,
         ])
@@ -135,30 +116,12 @@ pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
     );
     fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
 
-    let (name, info) = if v3 {
-        (
-            format!("hya-abi-v3-sdk-{sdk_version}-{TARGET_TRIPLE}.tar.gz"),
-            serde_json::json!({
-                "abi_major": 3,
-                "sdk_version": sdk_version,
-                "target": TARGET_TRIPLE,
-            }),
-        )
-    } else {
-        let id = abi_id_v2();
-        (
-            format!("hya-abi-sdk-{id}.tar.gz"),
-            serde_json::json!({
-                "abi_version": ABI_VERSION_V2,
-                "abi_semver": ABI_SEMVER,
-                "abi_contract_digest": abi_contract_digest_v2_hex(),
-                "target": TARGET_TRIPLE,
-                "rustc": RUSTC_VERSION,
-                "abi_digest": abi_digest_v2_hex(),
-                "abi_id": id,
-            }),
-        )
-    };
+    let name = format!("hya-abi-v3-sdk-{sdk_version}-{TARGET}.tar.gz");
+    let info = serde_json::json!({
+        "abi_major": 3,
+        "sdk_version": sdk_version,
+        "target": TARGET,
+    });
     let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
     fs::write(sdk.join("abi-manifest.json"), &json)?;
@@ -170,9 +133,6 @@ pub(crate) fn package(root: &Path, out: &Path, v3: bool) -> Result<PathBuf> {
     tar.into_inner()?.finish()?;
     let archive_path = out.join(name);
     archive.persist(&archive_path)?;
-    if !v3 {
-        fs::write(out.join("abi-manifest.json"), json)?;
-    }
     Ok(archive_path)
 }
 
@@ -225,7 +185,7 @@ mod tests {
     fn v3_sdk_contains_only_the_two_v3_crates() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let scratch = tempfile::tempdir()?;
-        let archive = package(&root, scratch.path(), true)?;
+        let archive = package(&root, scratch.path())?;
         let sdk = tempfile::tempdir()?;
         tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?)).unpack(sdk.path())?;
         let info: serde_json::Value =
@@ -242,50 +202,6 @@ mod tests {
             );
         }
         assert!(sdk.path().join("Cargo.lock.abi").is_file());
-        Ok(())
-    }
-
-    #[test]
-    fn sdk_is_deterministic_and_matches_manifest() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let first = tempfile::tempdir()?;
-        let second = tempfile::tempdir()?;
-        let a = package(&root, first.path(), false)?;
-        let b = package(&root, second.path(), false)?;
-        assert_eq!(fs::read(&a)?, fs::read(b)?);
-        let extracted = tempfile::tempdir()?;
-        tar::Archive::new(flate2::read::GzDecoder::new(File::open(a)?)).unpack(extracted.path())?;
-        let manifest = fs::read(first.path().join("abi-manifest.json"))?;
-        assert_eq!(
-            manifest,
-            fs::read(extracted.path().join("abi-manifest.json"))?
-        );
-        let info: serde_json::Value = serde_json::from_slice(&manifest)?;
-        assert!(
-            info.get("hya_version").is_none(),
-            "ABI SDK manifest must remain independent of hya_version"
-        );
-        assert_eq!(info["abi_semver"], ABI_SEMVER);
-        assert_eq!(info["abi_contract_digest"], abi_contract_digest_v2_hex());
-        assert_eq!(info["abi_id"], abi_id_v2());
-        assert_eq!(info["abi_digest"], abi_digest_v2_hex());
-        assert!(extracted.path().join("Cargo.lock.abi").is_file());
-        let workspace: Table =
-            toml::from_str(&fs::read_to_string(extracted.path().join("Cargo.toml"))?)?;
-        assert_eq!(
-            workspace["workspace"]["dependencies"]["hya-runtime-abi"]["path"].as_str(),
-            Some("crates/hya-runtime-abi")
-        );
-        for name in CRATES {
-            assert!(
-                extracted
-                    .path()
-                    .join("crates")
-                    .join(name)
-                    .join("Cargo.toml")
-                    .is_file()
-            );
-        }
         Ok(())
     }
 }

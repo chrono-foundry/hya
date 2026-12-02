@@ -12,7 +12,7 @@ Backend, migration tool, TUI, WebUI, and bundled adapters share **one unified re
   - `README.md`, and
   - `# <version>` (exact first heading of `CHANGELOG.md`, **no** leading `v`).
 - **`versions.toml` (`minimum_backend_version`):** Mirrored as `minimumBackendVersion` in `packages/hya-tui/frontend-version.ts`. Declares the oldest backend daemon or remote server this frontend accepts. Bump it **only** when a frontend change requires a newer `/v2` backend contract.
-- **`versions.toml` (`abi_version`):** The independent Native Runtime ABI v2 SemVer, mirrored in `hya_runtime_abi::ABI_SEMVER`. The four boundary crates (`hya-proto`, `hya-provider`, `hya-runtime-abi`, and `hya-tool`) use `0.0.0` with `[package.metadata.hya] version-reference = "abi"`. CI runs `cargo run -p xtask -- check-abi` to check `abi-contract.lock` against the ABI contract, cross-boundary dependency versions and features, and pinned Rust toolchain. For an intentional change to that contract, advance `abi_version` and `ABI_SEMVER`, then run `cargo run -p xtask -- update-abi-lock` and commit the lockfile. Host releases can advance independently while the ABI stays compatible.
+- **`versions.toml` (`abi_version`)** tracks the Native Runtime ABI v3 version. It is exposed as `hya_version::ABI_VERSION` and in `hya abi info --json`. Run `cargo run -p xtask -- check-native` to verify the wire contract and generated bindings.
 - **Placeholder `0.0.0` everywhere else:** All other Rust workspace crates use `0.0.0` with `[package.metadata.hya] version-reference = "hya"`, and frontend/adapter `package.json` files use `0.0.0` with `"hya": { "version-reference": "hya" }`. **`@hya/tui-sdk`** maintains its own independent SemVer version (`2.1.0` in `packages/hya-tui-sdk/package.json`).
 
 ### When to bump the version
@@ -24,12 +24,11 @@ Backend, migration tool, TUI, WebUI, and bundled adapters share **one unified re
 
 ## 2. Git Tag Rules (Strict Contract)
 
-Releases are published exclusively by `.github/workflows/release.yml` when a canonical `v<version>` or `abi-v<abi_version>` tag is pushed. Main-branch pushes, the daily schedule, and `workflow_dispatch` refresh dependency caches.
+Releases are published exclusively by `.github/workflows/release.yml` when a canonical `v<version>` tag is pushed. Main-branch pushes, the daily schedule, and `workflow_dispatch` refresh dependency caches.
 
 - **Host release** (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
   - **Stable release:** `v0.53.0` → publishes a GitHub Release (`Latest`, picked up by default `install.sh` and `hya update`).
   - **Pre-release:** `v0.53.0-dev.1` or `v0.53.0-rc.1` → publishes a GitHub Pre-release (installed only when pinned with `--version v0.53.0-dev.1`).
-- **Independent ABI SDK release** (`^abi-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`). The tag must match `abi_version`. For example, `abi-v2.0.0` publishes SDK assets and ABI manifests as a non-latest GitHub Release. A prerelease suffix in the ABI version marks the release as a GitHub Pre-release.
 - **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.53.0`), and `+` build metadata are rejected by `xtask` and CI and must never exist locally or on `origin`.
 
 ---
@@ -52,17 +51,11 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
    git tag -a v0.53.0 -m "release v0.53.0"
    git push origin v0.53.0
    ```
-   For an independent ABI SDK release, push the commit containing the ABI version and lockfile first, then tag that commit:
-   ```sh
-   git tag -a abi-v2.0.0 -m "release ABI SDK v2.0.0"
-   git push origin abi-v2.0.0
-   ```
 3. **What CI publishes (`.github/workflows/release.yml`):**
    - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
-   - **ABI manifests:** Both tag types publish `abi-manifest-<target>.json` for each target.
-   - **Native ABI SDK & v3 Kit assets:** Every release publishes the standalone Native ABI v3 authoring kit `hya-abi-v3-kit-<abi_semver>-<target>.tar.gz` (`hya_bundle.h`, `proto/hya/native/v3/`, `conformance.c`, and the `hya-abi-v3-conformance` runner) plus its `.sigstore.json` bundle, recorded in `ABI-SDK-SHA256SUMS`. Independent ABI releases and host releases with a changed ABI also publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` and its `.sigstore.json` bundle in `ABI-SDK-SHA256SUMS`. Host releases compare the ABI digest with the matching independent ABI release and the previous host release; a match skips ABI v2 SDK republication and bundle dispatch while keeping the v3 kit and Rust SDK entries in `ABI-SDK-SHA256SUMS`.
+   - **ABI manifests:** Each target publishes `abi-manifest-<target>.json` with its ABI v3 interface IDs and revisions.
+   - **Native ABI v3 Kit and Rust SDK** ship as `hya-abi-v3-kit-<abi_semver>-<target>.tar.gz` and `hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz`. Each archive includes a detached Sigstore proof and is recorded in `ABI-SDK-SHA256SUMS`.
    - **Host checksums and attestations:** Host releases publish `SHA256SUMS`. CI generates GitHub build provenance attestations.
-   - **Bundle repo notification:** On ABI SDK publication, `notify-bundles-abi` dispatches `hya-abi-changed` to `chrono-foundry/hya-bundles` when the dispatch token is configured, so official native bundles can rebuild against the published ABI.
    - *(The installer script itself is never attached to releases; `https://hya.ed-aisys.com/install.sh` serves `scripts/hya-install.sh` from `main`.)*
 
 ### ABI v3 Rust SDK asset
@@ -84,13 +77,10 @@ cp /tmp/hya-v3-sdk/Cargo.lock.abi /tmp/hya-v3-sdk/Cargo.lock
 cargo build --locked --manifest-path /tmp/hya-v3-sdk/Cargo.toml
 ```
 
-During coexistence, the legacy per-`abi_id` source SDK and
-`hya-abi-changed` dispatch keep their existing publication rules. Official
-bundle signatures continue to use
-`release-official-bundle.yml@refs/tags/*` in `chrono-foundry/hya-bundles`.
-Publish ABI v3 artifact metadata under Registry v2. Retain strict deprecated
-Registry v1 catalogs during the ABI v3 transition. Retire Registry v1 in
-the ABI v2 sunset release. [Registry deprecation and sunset](../extend/registry-protocol.md#registry-v1-deprecation-and-sunset).
+Official bundles publish independently to Registry v2. The HT-19.2 release
+retires the official Registry v1 files. When writing the HT-19.2 release
+notes, include the one-time installer and bundle upgrade steps for users
+on Hya 0.55.x. [Native ABI migration](../extend/native-abi-migration.md)
 
 ### Retracting a bad release tag cleanly
 

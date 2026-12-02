@@ -136,7 +136,6 @@ RUST_ONLY_EXACT_FILES = {
     "CHANGELOG.md",
     "Cargo.lock",
     "Cargo.toml",
-    "abi-contract.lock",
     "clippy.toml",
     "install.sh",
     "rust-toolchain.toml",

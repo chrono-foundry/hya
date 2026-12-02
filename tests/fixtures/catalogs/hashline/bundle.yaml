@@ -20,4 +20,4 @@ resources:
   - id: grep
     path: tools/grep.json
     overrides: hya/bare
-runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }
+runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }

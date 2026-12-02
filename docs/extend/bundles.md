@@ -214,9 +214,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 Compile a platform library (`.so` on Linux, `.dylib` on macOS). ABI v3
 uses a compiler-independent C boundary. Use [`hya-bundle-sdk`](rust-bundle-sdk.md)
-for Rust or [the C kit](native-v3-kit.md) for other languages. Existing ABI v2
-bundles remain supported during the transition and require the exact
-lockstep SDK identified by `hya abi info --json`. See the
+for Rust or [the C kit](native-v3-kit.md) for other languages. Older native bundles must be ported. See the
 [migration guide](native-abi-migration.md) for porting existing bundles.
 
 #### Native ABI v3 manifest and packaging
@@ -265,7 +263,7 @@ covers the deprecated v1 endpoints.
 A native ABI v3 bundle can add model provider kinds by declaring
 `providers` in `runtime.capabilities` and returning a `ProtocolRegistration`
 in `Describe`. See [provider codecs, catalog and OAuth](native-v3-providers-and-rewrites.md).
-Existing ABI v2 bundles add kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login <provider> --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
+A bundle that registers providers must declare the `providers` capability.
 
 #### Adding TUI extensions (`tui:`) and CLI commands (`cli:`)
 
@@ -361,7 +359,7 @@ hya bundle info ./acme-my-bundle-1.0.0.hyabundle
 - **Recommended archive filenames:**
   - Portable (Static / JS / TUI): `<publisher>-<name>-<version>.hyabundle`
   - Native (`runtime.kind: native`): `<publisher>-<name>-<version>-<target-triple>.hyabundle`
-- **Native ABI metadata:** When `runtime.library` is present, `hya bundle pack` validates the ELF64 / Mach-O binary header for the declared target and writes `runtime.native_artifact` (`target`, `abi_version`, `abi_digest`, `rustc`, `library_sha256`) into `.hya-prepared.json`. Pack for the library's target. ABI v2 also requires the packer's lockstep digest. ABI v3 uses an empty digest and includes any declared interface requirements in the prepared payload.
+- **Native ABI metadata:** When `runtime.library` is present, `hya bundle pack` validates the ELF64 / Mach-O binary header for the declared target and writes `runtime.native_artifact` (`target`, `abi_version`, `abi_digest`, `rustc`, `library_sha256`) into `.hya-prepared.json`. Pack for the library's target. ABI v3 uses an empty digest and includes any declared interface requirements in the prepared payload.
 
 ---
 

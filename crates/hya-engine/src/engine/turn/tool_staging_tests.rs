@@ -9,11 +9,11 @@ use hya_code_mode::{CodeModeConfig, CodeModeTool};
 use hya_proto::{Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::{
+use hya_tool::effects::ToolCallEffects;
+use hya_tool::host_runtime::{
     HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult,
 };
-use hya_tool::effects::ToolCallEffects;
 use hya_tool::{
     PermissionPlane, PermissionRules, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
 };
@@ -409,7 +409,7 @@ async fn code_mode_overlaps_nested_calls_with_distinct_operations_and_after_hook
 
 #[tokio::test]
 async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
-    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_tool::host_runtime::{NativeToolBeforeInput, NativeToolBeforeOutcome};
 
     struct BeforeHook;
 

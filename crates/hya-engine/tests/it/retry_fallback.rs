@@ -635,17 +635,17 @@ impl NativeHook for FallbackHook {
     fn id(&self) -> &str {
         "FallbackHook"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::ChatParams,
-            hya_runtime_abi::HookPoint::ModelFallback,
+            hya_tool::host_runtime::HookPoint::ChatParams,
+            hya_tool::host_runtime::HookPoint::ModelFallback,
         ]
     }
 
     async fn chat_params(
         &self,
         input: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_runtime_abi::HostError> {
+    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
         let mut params = input.params;
         if self.expand_request {
             params["system"] = json!("expanded instructions ".repeat(200_000));
@@ -656,7 +656,7 @@ impl NativeHook for FallbackHook {
     async fn model_fallback(
         &self,
         input: NativeModelFallbackInput,
-    ) -> Result<Option<ModelRef>, hya_runtime_abi::HostError> {
+    ) -> Result<Option<ModelRef>, hya_tool::host_runtime::HostError> {
         let attempt = input.attempt;
         self.consults.lock().unwrap().push(input);
         if let Some(answer) = self.answers.lock().unwrap().pop_front() {

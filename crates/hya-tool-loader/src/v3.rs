@@ -57,27 +57,31 @@ pub const ABI_V3_REVISIONS: &[(&str, u32, u32)] = if cfg!(unix) {
 
 /// Check manifest ABI requirements without opening a native library.
 pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError> {
-    if !is_v3_bundle(bundle) {
+    let Some(runtime) = bundle
+        .runtime()
+        .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+    else {
         return Ok(());
-    }
+    };
     let failure = |failure| V3LoadError {
         bundle: bundle.identity().id.clone(),
         failure,
     };
+    hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)
+        .map_err(|error| failure(V3Failure::Library(error.to_string())))?;
     if !cfg!(unix) {
         return Err(failure(V3Failure::Library(
             "ABI v3 dynamic loading requires Unix".into(),
         )));
     }
     if let Some(artifact) = bundle.runtime().and_then(|rt| rt.native_artifact.as_ref())
-        && (artifact.abi_version != ABI_VERSION_V3
-            || artifact.target != hya_runtime_abi::TARGET_TRIPLE)
+        && (artifact.abi_version != ABI_VERSION_V3 || artifact.target != hya_version::TARGET)
     {
         return Err(failure(V3Failure::Library(format!(
             "native artifact declares ABI {} on {}, expected ABI {ABI_VERSION_V3} on {}",
             artifact.abi_version,
             artifact.target,
-            hya_runtime_abi::TARGET_TRIPLE,
+            hya_version::TARGET,
         ))));
     }
     if let Some(metadata) = hya_bundle::native_v3_metadata(bundle)

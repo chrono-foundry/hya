@@ -22,7 +22,6 @@ thiserror.workspace = true
 tracing.workspace = true
 hya-proto = { workspace = true }
 hya-provider = { workspace = true, features = ["http-client"] }
-hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
 hya-store = { workspace = true }
 hya-version = { workspace = true }
@@ -39,16 +38,6 @@ tempfile = "3"
 [dev-dependencies]
 hya-bundle-prepare = { workspace = true }
 hya-provider-test-support = { workspace = true }
-
-[[example]]
-name = "test_v2_bundle"
-path = "tests/fixtures/test_v2_bundle.rs"
-crate-type = ["cdylib"]
-
-[[example]]
-name = "wrong_abi_v2_bundle"
-path = "tests/fixtures/wrong_abi_v2_bundle.rs"
-crate-type = ["cdylib"]
 
 [dev-dependencies.hya-native-v3-wire]
 path = "../hya-native-v3-wire"

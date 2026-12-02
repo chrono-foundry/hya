@@ -145,10 +145,7 @@ pub struct SessionEngine {
     interaction: InteractionPlane,
     push_services: Vec<Arc<dyn crate::PushService>>,
     service_leases: Arc<crate::service_activity::ServiceActivity>,
-    native_services: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::NativeService>>>>,
-    /// Every ABI v2 reducer registered so far; the store adapters are rebuilt
-    /// from all of them, so owners and observers may register in any order.
-    native_reducers: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::ProjectionReducer>>>>,
+    native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
     /// Dynamic URI scheme handlers carried to every tool call.
@@ -204,7 +201,6 @@ impl Clone for SessionEngine {
             push_services: self.push_services.clone(),
             service_leases: self.service_leases.clone(),
             native_services: Arc::clone(&self.native_services),
-            native_reducers: Arc::clone(&self.native_reducers),
             artifacts: self.artifacts,
             schemas: self.schemas.clone(),
             post_write: self.post_write.clone(),
@@ -227,9 +223,6 @@ impl Clone for SessionEngine {
         }
     }
 }
-
-/// Runs once a staged event's transaction commits.
-pub type OnStagedCommit = Option<Box<dyn FnOnce() + Send>>;
 
 impl SessionEngine {
     /// Set transient MCP sources for this session alone. Pass an empty list
@@ -278,7 +271,6 @@ impl SessionEngine {
             push_services: Vec::new(),
             service_leases: Arc::default(),
             native_services: Arc::new(RwLock::new(Vec::new())),
-            native_reducers: Arc::new(RwLock::new(Vec::new())),
             artifacts,
             schemas: UriSchemaPlane::default(),
             post_write: hya_tool::PostWritePlane::default(),
@@ -387,14 +379,14 @@ impl SessionEngine {
 
     /// Append a hook to the process-wide chain.
     #[must_use]
-    pub fn with_hooks(mut self, hook: Arc<dyn hya_runtime_abi::NativeHook>) -> Self {
+    pub fn with_hooks(mut self, hook: Arc<dyn hya_tool::host_runtime::NativeHook>) -> Self {
         Arc::make_mut(&mut self.hooks).push(crate::hooks::HookEntry::new(hook));
         self
     }
 
     /// Replace the process-wide chain with the hooks of the enabled sources.
     #[must_use]
-    pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_runtime_abi::NativeHook>>) -> Self {
+    pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_tool::host_runtime::NativeHook>>) -> Self {
         self.with_hook_chain(crate::hooks::HookChain::of_hooks(hooks))
     }
 
@@ -412,14 +404,14 @@ impl SessionEngine {
     }
 
     /// Replace dynamic URI scheme handlers on this engine's [`UriSchemaPlane`]
-    /// with the given ABI v2 [`hya_runtime_abi::UriSchemaHandler`] list.
+    /// with the given ABI v2 [`hya_tool::host_runtime::UriSchemaHandler`] list.
     ///
     /// Passing an empty list clears any default URI handlers.
     #[must_use]
     pub fn with_uri_schema_handlers(
         mut self,
-        handlers: Vec<Arc<dyn hya_runtime_abi::UriSchemaHandler>>,
-        runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
+        handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,
+        runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
     ) -> Self {
         let mut schemas = self.schemas.clear_uri_handlers();
         let mut described = BTreeMap::new();
@@ -428,8 +420,10 @@ impl SessionEngine {
                 handler.scheme().to_owned(),
                 handler.description().to_owned(),
             );
-            let adapted =
-                hya_runtime_abi::adapt_uri_schema_handler(handler, Some(Arc::clone(&runtime)));
+            let adapted = hya_tool::host_runtime::adapt_uri_schema_handler(
+                handler,
+                Some(Arc::clone(&runtime)),
+            );
             match schemas.clone().with_uri_handler(adapted) {
                 Ok(updated) => {
                     schemas = updated;
@@ -477,7 +471,7 @@ impl SessionEngine {
     }
 
     /// Stage an extension event with the tool result `during` is committing
-    /// ([`hya_runtime_abi::HostSessionStore::stage_extension_event`]).
+    /// ([`hya_tool::host_runtime::HostSessionStore::stage_extension_event`]).
     ///
     /// # Errors
     /// Returns `InvalidInput` when the current future has no active call in `during`.
@@ -489,7 +483,7 @@ impl SessionEngine {
         kind: &str,
         payload: Value,
         on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         host_runtime::stage_event(
             &self.staged_events,
             during,
@@ -507,7 +501,10 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Option<
-        impl Fn(hya_proto::Event, OnStagedCommit) -> Result<(), hya_runtime_abi::HostError>
+        impl Fn(
+            hya_proto::Event,
+            hya_tool::tool_host::OnCommit,
+        ) -> Result<(), hya_tool::host_runtime::HostError>
         + Send
         + Sync
         + use<>,
@@ -522,10 +519,10 @@ impl SessionEngine {
         Some(move |event, on_commit| host_runtime::stage_for_call(&staged, key, event, on_commit))
     }
 
-    /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
+    /// Build a lightweight [`hya_tool::host_runtime::HostRuntime`] backed by this
     /// engine's store, bus, permission plane, and turn gate.
     #[must_use]
-    pub fn host_runtime(&self) -> Arc<dyn hya_runtime_abi::HostRuntime> {
+    pub fn host_runtime(&self) -> Arc<dyn hya_tool::host_runtime::HostRuntime> {
         Arc::new(host_runtime::EngineHostRuntime {
             engine: self.clone(),
             adapter: StoreHostAdapter::new(self.store.clone(), self.runtime_owner),
@@ -580,78 +577,16 @@ impl SessionEngine {
         self
     }
 
-    /// Register started ABI v2 [`NativeService`](hya_runtime_abi::NativeService) instances
+    /// Register started ABI v2 [`NativeService`](hya_tool::host_runtime::NativeService) instances
     /// so session busy, cancellation, and delete-idle coordination include them.
-    pub fn register_native_services(&self, services: Vec<Arc<dyn hya_runtime_abi::NativeService>>) {
+    pub fn register_native_services(
+        &self,
+        services: Vec<Arc<dyn hya_tool::host_runtime::NativeService>>,
+    ) {
         self.native_services
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(services);
-    }
-
-    /// Register ABI v2 [`ProjectionReducer`](hya_runtime_abi::ProjectionReducer)
-    /// instances on the underlying event store.
-    ///
-    /// A reducer's [`observed_bundles`](hya_runtime_abi::ProjectionReducer::observed_bundles)
-    /// also receive those bundles' events, after the owner folds them. Calls
-    /// accumulate: a reducer and its observers may arrive in separate calls.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Invalid`] if two reducers claim the same owning
-    /// `bundle_id`.
-    pub fn register_native_projection_reducers(
-        &self,
-        reducers: Vec<Arc<dyn hya_runtime_abi::ProjectionReducer>>,
-    ) -> Result<(), CoreError> {
-        let mut all = self
-            .native_reducers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut seen: std::collections::BTreeSet<String> = all
-            .iter()
-            .map(|reducer| reducer.bundle_id().to_string())
-            .collect();
-        for reducer in &reducers {
-            let bundle = reducer.bundle_id();
-            if bundle.trim().is_empty() {
-                return Err(CoreError::Invalid(
-                    "projection reducer bundle_id must not be empty".to_string(),
-                ));
-            }
-            if !seen.insert(bundle.to_string()) {
-                return Err(CoreError::Invalid(format!(
-                    "duplicate projection reducer owner for bundle `{bundle}`"
-                )));
-            }
-        }
-        all.extend(reducers);
-        let mut adapters: std::collections::BTreeMap<String, NativeReducerAdapter> =
-            std::collections::BTreeMap::new();
-        for reducer in all.iter() {
-            let bundle = reducer.bundle_id().to_string();
-            adapters
-                .entry(bundle.clone())
-                .or_insert_with(|| NativeReducerAdapter::observing(bundle))
-                .inner = Some(Arc::clone(reducer));
-        }
-        for reducer in all.iter() {
-            for observed in reducer.observed_bundles() {
-                adapters
-                    .entry((*observed).to_string())
-                    .or_insert_with(|| NativeReducerAdapter::observing((*observed).into()))
-                    .observers
-                    .push(Arc::clone(reducer));
-            }
-        }
-        let mut registry = hya_proto::ProjectionReducerRegistry::new();
-        for mut adapter in adapters.into_values() {
-            adapter
-                .observers
-                .sort_by(|a, b| a.bundle_id().cmp(b.bundle_id()));
-            registry.register(Arc::new(adapter));
-        }
-        self.store.set_projection_reducers(registry);
-        Ok(())
     }
 
     /// Install async background service controls before the engine is published.
@@ -828,187 +763,6 @@ impl SessionEngine {
     #[must_use]
     pub fn permission_plane(&self) -> &PermissionPlane {
         &self.permission
-    }
-}
-
-/// Bridges an ABI v2 native bundle [`hya_runtime_abi::ProjectionReducer`] onto
-/// the host's [`hya_proto::ProjectionReducer`] pipeline for one bundle's
-/// events: its owner (when loaded) folds them, then each observer folds them
-/// into its own state.
-struct NativeReducerAdapter {
-    bundle: String,
-    inner: Option<Arc<dyn hya_runtime_abi::ProjectionReducer>>,
-    observers: Vec<Arc<dyn hya_runtime_abi::ProjectionReducer>>,
-}
-
-impl NativeReducerAdapter {
-    fn observing(bundle: String) -> Self {
-        Self {
-            bundle,
-            inner: None,
-            observers: Vec::new(),
-        }
-    }
-
-    fn fold(
-        &self,
-        state: &mut dyn hya_proto::ProjectionExtensionState,
-        ctx: &hya_runtime_abi::ExtensionEventContext,
-    ) {
-        if let Some(inner) = &self.inner {
-            let mut result = Ok(());
-            state.update_bundle(&ctx.bundle, &mut |entry| {
-                result = inner.apply(entry.or_insert_with(|| inner.initial_state()), ctx);
-            });
-            if result.is_ok() {
-                let overrides = inner.tool_output_overrides(ctx);
-                state.replace_tool_outputs(
-                    overrides
-                        .into_iter()
-                        .map(|item| (item.part, item.output))
-                        .collect(),
-                );
-            }
-        }
-        for observer in &self.observers {
-            state.update_bundle(observer.bundle_id(), &mut |entry| {
-                if let Err(error) = observer.apply(entry.or_insert_with(|| observer.initial_state()), ctx) {
-                    tracing::warn!(observer = observer.bundle_id(), %error, "observed event fold failed");
-                }
-            });
-        }
-    }
-}
-
-struct FullExtensionState<'a> {
-    projection: &'a mut hya_proto::Projection,
-    heap: &'a mut hya_store::ProjectionHeapDelta,
-}
-
-impl hya_proto::ProjectionExtensionState for FullExtensionState<'_> {
-    fn update_bundle(
-        &mut self,
-        bundle: &str,
-        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, Value>),
-    ) {
-        self.heap.update_bundle(self.projection, bundle, update);
-    }
-
-    fn replace_tool_outputs(&mut self, outputs: Vec<(hya_proto::PartId, String)>) {
-        hya_store::replace_tool_outputs(self.projection, self.heap, outputs);
-    }
-}
-
-impl hya_proto::ProjectionReducer for NativeReducerAdapter {
-    fn bundle_id(&self) -> &str {
-        &self.bundle
-    }
-
-    fn version(&self) -> u32 {
-        let mut hash = 1u32;
-        let mix = |h: &mut u32, bytes: &[u8]| {
-            for &b in bytes {
-                *h = h.wrapping_mul(31).wrapping_add(u32::from(b));
-            }
-        };
-        mix(&mut hash, self.bundle.as_bytes());
-        match &self.inner {
-            Some(inner) => {
-                mix(&mut hash, &[1]);
-                mix(&mut hash, &inner.schema_version().to_be_bytes());
-            }
-            None => mix(&mut hash, &[0]),
-        }
-        for observer in &self.observers {
-            mix(&mut hash, observer.bundle_id().as_bytes());
-            mix(&mut hash, &observer.schema_version().to_be_bytes());
-        }
-        hash
-    }
-
-    fn snapshot_key(&self) -> String {
-        use std::fmt::Write as _;
-        let (owner_present, owner_version) = match &self.inner {
-            Some(inner) => (1u8, inner.schema_version()),
-            None => (0u8, 0u32),
-        };
-        let mut key = format!("{}:owner={owner_present}@v{owner_version}", self.bundle);
-        for observer in &self.observers {
-            let _ = write!(
-                key,
-                ",obs={}@v{}",
-                observer.bundle_id(),
-                observer.schema_version()
-            );
-        }
-        key
-    }
-
-    fn fold_extension(
-        &self,
-        projection: &mut hya_proto::Projection,
-        session: SessionId,
-        kind: &str,
-        payload: &Value,
-    ) {
-        self.fold_extension_with_meta(
-            projection,
-            session,
-            hya_proto::EventSeq(projection.last_seq),
-            0,
-            kind,
-            payload,
-        );
-    }
-
-    fn fold_extension_with_meta(
-        &self,
-        projection: &mut hya_proto::Projection,
-        session: SessionId,
-        seq: hya_proto::EventSeq,
-        ts_millis: i64,
-        kind: &str,
-        payload: &Value,
-    ) {
-        let ctx = hya_runtime_abi::ExtensionEventContext {
-            session,
-            seq,
-            ts_millis,
-            bundle: self.bundle.clone(),
-            kind: kind.to_string(),
-            payload: payload.clone(),
-        };
-        hya_store::measure_projection_reducer(projection, |projection, heap| {
-            self.fold(&mut FullExtensionState { projection, heap }, &ctx);
-        });
-    }
-
-    fn fold_extension_sparse(
-        &self,
-        state: &mut dyn hya_proto::ProjectionExtensionState,
-        event: &hya_proto::Envelope,
-    ) -> bool {
-        let hya_proto::Event::Extension {
-            session,
-            bundle,
-            kind,
-            payload,
-        } = &event.event
-        else {
-            unreachable!("only extension events dispatch to an extension reducer");
-        };
-        self.fold(
-            state,
-            &hya_runtime_abi::ExtensionEventContext {
-                session: *session,
-                seq: event.seq,
-                ts_millis: event.ts_millis,
-                bundle: bundle.clone(),
-                kind: kind.clone(),
-                payload: payload.clone(),
-            },
-        );
-        true
     }
 }
 

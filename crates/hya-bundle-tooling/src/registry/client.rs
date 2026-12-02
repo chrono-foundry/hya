@@ -222,7 +222,7 @@ impl RegistryClient {
     fn warn_v1(&self) {
         if !self.warned_v1.swap(true, Ordering::Relaxed) {
             eprintln!(
-                "warning: registry {} uses deprecated Registry v1 (/.well-known/hya-registry.json or /v1/); migrate to Registry v2",
+                "warning: registry {} uses deprecated Registry v1 (/.well-known/hya-registry.json or /v1/); migrate to Registry v2. Official Registry v1 routes sunset with the HT-19.2 release",
                 self.name
             );
         }
@@ -254,6 +254,11 @@ impl RegistryClient {
                     version(discovery.protocol_version, 2)?;
                     return Ok(discovery);
                 }
+                anyhow::ensure!(
+                    self.root.as_str().trim_end_matches('/')
+                        != super::OFFICIAL_REGISTRY_URL.trim_end_matches('/'),
+                    "official registry requires /.well-known/hya-registry-v2.json"
+                );
                 self.warn_v1();
                 let discovery = self
                     .versioned_json::<RegistryDiscovery, v1::RegistryDiscovery>(

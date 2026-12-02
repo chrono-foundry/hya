@@ -30,28 +30,6 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }
 
-/// Source files of this crate whose types cross the Native ABI v2 boundary
-/// (every file a [`ToolCtx`] field type, or a type such a field holds or
-/// returns, lives in); `hya-runtime-abi` normalizes and hashes them into its
-/// lockstep digest. Host-only modules (`registry.rs`, `permission/policy.rs`)
-/// are intentionally excluded.
-#[doc(hidden)]
-pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
-    include_bytes!("tool.rs"),
-    include_bytes!("rewrite.rs"),
-    include_bytes!("agents.rs"),
-    include_bytes!("handle/plane.rs"),
-    include_bytes!("handle/router.rs"),
-    // `HandleError` (`DynamicUriHandler`'s error) and the `HandleScheme` it holds.
-    include_bytes!("handle/mod.rs"),
-    include_bytes!("handle/reference.rs"),
-    include_bytes!("deadline.rs"),
-    include_bytes!("skill.rs"),
-    include_bytes!("permission.rs"),
-    include_bytes!("interaction.rs"),
-    include_bytes!("nested.rs"),
-];
-
 /// Parent session identity attached to [`ToolCtx::extensions`] for nested or
 /// subagent turns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

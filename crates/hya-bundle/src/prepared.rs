@@ -1353,6 +1353,7 @@ fn validate_prepared_runtime(bundle: &Bundle) -> bool {
             }
         }
         PreparedRuntimeKind::Native => {
+            // Legacy majors remain decodable for installed registry inventory and upgrades.
             if runtime.mode.is_some()
                 || runtime.entry.is_some()
                 || bundle.process.is_some()

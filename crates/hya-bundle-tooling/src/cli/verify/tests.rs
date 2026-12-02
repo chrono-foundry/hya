@@ -43,13 +43,13 @@ fn pack_writes_deterministic_archive_and_rejects_bad_paths() {
 #[test]
 fn packaged_native_artifact_is_checked_without_loading_the_library() {
     use hya_bundle::{BundleSource, SourceFile};
-    use hya_runtime_abi::{ABI_VERSION_V2, TARGET_TRIPLE, abi_digest_v2_hex};
+    use hya_version::TARGET;
 
     let source = BundleSource::new(
         "native-package",
         vec![
-            SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 2, library: libexample.so }\n".to_vec()),
-            SourceFile::new("libexample.so", crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE)),
+            SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libexample.so }\n".to_vec()),
+            SourceFile::new("libexample.so", crate::package::native_library_fixture(hya_version::TARGET)),
         ],
     );
     let dir = tempfile::tempdir().unwrap();
@@ -63,12 +63,12 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
     let bundle = &inspection.prepared.bundles()[0];
     super::verify_native_artifact(bundle).unwrap();
     let artifact = bundle.runtime().unwrap().native_artifact.clone().unwrap();
-    assert_eq!(artifact.target, TARGET_TRIPLE);
-    assert_eq!(artifact.abi_version, ABI_VERSION_V2);
-    assert_eq!(artifact.abi_digest, abi_digest_v2_hex());
+    assert_eq!(artifact.target, TARGET);
+    assert_eq!(artifact.abi_version, 3);
+    assert!(artifact.abi_digest.is_empty());
 
     let mutated = [SourceFile::new("libexample.so", {
-        let mut bytes = crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE);
+        let mut bytes = crate::package::native_library_fixture(hya_version::TARGET);
         bytes.push(1);
         bytes
     })];
@@ -77,7 +77,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
 
     for invalid in [
         b"fixture bytes".to_vec(),
-        crate::package::native_library_fixture(if TARGET_TRIPLE.starts_with("aarch64-") {
+        crate::package::native_library_fixture(if TARGET.starts_with("aarch64-") {
             "x86_64-unknown-linux-gnu"
         } else {
             "aarch64-unknown-linux-gnu"
@@ -114,25 +114,15 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
 
     let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
     let mut wrong_target = artifact.clone();
-    wrong_target.target = if TARGET_TRIPLE == "aarch64-unknown-linux-musl" {
+    wrong_target.target = if TARGET == "aarch64-unknown-linux-musl" {
         "x86_64-unknown-linux-gnu"
     } else {
         "aarch64-unknown-linux-musl"
     }
     .into();
-    let mut wrong_version = artifact.clone();
-    wrong_version.abi_version = ABI_VERSION_V2 + 1;
-    let mut wrong_digest = artifact;
-    wrong_digest.abi_digest = "0".repeat(64);
-    for (artifact, diagnostic) in [
-        (wrong_target, "target mismatch"),
-        (wrong_version, "ABI version mismatch"),
-        (wrong_digest, "ABI digest mismatch"),
-    ] {
-        let prepared = prepared.with_native_artifact(artifact).unwrap();
-        let error = super::verify_native_artifact(&prepared.bundles()[0]).unwrap_err();
-        assert!(error.to_string().contains(diagnostic), "{error}");
-    }
+    let prepared = prepared.with_native_artifact(wrong_target).unwrap();
+    let error = super::verify_native_artifact(&prepared.bundles()[0]).unwrap_err();
+    assert!(error.to_string().contains("target mismatch"), "{error}");
 }
 
 #[test]
@@ -180,7 +170,7 @@ async fn native_v3_packages_verify_requirements_without_loading_the_library() {
                 // This has a valid object header but cannot be dlopened.
                 SourceFile::new(
                     "libfixture.so",
-                    crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE),
+                    crate::package::native_library_fixture(hya_version::TARGET),
                 ),
             ],
         );

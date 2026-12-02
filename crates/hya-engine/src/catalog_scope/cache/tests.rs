@@ -189,7 +189,7 @@ async fn live_bindings_and_background_work_survive_eviction_across_1000_sessions
 async fn silent_service_protects_idle_scope_before_watcher_discovery() {
     use crate::engine::CreateSession;
     use hya_proto::{AgentName, ModelRef, SessionId, SessionKind};
-    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+    use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio_util::sync::CancellationToken;
 
@@ -280,7 +280,7 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
     use crate::engine::{CreateSession, RuntimeCatalogRefresh};
     use crate::{CoreError, RuntimeRegistry};
     use hya_proto::{SessionId, SessionKind};
-    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+    use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 

@@ -121,17 +121,17 @@ impl NativeHook for ScriptedHook {
     fn id(&self) -> &str {
         "ScriptedHook"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::EventObserve,
-            hya_runtime_abi::HookPoint::CommandExecuteBefore,
-            hya_runtime_abi::HookPoint::TextComplete,
-            hya_runtime_abi::HookPoint::MessageUserBefore,
-            hya_runtime_abi::HookPoint::ChatParams,
-            hya_runtime_abi::HookPoint::ToolExecuteBefore,
-            hya_runtime_abi::HookPoint::ToolExecuteAfter,
-            hya_runtime_abi::HookPoint::SessionStart,
-            hya_runtime_abi::HookPoint::SessionEnd,
+            hya_tool::host_runtime::HookPoint::EventObserve,
+            hya_tool::host_runtime::HookPoint::CommandExecuteBefore,
+            hya_tool::host_runtime::HookPoint::TextComplete,
+            hya_tool::host_runtime::HookPoint::MessageUserBefore,
+            hya_tool::host_runtime::HookPoint::ChatParams,
+            hya_tool::host_runtime::HookPoint::ToolExecuteBefore,
+            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
+            hya_tool::host_runtime::HookPoint::SessionStart,
+            hya_tool::host_runtime::HookPoint::SessionEnd,
         ]
     }
 
@@ -145,7 +145,7 @@ impl NativeHook for ScriptedHook {
     async fn command_execute_before(
         &self,
         mut input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError> {
         if let Some((cmd, args)) = self.command_expect {
             assert_eq!(input.command, cmd);
             assert_eq!(input.arguments, args);
@@ -159,7 +159,7 @@ impl NativeHook for ScriptedHook {
     async fn text_complete(
         &self,
         input: NativeTextCompleteInput,
-    ) -> Result<String, hya_runtime_abi::HostError> {
+    ) -> Result<String, hya_tool::host_runtime::HostError> {
         let text = match self.text_replace {
             Some((from, to)) if input.text == from => to.to_string(),
             _ => input.text,
@@ -170,7 +170,7 @@ impl NativeHook for ScriptedHook {
     async fn message_user_before(
         &self,
         mut input: NativeMessageUserBeforeInput,
-    ) -> Result<String, hya_runtime_abi::HostError> {
+    ) -> Result<String, hya_tool::host_runtime::HostError> {
         self.counts.user_before.fetch_add(1, Ordering::SeqCst);
         if let Some(suffix) = self.user_suffix {
             input.text.push_str(suffix);
@@ -181,7 +181,7 @@ impl NativeHook for ScriptedHook {
     async fn chat_params(
         &self,
         input: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_runtime_abi::HostError> {
+    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
         self.counts.chat_params.fetch_add(1, Ordering::SeqCst);
         self.lineage
             .lock()
@@ -193,7 +193,7 @@ impl NativeHook for ScriptedHook {
     async fn tool_execute_before(
         &self,
         input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
         self.counts.tool_before.fetch_add(1, Ordering::SeqCst);
         let mut value = input.input;
         if let Some(cmd) = self.rewrite_bash_to
@@ -207,7 +207,7 @@ impl NativeHook for ScriptedHook {
     async fn tool_execute_after(
         &self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         self.counts.tool_after.fetch_add(1, Ordering::SeqCst);
         Ok(NativeToolAfterOutcome::Continue {
             result: input.result,
@@ -217,7 +217,7 @@ impl NativeHook for ScriptedHook {
     async fn session_start(
         &self,
         input: NativeSessionLifecycleInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.counts.starts.fetch_add(1, Ordering::SeqCst);
         if let Some(g) = &self.scope_probe {
             ScopeProbe::bump(&g.0.starts, input.session);
@@ -228,7 +228,7 @@ impl NativeHook for ScriptedHook {
     async fn session_end(
         &self,
         input: NativeSessionLifecycleInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.counts.ends.fetch_add(1, Ordering::SeqCst);
         if let Some(g) = &self.scope_probe {
             ScopeProbe::bump(&g.0.ends, input.session);

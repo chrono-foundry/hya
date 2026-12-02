@@ -678,7 +678,7 @@ pub(crate) fn merge_model_effort(
 /// Native ABI commands.
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum AbiCommand {
-    /// Show the target, toolchain, and lockstep ABI identity.
+    /// Show the native ABI version, target and interface revisions.
     Info {
         /// Emit a JSON object.
         #[arg(long)]

@@ -10,9 +10,7 @@ use hya_native_v3_wire::{
     ffi::*,
     wire::{self, bundle, host, provider, stream},
 };
-use hya_runtime_abi::{
-    ExtensionEventContext, HostError, ProjectionReducer, hya_proto as v2, hya_provider, hya_tool,
-};
+use hya_proto as v2;
 use serde_json::{Value, json};
 
 use super::transport::*;
@@ -425,19 +423,13 @@ fn apply(endpoint: &Endpoint, input: Incoming<'_>) -> Reply {
 
 pub struct DirectReducer;
 
-impl ProjectionReducer for DirectReducer {
-    fn bundle_id(&self) -> &str {
-        "bench"
-    }
-
-    fn initial_state(&self) -> Value {
-        json!(0)
-    }
-
+impl DirectReducer {
     #[inline(never)]
-    fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
-        *state = json!(state.as_u64().unwrap() + event.payload.as_u64().unwrap());
-        Ok(())
+    pub fn apply(&self, state: &mut Value, event: &v2::Envelope) {
+        let v2::Event::Extension { payload, .. } = &event.event else {
+            unreachable!("fixture contains only extension events");
+        };
+        *state = json!(state.as_u64().unwrap() + payload.as_u64().unwrap());
     }
 }
 

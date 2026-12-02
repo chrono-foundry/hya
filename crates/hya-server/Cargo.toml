@@ -21,7 +21,6 @@ hya-proto = { workspace = true }
 hya-provider = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }
-hya-runtime-abi = { workspace = true }
 hya-relay = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }

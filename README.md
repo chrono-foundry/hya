@@ -34,7 +34,7 @@ Bring any model provider you choose — Anthropic, OpenAI (including ChatGPT/Cod
 <tr><td><b>Verified autonomy, never self-grading</b></td><td>Stop decisions are owned by independent evaluators and verifiers, never by the worker grading its own output. Run judge-verified <code>hya goal</code> loops, command-verified <code>hya loop</code> runs, and durable multi-stage <code>*.hya.md</code> <a href="docs/guide/workflows.md">Workflows</a>.</td></tr>
 <tr><td><b>Terminal, browser &amp; editor as one</b></td><td>Running <code>hya</code> launches a Bun/OpenTUI terminal interface and an identical browser WebUI (<code>http://127.0.0.1:3250</code>) backed by a persistent daemon that outlives your terminal. Connect Zed and other editors over ACP v1 with <code>hya acp</code>.</td></tr>
 <tr><td><b>Subagents, channels &amp; Code Mode</b></td><td>Spawn isolated subagents that return concise handoff notes instead of raw transcripts, steer or inspect them live via <code>/subagents</code>, coordinate over channels, or collapse multi-step tool pipelines into programmatic <code>code-mode</code> runs.</td></tr>
-<tr><td><b>Modular from <code>hya-bare</code> to 21 bundles</b></td><td>Run the lean 8-tool core (<code>--bare</code>) or compose first-party and custom <code>.hyabundle</code> packages, Lockstep Native ABI v2 Rust extensions, Bun/JSON-RPC plugins, MCP servers, Skills, and sandboxed <code>@hya/tui-sdk</code> panes.</td></tr>
+<tr><td><b>Modular from <code>hya-bare</code> to 21 bundles</b></td><td>Run the lean 8-tool core (<code>--bare</code>) or compose first-party and custom <code>.hyabundle</code> packages, Native ABI v3 Rust extensions, Bun/JSON-RPC plugins, MCP servers, Skills, and sandboxed <code>@hya/tui-sdk</code> panes.</td></tr>
 <tr><td><b>End-to-end encrypted remote relay</b></td><td>Run your daemon on a workstation, GPU box, or cloud VM and attach from your laptop (<code>hya attach -</code>) over a blind <code>Noise_NKpsk0</code> relay proxy — no open inbound ports, and the relay never sees plaintext.</td></tr>
 <tr><td><b>Explicit trust, permissions &amp; undo</b></td><td>Multi-root Projects with saved checkout trust (<code>none</code>, <code>limited</code>, <code>all</code>), <code>permissions.toml</code> rules, 5 built-in modes (<code>default</code>, <code>accept_edits</code>, <code>plan</code>, <code>dont_ask</code>, <code>bypass</code>), and <code>/undo</code> that reverts both chat turns and edited files on disk.</td></tr>
 </table>
@@ -144,7 +144,7 @@ Press **`?`** on an empty prompt inside Hya to search every active shortcut and 
 Adapt Hya to your workflow from lightweight Markdown up to compiled Rust extensions — without forking the runtime:
 
 - **Zero-code customization:** Project rules in `AGENTS.md`, on-demand domain playbooks in `SKILL.md`, reusable `.hya/commands/<name>.md` slash commands, MCP servers in `config.toml`, and multi-stage `.hya/workflows/*.hya.md` DAGs.
-- **Bundles (`.hyabundle`):** Package agents, tools, hooks, custom `/v2` HTTP/gRPC endpoints (`BundleApi`), CLI subcommands, and sandboxed `@hya/tui-sdk` v2 UI panels into a single verifiable package. Your bundles use the exact same Lockstep Native ABI v2 and TUI SDK entry points as Hya's own first-party bundles.
+- **Bundles (`.hyabundle`):** Package agents, tools, hooks, custom `/v2` HTTP/gRPC endpoints (`BundleApi`), CLI subcommands, and sandboxed `@hya/tui-sdk` v2 UI panels into a single verifiable package. Your bundles use the exact same Native ABI v3 and TUI SDK entry points as Hya's own first-party bundles.
 - **Profiles (Distribution & Configuration):**
   - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (all 21 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
   - **Configuration profiles** (`profiles/*.toml` beside `config.toml`) are standalone, composable presets supporting `extends` inheritance (e.g. `extends = "default"`). Switch models, roles, enabled/disabled bundles, MCP servers, or `permission_preset` per workflow with `--profile <name>` or `HYA_PROFILE`, and inspect the merged result with `hya profile list` or `hya config show --profile <name> --effective` ([Profiles reference](docs/reference/configuration.md#profiles-and-registered-projects)).
@@ -186,7 +186,7 @@ Hya is designed around explicit boundaries rather than implicit trust:
 
 - **Checkout Trust (`permissions.toml`):** Opening an undecided directory pauses and shows detected `.hya/` artifacts before loading repository config, bundles, plugins, workflows, commands, or skills. Choose **`all`** (load repo resources), **`limited`** (user-local resources only; also the default for headless runs), or **`none`** (block opening).
 - **Permission Modes & Rules:** File tools enforce symlink-safe multi-root Project boundaries. Control actions with `Tool(pattern)` rules, remembered grants, and five built-in modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), plus bundle-defined modes.
-- **Verified Distribution:** `install.sh` and `hya update` verify `SHA256SUMS`, swap prefixes atomically, and roll back on failure. Official registry `.hyabundle` packages are verified offline via Sigstore provenance and pinned trust roots, and native `cdylib` bundles must match the lockstep `hya_native_abi_v2` digest.
+- **Verified Distribution:** `install.sh` and `hya update` verify `SHA256SUMS`, swap prefixes atomically, and roll back on failure. Official registry `.hyabundle` packages are verified offline via Sigstore provenance and pinned trust roots, and native `cdylib` bundles negotiate ABI v3 interface revisions.
 - **Blind Remote Relay:** Remote sessions use `Noise_NKpsk0` end-to-end encryption; `hya relay proxy` forwards only ciphertext and holds no keys.
 
 See **[Projects, Permissions & Safety](docs/guide/projects-and-permissions.md)** and **[Open Static Registry Protocol](docs/extend/registry-protocol.md)**.
@@ -203,7 +203,7 @@ This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeSc
 | **[`crates/hya-core`](crates/hya-core)** | Three-primitive context kernel (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and 80% rewrite trigger; links zero bundles |
 | **[`crates/hya-engine`](crates/hya-engine)** | `SessionEngine`, hook chains, catalog overlays, and extension lifecycle adapters |
 | **[`crates/hya-store`](crates/hya-store)** | SQLite WAL v2 event log (`event_log`), projection snapshots, `bundle_state`, `bundle_claim`, and runtime locks |
-| **[`crates/hya-runtime-abi`](crates/hya-runtime-abi)** | Lockstep Native Runtime ABI v2 (`HostRuntime` + 7 sub-traits, `NativeRegistrations`) shared with external native bundles |
+| **[`crates/hya-bundle-sdk`](crates/hya-bundle-sdk)** | Rust SDK for the Native ABI v3 C boundary and scoped RPCs |
 | **[`crates/hya-server`](crates/hya-server)** | Single-port `hya.v2` Axum HTTP/SSE/WS + gRPC router (`BundleApi`, host allowlist, relay connector) |
 | **[`crates/hya-relay`](crates/hya-relay)** | Standalone `Noise_NKpsk0` encrypted tunnel and stateless blind room proxy |
 | **[`crates/hya-sdk`](crates/hya-sdk)** | Typed Rust `/v2` HTTP + SSE client and `SessionMirror` reducer |
@@ -232,7 +232,7 @@ Full documentation is published at **[chrono-foundry.github.io/hya/docs](https:/
 | [Skills, Commands & MCP](docs/guide/skills-commands-and-mcp.md) | `SKILL.md`, custom `/commands`, MCP servers, and Code Mode |
 | [Background Server & Relay](docs/guide/daemon-and-relay.md) | Daemon lifecycle (`hya server`) and encrypted `hya://` remote relay |
 | [Editor Integration (ACP)](docs/guide/editor-integration.md) | Connecting Zed and ACP v1 editors via `hya acp` |
-| [Extending Hya](docs/extend/overview.md) · [Bundles](docs/extend/bundles.md) · [Native ABI v2](docs/extend/native-abi.md) | Authoring `.hyabundle` packages, Rust `cdylib` bundles, plugins, and `@hya/tui-sdk` panes |
+| [Extending Hya](docs/extend/overview.md) · [Bundles](docs/extend/bundles.md) · [Native ABI v3](docs/extend/native-abi.md) | Authoring `.hyabundle` packages, Rust `cdylib` bundles, plugins, and `@hya/tui-sdk` panes |
 | [`hya.v2` Protocol & SDK](docs/protocol/README.md) | Protobuf services, `/v2` HTTP+SSE+WS, gRPC, `BundleApi`, and `hya-sdk` |
 | [CLI Reference](docs/reference/cli.md) · [Configuration](docs/reference/configuration.md) | Complete CLI flags, Config v3 (`config.toml`), profiles, and [built-in tools](docs/reference/tools-and-presets.md) |
 | [Architecture](docs/architecture/overview.md) · [Contributing](docs/contributing/development.md) | Kernel & event-sourcing internals, crate map, and development guide |

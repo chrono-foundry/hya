@@ -51,13 +51,6 @@ export const FORBIDDEN_NATIVE_DEPS = new Set([
   "tonic",
 ]);
 
-export const REQUIRED_ABI_V2_SYMBOLS = [
-  "hya_native_abi_v2",
-  "hya_native_register_v2",
-  "hya_native_with_runtime_v2",
-  "hya_native_share_deadline_v2",
-];
-
 export const REMOVED_ABI_V1_SYMBOLS = [
   "hya_tool_bundle_abi_v1",
   "hya_tool_bundle_register_v1",
@@ -242,20 +235,11 @@ function readNativeCrateMeta(bundleDir, manifest) {
     caps.includes("rewriters") ||
     libRsText.includes("hya_tool_bundle_register_rewriters_v1") ||
     libRsText.includes("export_native_rewriter_bundle");
-  const abiVersion =
-    typeof manifest?.runtime?.abi_version === "number"
-      ? manifest.runtime.abi_version
-      : libRsText.includes("hya_v3_entry")
-        ? 3
-        : libRsText.includes("export_native_bundle_v2") ||
-          libRsText.includes("hya_native_register_v2")
-        ? 2
-        : 1;
   return {
     crate_dir: crateDir,
     crate_name: crateName,
     lib_stem: libStem,
-    abi_version: abiVersion,
+    abi_version: manifest?.runtime?.abi_version,
     has_exposure: existsSync(join(bundleDir, "exposure.yaml")),
     has_rewriters: hasRewriters,
   };
@@ -523,14 +507,11 @@ export function extractCargoDependencies(cargoTomlText) {
   return [...deps];
 }
 
-function hasNativeEntry(source, abiVersion) {
-  return abiVersion === 3
-    ? source.includes("hya_v3_entry")
-    : /\bexport_native_bundle_v2\s*!/.test(source) ||
-        REQUIRED_ABI_V2_SYMBOLS.every((symbol) => source.includes(symbol));
+function hasNativeEntry(source) {
+  return source.includes("hya_v3_entry") || /\bexport_native_bundle_v3\s*!/.test(source);
 }
 
-function validateNativeCrateSource(absDir, manifest, abiVersion, errors) {
+function validateNativeCrateSource(absDir, manifest, errors) {
   const crateDir = manifest?.runtime?.crate_dir || "native";
   const cargoFiles = [
     join(absDir, crateDir, "Cargo.toml"),
@@ -555,12 +536,11 @@ function validateNativeCrateSource(absDir, manifest, abiVersion, errors) {
     const libRs = readFileSync(libRsPath, "utf8");
     for (const removed of REMOVED_ABI_V1_SYMBOLS) {
       if (libRs.includes(removed)) {
-        errors.push(`${rel}: removed ABI v1 symbol \`${removed}\` is forbidden; migrate to ABI v2 or v3`);
+        errors.push(`${rel}: removed ABI v1 symbol \`${removed}\` is forbidden; migrate to ABI v3`);
       }
     }
-    if (!hasNativeEntry(libRs, abiVersion)) {
-      const expected = abiVersion === 3 ? "hya_v3_entry" : "export_native_bundle_v2! or all required v2 symbols";
-      errors.push(`${rel}: native crate must export ABI ${abiVersion} via ${expected}`);
+    if (!hasNativeEntry(libRs)) {
+      errors.push(`${rel}: native crate must export ABI v3 via hya_v3_entry or export_native_bundle_v3!`);
     }
   }
 }
@@ -724,8 +704,8 @@ export function validateBundleStatic(bundleDir) {
           }
         }
       } else if (rt.kind === "native") {
-        if (rt.abi_version !== undefined && ![2, 3].includes(rt.abi_version)) {
-          errors.push(`${manifestFile}: runtime.abi_version must be 2 or 3 (ABI v1 was removed)`);
+        if (rt.abi_version !== 3) {
+          errors.push(`${manifestFile}: runtime.abi_version must be 3; see docs/extend/native-abi-migration.md`);
         }
         if (rt.crate_dir !== undefined) {
           const norm = normalizeSafeRelativePath(rt.crate_dir);
@@ -751,7 +731,7 @@ export function validateBundleStatic(bundleDir) {
   // Check the native dependency boundary and the selected entry symbols.
   const nativeMeta = readNativeCrateMeta(absDir, manifest);
   if (manifest.runtime?.kind === "native" || nativeMeta !== null) {
-    validateNativeCrateSource(absDir, manifest, manifest.runtime?.abi_version ?? nativeMeta?.abi_version ?? 2, errors);
+    validateNativeCrateSource(absDir, manifest, errors);
   }
 
   if (manifest.assets !== undefined) {
@@ -1821,10 +1801,10 @@ export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
   }
 
   const errors = [];
-  const abiVersion = manifest?.runtime?.abi_version ?? nativeMeta?.abi_version ?? 2;
-  const requiredSymbols = abiVersion === 3 ? ["hya_v3_entry"] : REQUIRED_ABI_V2_SYMBOLS;
-  if (manifest?.runtime?.kind === "native" && ![2, 3].includes(manifest.runtime.abi_version)) {
-    errors.push("native bundle must declare `runtime.abi_version: 2` or `runtime.abi_version: 3`");
+  const abiVersion = manifest?.runtime?.abi_version;
+  const requiredSymbols = ["hya_v3_entry"];
+  if (abiVersion !== 3) {
+    errors.push("native bundle must declare `runtime.abi_version: 3`; see docs/extend/native-abi-migration.md");
   }
 
   const libraryPath = locateCompiledCdylib(absDir, manifest, options);
@@ -1870,7 +1850,7 @@ export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
     };
   }
 
-  if (!options.strict) {
+  if (!options.strict && errors.length === 0) {
     return { skipped: true, ok: true, detail: "no compiled cdylib found" };
   }
 
@@ -1881,7 +1861,7 @@ export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
     errors.push(`strict ABI v${abiVersion} check: missing ${crateDir}/src/lib.rs and no compiled cdylib found`);
   } else {
     const libRs = readFileSync(libRsPath, "utf8");
-    if (!hasNativeEntry(libRs, abiVersion)) {
+    if (!hasNativeEntry(libRs)) {
       errors.push(`strict ABI v${abiVersion} check: ${crateDir}/src/lib.rs must export ${requiredSymbols.join(", ")}`);
     }
   }

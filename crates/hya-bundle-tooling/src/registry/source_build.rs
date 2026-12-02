@@ -1,7 +1,7 @@
 //! Compile a pinned native bundle against the released ABI SDK.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     io::{Cursor, IsTerminal as _},
     path::{Component, Path, PathBuf},
@@ -16,11 +16,10 @@ use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir, digest};
+use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir};
 
 const V3: u32 = hya_tool_loader::ABI_VERSION_V3;
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
-const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
 
 /// User consent and SDK selection for one native build.
 pub struct BuildOptions<'a> {
@@ -82,7 +81,6 @@ pub async fn build(
 ) -> anyhow::Result<Vec<u8>> {
     let target = options.target;
     check_source_abi(recipe.abi_version, &recipe.native_v3, target)?;
-    let expected_digest = digest(&target.abi_digest)?;
     super::segment(&target.target)?;
     let url = Url::parse(&recipe.git_url)?;
     super::config::validate_url(&url)?;
@@ -161,8 +159,8 @@ pub async fn build(
             "bundle.yaml interfaces and encoding differ from the source recipe"
         );
     }
-    let crates: &[&str] = if major == V3 { V3_CRATES } else { &CRATES };
-    let sdk_source = SdkSource::resolve(recipe, registries, options, major).await?;
+    let crates = V3_CRATES;
+    let sdk_source = SdkSource::resolve(recipe, registries, options)?;
     let summary = build_summary(recipe, commit.trim(), options, &sdk_source.origin());
     if options.yes {
         eprint!("{summary}");
@@ -217,9 +215,7 @@ pub async fn build(
         actual_version.trim()
     );
 
-    let sdk = sdk_source
-        .acquire(options, &cache, checkout.path(), major)
-        .await?;
+    let sdk = sdk_source.acquire(options, &cache, checkout.path()).await?;
     let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
         sdk
@@ -242,7 +238,7 @@ pub async fn build(
     let source = BundleSource::read_directory(&bundle)?;
     let build_cache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| cache.join("native-build-target").join(&target.abi_digest));
+        .unwrap_or_else(|| cache.join("native-build-target").join("v3"));
     fs::create_dir_all(&build_cache)?;
     let build_cache = build_cache.canonicalize()?;
     let build_lock = fs::OpenOptions::new()
@@ -306,9 +302,6 @@ pub async fn build(
             .arg(&manifest),
         "resolve source dependencies",
     )?;
-    if major != V3 {
-        check_lock(&sdk_lock, &fs::read(&lock)?)?;
-    }
 
     let tree = |command: &mut Command, manifest: &Path| {
         checked(
@@ -334,21 +327,6 @@ pub async fn build(
                     && line.contains(&format!(" ({})|", sdk_crate.display()))
             }),
             "source build must use SDK crate {name}; declare it as a crates.io dependency or path to the ABI SDK"
-        );
-    }
-    if major != V3 {
-        let sdk_tree = tree(
-            tool("cargo")
-                .current_dir(&sdk)
-                .env("RUSTC", &compiler)
-                .env("CARGO_NET_OFFLINE", "true"),
-            &sdk.join("Cargo.toml"),
-        )?;
-        let sdk_dependencies = abi_features(&sdk_tree.stdout);
-        let source_dependencies = abi_features(&source_tree.stdout);
-        ensure!(
-            sdk_dependencies == source_dependencies,
-            "source build changes native ABI dependency versions or features: expected {sdk_dependencies:?}, got {source_dependencies:?}"
         );
     }
 
@@ -415,15 +393,10 @@ pub async fn build(
     let library = libraries
         .first()
         .context("Cargo did not produce a cdylib")?;
-    if major != V3 {
-        check_library(library, expected_digest)?;
-    }
     let source = source.with_file(runtime.library, fs::read(library)?);
-    Ok(crate::package::write_public_package_for_abi(
+    Ok(crate::package::write_public_package_for_target(
         &source,
         &target.target,
-        major,
-        &target.abi_digest,
         options.rustc,
     )?)
 }
@@ -456,10 +429,9 @@ pub(super) fn check_source_abi(
         metadata.validate().map_err(anyhow::Error::msg)?;
         metadata.check_host(hya_tool_loader::ABI_V3_REVISIONS)?;
     } else {
-        ensure!(
-            major == 0 || major == target.abi_version,
-            "source recipe requires ABI version {major}"
-        );
+        if major != 0 {
+            hya_bundle::require_native_abi("source recipe", Some(major))?;
+        }
         ensure!(metadata.is_empty(), "interface metadata requires ABI v3");
     }
     Ok(())
@@ -494,82 +466,11 @@ fn checked(command: &mut Command, what: &str) -> anyhow::Result<Output> {
     Ok(output)
 }
 
-fn abi_features(tree: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
-    // These are the dependency feature sets included by hya-runtime-abi/build.rs.
-    const ABI_DEPS: [&str; 5] = ["indexmap", "serde_json", "tokio", "tokio-util", "uuid"];
-    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
-    for line in String::from_utf8_lossy(tree).lines() {
-        if let Some((package, features)) = line.split_once('|')
-            && let Some((name, version)) = package.split_once(" v")
-            && ABI_DEPS.contains(&name)
-        {
-            result
-                .entry(name.to_owned())
-                .or_default()
-                .insert(format!("{version}:{}", features.trim_end_matches(" (*)")));
-        }
-    }
-    result
-}
-
-fn check_lock(seed: &[u8], resolved: &[u8]) -> anyhow::Result<()> {
-    #[derive(Deserialize)]
-    struct Lock {
-        package: Vec<Package>,
-    }
-    #[derive(Deserialize)]
-    struct Package {
-        name: String,
-        version: String,
-        source: Option<String>,
-        checksum: Option<String>,
-        #[serde(default)]
-        dependencies: Vec<String>,
-    }
-    let seed: Lock = toml::from_str(std::str::from_utf8(seed)?)?;
-    let resolved: Lock = toml::from_str(std::str::from_utf8(resolved)?)?;
-    for package in &resolved.package {
-        ensure!(
-            package.name != "tokio"
-                || !package
-                    .dependencies
-                    .iter()
-                    .any(|dep| dep.split_whitespace().next() == Some("parking_lot")),
-            "native ABI forbids tokio/parking_lot"
-        );
-    }
-    for package in &resolved.package {
-        let mut locked = seed
-            .package
-            .iter()
-            .filter(|dep| dep.name == package.name)
-            .peekable();
-        if locked.peek().is_some() {
-            ensure!(
-                locked.any(|dep| dep.version == package.version
-                    && dep.source == package.source
-                    && dep.checksum == package.checksum),
-                "source build lockfile diverges from Cargo.lock.abi at {} {}",
-                package.name,
-                package.version
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_sdk(path: &Path, options: &BuildOptions<'_>, major: u32) -> anyhow::Result<()> {
+fn validate_sdk(path: &Path, options: &BuildOptions<'_>) -> anyhow::Result<()> {
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
     ensure!(
-        info["target"] == options.target.target
-            && if major == V3 {
-                info["abi_major"] == V3
-            } else {
-                info["abi_digest"] == options.target.abi_digest
-                    && info["abi_version"] == options.target.abi_version
-                    && info["rustc"] == options.rustc
-            },
+        info["target"] == options.target.target && info["abi_major"] == V3,
         "SDK manifest at {} does not match the host ABI",
         path.display()
     );
@@ -594,17 +495,14 @@ enum SdkSource<'a> {
     Registry {
         registry: &'a RegistryClient,
         url: Url,
-        archive_sha: Option<[u8; 32]>,
-        lock_sha: Option<[u8; 32]>,
     },
 }
 
 impl<'a> SdkSource<'a> {
-    async fn resolve(
+    fn resolve(
         recipe: &RegistrySourceRecipe,
         registries: &'a [RegistryClient],
         options: &BuildOptions<'_>,
-        major: u32,
     ) -> anyhow::Result<Self> {
         if let Some(path) = options
             .abi_sdk_override
@@ -626,32 +524,13 @@ impl<'a> SdkSource<'a> {
             };
             return Ok(Self::Archive(path.canonicalize()?));
         }
-        for registry in registries {
-            let snapshot = if major == V3 {
-                None
-            } else {
-                registry.abi_snapshot(&options.target.abi_digest).await?
-            };
-            if let Some(url) = snapshot
-                .as_ref()
-                .and_then(|item| item.abi_sdk_url.as_deref())
-                .or(recipe.compatible_abi_sdk.as_deref())
-            {
-                return Ok(Self::Registry {
-                    registry,
-                    url: registry.url(url)?,
-                    archive_sha: snapshot
-                        .as_ref()
-                        .and_then(|item| item.abi_sdk_sha256.as_deref())
-                        .map(digest)
-                        .transpose()?,
-                    lock_sha: snapshot
-                        .as_ref()
-                        .and_then(|item| item.cargo_lock_sha256.as_deref())
-                        .map(digest)
-                        .transpose()?,
-                });
-            }
+        if let (Some(registry), Some(url)) =
+            (registries.first(), recipe.compatible_abi_sdk.as_deref())
+        {
+            return Ok(Self::Registry {
+                registry,
+                url: registry.url(url)?,
+            });
         }
         anyhow::bail!(
             "no ABI SDK published for this host; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE"
@@ -670,26 +549,20 @@ impl<'a> SdkSource<'a> {
         options: &BuildOptions<'_>,
         cache: &Path,
         checkout: &Path,
-        major: u32,
     ) -> anyhow::Result<PathBuf> {
         let sdk = checkout.join("sdk");
         match self {
             Self::Directory(path) => {
-                validate_sdk(&path, options, major)?;
+                validate_sdk(&path, options)?;
                 return Ok(path);
             }
             Self::Archive(path) => {
                 fs::create_dir(&sdk)?;
                 extract_sdk(&fs::read(path)?, &sdk)?;
-                validate_sdk(&sdk, options, major)?;
+                validate_sdk(&sdk, options)?;
             }
-            Self::Registry {
-                registry,
-                url,
-                archive_sha,
-                lock_sha,
-            } => {
-                let parent = sdk_cache_dir(cache, &options.target.abi_digest, registry, &url);
+            Self::Registry { registry, url } => {
+                let parent = sdk_cache_dir(cache, registry, &url);
                 fs::create_dir_all(&parent)?;
                 let cached = parent.join("archive.tar.gz");
                 let (bytes, downloaded) = match fs::read(&cached) {
@@ -705,18 +578,13 @@ impl<'a> SdkSource<'a> {
                         return Err(error).with_context(|| format!("read {}", cached.display()));
                     }
                 };
-                verify_registry_sdk(
-                    registry,
-                    &url,
-                    &bytes,
-                    archive_sha,
-                    |proof_url| async move { registry.bytes(&proof_url, 8 * 1024 * 1024).await },
-                )
+                verify_registry_sdk(registry, &url, &bytes, None, |proof_url| async move {
+                    registry.bytes(&proof_url, 8 * 1024 * 1024).await
+                })
                 .await?;
                 fs::create_dir(&sdk)?;
                 extract_sdk(&bytes, &sdk)?;
-                validate_sdk(&sdk, options, major)?;
-                check_sdk_digest(&fs::read(sdk.join("Cargo.lock.abi"))?, lock_sha, "lockfile")?;
+                validate_sdk(&sdk, options)?;
                 if downloaded {
                     use std::io::Write as _;
                     let mut file = tempfile::NamedTempFile::new_in(&parent)?;
@@ -730,10 +598,10 @@ impl<'a> SdkSource<'a> {
     }
 }
 
-fn sdk_cache_dir(cache: &Path, abi: &str, registry: &RegistryClient, url: &Url) -> PathBuf {
+fn sdk_cache_dir(cache: &Path, registry: &RegistryClient, url: &Url) -> PathBuf {
     let origin = format!("{}\n{}\n{url}", registry.name(), registry.root());
     let origin_sha = hex::encode(Sha256::digest(origin));
-    cache.join("abi-sdk").join(abi).join(&origin_sha[..32])
+    cache.join("abi-sdk").join("v3").join(&origin_sha[..32])
 }
 
 fn check_sdk_digest(
@@ -859,42 +727,6 @@ fn extract_sdk_with_limits(
     Ok(())
 }
 
-#[cfg(unix)]
-fn check_library(path: &Path, expected: [u8; 32]) -> anyhow::Result<()> {
-    use std::ffi::{CStr, CString};
-    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // The user has already consented to native code execution for this source.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        let error = unsafe { CStr::from_ptr(libc::dlerror()) };
-        anyhow::bail!("load built native bundle: {}", error.to_string_lossy());
-    }
-    let symbol = unsafe { libc::dlsym(handle, hya_runtime_abi::SYMBOL_ABI_V2.as_ptr().cast()) };
-    let mut actual = [0; 32];
-    if !symbol.is_null() {
-        // The native bundle contract defines this symbol's C signature.
-        let abi: hya_runtime_abi::AbiDigestFn = unsafe { std::mem::transmute(symbol) };
-        unsafe { abi(actual.as_mut_ptr()) };
-    }
-    unsafe { libc::dlclose(handle) };
-    ensure!(
-        !symbol.is_null(),
-        "built library does not export hya_native_abi_v2"
-    );
-    ensure!(
-        actual == expected,
-        "built library ABI {} does not match host ABI {}",
-        hex::encode(actual),
-        hex::encode(expected)
-    );
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_library(_path: &Path, _expected: [u8; 32]) -> anyhow::Result<()> {
-    anyhow::bail!("native source builds require a Unix host")
-}
-
 impl super::SelectedBundle {
     pub(crate) async fn build_source(&self, options: &BuildOptions<'_>) -> anyhow::Result<Vec<u8>> {
         let recipe = self
@@ -951,8 +783,8 @@ mod tests {
         let target = ArtifactTarget::current().unwrap();
         let cache = Path::new("cache");
         assert_ne!(
-            sdk_cache_dir(cache, &target.abi_digest, &official, &url),
-            sdk_cache_dir(cache, &target.abi_digest, &community, &url)
+            sdk_cache_dir(cache, &official, &url),
+            sdk_cache_dir(cache, &community, &url)
         );
         let recipe = git_recipe("git:https://example.org/source.git#main").unwrap();
         let options = BuildOptions {

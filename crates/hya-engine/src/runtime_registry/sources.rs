@@ -577,14 +577,14 @@ impl RuntimeSource {
     }
 
     /// Attach API endpoints backed by native ABI v2
-    /// [`hya_runtime_abi::NativeBundleApiHandler`] instances.
+    /// [`hya_tool::host_runtime::NativeBundleApiHandler`] instances.
     ///
     /// # Errors
     /// Returns [`CoreError::Invalid`] if any declared native endpoint path
     /// template is invalid or duplicated.
     pub fn with_native_apis(
         mut self,
-        handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
+        handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
     ) -> Result<Self, crate::CoreError> {
         let (apis, provider) = crate::bundle_apis::source_apis_from_native_handlers(
             self.id.configured_id(),

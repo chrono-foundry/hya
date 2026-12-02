@@ -974,7 +974,9 @@ impl Harness for EngineHarness<'_> {
                             })
                             .await
                             .map_err(|error| match error {
-                                hya_runtime_abi::HostError::Cancelled => CoreError::Cancelled,
+                                hya_tool::host_runtime::HostError::Cancelled => {
+                                    CoreError::Cancelled
+                                }
                                 other => hya_tool::ToolError::from(other).into(),
                             })
                     })

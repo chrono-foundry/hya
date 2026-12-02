@@ -1008,7 +1008,7 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 1, library: native/libhya_network_tools.dylib }\n".as_slice(),
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.dylib }\n".as_slice(),
             ),
             SourceFile::new("native/libhya_network_tools.dylib", dylib.clone()),
         ],
@@ -1041,7 +1041,7 @@ fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                "kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 1, library: native/libhya_network_tools.so }\nassets: [{ id: types, path: types.bin }]\n",
+                "kind: Bundle\nschema_version: 2\nidentity: { id: hya/network-tools, version: 1.0.0, publisher: hya }\nruntime: { kind: native, abi_version: 3, library: native/libhya_network_tools.so }\nassets: [{ id: types, path: types.bin }]\n",
             ),
             SourceFile::new("types.bin", b"{}".as_slice()),
             SourceFile::new("native/libhya_network_tools.so", vec![0, 0xff, 0x80]),
@@ -1168,7 +1168,7 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
                     "identity: { id: hya/hybrid-tui, version: 1.0.0, publisher: hya }\n",
                     "runtime:\n",
                     "  kind: native\n",
-                    "  abi_version: 2\n",
+                    "  abi_version: 3\n",
                     "  capabilities: [tools, apis]\n",
                     "assets:\n",
                     "  - { id: tui-main, path: tui/main.ts }\n",

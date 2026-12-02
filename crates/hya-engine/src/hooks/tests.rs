@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_proto::{MessageId, ModelRef, SessionId};
-use hya_runtime_abi::HostError;
+use hya_tool::host_runtime::HostError;
 use serde_json::{Value, json};
 
 use super::*;

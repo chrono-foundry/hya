@@ -11,6 +11,8 @@ pub const MINIMUM_BACKEND_VERSION: &str = env!("HYA_MINIMUM_BACKEND_VERSION");
 /// The independently versioned Native Runtime ABI SemVer from `versions.toml`.
 pub const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 
-/// `rustc -V` of the compiler that built this crate. Rust has no stable ABI
-/// across compilers, so natively loaded libraries must report the same one.
+/// Compiler used to build the host, also used by the source-build workflow.
 pub const RUSTC: &str = env!("HYA_RUSTC");
+
+/// Cargo target triple of the running host.
+pub const TARGET: &str = env!("HYA_TARGET_TRIPLE");

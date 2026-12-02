@@ -1,4 +1,4 @@
-//! Host runtime capability traits injected into native bundles via ABI v2.
+//! Host runtime capability traits used by native RPC dispatch.
 //!
 //! Native bundle dynamic libraries must never depend on `hya-store`, `sqlx`,
 //! `hya-engine`, `hya-server`, `axum`, or `tonic`. Instead, the host injects an
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::{AgentDef, SkillCatalogEntry};
 use async_trait::async_trait;
 use hya_proto::bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
 use hya_proto::{
@@ -17,13 +18,12 @@ use hya_proto::{
     OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema, UsagePurpose,
 };
-use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::HostError;
+use super::error::HostError;
 
 // ---------------------------------------------------------------------------
 // HostSessionStore
@@ -217,7 +217,7 @@ pub trait HostSessionStore: Send + Sync {
     /// directories known to the host.
     ///
     /// Bundles serving filesystem or language-server endpoints use this list
-    /// with [`hya_tool::ProjectScope`] to enforce workspace containment before
+    /// with [`crate::ProjectScope`] to enforce workspace containment before
     /// reading or mutating host paths.
     async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
         Ok(Vec::new())
@@ -668,7 +668,7 @@ pub trait HostTurnRunner: Send + Sync {
 
     /// The cause the host drains with once it began stopping (a failed
     /// headless lead, a user interrupt, a shutdown); `None` while it runs.
-    /// Services read it in [`crate::NativeService::stop`].
+    /// Services read it in [`super::NativeService::stop`].
     fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
         None
     }
@@ -974,8 +974,8 @@ pub trait HostCatalogReader: Send + Sync {
     /// approval without a matching grant.
     async fn authorize_permission(
         &self,
-        _action: hya_tool::Action,
-        _resource: hya_tool::Resource,
+        _action: crate::Action,
+        _resource: crate::Resource,
         _tool: Option<&str>,
         _read_only: bool,
     ) -> Result<(), HostError> {
@@ -1105,7 +1105,7 @@ pub trait HostExtensionRegistry: Send + Sync {
 // HostRuntime
 // ---------------------------------------------------------------------------
 
-/// Unified host runtime interface injected into native ABI v2 bundles.
+/// Unified host runtime interface used by native RPC dispatch.
 ///
 /// Each method returns a reference to one of the seven host capability planes,
 /// allowing native bundles to interact with sessions, KV/claim storage, turn

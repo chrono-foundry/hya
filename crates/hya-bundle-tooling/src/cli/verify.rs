@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
 use hya_bundle::{Bundle, BundleSource, inspect_public_package};
 use hya_bundle_prepare::prepare_package;
-use hya_runtime_abi::{ABI_VERSION_V2, TARGET_TRIPLE, abi_digest_v2_hex};
+use hya_version::TARGET;
 
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
@@ -255,35 +255,11 @@ fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
         return Ok(());
     };
     anyhow::ensure!(
-        artifact.target == TARGET_TRIPLE,
-        "native artifact target mismatch: package {}, host {TARGET_TRIPLE}",
+        artifact.target == TARGET,
+        "native artifact target mismatch: package {}, host {TARGET}",
         artifact.target,
     );
-    anyhow::ensure!(
-        matches!(
-            artifact.abi_version,
-            ABI_VERSION_V2 | hya_tool_loader::ABI_VERSION_V3
-        ),
-        "native artifact ABI version mismatch: package {}, host supports {ABI_VERSION_V2} and 3",
-        artifact.abi_version,
-    );
-    let is_v3 = artifact.abi_version == hya_tool_loader::ABI_VERSION_V3;
-    anyhow::ensure!(
-        is_v3 == hya_tool_loader::is_v3_bundle(bundle),
-        "native artifact ABI version mismatch: package {}, runtime {:?}",
-        artifact.abi_version,
-        bundle.runtime().and_then(|runtime| runtime.abi_version),
-    );
-    if is_v3 {
-        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
-        return Ok(());
-    }
-    let digest = abi_digest_v2_hex();
-    anyhow::ensure!(
-        artifact.abi_digest == digest,
-        "native artifact ABI digest mismatch: package {}, host {digest}",
-        artifact.abi_digest,
-    );
+    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
     Ok(())
 }
 

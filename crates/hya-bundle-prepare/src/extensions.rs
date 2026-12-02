@@ -225,12 +225,7 @@ pub(super) fn resolve_runtime(
                         .to_string(),
                 ));
             }
-            let abi_version = runtime.abi_version.unwrap_or(1);
-            if !matches!(abi_version, 1..=3) {
-                return Err(invalid(format!(
-                    "runtime.abi_version must be 1, 2, or 3 (got {abi_version})"
-                )));
-            }
+            hya_bundle::require_native_abi(bundle_id, runtime.abi_version)?;
             let crate_dir = runtime
                 .crate_dir
                 .as_deref()
@@ -274,7 +269,7 @@ pub(super) fn resolve_runtime(
                     kind: PreparedRuntimeKind::Native,
                     mode: None,
                     entry: None,
-                    abi_version: Some(abi_version),
+                    abi_version: runtime.abi_version,
                     crate_dir,
                     library,
                     native_artifact: None,

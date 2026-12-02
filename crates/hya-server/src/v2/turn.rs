@@ -23,7 +23,7 @@ use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
 use hya_engine::attachments::PromptAttachment;
 use hya_proto::{FinishReason, MessageId, ModelRef, SessionId};
-use hya_runtime_abi::TurnStart;
+use hya_tool::host_runtime::TurnStart;
 
 use super::V2Error;
 use super::session::parse_session;
@@ -742,7 +742,7 @@ mod admission_tests {
 
     async fn fixture_with_store(
         store: hya_store::SessionStore,
-        stop_hook: Option<Arc<dyn hya_runtime_abi::NativeHook>>,
+        stop_hook: Option<Arc<dyn hya_tool::host_runtime::NativeHook>>,
     ) -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
@@ -816,17 +816,17 @@ mod admission_tests {
     struct SlowStop(tokio::sync::Notify);
 
     #[async_trait::async_trait]
-    impl hya_runtime_abi::NativeHook for SlowStop {
+    impl hya_tool::host_runtime::NativeHook for SlowStop {
         fn id(&self) -> &str {
             "slow-stop"
         }
-        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-            &[hya_runtime_abi::HookPoint::TurnStop]
+        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+            &[hya_tool::host_runtime::HookPoint::TurnStop]
         }
         async fn turn_stop(
             &self,
-            _: hya_runtime_abi::NativeTurnStopInput,
-        ) -> Result<bool, hya_runtime_abi::HostError> {
+            _: hya_tool::host_runtime::NativeTurnStopInput,
+        ) -> Result<bool, hya_tool::host_runtime::HostError> {
             self.0.notify_one();
             std::future::pending().await
         }
@@ -1078,17 +1078,17 @@ mod admission_tests {
     }
 
     #[async_trait::async_trait]
-    impl hya_runtime_abi::NativeHook for HeldStop {
+    impl hya_tool::host_runtime::NativeHook for HeldStop {
         fn id(&self) -> &str {
             "held-stop"
         }
-        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-            &[hya_runtime_abi::HookPoint::TurnStop]
+        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+            &[hya_tool::host_runtime::HookPoint::TurnStop]
         }
         async fn turn_stop(
             &self,
-            _: hya_runtime_abi::NativeTurnStopInput,
-        ) -> Result<bool, hya_runtime_abi::HostError> {
+            _: hya_tool::host_runtime::NativeTurnStopInput,
+        ) -> Result<bool, hya_tool::host_runtime::HostError> {
             self.entered.notify_one();
             self.resume.notified().await;
             Ok(false)

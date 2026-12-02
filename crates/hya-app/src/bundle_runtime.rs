@@ -430,6 +430,9 @@ pub(crate) async fn prepare_source(
     let mut claims = bundle_schema_claims(id, schemas, bundle.tools())
         .map_err(|error| invalid("prepare bundle schema claims", error))?;
     let mut exports = Vec::new();
+    if let Some(runtime) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
+        hya_bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
+    }
     let mut owner = BundleOwner {
         plugin: None,
         _native_v3: (startup_native_hooks.is_none() && hya_tool_loader::is_v3_bundle(bundle))
@@ -912,7 +915,7 @@ for line in sys.stdin:
             let native = prepare_package(BundleSource::new(
                 "native-executable",
                 vec![
-                    SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/native-run, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 1, library: bin/provider }\nassets: [{ id: a-shared-source, path: bin/provider }]\n"),
+                    SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/native-run, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: bin/provider }\nassets: [{ id: a-shared-source, path: bin/provider }]\n"),
                     SourceFile::new("bin/provider", b"#!/bin/sh\nprintf native-ok\n"),
                 ],
             ))

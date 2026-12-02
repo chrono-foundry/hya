@@ -22,4 +22,4 @@ agents:
   private: true
   role: subagent
   prompt: prompts/reviewer.md
-runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }
+runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }

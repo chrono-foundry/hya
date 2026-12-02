@@ -2,7 +2,7 @@
 //! holding their per-file write lock.
 //!
 //! Core has no knowledge of domain post-processing tools; native bundles
-//! register [`PostWriteNormalizer`] implementations through ABI v2, and the
+//! register [`PostWriteNormalizer`] adapters, and the
 //! host attaches them to [`crate::ToolCtx::extensions`] as a
 //! [`PostWritePlane`].
 
@@ -10,10 +10,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-
-/// Source bytes of this module hashed into the lockstep native ABI v2 digest.
-#[doc(hidden)]
-pub const NATIVE_ABI_SOURCE: &[u8] = include_bytes!("post_write.rs");
 
 /// Result of running one or more [`PostWriteNormalizer`] callbacks against a
 /// written file.

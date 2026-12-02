@@ -1271,8 +1271,8 @@ mod tests {
 
             async fn session_start(
                 &self,
-                _: hya_runtime_abi::NativeSessionLifecycleInput,
-            ) -> Result<(), hya_runtime_abi::HostError> {
+                _: hya_tool::host_runtime::NativeSessionLifecycleInput,
+            ) -> Result<(), hya_tool::host_runtime::HostError> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }

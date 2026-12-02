@@ -8,7 +8,7 @@ use hya_native_v3_wire::{
     rpc::{CallError, Encoded, FrameBatch, Packet, WireMessage},
     wire::{self as w, host as h},
 };
-use hya_runtime_abi as abi;
+use hya_tool::host_runtime as abi;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 

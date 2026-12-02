@@ -1,7 +1,7 @@
 //! One ordered hook chain per dispatch site (ADR-0040).
 //!
 //! Every hook source (a native bundle, a JS bundle through the plugin host,
-//! or a core built-in) is an [`hya_runtime_abi::NativeHook`]. A [`HookChain`]
+//! or a core built-in) is an [`hya_tool::host_runtime::NativeHook`]. A [`HookChain`]
 //! holds [`HookEntry`] values in dispatch order; an entry adds the scope (which
 //! hook names it admits, whether it sees events) and keeps its source alive.
 //! Tool hooks share immutable payloads through the host dispatch model.
@@ -20,7 +20,7 @@ pub(crate) use activation::{
     scope_activation_hooks, scope_optional_activation_hooks,
 };
 pub use chain::{HookChain, HookEntry, ScopedHook};
-pub use hya_runtime_abi::{
+pub use hya_tool::host_runtime::{
     HeadlessRunPhase, HookPoint, NativeChatParamsInput, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
     NativeCompactionDecision, NativeCompactionTrigger, NativeHeadlessRunInput, NativeHook,

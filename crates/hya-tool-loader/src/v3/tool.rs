@@ -94,7 +94,7 @@ pub fn register_v3_tools(
             )
         })
         .collect();
-    crate::v2_tools::register_native_tools(
+    crate::tool_descriptors::register_native_tools(
         registry,
         bundle,
         tools
@@ -147,7 +147,7 @@ fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, 
             .iter()
             .find(|tool| tool.local_id == schema.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", schema.name))?;
-        let descriptor = crate::v2_tools::descriptor_value(resource)?;
+        let descriptor = crate::tool_descriptors::descriptor_value(resource)?;
         let schema = ToolSchema {
             name: schema.name.clone().into(),
             description: schema.description.clone(),
@@ -343,7 +343,7 @@ impl Tool for NativeTool {
                         metadata.stager.clone().map(|stager| {
                             Arc::new(move |event, receipt| {
                                 stager(event, receipt)
-                                    .map_err(hya_runtime_abi::HostError::InvalidInput)
+                                    .map_err(hya_tool::host_runtime::HostError::InvalidInput)
                             }) as Arc<EventStager>
                         }),
                         metadata.raw_input.clone(),

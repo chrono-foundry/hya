@@ -1,12 +1,9 @@
-//! The one load path of a native ABI v2 bundle, first-party or installed:
-//! read the bundle's `resources.tools` descriptors, load its library, and
-//! register the tools it exports under those descriptors.
+//! Shared tool descriptor parsing and native tool registration.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hya_bundle::{Bundle, PreparedNativeCapability, PreparedResource};
-use hya_runtime_abi::{AbiError, HostRuntime, NativeRegistrations};
+use hya_bundle::{Bundle, PreparedResource};
 use hya_tool::ResolvedTool;
 use hya_tool::effects::{
     EffectClass, EffectSelector, Exclusivity, ToolCallEffects, apply_patch_effects,
@@ -14,8 +11,6 @@ use hya_tool::effects::{
 use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry, ToolViewFlags};
 use serde::Deserialize;
 use serde_json::Value;
-
-use crate::v2::{load_v2, load_v2_from_path};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -208,6 +203,7 @@ fn origin(identity: &str) -> &'static str {
 /// A name another bundle already registered is resolved by `overrides`, never
 /// by load order: exactly one of the two must declare `overrides: <the
 /// other>` (`hya/bare` for a standard tool), and that one's tool is kept.
+#[cfg(test)]
 fn register_declared(
     registry: &ToolRegistry,
     identity: &str,
@@ -385,148 +381,13 @@ fn register_declared_with_queries(
     Ok(())
 }
 
-/// Reject provider kinds from a bundle whose manifest does not declare the
-/// `providers` capability; provider kinds are collected only from bundles
-/// that declare it, so they would otherwise be dropped silently.
-pub(crate) fn check_declared_providers(
-    bundle: &Bundle,
-    regs: &NativeRegistrations,
-) -> Result<(), String> {
-    let declared = bundle.runtime().is_some_and(|runtime| {
-        runtime
-            .capabilities
-            .contains(&PreparedNativeCapability::Providers)
-    });
-    if regs.providers.is_empty() || declared {
-        return Ok(());
-    }
-    Err(format!(
-        "{} registers providers but does not declare the providers capability",
-        bundle.identity().id
-    ))
-}
-
-/// Why a native bundle did not load.
-#[derive(Debug)]
-pub enum LoadError {
-    /// Its library is missing, or fails the ABI check or registration.
-    Library {
-        /// The bundle id.
-        bundle: String,
-        /// What loading the library reported.
-        error: AbiError,
-    },
-    /// The bundle breaks a loader rule: it is unknown, carries no library,
-    /// a descriptor is malformed, its exported tools or provider kinds differ
-    /// from what it declares, or a shared tool name is not settled.
-    Bundle(String),
-}
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Library { bundle, error } => write!(f, "load {bundle}: {error}"),
-            Self::Bundle(detail) => f.write_str(detail),
-        }
-    }
-}
-
-impl std::error::Error for LoadError {}
-
-/// Stage the library an installed package carries (`runtime.library`).
-fn packaged_library(bundle: &Bundle, library: &str) -> Result<std::path::PathBuf, String> {
-    let identity = bundle.identity().id.as_str();
-    let resource = bundle
-        .extensions()
-        .iter()
-        .find(|resource| resource.source_path == library && resource.binary_base64.is_some())
-        .ok_or_else(|| format!("{identity}: package carries no library at {library}"))?;
-    let payload = resource
-        .source_bytes()
-        .map_err(|error| format!("{identity}: {error}"))?;
-    let filename = std::path::Path::new(library)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| format!("{identity}: invalid library path {library}"))?;
-    crate::library::stage_library(&payload, filename)
-}
-
-/// Load the native ABI v2 bundle `bundle` and register its tools into
-/// `registry` under its `resources.tools` descriptors, returning its other
-/// registrations (services, hooks, rewriters, APIs, reducers, URI handlers,
-/// drivers, hook points).
-///
-/// A package that carries its library (`runtime.library`) loads that library;
-/// any other bundle loads the lockstep library built beside the executable.
-///
-/// # Errors
-/// The library is missing or fails the ABI check or registration, its
-/// exported tools differ from the declared ones, a descriptor is malformed, a
-/// name is kernel-exclusive or already registered, or a name two bundles
-/// export is not settled by exactly one `overrides`.
-pub fn load_native_bundle(
-    registry: &ToolRegistry,
-    bundle: &Bundle,
-    runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, LoadError> {
-    let identity = bundle.identity().id.as_str();
-    let declared = declared_tools(bundle).map_err(LoadError::Bundle)?;
-    let loaded = match bundle
-        .runtime()
-        .and_then(|runtime| runtime.library.as_deref())
-    {
-        Some(library) => {
-            let staged = packaged_library(bundle, library).map_err(LoadError::Bundle)?;
-            let loaded = load_v2_from_path(identity, &staged, runtime);
-            crate::library::remove_staged_temp(&staged);
-            loaded
-        }
-        None => load_v2(identity, runtime),
-    };
-    let mut regs = loaded.map_err(|error| LoadError::Library {
-        bundle: identity.to_string(),
-        error,
-    })?;
-    check_declared_providers(bundle, &regs).map_err(LoadError::Bundle)?;
-    let tools = std::mem::take(&mut regs.tools);
-    register_declared(registry, identity, declared, tools).map_err(LoadError::Bundle)?;
-    Ok(regs)
-}
-
-/// Load an installed native ABI v2 bundle, which must carry
-/// its library, through [`load_native_bundle`].
-///
-/// # Errors
-/// The bundle carries no library, or [`load_native_bundle`] fails.
-pub fn load_installed_native_bundle(
-    registry: &ToolRegistry,
-    bundle: &Bundle,
-    runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, LoadError> {
-    if bundle
-        .runtime()
-        .and_then(|runtime| runtime.library.as_deref())
-        .is_none()
-    {
-        return Err(LoadError::Bundle(format!(
-            "{}: native runtime declares no `library`",
-            bundle.identity().id
-        )));
-    }
-    load_native_bundle(registry, bundle, runtime)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
     use async_trait::async_trait;
-    use hya_bundle::{BundleError, BundleSource, SourceFile};
-    use hya_bundle_prepare::prepare_package;
     use hya_proto::{ToolName, ToolSchema};
-    use hya_provider::ProviderKindEntry;
-    use hya_provider_test_support::stub_protocol;
     use hya_tool::{ToolCtx, ToolError};
 
     struct Named(&'static str);
@@ -885,44 +746,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("declare"), "{error}");
-    }
-
-    fn native_bundle(capabilities: &str) -> Result<Bundle, BundleError> {
-        let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 2\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
-        );
-        let source = BundleSource::new(
-            "provider-demo",
-            vec![
-                SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                SourceFile::new("native/Cargo.toml", b"[package]\nname = \"p\"\n".as_slice()),
-            ],
-        );
-        Ok(prepare_package(source)?.bundles()[0].clone())
-    }
-
-    #[test]
-    fn rejects_providers_without_declared_capability() -> Result<(), BundleError> {
-        let mut regs = NativeRegistrations::new();
-        assert_eq!(
-            check_declared_providers(&native_bundle("tools")?, &regs),
-            Ok(())
-        );
-        regs.providers.push(ProviderKindEntry {
-            protocol: stub_protocol("demo"),
-            auth_flow: None,
-        });
-        assert_eq!(
-            check_declared_providers(&native_bundle("tools")?, &regs),
-            Err(
-                "acme/provider-demo registers providers but does not declare the providers capability"
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            check_declared_providers(&native_bundle("providers, tools")?, &regs),
-            Ok(())
-        );
-        Ok(())
     }
 }

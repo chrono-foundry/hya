@@ -5,12 +5,29 @@
 Port a v2 native bundle by keeping its domain logic, schemas and durable
 event formats, then replacing its registration, host access and live
 execution adapters. The v3 boundary uses scoped in-process RPC for control
-and batched conduits for observations and completions. Both native ABI
-majors can load in the same host during the transition. This guide covers
-bundle code and publication. For host settings, see the separate guide to
+and batched conduits for observations and completions. Native ABI v3 is the supported runtime. This guide covers bundle code and publication, plus the one-time host cutover. For host settings, see the separate guide to
 [migrating Config v2 to v3](../guide/migration-v2-to-v3.md).
 
 ## Usage
+
+### Upgrade an installed host and its bundles
+
+From Hya 0.55.x, use the installer for the first release that requires ABI
+v3. Older `hya update` builds may expect the lockstep identity fields and
+parse replacement packages with the legacy loader. Use your existing
+installation prefix and preserve the installed registry.
+
+```sh
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare --prefix "$HOME/.local"
+hya bundle list --scope user
+hya bundle upgrade --all -y
+```
+
+`--bare` skips profile installation so the upgrade command can replace
+existing records in place, including at equal SemVer. Point `--registry`
+to your mirror if needed. Use `hya bundle remove ID -y` for a retired
+bundle you no longer use. For a locally authored bundle, rebuild and
+package it with the v3 SDK before reinstalling it.
 
 ### Registration and tool execution
 
@@ -234,12 +251,8 @@ hya bundle install ./bundle.hyabundle -y
 ```
 
 Publish v3 artifacts through Registry v2, discovered at
-`/.well-known/hya-registry-v2.json` with routes under `/v2/**`. For a
-release supporting both ABI majors, list both artifacts in the v2 manifest.
-Registry v1 discovery and `/v1/**` are **deprecated** as of the ABI v3
-transition release. Keep their existing v2 artifact metadata compatible
-with Hya 0.53.0 through 0.55.x. New clients warn on deprecated routes.
-The ABI v2 sunset release retires official v1 routes and v1 client support.
+`/.well-known/hya-registry-v2.json` with routes under `/v2/**`. Official v1
+files are deprecated and sunset with the HT-19.2 release.
 See the [Registry protocol](registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 ## Interface definitions

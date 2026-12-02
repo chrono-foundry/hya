@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use hya_proto::{Envelope, MessageId, ModelRef, PartId};
-use hya_runtime_abi::NativeHook;
+use hya_tool::host_runtime::NativeHook;
 #[cfg(target_os = "linux")]
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;

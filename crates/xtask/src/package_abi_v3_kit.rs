@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use flate2::{Compression, GzBuilder, read::GzDecoder};
-use hya_runtime_abi::{ABI_SEMVER, TARGET_TRIPLE};
+use hya_version::{ABI_VERSION, TARGET};
 
 pub(crate) const RUNNER: &str = "hya-abi-v3-conformance";
 
@@ -50,11 +50,9 @@ pub(crate) fn package(root: &Path, out: &Path, runner: &Path) -> Result<PathBuf>
         header.set_size(file.metadata()?.len());
         tar.append_data(&mut header, entry, file)?;
     }
-    crate::package_abi_sdk::append_tree(&mut tar, root, Path::new("proto/hya/native/v3"))?;
+    crate::package_abi_v3_sdk::append_tree(&mut tar, root, Path::new("proto/hya/native/v3"))?;
     tar.into_inner()?.finish()?;
-    let path = out.join(format!(
-        "hya-abi-v3-kit-{ABI_SEMVER}-{TARGET_TRIPLE}.tar.gz"
-    ));
+    let path = out.join(format!("hya-abi-v3-kit-{ABI_VERSION}-{TARGET}.tar.gz"));
     archive.persist(&path)?;
     Ok(path)
 }

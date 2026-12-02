@@ -4,7 +4,7 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderRouter, ReasoningEffort,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::{TurnRouteFailureClass, TurnRouteOutcome};
+use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 use std::sync::Mutex;
 
 #[derive(Default)]

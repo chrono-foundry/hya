@@ -167,11 +167,13 @@ fn hook_context(session: hya_proto::SessionId) -> hya_engine::hooks::ChatParamsC
     }
 }
 
+#[cfg(unix)]
 async fn workspace_chat_params() -> (
     hya_engine::HookChain,
     hya_proto::SessionId,
     Arc<hya_engine::SessionEngine>,
     tempfile::TempDir,
+    Arc<hya_tool_loader::LoadedV3>,
 ) {
     use crate::host_runtime::AppHostRuntime;
     use hya_engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
@@ -179,7 +181,7 @@ async fn workspace_chat_params() -> (
     use hya_tool::{PermissionPlane, PermissionRules};
     use std::path::PathBuf;
 
-    let library = PathBuf::from(std::env::var_os("HYA_BENCH_WORKSPACE_LIB").unwrap());
+    let archive = PathBuf::from(std::env::var_os("HYA_BENCH_WORKSPACE_PACKAGE").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
     std::fs::create_dir(dir.path().join("docs")).unwrap();
@@ -226,20 +228,28 @@ async fn workspace_chat_params() -> (
         Arc::new(CategoryRegistry::default()),
     ));
     host.attach_engine(&engine);
-    let registrations =
-        hya_tool_loader::load_v2_from_path("hya/workspace-files", &library, host).unwrap();
-    let chain = HookChain::of_hooks(registrations.hooks);
+    let package = hya_bundle::inspect_public_package(&std::fs::read(archive).unwrap()).unwrap();
+    let bundle = &package.bundles()[0];
+    let (loaded, _, _) = crate::native_v3::load(bundle, &host).unwrap();
+    let loaded = Arc::new(loaded);
+    host.register_native_generation(bundle, &loaded);
+    let mut chain = HookChain::default();
+    for entry in crate::native_v3::hooks::entries(bundle, &loaded, &host, false).unwrap() {
+        chain.push(entry);
+    }
     assert!(chain.handles(hya_engine::HookPoint::ChatParams));
-    (chain, session, engine, dir)
+    (chain, session, engine, dir, loaded)
 }
 
+#[cfg(unix)]
 #[path = "request_setup_perf_tests.rs"]
 mod request_setup;
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "serial release baseline; requires HYA_BENCH_WORKSPACE_LIB"]
+#[ignore = "serial release baseline; requires HYA_BENCH_WORKSPACE_PACKAGE"]
 async fn read_in_code_workspace_chat_params() {
-    let (chain, session, _engine, _dir) = workspace_chat_params().await;
+    let (chain, session, _engine, _dir, _loaded) = workspace_chat_params().await;
     let chain = Arc::new(chain);
 
     for bytes in [1_200_000, 2_400_000] {
@@ -310,7 +320,7 @@ fn chat_context(bytes: usize) -> hya_provider::CompletionRequest {
 async fn native_params_only_keeps_large_context_in_place() {
     use async_trait::async_trait;
     use hya_engine::{HookChain, HookPoint, NativeHook};
-    use hya_runtime_abi::{HostError, NativeChatParamsInput};
+    use hya_tool::host_runtime::{HostError, NativeChatParamsInput};
     use serde_json::{Value, json};
 
     struct References;

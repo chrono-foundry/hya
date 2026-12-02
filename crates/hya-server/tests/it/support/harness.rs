@@ -174,15 +174,16 @@ impl hya_engine::NativeHook for DirectShellStandIn {
     fn id(&self) -> &str {
         "direct-shell-stand-in"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::CommandExecuteBefore]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::CommandExecuteBefore]
     }
     async fn command_execute_before(
         &self,
-        input: hya_runtime_abi::NativeCommandBeforeInput,
-    ) -> Result<hya_runtime_abi::NativeCommandBeforeOutcome, hya_runtime_abi::HostError> {
-        use hya_runtime_abi::NativeCommandBeforeOutcome;
-        if input.command != hya_runtime_abi::SHELL_COMMAND {
+        input: hya_tool::host_runtime::NativeCommandBeforeInput,
+    ) -> Result<hya_tool::host_runtime::NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError>
+    {
+        use hya_tool::host_runtime::NativeCommandBeforeOutcome;
+        if input.command != hya_tool::host_runtime::SHELL_COMMAND {
             return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
         }
         Ok(NativeCommandBeforeOutcome::ExecuteUserTool {

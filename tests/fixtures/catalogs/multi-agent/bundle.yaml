@@ -24,4 +24,4 @@ agents:
 - path: agents/hya-task.md
 - path: agents/hya-scout.md
 - path: agents/hya-reviewer.md
-runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }
+runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }

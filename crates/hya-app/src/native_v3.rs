@@ -30,7 +30,7 @@ pub(crate) use exports::Service;
 
 pub(crate) fn load_read_only(
     bundle: &Bundle,
-    host: Arc<dyn hya_runtime_abi::HostRuntime>,
+    host: Arc<dyn hya_tool::host_runtime::HostRuntime>,
 ) -> Result<LoadedV3, V3LoadError> {
     let loaded = hya_tool_loader::load_bundle_v3_with_host(
         bundle,
@@ -73,11 +73,7 @@ pub(crate) fn load_scoped(
 pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
-) -> anyhow::Result<(
-    LoadedV3,
-    hya_runtime_abi::NativeRegistrations,
-    Vec<Arc<Service>>,
-)> {
+) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
     load_with_governor(bundle, host, None)
 }
 
@@ -85,11 +81,7 @@ pub(crate) fn load_with_governor(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
     governor: Option<&Arc<governor::Control>>,
-) -> anyhow::Result<(
-    LoadedV3,
-    hya_runtime_abi::NativeRegistrations,
-    Vec<Arc<Service>>,
-)> {
+) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
@@ -115,14 +107,14 @@ pub(crate) fn load_with_governor(
 fn require(
     bundle: &Bundle,
     capability: hya_bundle::PreparedNativeCapability,
-) -> Result<(), hya_runtime_abi::HostError> {
+) -> Result<(), hya_tool::host_runtime::HostError> {
     if bundle
         .runtime()
         .is_some_and(|runtime| runtime.capabilities.contains(&capability))
     {
         return Ok(());
     }
-    Err(hya_runtime_abi::HostError::InvalidInput(format!(
+    Err(hya_tool::host_runtime::HostError::InvalidInput(format!(
         "{} registers an export without the {capability:?} capability",
         bundle.identity().id,
     )))
@@ -130,7 +122,7 @@ fn require(
 
 use hya_native_v3_wire::rpc::{CallError, Encoded, Method, WireMessage};
 use hya_proto::SessionId;
-use hya_runtime_abi::HostError;
+use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -454,3 +446,11 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) mod conformance;
+
+#[derive(Default)]
+pub(crate) struct Registrations {
+    pub rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
+    pub post_write_normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
+    pub uri_schema_handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,
+    pub drivers: Vec<Arc<dyn hya_tool::host_runtime::NativeDriver>>,
+}

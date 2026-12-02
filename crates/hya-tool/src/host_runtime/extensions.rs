@@ -1,6 +1,6 @@
-//! Native bundle extension traits registered through ABI v2.
+//! Native bundle extension traits used by the host.
 //!
-//! Alongside [`hya_tool::Tool`] and [`hya_tool::rewrite::Rewriter`], native
+//! Alongside [`crate::Tool`] and [`crate::rewrite::Rewriter`], native
 //! bundles may register lifecycle services, runtime hooks, bundle HTTP/gRPC API
 //! handlers, event projection reducers, custom URI scheme handlers, and
 //! drivers.
@@ -9,19 +9,19 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::{Action, Decision, Resource};
 use async_trait::async_trait;
 use hya_proto::bundle::{ApiMethod, ApiScope};
 use hya_proto::{
-    ActorClaim, AgentName, Envelope, EventSeq, FinishCause, FinishReason, MessageId, ModelRef,
-    PartId, SessionId, ToolCallId,
+    ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
+    SessionId, ToolCallId,
 };
-use hya_tool::{Action, Decision, Resource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::HostError;
-use crate::host::HostRuntime;
+use super::error::HostError;
+use super::host::HostRuntime;
 
 // ---------------------------------------------------------------------------
 // NativeService
@@ -864,76 +864,6 @@ pub trait NativeBundleApiHandler: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// ProjectionReducer
-// ---------------------------------------------------------------------------
-
-/// Metadata and payload of an `Event::Extension` passed to [`ProjectionReducer::apply`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExtensionEventContext {
-    /// Session owning the event log.
-    pub session: SessionId,
-    /// Monotonic durable sequence number.
-    pub seq: EventSeq,
-    /// Event timestamp in Unix epoch milliseconds.
-    pub ts_millis: i64,
-    /// Owning bundle identity.
-    pub bundle: String,
-    /// Bundle-defined extension event kind string.
-    pub kind: String,
-    /// Extension event JSON payload.
-    pub payload: Value,
-}
-
-/// A tool output an extension event replaces in later requests: the host
-/// records `output` as the tool part's `PartProjection::Tool::eviction_notice`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolOutputOverride {
-    /// Tool part whose output is replaced.
-    pub part: PartId,
-    /// Text sent in place of the output.
-    pub output: String,
-}
-
-/// Folds bundle-owned `Event::Extension` records into `Projection` extension JSON state.
-pub trait ProjectionReducer: Send + Sync {
-    /// Owning bundle identity (key under `Projection::extensions`).
-    fn bundle_id(&self) -> &str;
-
-    /// Monotonic schema/fold version for this reducer's state.
-    ///
-    /// Included in projection snapshot signatures alongside `(owner_id,
-    /// owner_present)` so changing fold semantics invalidates cached snapshots.
-    fn schema_version(&self) -> u32 {
-        1
-    }
-
-    /// Initial JSON state before any extension events are applied.
-    fn initial_state(&self) -> Value {
-        Value::Null
-    }
-
-    /// Fold one extension event into `state` deterministically and idempotently.
-    ///
-    /// On `Err` the host keeps `state` as `apply` left it, so a reducer that
-    /// edits in place may leave the edits made before the error.
-    fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError>;
-
-    /// Tool outputs `event` replaces in the transcript, applied by the host
-    /// after [`Self::apply`] succeeds. Deterministic, like `apply`.
-    fn tool_output_overrides(&self, event: &ExtensionEventContext) -> Vec<ToolOutputOverride> {
-        let _ = event;
-        Vec::new()
-    }
-
-    /// Other bundles whose events the host also passes to [`Self::apply`]
-    /// (with `event.bundle` naming the owner), folding into this reducer's
-    /// state only.
-    fn observed_bundles(&self) -> &[&str] {
-        &[]
-    }
-}
-
-// ---------------------------------------------------------------------------
 // UriSchemaHandler
 // ---------------------------------------------------------------------------
 
@@ -992,8 +922,8 @@ pub trait UriSchemaHandler: Send + Sync {
     }
 }
 
-/// Adapts an ABI v2 [`UriSchemaHandler`] into `hya_tool::handle::DynamicUriHandler`
-/// for registration on [`hya_tool::handle::HandleRouter`].
+/// Adapts a host-side [`UriSchemaHandler`] into `crate::handle::DynamicUriHandler`
+/// for registration on [`crate::handle::HandleRouter`].
 pub struct UriSchemaHandleAdapter {
     handler: Arc<dyn UriSchemaHandler>,
     runtime: Option<Arc<dyn HostRuntime>>,
@@ -1007,28 +937,28 @@ impl UriSchemaHandleAdapter {
     }
 }
 
-/// Adapt an ABI v2 [`UriSchemaHandler`] into a [`hya_tool::handle::DynamicUriHandler`]
-/// ready for [`hya_tool::handle::HandleRouter::with_uri_handler`] or
-/// [`hya_tool::ToolCtx::with_uri_handler`].
+/// Adapt a host-side [`UriSchemaHandler`] into a [`crate::handle::DynamicUriHandler`]
+/// ready for [`crate::handle::HandleRouter::with_uri_handler`] or
+/// [`crate::ToolCtx::with_uri_handler`].
 #[must_use]
 pub fn adapt_uri_schema_handler(
     handler: Arc<dyn UriSchemaHandler>,
     runtime: Option<Arc<dyn HostRuntime>>,
-) -> Arc<dyn hya_tool::handle::DynamicUriHandler> {
+) -> Arc<dyn crate::handle::DynamicUriHandler> {
     Arc::new(UriSchemaHandleAdapter::new(handler, runtime))
 }
 
-fn map_host_error_to_handle_error(error: HostError) -> hya_tool::handle::HandleError {
+fn map_host_error_to_handle_error(error: HostError) -> crate::handle::HandleError {
     match error {
-        HostError::NotFound(msg) => hya_tool::handle::HandleError::NotFound(msg),
-        HostError::InvalidInput(msg) => hya_tool::handle::HandleError::MalformedPath(msg),
-        HostError::PermissionDenied(msg) => hya_tool::handle::HandleError::PermissionDenied(msg),
-        other => hya_tool::handle::HandleError::Handler(other.to_string()),
+        HostError::NotFound(msg) => crate::handle::HandleError::NotFound(msg),
+        HostError::InvalidInput(msg) => crate::handle::HandleError::MalformedPath(msg),
+        HostError::PermissionDenied(msg) => crate::handle::HandleError::PermissionDenied(msg),
+        other => crate::handle::HandleError::Handler(other.to_string()),
     }
 }
 
 #[async_trait]
-impl hya_tool::handle::DynamicUriHandler for UriSchemaHandleAdapter {
+impl crate::handle::DynamicUriHandler for UriSchemaHandleAdapter {
     fn scheme(&self) -> &str {
         self.handler.scheme()
     }
@@ -1039,9 +969,9 @@ impl hya_tool::handle::DynamicUriHandler for UriSchemaHandleAdapter {
 
     async fn read(
         &self,
-        ctx: hya_tool::handle::DynamicUriCtx<'_>,
+        ctx: crate::handle::DynamicUriCtx<'_>,
         uri: &str,
-    ) -> Result<hya_tool::handle::DynamicUriContent, hya_tool::handle::HandleError> {
+    ) -> Result<crate::handle::DynamicUriContent, crate::handle::HandleError> {
         let content = self
             .handler
             .read(
@@ -1055,7 +985,7 @@ impl hya_tool::handle::DynamicUriHandler for UriSchemaHandleAdapter {
             )
             .await
             .map_err(map_host_error_to_handle_error)?;
-        Ok(hya_tool::handle::DynamicUriContent {
+        Ok(crate::handle::DynamicUriContent {
             body: content.body,
             media_type: content.media_type,
             metadata: content.metadata,
@@ -1064,10 +994,10 @@ impl hya_tool::handle::DynamicUriHandler for UriSchemaHandleAdapter {
 
     async fn write(
         &self,
-        ctx: hya_tool::handle::DynamicUriCtx<'_>,
+        ctx: crate::handle::DynamicUriCtx<'_>,
         uri: &str,
         content: &str,
-    ) -> Result<Value, hya_tool::handle::HandleError> {
+    ) -> Result<Value, crate::handle::HandleError> {
         self.handler
             .write(
                 UriResolveCtx {

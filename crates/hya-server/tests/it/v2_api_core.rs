@@ -306,16 +306,16 @@ struct RecordingWorkflowApiHandler {
 }
 
 #[async_trait::async_trait]
-impl hya_runtime_abi::NativeBundleApiHandler for RecordingWorkflowApiHandler {
+impl hya_tool::host_runtime::NativeBundleApiHandler for RecordingWorkflowApiHandler {
     fn id(&self) -> &str {
         "hya/workflow"
     }
 
-    fn endpoints(&self) -> &[hya_runtime_abi::NativeApiEndpoint] {
-        static ENDPOINTS: std::sync::OnceLock<Vec<hya_runtime_abi::NativeApiEndpoint>> =
+    fn endpoints(&self) -> &[hya_tool::host_runtime::NativeApiEndpoint] {
+        static ENDPOINTS: std::sync::OnceLock<Vec<hya_tool::host_runtime::NativeApiEndpoint>> =
             std::sync::OnceLock::new();
         ENDPOINTS.get_or_init(|| {
-            vec![hya_runtime_abi::NativeApiEndpoint {
+            vec![hya_tool::host_runtime::NativeApiEndpoint {
                 id: "list_workflows".to_owned(),
                 method: hya_engine::ApiMethod::Get,
                 scope: hya_engine::ApiScope::Global,
@@ -327,15 +327,16 @@ impl hya_runtime_abi::NativeBundleApiHandler for RecordingWorkflowApiHandler {
 
     async fn handle(
         &self,
-        request: hya_runtime_abi::NativeBundleApiRequest,
-    ) -> Result<hya_runtime_abi::NativeBundleApiReply, hya_runtime_abi::HostError> {
+        request: hya_tool::host_runtime::NativeBundleApiRequest,
+    ) -> Result<hya_tool::host_runtime::NativeBundleApiReply, hya_tool::host_runtime::HostError>
+    {
         let scope = request
             .query
             .get("directory")
             .filter(|dir| !dir.is_empty())
             .map(std::path::PathBuf::from);
         self.seen.lock().unwrap().push(scope);
-        Ok(hya_runtime_abi::NativeBundleApiReply {
+        Ok(hya_tool::host_runtime::NativeBundleApiReply {
             status: 200,
             body: json!({ "workflows": [] }),
         })

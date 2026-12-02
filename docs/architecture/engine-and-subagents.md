@@ -1,6 +1,6 @@
 # Session Engine, Subagents & Channels
 
-`crates/hya-engine` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v2 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
+`crates/hya-engine` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v3 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
 
 ---
 
@@ -16,7 +16,7 @@ When a prompt, slash command, or shell turn enters `SessionEngine`:
 
 ## 2. Episodic Resident Subagents (`hya/multi-agent`)
 
-Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), provided by the official `hya/multi-agent` bundle over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
+Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), provided by the official `hya/multi-agent` bundle over Native ABI v3. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
 
 ```mermaid
 stateDiagram-v2
@@ -25,7 +25,7 @@ stateDiagram-v2
     Archived --> ActiveEpisode: Parent sends mail on #DM<br/>agent_restarted(epoch+1) with system prompt + prior Handoff + DM
 ```
 
-The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
+The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built against `hya-bundle-sdk` (Native ABI v3) and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
 
 ### Key invariants
 
@@ -50,7 +50,7 @@ Inter-agent mail is event-sourced on the **team-root** session's `event_log` as 
 
 ## 4. Governed Execution (`hya/goal`, `hya/loop` & `hya/workflow`)
 
-- **Goal (`hya -p`, `hya/goal`) & Loop (`hya loop`, `hya/loop`) drivers:** Implemented as ABI v2 `NativeDriver`s (`hya/goal:goal`, `hya/loop:loop`) in native bundles running over `HostRuntime` where stop authority belongs strictly to budgets, stall detection, `--until`/`--while` shell exit codes, and independent evaluator/verifier sessions or hooks.
+- **Goal (`hya -p`, `hya/goal`) & Loop (`hya loop`, `hya/loop`) drivers:** Implemented as ABI v3 driver exports (`hya/goal:goal`, `hya/loop:loop`) in native bundles running over `HostRuntime` where stop authority belongs strictly to budgets, stall detection, `--until`/`--while` shell exit codes, and independent evaluator/verifier sessions or hooks.
 - **Durable Workflow executor (`hya/workflow`):** Compiles `*.hya.md` sources (project, user, and bundle `workflows/` assets) with its own `compile` module and runs the resulting `CompiledWorkflow` Stage DAGs on top of `HostTurnRunner` and `Event::Extension` (`extensions["hya/workflow"]`)—mapping anonymous Stages to one-shot episodes, `actor:` keys to persistent resident sessions woken by mail, and `mode: loop` Stages to fresh verifier sessions, exposed via `BundleApi` (`/workflows`, `/state`, `/command`).
 - **Sidecar wire contract:** Per-activation JavaScript sidecars and bundle processes speak newline-delimited JSON-RPC 2.0 using plugin protocol version 1 (`initialize` retains existing `protocol_version` and `host` fields, and the only activation-specific metadata is `{ activation_id, lifecycle }`).
 

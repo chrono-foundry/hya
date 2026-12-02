@@ -38,16 +38,12 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     );
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(info["hya_version"], hya_version::VERSION);
-    assert_eq!(info["target"], hya_runtime_abi::TARGET_TRIPLE);
-    assert_eq!(info["rustc"], hya_runtime_abi::RUSTC_VERSION);
-    assert_eq!(info["abi_version"], hya_runtime_abi::ABI_VERSION_V2);
+    assert_eq!(info["target"], hya_version::TARGET);
     assert_eq!(info["abi_major"], hya_tool_loader::ABI_VERSION_V3);
     for &(interface, id, revision) in hya_tool_loader::ABI_V3_REVISIONS {
         assert_eq!(info["interfaces"][interface], id);
         assert_eq!(info["revisions"][interface], revision);
     }
-    assert_eq!(info["abi_digest"], hya_runtime_abi::abi_digest_v2_hex());
-    assert_eq!(info["abi_id"], hya_runtime_abi::abi_id_v2());
 
     let output = std::process::Command::new(&hya)
         .args(["abi", "info"])
@@ -57,7 +53,7 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     assert!(
         stdout
             .lines()
-            .any(|line| line == format!("abi_id={}", hya_runtime_abi::abi_id_v2()))
+            .any(|line| line == format!("abi_semver={}", hya_version::ABI_VERSION))
     );
     Ok(())
 }

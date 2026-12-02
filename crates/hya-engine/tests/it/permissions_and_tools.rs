@@ -138,14 +138,14 @@ impl NativeHook for Approver {
     fn id(&self) -> &str {
         "Approver"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::PermissionApprove]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::PermissionApprove]
     }
 
     async fn permission_approve(
         &self,
         input: NativePermissionApproveInput,
-    ) -> Result<Option<Decision>, hya_runtime_abi::HostError> {
+    ) -> Result<Option<Decision>, hya_tool::host_runtime::HostError> {
         let allow = input.resource == hya_tool::Resource::Command("printf ok".into());
         self.seen.lock().unwrap().push(input);
         Ok(allow.then_some(Decision::AllowOnce))
@@ -567,14 +567,14 @@ impl NativeHook for HideHumanAnswerToolsWhenAlone {
         "test.hide-human-answer-tools"
     }
 
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::ToolVisibility]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::ToolVisibility]
     }
 
     async fn tool_visibility(
         &self,
         input: ToolVisibilityInput,
-    ) -> Result<ToolVisibilityOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<ToolVisibilityOutcome, hya_tool::host_runtime::HostError> {
         Ok(if input.interactive {
             ToolVisibilityOutcome::Preserve
         } else {
@@ -1033,14 +1033,14 @@ impl NativeHook for FormatAfterWrite {
         "test.format-after-write"
     }
 
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     async fn tool_execute_after(
         &self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         if input.tool == "write" && matches!(input.result, NativeToolResult::Ok { .. }) {
             let path = self.workdir.join(input.input["path"].as_str().unwrap());
             let text = std::fs::read_to_string(&path).unwrap();
@@ -1220,19 +1220,19 @@ impl NativeHook for CompactionTestHook {
     fn id(&self) -> &str {
         "CompactionTestHook"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::CompactionBefore,
-            hya_runtime_abi::HookPoint::CompactionAfter,
-            hya_runtime_abi::HookPoint::SessionStart,
-            hya_runtime_abi::HookPoint::SessionEnd,
+            hya_tool::host_runtime::HookPoint::CompactionBefore,
+            hya_tool::host_runtime::HookPoint::CompactionAfter,
+            hya_tool::host_runtime::HookPoint::SessionStart,
+            hya_tool::host_runtime::HookPoint::SessionEnd,
         ]
     }
 
     async fn compaction_before(
         &self,
         input: NativeCompactionBeforeInput,
-    ) -> Result<NativeCompactionDecision, hya_runtime_abi::HostError> {
+    ) -> Result<NativeCompactionDecision, hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
             .unwrap()
@@ -1248,7 +1248,7 @@ impl NativeHook for CompactionTestHook {
     async fn compaction_after(
         &self,
         input: NativeCompactionAfterInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
             .unwrap()
@@ -1259,7 +1259,7 @@ impl NativeHook for CompactionTestHook {
     async fn session_start(
         &self,
         input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
             .unwrap()
@@ -1270,7 +1270,7 @@ impl NativeHook for CompactionTestHook {
     async fn session_end(
         &self,
         input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
             .unwrap()

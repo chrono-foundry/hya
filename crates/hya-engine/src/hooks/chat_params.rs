@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use hya_proto::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use hya_provider::{CompletionRequest, ReasoningEffort};
-use hya_runtime_abi::HostError;
+use hya_tool::host_runtime::HostError;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 

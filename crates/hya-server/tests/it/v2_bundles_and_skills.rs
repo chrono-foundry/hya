@@ -452,7 +452,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
 
 #[tokio::test]
 async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
-    use hya_runtime_abi::{
+    use hya_tool::host_runtime::{
         HostError, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
         NativeBundleApiRequest,
     };

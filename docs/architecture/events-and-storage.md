@@ -58,15 +58,8 @@ inputs use a FIFO independent of the bounded client event ring. The tracker
 keeps one count per busy Project and updates the affected session and
 Project without folding projections or periodically sweeping sessions.
 
-Startup probes each existing session for Native ABI v2 service work.
-Subsequent turn boundaries, session titles, assistant-start observer
-completion, and extension events probe only their session. The tracker
-parks one cancellable `wait_service_work_idle(session)` future per active
-session. The tracker has no polling timer. A session-scoped notification
-wakes only the completed session's wait. ABI v2 services that broadcast
-through a shared notifier can also wake other sessions' pending predicates.
-Deletion cancels the affected wait and prevents late signals from reopening
-it. ABI v3 push leases can update the same service reference directly.
+Native ABI v3 services acquire and release session busy leases. Deletion
+cancels the affected wait and prevents late signals from reopening it.
 
 The wire fields are `SessionInfo.busy` and `ProjectInfo.busy` (booleans) and the
 global live payloads `sessionUpdated { busy }`, `sessionDeleted`, and
@@ -184,14 +177,10 @@ and replaces the entry only if its captured version is still current. The budget
 After materialization it keeps charging the earlier view until its readers
 release it.
 
-The host reducer adapter implements
-`ProjectionReducer::fold_extension_sparse(&self, state: &mut dyn ProjectionExtensionState, event: &Envelope) -> bool`.
-The adapter returns `true` after applying an extension event through
-`state.update_bundle` for each changed bundle and `state.replace_tool_outputs`
-for changed eviction notices. The default implementation returns `false`
-without mutating state, which requests the full `Projection` for reducers
-that need arbitrary access. Native bundles still use ABI v2
-`ProjectionReducer::apply` on their own JSON value.
+Native ABI v3 reducers fold batches into leased state. When a view is
+requested, the projection restores the reducer snapshot into the owning
+bundle’s `Projection::extensions` entry. The store retains generation leases
+and accounts for reducer heap and cached views.
 
 Idle projections are evicted in least recently used order. Turns and active
 services pin sessions through reference-counted guards. If an active projection

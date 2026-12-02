@@ -26,7 +26,6 @@ hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
 hya-engine = { workspace = true }
 hya-proto = { workspace = true }
-hya-runtime-abi = { workspace = true }
 hya-provider = { workspace = true }
 hya-provider-test-support = { workspace = true }
 hya-server = { workspace = true }

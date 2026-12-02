@@ -448,7 +448,7 @@ for line in sys.stdin:
 async fn native_and_plugin_hooks_dispatch_through_one_ordered_chain() {
     use async_trait::async_trait;
     use hya_engine::hooks::{HookChain, HookPoint, NativeMessageUserBeforeInput};
-    use hya_runtime_abi::HostError;
+    use hya_tool::host_runtime::HostError;
 
     struct Suffix(&'static str);
 

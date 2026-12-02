@@ -84,3 +84,5 @@ pub use tool::{
 
 /// Serialized byte budget for coding tool attachments.
 pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
+
+pub mod host_runtime;

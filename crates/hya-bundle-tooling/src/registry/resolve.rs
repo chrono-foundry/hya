@@ -9,7 +9,7 @@ use semver::{Version, VersionReq};
 
 use super::{
     RegistryArtifact, RegistryBundleManifest, RegistryBundleVersion, RegistryClient,
-    RegistryProfile, digest, qualified_id,
+    RegistryProfile, qualified_id,
 };
 
 /// A qualified bundle identifier with an optional exact SemVer pin.
@@ -42,12 +42,8 @@ impl FromStr for BundleSpec {
 pub struct ArtifactTarget {
     /// Rust target triple.
     pub target: String,
-    /// Lockstep native ABI version for v2 artifacts and source builds.
-    pub abi_version: u32,
     /// Whether this target can load ABI v3 artifacts.
     pub allow_v3: bool,
-    /// Lockstep ABI SHA-256 in hexadecimal.
-    pub abi_digest: String,
     /// Hya host release used to evaluate version requirements.
     pub hya_version: Version,
 }
@@ -59,10 +55,8 @@ impl ArtifactTarget {
     /// The compiled release version is invalid.
     pub fn current() -> anyhow::Result<Self> {
         Ok(Self {
-            target: hya_runtime_abi::TARGET_TRIPLE.into(),
-            abi_version: hya_runtime_abi::ABI_VERSION_V2,
+            target: hya_version::TARGET.into(),
             allow_v3: cfg!(unix),
-            abi_digest: hya_runtime_abi::abi_digest_v2_hex(),
             hya_version: hya_version::VERSION.parse()?,
         })
     }
@@ -74,9 +68,12 @@ pub enum RegistryError {
     /// No bundle manifest exists in the selected registries.
     #[error("bundle {0} was not found in the selected registries")]
     BundleNotFound(String),
+    /// Only retired native artifacts are available for this bundle.
+    #[error("{0}")]
+    RetiredNativeArtifact(hya_bundle::BundleError),
     /// No native archive was built for this exact host ABI.
     #[error(
-        "no native artifact for {bundle_id}@{version} on {target} with ABI {abi_digest} (source recipe: {has_source_recipe})"
+        "no native artifact for {bundle_id}@{version} on {target} with ABI v3 (source recipe: {has_source_recipe})"
     )]
     NoMatchingNativeArtifact {
         /// Requested bundle ID.
@@ -85,8 +82,6 @@ pub enum RegistryError {
         version: String,
         /// Requested Rust target.
         target: String,
-        /// Requested ABI digest.
-        abi_digest: String,
         /// Whether this version publishes a source recipe.
         has_source_recipe: bool,
     },
@@ -161,6 +156,9 @@ impl ResolvedBundle {
         let native = bundle
             .runtime()
             .filter(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native);
+        if let Some(runtime) = native {
+            hya_bundle::require_native_abi(&identity.id, runtime.abi_version)?;
+        }
         if self.version.runtime_kind == "native" {
             let native = native
                 .and_then(|runtime| runtime.native_artifact.as_ref())
@@ -232,7 +230,6 @@ fn select_artifact<'a>(
     manifest: &RegistryBundleManifest,
     release: &'a RegistryBundleVersion,
     target: &ArtifactTarget,
-    expected_digest: [u8; 32],
 ) -> anyhow::Result<Option<&'a RegistryArtifact>> {
     let mut matching = BTreeMap::new();
     let mut incompatible_v3 = None;
@@ -278,13 +275,6 @@ fn select_artifact<'a>(
                     }
                 }
             }
-            "native"
-                if major == Some(target.abi_version)
-                    && artifact.abi_digest.as_deref().map(digest).transpose()?
-                        == Some(expected_digest) =>
-            {
-                Some(target.abi_version)
-            }
             "native" => None,
             "static" | "js" | "process" | "tui" | "bun" => (artifact.target == "any").then_some(0),
             kind => anyhow::bail!("unsupported runtime kind {kind:?} in {}", manifest.id),
@@ -313,7 +303,6 @@ pub fn select(
     pin: Option<&Version>,
     target: &ArtifactTarget,
 ) -> anyhow::Result<(RegistryBundleVersion, RegistryArtifact)> {
-    let expected_digest = digest(&target.abi_digest)?;
     let mut compatible = BTreeMap::new();
     for release in &manifest.versions {
         let version: Version = release.version.parse()?;
@@ -339,7 +328,7 @@ pub fn select(
         .1;
     let mut missing_interface = None;
     for release in compatible.values().rev() {
-        match select_artifact(manifest, release, target, expected_digest) {
+        match select_artifact(manifest, release, target) {
             Ok(Some(artifact)) => {
                 if let Some((skipped, error)) = missing_interface {
                     eprintln!(
@@ -360,11 +349,23 @@ pub fn select(
         return Err(error);
     }
     if newest.runtime_kind == "native" {
+        if let Some(major @ (1 | 2)) = newest
+            .artifacts
+            .iter()
+            .find_map(|artifact| artifact.major())
+            && newest
+                .artifacts
+                .iter()
+                .all(|artifact| matches!(artifact.major(), Some(1 | 2)))
+            && newest.source.is_none()
+        {
+            hya_bundle::require_native_abi(&manifest.id, Some(major))
+                .map_err(RegistryError::RetiredNativeArtifact)?;
+        }
         return Err(RegistryError::NoMatchingNativeArtifact {
             bundle_id: manifest.id.clone(),
             version: newest.version.clone(),
             target: target.target.clone(),
-            abi_digest: target.abi_digest.clone(),
             has_source_recipe: newest.source.is_some(),
         }
         .into());
@@ -549,7 +550,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefers_v3_on_the_same_release_and_falls_back_to_matching_v2() {
+    fn requires_v3_and_falls_back_only_to_compatible_v3() {
         let mut target = ArtifactTarget::current().unwrap();
         target.allow_v3 = true;
         let v2 = RegistryArtifact {
@@ -557,7 +558,7 @@ mod tests {
             abi_version: Some(2),
             abi_major: None,
             native_v3: Default::default(),
-            abi_digest: Some(target.abi_digest.clone()),
+            abi_digest: Some("0".repeat(64)),
             filename: "v2.hyabundle".into(),
             download_url: "v2.hyabundle".into(),
             sha256: "0".repeat(64),
@@ -593,12 +594,12 @@ mod tests {
         manifest.schema_version = 1;
         manifest.versions[0].artifacts[1].abi_version = Some(3);
         manifest.versions[0].artifacts[1].abi_major = None;
-        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
+        assert!(select(&manifest, None, &target).is_err());
         manifest.schema_version = 2;
         manifest.versions[0].artifacts.reverse();
         assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(3));
         target.allow_v3 = false;
-        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
+        assert!(select(&manifest, None, &target).is_err());
         target.allow_v3 = true;
         let mut newer = manifest.versions[0].clone();
         newer.version = "2.0.0".into();
@@ -611,7 +612,7 @@ mod tests {
         assert_eq!(select(&manifest, None, &target).unwrap().0.version, "1.0.0");
         manifest.versions.pop();
         manifest.versions[0].artifacts[0].target = "other-target".into();
-        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
+        assert!(select(&manifest, None, &target).is_err());
         manifest.versions[0].artifacts[1].abi_digest = Some("f".repeat(64));
         assert!(select(&manifest, None, &target).is_err());
     }

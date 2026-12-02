@@ -77,22 +77,23 @@ struct RefuseAfterPrompt {
 }
 
 #[async_trait::async_trait]
-impl hya_runtime_abi::NativeHook for RefuseAfterPrompt {
+impl hya_tool::host_runtime::NativeHook for RefuseAfterPrompt {
     fn id(&self) -> &str {
         "refuse-after-prompt"
     }
 
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::TurnAdmit]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::TurnAdmit]
     }
 
     async fn turn_admit(
         &self,
-        _: hya_runtime_abi::NativeTurnAdmitInput,
-    ) -> Result<hya_runtime_abi::NativeTurnAdmitOutcome, hya_runtime_abi::HostError> {
+        _: hya_tool::host_runtime::NativeTurnAdmitInput,
+    ) -> Result<hya_tool::host_runtime::NativeTurnAdmitOutcome, hya_tool::host_runtime::HostError>
+    {
         self.entered.notify_one();
         self.resume.notified().await;
-        Ok(hya_runtime_abi::NativeTurnAdmitOutcome::Refuse {
+        Ok(hya_tool::host_runtime::NativeTurnAdmitOutcome::Refuse {
             reason: "refused before starting the assistant".into(),
         })
     }
@@ -266,24 +267,24 @@ struct HeldContinuation {
 }
 
 #[async_trait::async_trait]
-impl hya_runtime_abi::NativeService for HeldContinuation {
+impl hya_tool::host_runtime::NativeService for HeldContinuation {
     fn id(&self) -> &str {
         "held-continuation"
     }
 
     async fn start(
         &self,
-        _: Arc<dyn hya_runtime_abi::HostRuntime>,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+        _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         Ok(())
     }
 
-    async fn stop(&self) -> Result<(), hya_runtime_abi::HostError> {
+    async fn stop(&self) -> Result<(), hya_tool::host_runtime::HostError> {
         Ok(())
     }
 
-    async fn health(&self) -> hya_runtime_abi::ServiceHealth {
-        hya_runtime_abi::ServiceHealth::healthy("ready")
+    async fn health(&self) -> hya_tool::host_runtime::ServiceHealth {
+        hya_tool::host_runtime::ServiceHealth::healthy("ready")
     }
 
     fn is_session_busy(&self, _: SessionId) -> bool {
@@ -295,7 +296,10 @@ impl hya_runtime_abi::NativeService for HeldContinuation {
         true
     }
 
-    async fn wait_session_idle(&self, _: SessionId) -> Result<(), hya_runtime_abi::HostError> {
+    async fn wait_session_idle(
+        &self,
+        _: SessionId,
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.entered.notify_one();
         self.finished.cancelled().await;
         Ok(())
@@ -406,24 +410,24 @@ struct HandoffOnIdleCheck {
 }
 
 #[async_trait::async_trait]
-impl hya_runtime_abi::NativeService for HandoffOnIdleCheck {
+impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
     fn id(&self) -> &str {
         "handoff-on-idle-check"
     }
 
     async fn start(
         &self,
-        _: Arc<dyn hya_runtime_abi::HostRuntime>,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+        _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         Ok(())
     }
 
-    async fn stop(&self) -> Result<(), hya_runtime_abi::HostError> {
+    async fn stop(&self) -> Result<(), hya_tool::host_runtime::HostError> {
         Ok(())
     }
 
-    async fn health(&self) -> hya_runtime_abi::ServiceHealth {
-        hya_runtime_abi::ServiceHealth::healthy("ready")
+    async fn health(&self) -> hya_tool::host_runtime::ServiceHealth {
+        hya_tool::host_runtime::ServiceHealth::healthy("ready")
     }
 
     fn is_session_busy(&self, session: SessionId) -> bool {

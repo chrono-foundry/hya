@@ -2949,29 +2949,6 @@ async fn installed_bundle_missing_a_prerequisite_is_left_out_of_the_catalog() {
     built.shutdown().await.unwrap();
 }
 
-#[test]
-fn dev_skip_missing_bundles_only_activates_in_non_installed_layouts() {
-    let dev_exe = Path::new("/workspace/target/debug/hya");
-    let test_exe = Path::new("/workspace/target/debug/deps/hya_app-1234");
-    let installed_exe = Path::new("/usr/local/bin/hya");
-
-    // Default (unset) or non-truthy values stay strictly fail-closed.
-    for val in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
-        assert!(!super::dev_skip_missing_bundles_enabled(Some(dev_exe), val));
-    }
-
-    // Truthy values activate ONLY in non-`bin/` Cargo dev layouts.
-    for val in [Some("1"), Some("true"), Some("TRUE"), Some(" 1 ")] {
-        assert!(super::dev_skip_missing_bundles_enabled(Some(dev_exe), val));
-        assert!(super::dev_skip_missing_bundles_enabled(Some(test_exe), val));
-        assert!(
-            !super::dev_skip_missing_bundles_enabled(Some(installed_exe), val),
-            "installed `<prefix>/bin/hya` must never honor HYA_DEV_SKIP_MISSING_BUNDLES"
-        );
-    }
-    assert!(!super::dev_skip_missing_bundles_enabled(None, Some("1")));
-}
-
 #[tokio::test]
 async fn builtin_selection_precedence_and_bundles_flag() {
     let home = tempdir();
@@ -3437,14 +3414,14 @@ mod native_v3 {
         assert!(!busy().await && !engine.has_active_service_work(session));
         assert!(!engine.cancel_service_work(session).await);
 
-        let request = hya_runtime_abi::DriverRequest {
+        let request = hya_tool::host_runtime::DriverRequest {
             session,
             agent: None,
             model: None,
             workdir: workdir.clone(),
             args: serde_json::json!({"n": u64::MAX}),
         };
-        let invalid = hya_runtime_abi::DriverRequest {
+        let invalid = hya_tool::host_runtime::DriverRequest {
             model: Some("unqualified".into()),
             ..request.clone()
         };
@@ -3456,7 +3433,10 @@ mod native_v3 {
         )?
         .await
         .unwrap_err();
-        assert!(matches!(error, hya_runtime_abi::HostError::InvalidInput(_)));
+        assert!(matches!(
+            error,
+            hya_tool::host_runtime::HostError::InvalidInput(_)
+        ));
         let report = crate::headless::prepare_driver(
             &built,
             "acme/v3-demo:fixture",
@@ -3627,116 +3607,6 @@ mod native_v3 {
         built.shutdown().await?;
         Ok(())
     }
-}
-
-#[tokio::test]
-async fn silent_service_projection_and_catalog_pins_are_discovered_and_released() {
-    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
-
-    struct SilentService {
-        session: hya_proto::SessionId,
-        busy: AtomicBool,
-    }
-
-    #[async_trait]
-    impl NativeService for SilentService {
-        fn id(&self) -> &str {
-            "silent-test-service"
-        }
-        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-            Ok(())
-        }
-        async fn stop(&self) -> Result<(), HostError> {
-            Ok(())
-        }
-        async fn health(&self) -> ServiceHealth {
-            ServiceHealth::healthy("ready")
-        }
-        fn is_session_busy(&self, session: hya_proto::SessionId) -> bool {
-            self.session == session && self.busy.load(Ordering::Acquire)
-        }
-    }
-
-    let engine = Arc::new(engine_with_catalog(catalog_with_agents(&["build"])).await);
-    let store = engine
-        .store()
-        .clone()
-        .with_projection_cache_budget(std::num::NonZeroUsize::new(5_200).unwrap());
-    let session = hya_proto::SessionId::new();
-    store
-        .append_events(
-            session,
-            vec![
-                Event::SessionCreated {
-                    session,
-                    parent: None,
-                    agent: "build".into(),
-                    model: "fake/model".into(),
-                    workdir: ".".into(),
-                    project: None,
-                    kind: hya_proto::SessionKind::Project,
-                },
-                Event::SessionTitled {
-                    session,
-                    title: "x".repeat(4200),
-                },
-            ],
-        )
-        .await
-        .unwrap();
-    store.read_projection_shared(session).await.unwrap();
-
-    let scope = hya_engine::CatalogScope::Directory(".".into());
-    let runtime = engine.runtime_registry();
-    let binding = engine
-        .bind_scope_runtime(&scope, std::path::Path::new("."))
-        .await
-        .unwrap();
-    runtime
-        .publish_scope(
-            scope.key(),
-            hya_engine::ScopeOverlay::new(runtime.base_catalog()),
-        )
-        .unwrap();
-    engine.set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
-        idle_ttl: std::time::Duration::ZERO,
-        ..Default::default()
-    });
-
-    let service = Arc::new(SilentService {
-        session,
-        busy: AtomicBool::new(true),
-    });
-    engine.register_native_services(vec![service.clone()]);
-    let stop = CancellationToken::new();
-    let watcher = tokio::spawn(track_service_session_pins(
-        Arc::downgrade(&engine),
-        engine.bus().subscribe(),
-        stop.clone(),
-    ));
-    let wait_for_pressure = async |expected| {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while store.projection_cache_under_pressure() != expected {
-                tick.tick().await;
-            }
-        })
-        .await
-        .unwrap();
-    };
-    wait_for_pressure(true).await;
-    drop(binding);
-    engine.sweep_catalog_scopes();
-    assert!(runtime.scope_overlay(&scope.key()).is_some());
-    service.busy.store(false, Ordering::Release);
-    wait_for_pressure(false).await;
-    engine.sweep_catalog_scopes();
-    assert!(runtime.scope_overlay(&scope.key()).is_none());
-    service.busy.store(true, Ordering::Release);
-    wait_for_pressure(true).await;
-    stop.cancel();
-    watcher.await.unwrap();
-    assert!(!store.projection_cache_under_pressure());
 }
 
 #[tokio::test]

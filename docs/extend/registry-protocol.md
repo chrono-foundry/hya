@@ -16,12 +16,16 @@ their detached verification material for air-gapped installs.
 ## Registry v1 deprecation and sunset
 
 Registry Schema v1, `/.well-known/hya-registry.json`, and all `/v1/**`
-routes are **deprecated** as of the ABI v3 transition release. Keep
-publishing the original v1 fields for Hya 0.53.0 through 0.55.x while the
-host supports both native ABI majors. New clients warn on stderr when they
-use or mirror a deprecated route. The ABI v2 sunset release retires the
-official v1 routes and removes v1 client support. Offline mirrors continue
-serving legacy clients for as long as their operators retain them.
+routes are **deprecated**. The **HT-19.2 release (CHR-147)** is the sunset
+milestone for the official static v1 files in `chrono-foundry/hya-registry`.
+The official registry uses `/.well-known/hya-registry-v2.json` and `/v2/**`.
+Hya still reads deprecated community and offline catalogs for portable
+bundles. The bundle CLI warns on stderr when it uses a v1 catalog or URL.
+
+Native installation requires ABI v3. Existing SQLite rows written for ABI
+v1 or v2 remain visible in `hya bundle list` and can be removed or replaced.
+Run `hya bundle upgrade --all -y` to select compatible releases, including a
+v3 replacement at the installed version. See the [migration guide](native-abi-migration.md).
 
 ## Usage
 
@@ -145,8 +149,7 @@ IndexEntry = {
 `GET /v2/bundles/<publisher>/<name>.json` returns `BundleManifest`.
 Versions use SemVer. `hya_version_req` is a SemVer requirement on the host.
 Use `any` for portable artifacts and the full Rust target triple for native
-artifacts. Native artifacts require the ABI version. ABI v2 artifacts also
-require the lockstep digest. Official artifacts require `sigstore_bundle_url`.
+artifacts. Native artifacts require `abi_major: 3`. Official artifacts require `sigstore_bundle_url`.
 
 ```text
 BundleManifest = { schema_version: 2, id: string, publisher: string,
@@ -169,27 +172,21 @@ Requirement = { interface_id: u32, min_revision: u32 }
 ```
 
 `GET /v2/profiles/<name>.json` returns `Profile`.
-`GET /v2/abi/<abi_digest>.json` returns `AbiSnapshot`.
 
 ```text
 Profile = { schema_version: 2, name: string, version: string,
             description: string, bundles: string[] }
-AbiSnapshot = { schema_version: 2, abi_version: u32, abi_digest: SHA256,
-                abi_id: string, target: string, rustc: string,
-                hya_versions: string[], abi_sdk_url?: string,
-                abi_sdk_sha256?: SHA256, cargo_lock_sha256?: SHA256 }
 ```
 
 In Registry v2, a native artifact is keyed by `target` and `abi_major`.
-ABI v2 also matches the full `abi_digest`. ABI v3 omits `abi_digest` and
-publishes the same encoding and interface declarations as `bundle.yaml`.
+ABI v3 publishes the same encoding and interface declarations as `bundle.yaml`.
 Both requirement lists default to empty. IDs and revisions must be positive
 and an ID may appear in only one list. For example, a v3 release that
 requires SessionStore revision 1 publishes `"abi_major": 3`,
 `"encoding": "protobuf"` and
 `"required_interfaces": [{"interface_id": 1, "min_revision": 1}]`.
-If the host's revision is too old, Hya selects a matching ABI v2 artifact
-when available. A release with no compatible alternative reports the
+If the host's revision is too old, Hya can select an older release with
+compatible v3 requirements. With no compatible release, Hya reports the
 missing interface and minimum revision before downloading the archive.
 
 Publish ABI v3 source recipes with `abi_version: 3`, the source manifest's
@@ -202,12 +199,10 @@ Publish only the legacy fields and legacy artifacts to those routes. For
 migration, publish a v2 catalog alongside the existing v1 catalog and keep
 the v2 and v1 discovery documents at separate paths.
 
-Hya checks `abi_sdk_sha256` against the downloaded archive and
-`cargo_lock_sha256` against its `Cargo.lock.abi` when those fields are
-published. HTTPS snapshots from the `official` registry must provide
-at least one checksum or a detached `<abi_sdk_url>.sigstore.json` proof
-from the official Hya release workflow. The archive cache lives under
-`$XDG_CACHE_HOME/hya/abi-sdk/<abi_digest>/<origin_sha256_prefix>/`.
+A registry source recipe can use `compatible_abi_sdk` to point to an SDK
+archive. The official HTTPS registry must supply a detached
+`<sdk_url>.sigstore.json` proof from the Hya release workflow. The archive
+cache lives under `$XDG_CACHE_HOME/hya/abi-sdk/v3/<origin_sha256_prefix>/`.
 The origin key includes the registry name, registry root and SDK URL.
 
 Packing, verification and registry installation validate native library
@@ -298,43 +293,28 @@ also uses the internal-public plane.
 
 ### Host and prepared native metadata
 
-`hya abi info --json` returns `AbiInfo` (including the running host's
-`hya_version`). A release's `abi-manifest-<target>.json` and the manifest
-inside `hya-abi-sdk-<abi_id>-<target>.tar.gz` return `AbiManifest` (the same
-ABI fields without `hya_version`, keeping the SDK archive independent of host
-releases).
+`hya abi info --json` returns the running host's ABI descriptor.
+The release's `abi-manifest-<target>.json` contains the same fields with
+`hya_version` omitted.
 
 ```text
-AbiInfo = { hya_version: string, target: string, rustc: string,
-            abi_version: u32, abi_semver: string, abi_contract_digest: SHA256,
-            abi_digest: SHA256, abi_id: string, abi_major: u32,
-            interfaces: map<string, u32>, revisions: map<string, u32> }
-AbiManifest = { target: string, rustc: string, abi_version: u32,
-                abi_semver: string, abi_contract_digest: SHA256,
-                abi_digest: SHA256, abi_id: string }
-```
-
-`abi_id` pairs `v2-` with the first 16 hex characters of `abi_digest`.
-Match the full digest when selecting or loading a library. The optional
-`runtime.native_artifact` in `.hya-prepared.json` describes the library
-declared by `runtime.library`.
-
-```text
+AbiInfo = { hya_version: string, target: string, abi_semver: string,
+            abi_major: u32, interfaces: map<string, u32>,
+            revisions: map<string, u32> }
 NativeArtifact = { target: string, abi_version: u32, abi_digest: string,
                    rustc: string, library_sha256: SHA256 }
 ```
 
-For ABI v2, `abi_digest` is the lockstep SHA-256. An ABI v3 package
-uses an empty `abi_digest` in the prepared catalog and omits it from the
-registry artifact. The prepared catalog carries the v3 interface metadata
-in its reserved extension descriptor. Hya compares catalog declarations
-with the prepared archive during verification. Installation uses the declared
-metadata without executing the library. The runtime negotiates with the
-library when it loads. `interfaces` maps fully qualified names to numeric
-IDs, and `revisions` maps those names to the available revisions.
+`abi_major` is 3 and `abi_semver` is the ABI release version. Both maps are
+keyed by fully qualified interface name. The optional `runtime.native_artifact`
+in `.hya-prepared.json` describes the packaged library. It stores
+`abi_version: 3` and an empty `abi_digest` for prepared format 5. The
+registry artifact omits `abi_digest`. Hya checks the catalog declarations
+against the archive during verification and negotiates with the library
+when it loads.
 
 `library_sha256` covers the library bytes. Registry artifact `sha256` covers
-the complete `.hyabundle`. See [Native Runtime ABI v2](native-abi.md) for
+the complete `.hyabundle`. See [Native Runtime ABI v3](native-abi.md) for
 the SDK and [hyabundle Specification](hyabundle-spec.md) for the archive.
 
 [bundle repository]: https://github.com/chrono-foundry/hya-bundles

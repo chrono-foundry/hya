@@ -18,7 +18,7 @@ fn native_chat_params_scope_requires_the_resource_runtime_reads() {
                 br#"kind: Bundle
 schema_version: 2
 identity: { id: acme/wrong-hook-resource, version: 1.0.0, publisher: acme }
-runtime: { kind: native, abi_version: 2, capabilities: [hooks] }
+runtime: { kind: native, abi_version: 3, capabilities: [hooks] }
 resources:
   hooks: [{ id: session.start, path: hooks.json }]
 "#
@@ -209,7 +209,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 1
+  abi_version: 3
   crate_dir: native
   library: native/libacme_native_tools.so
   capabilities: [tools, hooks]
@@ -249,7 +249,7 @@ resources:
     };
     let runtime = bundle.runtime().expect("native runtime");
     assert_eq!(runtime.kind, PreparedRuntimeKind::Native);
-    assert_eq!(runtime.abi_version, Some(1));
+    assert_eq!(runtime.abi_version, Some(3));
     assert_eq!(
         runtime.capabilities,
         vec![
@@ -286,7 +286,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities: [drivers, services]
 "#
@@ -299,7 +299,7 @@ runtime:
     let driver_rt = prepared_driver.bundles()[0]
         .runtime()
         .expect("driver native runtime");
-    assert_eq!(driver_rt.abi_version, Some(2));
+    assert_eq!(driver_rt.abi_version, Some(3));
     assert_eq!(
         driver_rt.capabilities,
         vec![
@@ -325,7 +325,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities: [providers, services]
 "#
@@ -839,7 +839,7 @@ fn tool_descriptor_view_flags_are_validated() {
             vec![
                 SourceFile::new(
                     "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/view-flags, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: ping, path: tools/ping.json }]\n"
+                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/view-flags, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: ping, path: tools/ping.json }]\n"
                         .as_slice(),
                 ),
                 SourceFile::new(
@@ -868,7 +868,7 @@ fn tool_descriptor_view_flags_are_validated() {
 }
 
 #[test]
-fn stream_permit_hook_resource_is_specific_to_native_abi_v2() {
+fn stream_permit_hook_resource_is_retired() {
     let prepare = |abi_version, point: &str| {
         prepare_package(BundleSource::new("stream-hook", vec![
             SourceFile::new("bundle.yaml", format!(
@@ -878,11 +878,44 @@ fn stream_permit_hook_resource_is_specific_to_native_abi_v2() {
             SourceFile::new("hook.json", b"{}".as_slice()),
         ]))
     };
-    assert!(prepare(2, "model.stream.permit").is_ok());
+    assert!(
+        prepare(2, "model.stream.permit")
+            .unwrap_err()
+            .to_string()
+            .contains("native ABI 2 is retired")
+    );
     let error = prepare(3, "model.stream.permit").unwrap_err();
     assert!(error.to_string().contains("native ABI v2 only"), "{error}");
     assert!(prepare(3, "session.idle").is_ok());
     assert!(prepare(3, "session.error").is_ok());
     assert!(prepare(3, "acme/stream-hook:custom").is_ok());
     assert!(prepare(3, "unknown.point").is_err());
+}
+
+#[test]
+fn native_abi_is_explicit_and_retired_majors_point_to_migration() {
+    for major in [Some(1), Some(2), None] {
+        let field = major.map_or_else(String::new, |major| format!(", abi_version: {major}"));
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/legacy, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: native{field} }}\n"
+        );
+        let error = prepare_package(BundleSource::new(
+            "legacy",
+            vec![SourceFile::new("bundle.yaml", manifest)],
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("docs/extend/native-abi-migration.md"),
+            "{error}"
+        );
+        if major.is_some() {
+            assert!(error.contains("hya bundle upgrade --all -y"), "{error}");
+        } else {
+            assert!(
+                error.contains("requires explicit runtime.abi_version: 3"),
+                "{error}"
+            );
+        }
+    }
 }

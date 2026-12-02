@@ -178,7 +178,7 @@ are counted for the composed request.
 | Engine & Kernel loop | `SessionEngine` on `hya-core::kernel` | `SessionEngine` on `hya-core::kernel` | `SessionEngine` on `hya-core::kernel` |
 | Bundles | Installed bundles selected by `bundles.builtin` and project bundles | None loaded | None loaded |
 | Default agent | `hya-main` (the `default_agent` of `hya/core-agents`) | `hya-bare` (`hya_engine::BARE_AGENT_ID`) | `hya-bare` |
-| Core tools | Built-in native ABI v2 bundles (`hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/plan`, `hya/workflow`) + core `bash`, `skill`, and kernel `todo`/`rewrite` | 8 standard bare tools: `read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill` | 8 standard bare tools (`skill` catalog empty) |
+| Core tools | Built-in native ABI v3 bundles (`hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/plan`, `hya/workflow`) + core `bash`, `skill`, and kernel `todo`/`rewrite` | 8 standard bare tools: `read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill` | 8 standard bare tools (`skill` catalog empty) |
 | Built-in `code-mode` | Enabled when configured | Enabled when configured | Disabled |
 | Context & external extensions | `AGENTS.md`, disk skills, MCP, user/project bundles and plugins | `AGENTS.md`, disk skills, MCP and plugins | Skipped |
 | Compaction | `shake` + `remote` (`hya/compaction`) → Kernel `Rewrite` | Kernel `Rewrite` only | Kernel `Rewrite` only |
@@ -240,7 +240,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   `metadata.outputPath`. Scratch output has no crash-durability guarantee.
 - **Dynamic URI scheme dispatch (`HandleRouter` + `UriSchemaHandler`):**
   - `ToolCtx::handles()` returns a `hya_tool::handle::HandleRouter` resolving internal `artifact://`, `skill://`, and `local://` handles (with projections `?lines=N[-M]`, `?head=N`, `?tail=N`, `?grep=<pattern>`, `?q=<.path>`) plus any dynamic URI scheme handlers carried on `ToolCtx::schemas` (`hya_tool::handle::UriSchemaPlane`).
-  - Bundles implementing ABI v2 `hya_runtime_abi::UriSchemaHandler` plug into `HandleRouter` via `hya_runtime_abi::adapt_uri_schema_handler(handler, runtime)` and `ToolCtx::with_uri_handler(...)` (or `HandleRouter::with_uri_handler(...)`). Internal schemes (`artifact`, `skill`, `local`) are protected (`SchemeRegistryError::ProtectedScheme`), and `hya-core` itself carries zero hardcoded domain schemes (such as `channel://`).
+
   - Example:
     ```rust
     let ctx = ctx.with_uri_handler(
@@ -250,7 +250,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
     ```
 - **Permanent reservation of `todo` and `rewrite`:**
   - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
-  - `ToolRegistry` rejects registering or aliasing either name, ABI v2 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
+  - `ToolRegistry` rejects registering or aliasing either name, ABI v3 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
 
 ### Bash file history
 
@@ -358,7 +358,7 @@ flowchart LR
     Rewrite --> Send
 ```
 
-- **`shake` (`context_evicted`):** Provided by the official native ABI v2 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's ABI v2 `ProjectionReducer` into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
+- **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's ABI v2 `ProjectionReducer` into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
 - **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `HostModelCaller::compact_window` on `Arc<dyn HostRuntime>`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
 - **Manual `/compact` & `/summarize`:** Acquires the session turn lease, tries `remote` first, and falls back to Kernel `Rewrite` (`threshold: 0`, marked `manual: true`).
 - **Configuration & ABI v2 Interfaces (`hya/compaction`):**
@@ -369,7 +369,7 @@ flowchart LR
       summary_max_tokens: 4096
     ```
   - Token accounting is a core setting, read whatever bundles are enabled: `config.toml` `context.token_accounting` (`auto`, `provider`, or `estimate`) (env `HYA_TOKEN_ACCOUNTING` wins). It drives the request overhead estimate, the pre-send check, and reaches rewriters as `RewriteCtx::token_accounting`.
-  - Native ABI v2 exports (`export_native_bundle_v2!` / `hya_native_register_v2`): registers `CompactionRewriter` (`hya_context::rewrite::Rewriter`) and `CompactionProjectionReducer` (`hya_runtime_abi::ProjectionReducer` for `bundle_id: "hya/compaction"`).
+
   - Extension event schemas (`Event::Extension`, `bundle: "hya/compaction"`):
     - `kind: "context_status"`: `{ "tokens": u64, "source": "provider" | "estimate", "mode": "auto" | "provider" | "estimate", "threshold": u64 }` → folds into `projection.extensions["hya/compaction"].context_status`.
     - `kind: "context_evicted"`: `{ "parts": [{ "part": string, "notice": string }] }` → folds into `projection.extensions["hya/compaction"].evicted_parts`; the reducer's `tool_output_overrides` set `PartProjection::Tool.eviction_notice`.

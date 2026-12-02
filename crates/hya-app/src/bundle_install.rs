@@ -103,6 +103,9 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     let identity = incoming.identity();
     let bundle_id = &identity.id;
     let version = &identity.version;
+    if let Some(major) = native_abi_major(incoming) {
+        hya_bundle::require_native_abi(bundle_id, Some(major))?;
+    }
     let namespace = incoming.namespace();
     let existing = installed
         .clone()
@@ -116,7 +119,9 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
             old.identity().publisher == identity.publisher
                 && native_abi_major(old)
                     .zip(native_abi_major(incoming))
-                    .is_some_and(|(installed, selected)| installed != selected)
+                    .is_some_and(|(installed, selected)| {
+                        matches!(installed, 1 | 2) && selected == 3
+                    })
         });
 
     if let Some(installed_version) = installed_version
@@ -179,13 +184,12 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     Ok(BundleInstallPlan { action, displaced })
 }
 
-/// The native ABI major for an installable v2 or v3 artifact.
+/// The declared native ABI major, including retired majors in installed records.
 pub fn native_abi_major(bundle: &Bundle) -> Option<u32> {
     bundle
         .runtime()
         .filter(|runtime| runtime.kind == PreparedRuntimeKind::Native)
         .and_then(|runtime| runtime.abi_version)
-        .filter(|major| matches!(major, 2 | 3))
 }
 
 /// Validate the catalog `installed` becomes after an install: without

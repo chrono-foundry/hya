@@ -373,6 +373,20 @@ impl Projection {
         }
     }
 
+    /// Replace the extension view for a bundle with its reducer's JSON snapshot.
+    ///
+    /// # Errors
+    /// The snapshot cannot be represented as a JSON value.
+    pub fn restore_extension_snapshot(
+        &mut self,
+        bundle: &str,
+        snapshot: &serde_json::value::RawValue,
+    ) -> Result<(), serde_json::Error> {
+        self.extensions
+            .insert(bundle.to_owned(), serde_json::from_str(snapshot.get())?);
+        Ok(())
+    }
+
     fn record_raw_extension(&mut self, bundle: &str, kind: &str, payload: &serde_json::Value) {
         let entry = self
             .extensions

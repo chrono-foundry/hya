@@ -23,7 +23,7 @@ Extract the kit into an empty directory and use the system compiler. The
 following example uses the Linux x86-64 asset and runs entirely from the kit.
 
 ```sh
-tar -xzf hya-abi-v3-kit-2.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf hya-abi-v3-kit-3.0.0-x86_64-unknown-linux-gnu.tar.gz
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
 ./hya-abi-v3-conformance ./conformance.so
 ```

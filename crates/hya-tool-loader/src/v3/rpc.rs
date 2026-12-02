@@ -21,7 +21,10 @@ use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
 
 /// Host-owned authority for staging an extension event and its commit receipt.
-pub type EventStager = dyn Fn(hya_proto::Event, Option<Box<dyn FnOnce() + Send>>) -> Result<(), hya_runtime_abi::HostError>
+pub type EventStager = dyn Fn(
+        hya_proto::Event,
+        Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), hya_tool::host_runtime::HostError>
     + Send
     + Sync;
 
