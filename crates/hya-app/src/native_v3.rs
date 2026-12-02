@@ -23,6 +23,8 @@ use crate::host_runtime::AppHostRuntime;
 mod exports;
 pub(crate) mod governor;
 pub(crate) mod hooks;
+pub(crate) mod model_provider;
+mod rewrite;
 
 pub(crate) use exports::Service;
 
@@ -89,6 +91,7 @@ pub(crate) fn load_with_governor(
     Vec<Arc<Service>>,
 )> {
     let leases = Arc::new(exports::Leases::default());
+    let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
     let rpc = hya_tool_loader::runtime_host_rpc_with_events(
         &bundle.identity().id,
@@ -98,14 +101,14 @@ pub(crate) fn load_with_governor(
             events.subscribe_native_events(interest)
         })),
     );
-    let rpc = leases.offer(rpc, host.clone());
+    let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let rpc = match governor {
         Some(governor) => governor.offer(&bundle.identity().id, rpc),
         None => rpc,
     };
     let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
     loaded.manage_services_externally();
-    let (registrations, services) = exports::exports(bundle, &loaded, &leases)?;
+    let (registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
     Ok((loaded, registrations, services))
 }
 
@@ -153,36 +156,87 @@ impl Peer {
         session: Option<SessionId>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
+        let running = self.start(method, request, session, 0)?;
+        self.finish(running, cancel).await
+    }
+
+    fn start<I: WireMessage, O>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        context_token: u64,
+    ) -> Result<hya_tool_loader::Call, HostError> {
         let options = CallOptions {
             interface_id: method.id.interface,
             method_id: method.id.method,
             encoding: self.encoding,
             deadline_mono_ns: 0,
             budget_ns: 0,
-            context_token: 0,
+            context_token,
         };
         let encoded = request.encode(self.encoding).map_err(rpc_error)?;
         if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
-        let running = match session {
+        match session {
             Some(session) => self
                 .client
                 .invoke_for_session(session, options, encoded, None),
             None => self.client.invoke(options, encoded, None),
         }
-        .map_err(|code| rpc_error(code.into()))?;
-        let reply: Result<Encoded<Attachment>, CallError> = match cancel {
+        .map_err(|code| rpc_error(code.into()))
+    }
+
+    async fn finish<O: WireMessage>(
+        &self,
+        running: hya_tool_loader::Call,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let mut guard = CancelCall {
+            client: &self.client,
+            id: Some(running.id()),
+        };
+        let reply = match cancel {
             None => running.wait().await,
             Some(cancel) => running.wait_cancellable(cancel).await,
-        }
-        .into();
+        };
+        guard.id = None;
+        self.decode_reply(reply)
+    }
+
+    fn decode_reply<O: WireMessage>(
+        &self,
+        reply: hya_tool_loader::Reply,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let reply: Result<Encoded<Attachment>, CallError> = reply.into();
         let reply = reply.map_err(rpc_error)?;
         if reply.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         reply.decode(self.encoding).map_err(rpc_error)
     }
+}
+
+struct CancelCall<'a> {
+    client: &'a V3Client,
+    id: Option<u64>,
+}
+
+impl Drop for CancelCall<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.client.cancel(id);
+        }
+    }
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the process cannot issue u64::MAX scope tokens"
+)]
+fn scope_token() -> u64 {
+    hya_tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
 }
 
 fn rpc_error(error: CallError) -> HostError {

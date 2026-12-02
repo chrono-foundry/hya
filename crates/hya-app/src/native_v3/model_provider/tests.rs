@@ -1,0 +1,877 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::Request,
+    http::Response,
+    routing::{get, post},
+};
+use futures::StreamExt;
+use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
+use hya_proto::{
+    FinishReason, Message, ModelRef, Part, PartId, Projection, Role, ToolCallId, ToolPartState,
+};
+use hya_provider::{
+    MaxTokensField, OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest,
+    OpenAiChatProtocol, RetryConfig, RouteCredential,
+    http::{HttpProvider, host_codec},
+    oauth::OAuthHttpResponse,
+};
+use hya_tool::{
+    Action, Mode, PermissionPlane, PermissionRules, PostWritePlane, Rule, ToolCtx, ToolError,
+    rewrite::{RewriteCtx, SessionLog, Transcript},
+};
+use serde_json::{Value, json};
+
+use super::*;
+
+fn bundle() -> &'static Bundle {
+    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
+    &CATALOG
+        .get_or_init(|| {
+            let path = std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .map(|path| {
+                    path.join(format!(
+                        "examples/{}test_v3_provider_peer{}",
+                        std::env::consts::DLL_PREFIX,
+                        std::env::consts::DLL_SUFFIX
+                    ))
+                })
+                .find(|path| path.is_file())
+                .expect("Cargo must build the test peer example");
+            hya_bundle_prepare::prepare_package(BundleSource::new(
+                "test-provider-peer",
+                vec![
+                    SourceFile::new(
+                        "bundle.yaml",
+                        r#"kind: Bundle
+schema_version: 2
+identity: { id: test/provider-peer, version: 1.0.0, publisher: test }
+runtime:
+  kind: native
+  abi_version: 3
+  library: native/libprovider-peer.so
+  capabilities: [providers, rewriters, tools]
+"#,
+                    ),
+                    SourceFile::new("native/libprovider-peer.so", std::fs::read(path).unwrap()),
+                ],
+            ))
+            .unwrap()
+        })
+        .bundles()[0]
+}
+
+fn kinds() -> ProviderKinds {
+    let mut kinds = ProviderKinds::core();
+    register(&mut kinds, bundle()).unwrap();
+    kinds
+}
+
+fn user(text: &str) -> Message {
+    Message::User {
+        id: MessageId::new(),
+        parts: vec![Part::Text {
+            id: PartId::new(),
+            text: text.into(),
+        }],
+    }
+}
+
+fn assistant(model: &str, parts: Vec<Part>) -> Message {
+    Message::Assistant {
+        id: MessageId::new(),
+        agent: "build".into(),
+        model: model.into(),
+        parts,
+        last_step_start: Some(0),
+        last_round: None,
+        finish: Some(FinishReason::Stop),
+        tokens: None,
+    }
+}
+
+fn tool(output: Value) -> Part {
+    Part::Tool {
+        id: PartId::new(),
+        call_id: ToolCallId::new(),
+        name: "read".into(),
+        state: ToolPartState::Completed {
+            input: json!({"path":"path"}),
+            output,
+            time_ms: 3,
+        },
+        provider_data: Some(json!({"id":"call_fixture"})),
+    }
+}
+
+fn request(model: &str, messages: Vec<Message>) -> CompletionRequest {
+    CompletionRequest {
+        model: model.into(),
+        system: None,
+        messages,
+        tools: Vec::new(),
+        temperature: None,
+        max_output_tokens: None,
+        reasoning: None,
+        headers: BTreeMap::new(),
+    }
+}
+
+fn input<'a>(
+    req: &'a CompletionRequest,
+    compat: &'a ModelCompat,
+    unchanged_messages: usize,
+) -> EncodeInput<'a> {
+    EncodeInput {
+        base_url: "https://example.invalid/v1",
+        model: &req.model,
+        session: None,
+        authority: Authority {
+            purpose: Purpose::Completion,
+            has_bearer: false,
+            account_id: None,
+            gateway_partition: false,
+        },
+        messages: &req.messages,
+        system: req.system.as_deref(),
+        tools: &req.tools,
+        output_limit: None,
+        max_output_tokens: req.max_output_tokens,
+        temperature: req.temperature,
+        reasoning: req.reasoning,
+        images: true,
+        prompt_cache: true,
+        compat,
+        unchanged_messages,
+        tool_revision: Some(1),
+    }
+}
+
+fn body(encoded: Encoded) -> Vec<u8> {
+    encoded.slices.concat()
+}
+
+fn chat_golden(req: &CompletionRequest, compat: &ModelCompat) -> Vec<u8> {
+    serde_json::to_vec(
+        &OpenAiChatProtocol
+            .encode_with_compat(req, None, true, compat)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn invalidation_golden_anthropic_signed_thinking_and_cache_breakpoint() {
+    let kinds = kinds();
+    let mut encoder = kinds.host_codec("fixture-alias").unwrap().encoder();
+    let compat = ModelCompat::default();
+    let mut req = request(
+        "claude-fixture",
+        vec![
+            user("question"),
+            assistant(
+                "claude-fixture",
+                vec![
+                    Part::Reasoning {
+                        id: PartId::new(),
+                        text: "thinking".into(),
+                        provider_data: Some(json!({"type": "thinking", "signature":"signature"})),
+                    },
+                    Part::Text {
+                        id: PartId::new(),
+                        text: "answer".into(),
+                    },
+                ],
+            ),
+        ],
+    );
+    let cold = body(encoder.encode(input(&req, &compat, 0)).await.unwrap());
+    assert_eq!(cold, br#"{"model":"claude-fixture","messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"thinking","thinking":"thinking","signature":"signature"},{"type":"text","text":"answer","cache_control":{"type":"ephemeral"}}]}],"stream":true,"max_tokens":4096}"#);
+    req.messages.push(user("next question"));
+    let warm = body(encoder.encode(input(&req, &compat, 2)).await.unwrap());
+    assert_eq!(warm, br#"{"model":"claude-fixture","messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"text","text":"answer"}]},{"role":"user","content":[{"type":"text","text":"next question","cache_control":{"type":"ephemeral"}}]}],"stream":true,"max_tokens":4096}"#);
+}
+
+#[tokio::test]
+async fn invalidation_golden_prior_turn_tool_image() {
+    let kinds = kinds();
+    let mut encoder = kinds.host_codec("fixture").unwrap().encoder();
+    let compat = ModelCompat::default();
+    let mut req = request(
+        "vision",
+        vec![
+            user("look"),
+            assistant(
+                "vision",
+                vec![tool(json!({
+                    "output": "Image file (image/png, 5 bytes).",
+                    "attachments": [{"type":"file","mime":"image/png","url":"data:image/png;base64,aGVsbG8="}],
+                }))],
+            ),
+        ],
+    );
+    let cold = body(encoder.encode(input(&req, &compat, 0)).await.unwrap());
+    assert_eq!(cold, chat_golden(&req, &compat));
+    assert!(String::from_utf8(cold).unwrap().contains("aGVsbG8="));
+    req.messages.push(user("next turn"));
+    req.messages.push(assistant(
+        "vision",
+        vec![Part::Text {
+            id: PartId::new(),
+            text: "new turn".into(),
+        }],
+    ));
+    let warm = body(encoder.encode(input(&req, &compat, 2)).await.unwrap());
+    assert_eq!(warm, chat_golden(&req, &compat));
+    let warm = String::from_utf8(warm).unwrap();
+    assert!(
+        warm.contains("later requests, like this one, carry this note"),
+        "{warm}"
+    );
+    assert!(!warm.contains("aGVsbG8="));
+}
+
+#[tokio::test]
+async fn invalidation_golden_model_and_compat_switch() {
+    let kinds = kinds();
+    let mut encoder = kinds.host_codec("fixture").unwrap().encoder();
+    let mut req = request("first", vec![user("one"), user("two")]);
+    req.max_output_tokens = Some(55);
+    let compat = ModelCompat::default();
+    assert_eq!(
+        body(encoder.encode(input(&req, &compat, 0)).await.unwrap()),
+        chat_golden(&req, &compat)
+    );
+    req.model = "second".into();
+    let compat = ModelCompat {
+        max_tokens_field: Some(MaxTokensField::MaxCompletionTokens),
+        supports_developer_role: Some(true),
+        ..Default::default()
+    };
+    let warm = encoder.encode(input(&req, &compat, 2)).await.unwrap();
+    assert!(
+        warm.headers
+            .contains(&("x-fixture-changed".into(), b"0".to_vec()))
+    );
+    assert_eq!(body(warm), chat_golden(&req, &compat));
+}
+
+#[tokio::test]
+async fn invalidation_golden_compaction_rewind() {
+    let kinds = kinds();
+    let mut encoder = kinds.host_codec("fixture").unwrap().encoder();
+    let compat = ModelCompat::default();
+    let mut req = request(
+        "model",
+        vec![user("retained"), user("fold me"), user("fold me too")],
+    );
+    assert_eq!(
+        body(encoder.encode(input(&req, &compat, 0)).await.unwrap()),
+        chat_golden(&req, &compat)
+    );
+    req.messages.truncate(1);
+    req.messages.push(Message::System {
+        id: MessageId::new(),
+        content: "HYA_COMPACTED_CONTEXT\nsummary\n\nTODOs\n- [ ] preserved".into(),
+    });
+    let warm = encoder.encode(input(&req, &compat, 1)).await.unwrap();
+    assert!(
+        warm.headers
+            .contains(&("x-fixture-changed".into(), b"1".to_vec()))
+    );
+    assert_eq!(body(warm), chat_golden(&req, &compat));
+}
+
+async fn listen(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (uri, task)
+}
+
+#[tokio::test]
+async fn http_route_flushes_pre_error_events_and_eof_reasoning() {
+    let kinds = kinds();
+    assert_eq!(
+        kinds.protocol("fixture-alias").unwrap().min_output_tokens(),
+        9
+    );
+    assert_eq!(
+        kinds.protocol("fixture").unwrap().reasoning_replay_policy(),
+        ReasoningReplayPolicy::SignedCurrentTurn
+    );
+    let app = Router::new().route("/chat", post(|req: Request| async {
+        assert_eq!(req.headers()["authorization"], "Bearer fixture-token");
+        assert!(!req.headers().contains_key("chatgpt-account-id"));
+        assert!(!req.headers().contains_key("x-grok-client-version"));
+        let input = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        let prefix = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"a\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"b\"}\n\n",
+        );
+        let suffix = if input["model"] == "error" {
+            "data: {\"error\":{\"message\":\"oops\"}}\n\ndata: ignored\n\n"
+        } else {
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"},{\"type\":\"reasoning\",\"encrypted_content\":\"ciphertext\"}]}}\n\n"
+        };
+        let frames = [prefix, suffix].concat();
+        Response::builder().header("content-type", "text/event-stream").body(Body::from(frames)).unwrap()
+    }));
+    let (base, server) = listen(app).await;
+    let route = HttpProvider::new(
+        "fixture",
+        kinds.protocol("fixture").unwrap().clone(),
+        &base,
+        Some(RouteCredential::new(
+            "fixture-token",
+            Some("fixture-account".into()),
+        )),
+        ["error".into(), "eof".into()],
+    )
+    .unwrap()
+    .with_host_codec(kinds.host_codec("fixture").unwrap().clone())
+    .with_session_headers(false)
+    .with_retry(RetryConfig {
+        max_attempts: 1,
+        ..Default::default()
+    });
+    for model in ["error", "eof"] {
+        let mut stream = route
+            .stream_batches(
+                request(model, vec![user("hello")]),
+                SessionId::new(),
+                MessageId::new(),
+            )
+            .await
+            .unwrap();
+        let events = stream.next().await.unwrap().unwrap();
+        let [
+            Event::TextStart { part: text, .. },
+            Event::TextDelta { part, delta, .. },
+        ] = events.as_slice()
+        else {
+            panic!("unexpected text events {events:?}");
+        };
+        assert_eq!(text, part);
+        assert_eq!(delta, "ab");
+        let next = stream.next().await.unwrap();
+        if model == "error" {
+            assert!(next.unwrap_err().to_string().contains("oops"));
+        } else {
+            let events = next.unwrap();
+            let [
+                Event::TextEnd { part, .. },
+                Event::ReasoningStart { part: reason, .. },
+                Event::ReasoningEnd {
+                    part: end,
+                    provider_data: Some(value),
+                    ..
+                },
+                Event::MessageFinished {
+                    finish: FinishReason::Stop,
+                    ..
+                },
+            ] = events.as_slice()
+            else {
+                panic!("unexpected EOF events {events:?}");
+            };
+            assert_eq!(text, part);
+            assert_eq!(reason, end);
+            assert_eq!(
+                value,
+                &json!({"type":"reasoning", "encrypted_content":"ciphertext"})
+            );
+        }
+        assert!(stream.next().await.is_none());
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn http_catalog_and_compaction_use_rpc_controls() {
+    use hya_provider::Provider as _;
+    let kinds = kinds();
+    let codec = kinds.host_codec("fixture").unwrap();
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|req: Request| async move {
+                assert_eq!(req.headers()["authorization"], "Bearer fixture-token");
+                if req.uri().query() == Some("cursor=second") {
+                    r#"{"model":"second"}"#
+                } else {
+                    r#"{"model":"first","cursor":"second"}"#
+                }
+            }),
+        )
+        .route(
+            "/compact",
+            post(|| async { r#"[{"type":"compaction","encrypted_content":"fixture"}]"# }),
+        );
+    let (base, server) = listen(app).await;
+    let credential = Some(RouteCredential::new("fixture-token", None));
+    let outcome =
+        host_codec::discover(codec.as_ref(), &base, credential.clone(), &BTreeMap::new()).await;
+    let hya_provider::ProviderDiscoveryOutcome::Discovered { models, .. } = outcome else {
+        panic!("expected catalog pages");
+    };
+    assert_eq!(
+        models.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    let route = HttpProvider::new(
+        "fixture",
+        kinds.protocol("fixture").unwrap().clone(),
+        &base,
+        credential,
+        ["first".into()],
+    )
+    .unwrap()
+    .with_host_codec(codec.clone());
+    let marker = route
+        .compact_responses(&"first".into(), &[user("prompt")], None)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(route);
+    drop(kinds);
+    let mut persisted = hya_provider::format_responses_compact_system(&marker.items);
+    persisted.push_str("\n\n");
+    persisted.push_str(hya_proto::context::TODO_LIST_HEADER);
+    persisted.push_str("\n- [ ] carried");
+    let items = hya_provider::parse_responses_compact_items(&persisted)
+        .unwrap()
+        .unwrap();
+    assert_eq!(items[0]["encrypted_content"], "fixture");
+    assert!(items[1]["content"].as_str().unwrap().contains("carried"));
+    server.abort();
+    let _ = server.await;
+}
+
+struct OAuthHttp;
+
+#[async_trait]
+impl OAuthHttpClient for OAuthHttp {
+    async fn post_form(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+    ) -> Result<OAuthHttpResponse, OAuthError> {
+        assert_eq!(url, "https://example.invalid/token");
+        if !form.is_empty() {
+            assert_eq!(form, &[("refresh_token".into(), "refresh".into())]);
+        }
+        Ok(OAuthHttpResponse {
+            status: 200,
+            body: r#"{"access_token":"access","refresh_token":"refresh","public":true}"#.into(),
+        })
+    }
+    async fn post_json(&self, _: &str, _: &Value) -> Result<OAuthHttpResponse, OAuthError> {
+        panic!("fixture OAuth uses form requests")
+    }
+}
+
+#[tokio::test]
+async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
+    let kinds = kinds();
+    let flow = kinds.auth_flow("fixture-oauth").unwrap();
+    let request = OAuthLoginRequest {
+        loopback: false,
+        browser: Some(false),
+        timeout: Duration::from_secs(5),
+    };
+    let credential: OAuthCredential = flow.login(request, Arc::new(OAuthHttp)).await.unwrap();
+    assert_eq!(credential.access_token, "access");
+    assert_eq!(credential.refresh_token, "refresh");
+    assert_eq!(
+        flow.refresh(&credential, Arc::new(OAuthHttp))
+            .await
+            .unwrap(),
+        credential
+    );
+}
+
+struct StoreTranscript {
+    store: hya_store::SessionStore,
+    messages: Vec<Message>,
+}
+
+#[async_trait]
+impl Transcript for StoreTranscript {
+    async fn messages(&self, _: &Projection) -> Result<Vec<Message>, ToolError> {
+        Ok(self.messages.clone())
+    }
+}
+
+#[async_trait]
+impl SessionLog for StoreTranscript {
+    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
+        self.store
+            .read_projection_shared(session)
+            .await
+            .map_err(|error| ToolError::Other(error.to_string()))
+    }
+    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
+        self.store
+            .append_events(session, events)
+            .await
+            .map(|_| ())
+            .map_err(|error| ToolError::Other(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl hya_tool::rewrite::ModelHost for StoreTranscript {
+    async fn compact_window(
+        &self,
+        model: &ModelRef,
+        messages: &[Message],
+    ) -> Result<Option<String>, ToolError> {
+        assert_eq!(model.as_str(), "fixture");
+        assert_eq!(messages, self.messages);
+        Ok(Some(hya_provider::format_responses_compact_system(&[
+            json!({"type":"compaction","encrypted_content":"summary"}),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn rewriter_spills_and_commits_summary_through_scoped_callbacks() {
+    let workdir = tempfile::tempdir().unwrap();
+    let store = hya_store::SessionStore::connect_memory().await.unwrap();
+    let session = SessionId::new();
+    let model = ModelRef::new("fixture");
+    let log = StoreTranscript {
+        store,
+        messages: vec![
+            user("prompt"),
+            assistant("fixture", vec![tool(json!("tool body"))]),
+        ],
+    };
+    log.append(
+        session,
+        vec![
+            Event::SessionCreated {
+                session,
+                parent: None,
+                agent: "build".into(),
+                model: model.clone(),
+                workdir: workdir.path().to_str().unwrap().to_owned(),
+                project: None,
+                kind: hya_proto::SessionKind::Temporary,
+            },
+            Event::TodosUpdated {
+                session,
+                todos: vec![hya_proto::TodoItem {
+                    id: "1".into(),
+                    content: "carried criterion".into(),
+                    status: hya_proto::TodoStatus::Pending,
+                }],
+            },
+            Event::MessageStarted {
+                session,
+                message: log.messages[0].id(),
+                role: Role::User,
+                agent: None,
+                model: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: log.messages[1].id(),
+                role: Role::Assistant,
+                agent: Some("build".into()),
+                model: Some(model.clone()),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let projection = log.projection(session).await.unwrap();
+    let host = Arc::new(crate::host_runtime::AppHostRuntime::new(
+        log.store.clone(),
+        hya_proto::OwnerRunId::new(),
+        workdir.path().join("config.toml"),
+        Arc::new(hya_provider::ProviderRouter::new()),
+        hya_engine::AgentSpec {
+            name: "build".into(),
+            model: model.clone(),
+            workdir: workdir.path().into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        },
+        Arc::new(hya_engine::CategoryRegistry::default()),
+    ));
+    let (_loaded, regs, _) = super::super::load(bundle(), &host).unwrap();
+    assert!(
+        regs.rewriters[0]
+            .rewrite_now(RewriteCtx {
+                session,
+                message: log.messages[1].id(),
+                model: &model,
+                projection: &projection,
+                window: None,
+                overhead_tokens: 0,
+                pressure: None,
+                workdir: workdir.path(),
+                token_accounting: Default::default(),
+                log: &log,
+                transcript: &log,
+                models: Some(&log),
+                hooks: None,
+            })
+            .await
+            .unwrap()
+    );
+    let events = log.store.replay(session).await.unwrap();
+    let spilled = events
+        .iter()
+        .find_map(|env| match &env.event {
+            Event::Extension { kind, payload, .. } if kind == "context_evicted" => {
+                payload["uri"].as_str()
+            }
+            _ => None,
+        })
+        .unwrap();
+    let artifact = hya_tool::handle::ArtifactPlane.store(workdir.path());
+    let id =
+        hya_tool::handle::ArtifactId::parse(spilled.strip_prefix("artifact://").unwrap()).unwrap();
+    assert_eq!(artifact.load(&id).unwrap().1, "tool body");
+    assert!(events.iter().any(
+        |env| matches!(&env.event, Event::TextDelta { delta, .. } if delta.contains("summary") && delta.contains("carried criterion"))
+    ));
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::ContextCompacted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
+    let scopes = Arc::new(super::super::rewrite::Scopes::default());
+    let loaded =
+        hya_tool_loader::load_bundle_v3_with_host(bundle(), scopes.offer(Default::default()))
+            .unwrap();
+    let normalizer = Arc::new(super::super::rewrite::Normalizer {
+        peer: Peer::new(&loaded),
+        handle: 4,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+        Action::Edit,
+        "*",
+        Mode::Allow,
+    )]))
+    .0;
+    let ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone())
+        .with_extension(PostWritePlane::new(vec![normalizer]));
+    let registry = hya_core::kernel::tools::standard_registry();
+    let tool = registry.resolve("write").unwrap().tool;
+    let output = tool
+        .execute(&ctx, json!({"path":"normal.txt","content":"initial"}))
+        .await
+        .unwrap();
+    assert_eq!(output["bytes"], 10);
+    assert_eq!(
+        tokio::fs::read_to_string(dir.path().join("normal.txt"))
+            .await
+            .unwrap(),
+        "normalized"
+    );
+    let path = dir.path().join("cancel.txt");
+    let held = Arc::new(());
+    let weak = Arc::downgrade(&held);
+    let tasks = tokio_util::task::TaskTracker::new();
+    let reservation = weak.clone();
+    let metadata = hya_tool::tool_host::Metadata {
+        raw_input: None,
+        notices: Arc::new(std::sync::OnceLock::new()),
+        message: MessageId::new(),
+        depth: 0,
+        stager: None,
+        tasks: tasks.clone(),
+        reserve: Arc::new(move |_: &Path| {
+            reservation
+                .upgrade()
+                .map(|held| held as Arc<dyn Send + Sync>)
+        }),
+        extend: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        bundle_slot: std::sync::Mutex::new(None),
+    };
+    let cancel_tool = cancel.clone();
+    let worker = tokio::spawn(hya_tool::tool_host::CONTEXT.scope(metadata, async move {
+        tokio::select! {
+            biased;
+            () = cancel_tool.cancelled() => {}
+            _ = tool.execute(&ctx, json!({"path":"cancel.txt","content":"initial"})) => panic!("fixture must wait for cancellation"),
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tokio::fs::read_to_string(&path)
+            .await
+            .is_ok_and(|text| text == "entered")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(held);
+    assert!(weak.upgrade().is_some());
+    // Simulate the engine abandoning the tool future and awaiting tracked mutation work.
+    cancel.cancel();
+    worker.await.unwrap();
+    tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), tasks.wait())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(path).await.unwrap(),
+        "acknowledged"
+    );
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "boundary timing sample"]
+async fn warm_encode_and_decode_measurements() {
+    let kinds = kinds();
+    let codec = kinds.host_codec("fixture").unwrap();
+    let compat = ModelCompat::default();
+    let delta_attachment_bytes = 10_000 + serde_json::to_vec(&compat).unwrap().len();
+    for size in [640_000, 1_310_000, 2_410_000] {
+        let mut req = request(
+            "bench",
+            (0..size / 10_000)
+                .map(|_| user(&"x".repeat(10_000)))
+                .collect(),
+        );
+        let mut encode_ns = Vec::new();
+        let mut decode_ns = Vec::new();
+        let mut cpu_ns = Vec::new();
+        for _ in 0..5 {
+            let mut encoder = codec.encoder();
+            let cold = encoder.encode(input(&req, &compat, 0)).await.unwrap();
+            let prefix = cold.slices.len() - 1;
+            // Replace one 10,000-byte final segment at the same context size.
+            let tail = req.messages.pop().unwrap();
+            req.messages.push(user(&"y".repeat(10_000)));
+            let before = Instant::now();
+            let warm = encoder
+                .encode(input(&req, &compat, prefix - 1))
+                .await
+                .unwrap();
+            encode_ns.push(before.elapsed().as_nanos());
+            assert!(warm.headers.contains(&(
+                "x-fixture-input-bytes".into(),
+                delta_attachment_bytes.to_string().into_bytes()
+            )));
+            assert_eq!(warm.slices[0].as_ptr(), cold.slices[0].as_ptr());
+            req.messages.pop();
+            req.messages.push(tail);
+
+            let mut decoder = codec
+                .decoder(SessionId::new(), MessageId::new(), None)
+                .await
+                .unwrap();
+            let data = vec![b'x'; 10_000];
+            let frames: Vec<_> = (0..data.len()).map(|start| start..start + 1).collect();
+            let mut events = Vec::new();
+            let before_cpu = process_cpu_ns();
+            let before = Instant::now();
+            decoder
+                .read(SseRead { data, frames }, false, &mut events)
+                .await
+                .unwrap();
+            decode_ns.push(before.elapsed().as_nanos());
+            cpu_ns.push(process_cpu_ns() - before_cpu);
+            assert!(
+                matches!(events.as_slice(), [Event::TextDelta { delta, .. }] if delta.len() == 10_000)
+            );
+            events.clear();
+            decoder
+                .read(SseRead::default(), true, &mut events)
+                .await
+                .unwrap();
+            assert!(
+                matches!(events.as_slice(), [Event::ReasoningEnd { provider_data: Some(value), .. }] if value["reads"] == 1)
+            );
+        }
+        println!(
+            "{size} bytes, 10000-byte delta, {delta_attachment_bytes} attached bytes, 1 read / 10000 synthetic token frames: encode ns {encode_ns:?}, decode wall ns {decode_ns:?}, decode CPU ns {cpu_ns:?}"
+        );
+    }
+    // Replay the HT-12.4 read shapes with no idle waits so process CPU
+    // measures the hosts and peer while the decoder calls are in flight.
+    for (streams, frames_per_read) in [(100, 50), (1000, 1)] {
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let mut decoders = futures::future::join_all((0..streams).map(|_| async {
+                codec
+                    .decoder(SessionId::new(), MessageId::new(), None)
+                    .await
+                    .unwrap()
+            }))
+            .await;
+            let before = process_cpu_ns();
+            for _ in 0..100 {
+                futures::future::join_all(decoders.iter_mut().map(|decoder| async {
+                    let mut events = Vec::new();
+                    decoder
+                        .read(
+                            SseRead {
+                                data: vec![b'x'; frames_per_read],
+                                frames: (0..frames_per_read)
+                                    .map(|start| start..start + 1)
+                                    .collect(),
+                            },
+                            false,
+                            &mut events,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(events.as_slice(), [Event::TextDelta { delta, .. }]
+                        if delta.len() == frames_per_read));
+                }))
+                .await;
+            }
+            samples.push(process_cpu_ns() - before);
+            futures::future::join_all(decoders.iter_mut().map(|decoder| async {
+                let mut events = Vec::new();
+                decoder.read(SseRead::default(), true, &mut events).await.unwrap();
+                assert!(matches!(events.as_slice(), [Event::ReasoningEnd { provider_data: Some(value), .. }]
+                    if value["reads"] == 100));
+            })).await;
+        }
+        println!(
+            "{streams} streams, 100 reads each, {frames_per_read} frames/read, total CPU ns {samples:?}"
+        );
+    }
+}
+
+fn process_cpu_ns() -> u128 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
+        0
+    );
+    time.tv_sec as u128 * 1_000_000_000 + time.tv_nsec as u128
+}

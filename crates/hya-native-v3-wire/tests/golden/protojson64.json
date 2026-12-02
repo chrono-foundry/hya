@@ -127,7 +127,8 @@
     "overheadTokens": "18446744073709551615",
     "pressureUsed": "18446744073709551615",
     "pressureThreshold": "18446744073709551615",
-    "projectionRevision": "18446744073709551615"
+    "projectionRevision": "18446744073709551615",
+    "rewriteToken": "18446744073709551615"
   },
   "hya.native.v3.bundle.RewriteNowRequest": {
     "handle": "18446744073709551615"
@@ -189,6 +190,9 @@
   "hya.native.v3.host.AfterCompactionRequest": {
     "summaryTokens": "18446744073709551615"
   },
+  "hya.native.v3.host.AppendRewriteRequest": {
+    "rewriteToken": "18446744073709551615"
+  },
   "hya.native.v3.host.BeforeCompactionRequest": {
     "tokens": "18446744073709551615"
   },
@@ -201,6 +205,12 @@
   },
   "hya.native.v3.host.ClaimRequest": {
     "ttlMillis": "18446744073709551615"
+  },
+  "hya.native.v3.host.CompactRewriteRequest": {
+    "rewriteToken": "18446744073709551615"
+  },
+  "hya.native.v3.host.CompleteRewriteRequest": {
+    "rewriteToken": "18446744073709551615"
   },
   "hya.native.v3.host.DrainResponse": {
     "jobsDrained": "18446744073709551615"
@@ -221,6 +231,12 @@
   },
   "hya.native.v3.host.JobRef": {
     "job": "18446744073709551615"
+  },
+  "hya.native.v3.host.MeasureRequest": {
+    "rewriteToken": "18446744073709551615"
+  },
+  "hya.native.v3.host.MeasureResponse": {
+    "projectionRevision": "18446744073709551615"
   },
   "hya.native.v3.host.PostWriteEffect": {
     "reservationToken": "18446744073709551615"
@@ -269,6 +285,12 @@
   "hya.native.v3.host.ResolvedModelRoute": {
     "selectedIndex": "18446744073709551615"
   },
+  "hya.native.v3.host.RewriteMessageSize": {
+    "tokens": "18446744073709551615"
+  },
+  "hya.native.v3.host.RewritePartSize": {
+    "bytes": "18446744073709551615"
+  },
   "hya.native.v3.host.RunAgentRequest": {
     "timeoutSecs": "18446744073709551615"
   },
@@ -277,6 +299,12 @@
   },
   "hya.native.v3.host.SessionSummary": {
     "eventCount": "18446744073709551615"
+  },
+  "hya.native.v3.host.SpillRequest": {
+    "rewriteToken": "18446744073709551615"
+  },
+  "hya.native.v3.host.SpillResponse": {
+    "bytes": "18446744073709551615"
   },
   "hya.native.v3.host.StageExtensionEventRequest": {
     "stagingToken": "18446744073709551615",
@@ -309,6 +337,9 @@
   "hya.native.v3.provider.AdvanceRequest": {
     "flow": "18446744073709551615",
     "redirectToken": "18446744073709551615"
+  },
+  "hya.native.v3.provider.BodySlice": {
+    "previousIndex": "18446744073709551615"
   },
   "hya.native.v3.provider.CatalogPageRequest": {
     "handle": "18446744073709551615"
@@ -349,6 +380,9 @@
     "credentialHandle": "18446744073709551615",
     "expiresAtMillis": "-9223372036854775808"
   },
+  "hya.native.v3.provider.OAuthRegistration": {
+    "protocolHandle": "18446744073709551615"
+  },
   "hya.native.v3.provider.OAuthStepResponse": {
     "flow": "18446744073709551615",
     "pollAfterMillis": "18446744073709551615"
@@ -357,7 +391,8 @@
     "handle": "18446744073709551615"
   },
   "hya.native.v3.provider.OpenDecoderResponse": {
-    "decoder": "18446744073709551615"
+    "decoder": "18446744073709551615",
+    "durableConduit": "18446744073709551615"
   },
   "hya.native.v3.provider.PostRequest": {
     "flow": "18446744073709551615"

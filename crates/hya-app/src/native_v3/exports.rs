@@ -7,7 +7,7 @@ use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
 use hya_engine::{PushService, ServiceLease};
 use hya_native_v3_wire::{
     dispatch::{
-        bundle::{driver, service, uri_handler},
+        bundle::{driver, post_write, rewriter, service, uri_handler},
         host::busy_leases,
     },
     ffi::{MEDIA_TEXT, STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND},
@@ -438,6 +438,7 @@ pub(super) fn exports(
     bundle: &Bundle,
     loaded: &LoadedV3,
     leases: &Arc<Leases>,
+    rewrites: &Arc<super::rewrite::Scopes>,
 ) -> Result<(hya_runtime_abi::NativeRegistrations, Vec<Arc<Service>>), HostError> {
     let mut registrations = hya_runtime_abi::NativeRegistrations::default();
     let mut services = Vec::new();
@@ -447,6 +448,8 @@ pub(super) fn exports(
         let (interface, capability) = match export.interface.as_str() {
             "hya.native.v3.bundle.Service" => (service::ID, Capability::Services),
             "hya.native.v3.bundle.Driver" => (driver::ID, Capability::Drivers),
+            "hya.native.v3.bundle.Rewriter" => (rewriter::ID, Capability::Rewriters),
+            "hya.native.v3.bundle.PostWrite" => (post_write::ID, Capability::Tools),
             _ => continue,
         };
         super::require(bundle, capability)?;
@@ -464,6 +467,21 @@ pub(super) fn exports(
                 leases: Arc::downgrade(leases),
                 lifecycle: tokio::sync::Mutex::new(false),
             }));
+        } else if interface == rewriter::ID {
+            registrations
+                .rewriters
+                .push(Arc::new(super::rewrite::NativeRewriter {
+                    peer: peer.clone(),
+                    handle: export.handle,
+                    scopes: rewrites.clone(),
+                }));
+        } else if interface == post_write::ID {
+            registrations
+                .post_write_normalizers
+                .push(Arc::new(super::rewrite::Normalizer {
+                    peer: peer.clone(),
+                    handle: export.handle,
+                }));
         } else {
             registrations.drivers.push(Arc::new(Driver {
                 peer: peer.clone(),

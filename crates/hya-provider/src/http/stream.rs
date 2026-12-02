@@ -15,6 +15,7 @@ use tokio::{
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::RequestSlot;
+use super::host_codec::{HostDecoder, SseRead};
 use crate::{
     ProviderError,
     router::BatchEventStream,
@@ -35,6 +36,29 @@ pub(super) fn start(
     decoder: Box<dyn ChunkDecoder>,
     idle_timeout: Duration,
 ) -> BatchEventStream {
+    start_decoder(resp, slot, ReadDecoder::Legacy(decoder), idle_timeout)
+}
+
+pub(super) fn start_host(
+    resp: reqwest::Response,
+    slot: RequestSlot,
+    decoder: Box<dyn HostDecoder>,
+    idle_timeout: Duration,
+) -> BatchEventStream {
+    start_decoder(resp, slot, ReadDecoder::Host(decoder), idle_timeout)
+}
+
+enum ReadDecoder {
+    Legacy(Box<dyn ChunkDecoder>),
+    Host(Box<dyn HostDecoder>),
+}
+
+fn start_decoder(
+    resp: reqwest::Response,
+    slot: RequestSlot,
+    decoder: ReadDecoder,
+    idle_timeout: Duration,
+) -> BatchEventStream {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let budget = Arc::new(Semaphore::new(MAX_STREAM_BYTES as usize));
@@ -42,7 +66,7 @@ pub(super) fn start(
             // Drop the body even during an idle read or a byte-budget wait.
             biased;
             () = tx.closed() => {}
-            () = pump(resp.bytes_stream(), decoder, &tx, idle_timeout, &budget, MAX_STREAM_BYTES) => {}
+            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle_timeout, &budget, MAX_STREAM_BYTES) => {}
         }
         drop(slot);
     });
@@ -112,6 +136,22 @@ impl Framing {
         decoder: &mut dyn ChunkDecoder,
         batch: &mut Vec<Event>,
     ) -> Result<(), ProviderError> {
+        self.frames(read, |data| {
+            decoder.push_chunk(
+                data,
+                &mut BatchCoalescer {
+                    events: batch,
+                    merge: true,
+                },
+            )
+        })
+    }
+
+    fn frames(
+        &mut self,
+        read: &[u8],
+        mut accept: impl FnMut(&str) -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
         const BOM: &[u8] = b"\xef\xbb\xbf";
         let mut read = read;
         while self.bom < BOM.len() {
@@ -169,10 +209,10 @@ impl Framing {
             let piece = &read[start..index];
             if self.pending.is_empty() {
                 Self::check_frame_len(piece.len())?;
-                decode_frame(piece, decoder, batch)?;
+                decode_frame(piece, &mut accept)?;
             } else {
                 self.retain(piece)?;
-                decode_frame(&self.pending, decoder, batch)?;
+                decode_frame(&self.pending, &mut accept)?;
                 self.pending.clear();
             }
             start = index + 1;
@@ -207,8 +247,7 @@ impl Framing {
 
 fn decode_frame(
     frame: &[u8],
-    decoder: &mut dyn ChunkDecoder,
-    batch: &mut Vec<Event>,
+    accept: &mut impl FnMut(&str) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
     let frame = std::str::from_utf8(frame)
         .map_err(|error| ProviderError::Http(format!("UTF8 error: {error}")))?;
@@ -243,13 +282,7 @@ fn decode_frame(
             "provider returned an error",
         ));
     }
-    decoder.push_chunk(
-        data,
-        &mut BatchCoalescer {
-            events: batch,
-            merge: true,
-        },
-    )
+    accept(data)
 }
 
 /// Drive one established SSE response. Its terminal error is queued once.
@@ -257,9 +290,9 @@ fn decode_frame(
     clippy::expect_used,
     reason = "the stream owns the semaphore and never closes it"
 )]
-async fn pump(
-    reads: impl Stream<Item = reqwest::Result<impl AsRef<[u8]>>> + Unpin,
-    mut decoder: Box<dyn ChunkDecoder>,
+async fn pump_decoder(
+    reads: impl Stream<Item = reqwest::Result<impl AsRef<[u8]> + Send>> + Unpin,
+    mut decoder: ReadDecoder,
     tx: &mpsc::UnboundedSender<Queued>,
     idle_timeout: Duration,
     budget: &Arc<Semaphore>,
@@ -307,8 +340,28 @@ async fn pump(
                 ProviderError::StreamInterrupted(format!("Transport error: {error}"))
             })?;
             let mut batch = Vec::new();
-            let decoded = framing.decode_read(read.as_ref(), decoder.as_mut(), &mut batch);
-            drop(read);
+            let decoded = match &mut decoder {
+                ReadDecoder::Legacy(decoder) => {
+                    framing.decode_read(read.as_ref(), decoder.as_mut(), &mut batch)
+                }
+                ReadDecoder::Host(decoder) => {
+                    let mut input = SseRead::default();
+                    let parsed = framing.frames(read.as_ref(), |data| {
+                        let start = input.data.len();
+                        input.data.extend_from_slice(data.as_bytes());
+                        input.frames.push(start..input.data.len());
+                        Ok(())
+                    });
+                    let mut events = Vec::new();
+                    let decoded = decoder.read(input, false, &mut events).await;
+                    BatchCoalescer {
+                        events: &mut batch,
+                        merge: true,
+                    }
+                    .extend(events);
+                    decoded.and(parsed)
+                }
+            };
             if !batch.is_empty() {
                 enqueue(tx, budget, max_stream_bytes, Ok(batch)).await?;
             }
@@ -317,10 +370,15 @@ async fn pump(
         // SSE dispatch requires a blank line. At EOF only the decoder's
         // final events remain to be delivered.
         let mut events = Vec::new();
-        decoder.finish_chunk(&mut BatchCoalescer {
-            events: &mut events,
-            merge: true,
-        })?;
+        match &mut decoder {
+            ReadDecoder::Legacy(decoder) => decoder.finish_chunk(&mut BatchCoalescer {
+                events: &mut events,
+                merge: true,
+            })?,
+            ReadDecoder::Host(decoder) => {
+                decoder.read(SseRead::default(), true, &mut events).await?
+            }
+        }
         if !events.is_empty() {
             enqueue(tx, budget, max_stream_bytes, Ok(events)).await?;
         }
@@ -330,6 +388,26 @@ async fn pump(
     if let Err(error) = result {
         let _ = enqueue(tx, budget, max_stream_bytes, Err(error)).await;
     }
+}
+
+#[cfg(test)]
+async fn pump(
+    reads: impl Stream<Item = reqwest::Result<impl AsRef<[u8]> + Send>> + Unpin,
+    decoder: Box<dyn ChunkDecoder>,
+    tx: &mpsc::UnboundedSender<Queued>,
+    idle_timeout: Duration,
+    budget: &Arc<Semaphore>,
+    max_stream_bytes: u32,
+) {
+    pump_decoder(
+        reads,
+        ReadDecoder::Legacy(decoder),
+        tx,
+        idle_timeout,
+        budget,
+        max_stream_bytes,
+    )
+    .await;
 }
 
 #[cfg(test)]

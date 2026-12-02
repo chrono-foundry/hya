@@ -883,7 +883,7 @@ mod tests {
         // A refresh dispatches to the flow registered under the credential's
         // type (the bundles' `registers_kind_*` tests pin that they register
         // these two types).
-        let mut kinds = hya_provider::ProviderKinds::core();
+        let mut kinds = crate::provider_kinds::ProviderKinds::core();
         for oauth_type in ["openai-codex", "grok-build"] {
             let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow::new(oauth_type));
             kinds

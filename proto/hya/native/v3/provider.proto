@@ -3,6 +3,7 @@ syntax = "proto3";
 package hya.native.v3.provider;
 
 import "hya/native/v3/contract.proto";
+import "hya/native/v3/stream.proto";
 
 // Provider wire translation runs under host-issued request authority. The transport, route credentials and SSE framing are host-owned.
 
@@ -79,6 +80,7 @@ enum SegmentKind {
 
 message SystemSegment {
   optional string instructions = 1;
+  AttachmentRef body = 2;
 }
 
 message ToolsSegment {
@@ -110,6 +112,16 @@ message EncodedRequest {
   repeated Header headers = 2;
   repeated HeaderBinding auth_headers = 3;
   AttachmentRef json_body = 4;
+  // Ordered body slices. Each slice attaches new bytes or reuses a slice
+  // from the preceding successful Encode on this encoder.
+  repeated BodySlice body_slices = 5;
+}
+
+message BodySlice {
+  oneof source {
+    AttachmentRef bytes = 1;
+    uint64 previous_index = 2;
+  }
 }
 
 // Host-framed SSE. Data is the joined UTF-8 data payload, with line breaks preserved.
@@ -216,12 +228,13 @@ message OpenDecoderRequest {
 
 message OpenDecoderResponse {
   uint64 decoder = 1;
+  uint64 durable_conduit = 2;
 }
 
 // Submit reads in order for each decoder. EOF may accompany the final frames.
 // Complete only when the read's output is queued or a terminal error occurs.
 // On backpressure keep the unaccepted suffix and wait for a writable edge
-// without decoding the input again. The durable conduit carries ObserverEvent
+// without decoding the input again. The durable conduit carries DecodeRecord
 // records, while the optional live conduit carries LiveDelta records.
 message DecodeReadRequest {
   uint64 decoder = 1;
@@ -229,6 +242,22 @@ message DecodeReadRequest {
   bool eof = 3;
   uint64 durable_conduit = 4;
   optional uint64 live_conduit = 5;
+  AttachmentRef data = 6;
+  // Packed little-endian uint32 end offsets into data, one per complete frame.
+  // A frame starts at the preceding offset (zero for the first frame).
+  AttachmentRef frame_offsets = 7;
+}
+
+// A conduit has one slab per record. This packet owns the observer event's
+// local attachment table so opaque reasoning and structured tool input survive EOF.
+message DecodeRecord {
+  stream.ObserverEvent event = 1;
+  repeated DecodeAttachment attachments = 2;
+}
+
+message DecodeAttachment {
+  uint32 media = 1;
+  bytes data = 2;
 }
 
 message DecodeReadResponse {
@@ -269,6 +298,7 @@ message CompactEncodeRequest {
   EncodeInput input = 1;
   optional string system = 2;
   repeated Message messages = 3;
+  AttachmentRef system_body = 4;
 }
 
 message CompactEncodeResponse {
@@ -289,6 +319,8 @@ message OAuthRegistration {
   string default_base_url = 2;
   string default_model = 3;
   bool supports_loopback = 4;
+  uint64 protocol_handle = 5;
+  repeated string http_origins = 6;
 }
 
 enum OAuthOperation {
@@ -301,6 +333,7 @@ message OAuthPrompt {
   string url = 1;
   optional string verification_code = 2;
   bool loopback = 3;
+  optional string callback_state = 4;
 }
 
 // A receipt for host-owned credential storage.
@@ -341,6 +374,7 @@ message StartRequest {
   OAuthOperation operation = 2;
   bool loopback = 3;
   optional uint64 credential_token = 4;
+  optional string redirect_uri = 5;
 }
 
 message AdvanceRequest {

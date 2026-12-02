@@ -757,6 +757,7 @@ fn stream_case(path: Path, streams: usize, tokens_per_second: usize) -> Sample {
                     eof: false,
                     durable_conduit: grant.id,
                     live_conduit: None,
+                    ..Default::default()
                 };
                 for tick in 0..READS_PER_STREAM {
                     request.eof = tick + 1 == READS_PER_STREAM;

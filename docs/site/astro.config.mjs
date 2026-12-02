@@ -82,6 +82,7 @@ export default defineConfig({
           { label: 'Native ABI v3 hooks and stream admission', slug: 'extend/native-v3-hooks' },
           { label: 'Native ABI v3 service bindings', slug: 'extend/native-v3-services' },
           { label: 'Native ABI v3 tool batches', slug: 'extend/native-v3-tools' },
+          { label: 'Native ABI v3 providers and rewrites', slug: 'extend/native-v3-providers-and-rewrites' },
           { label: 'Native ABI v2 to v3 Contract Map', slug: 'extend/abi-v3-contract-map' },
           { label: 'Plugins, Tools & Hooks', slug: 'extend/plugins-and-hooks' },
           { label: 'TUI Extensions (@hya/tui-sdk v2)', slug: 'extend/tui-extensions' },

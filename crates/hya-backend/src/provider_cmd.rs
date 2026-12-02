@@ -8,8 +8,8 @@ use std::io::Read as _;
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use hya_app::provider_control::{SavedProviderKey, persist_provider_upsert};
+use hya_app::provider_kinds::ProviderKinds;
 use hya_app::{auth, config, model_cache};
-use hya_provider::ProviderKinds;
 
 use crate::prompt;
 

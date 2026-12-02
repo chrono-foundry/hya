@@ -31,6 +31,11 @@ pub struct Conduit {
 }
 
 impl Conduit {
+    /// Generation-local ID passed to the peer for this endpoint.
+    pub fn id(&self) -> ConduitHandle {
+        self.id
+    }
+
     /// The configuration selected at open.
     pub fn config(&self) -> ConduitConfig {
         self.queue.config

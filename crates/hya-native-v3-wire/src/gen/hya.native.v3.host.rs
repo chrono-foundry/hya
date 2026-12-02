@@ -1072,6 +1072,73 @@ pub struct ConfigureRequest {
     #[prost(uint32, tag = "2")]
     pub total_capacity: u32,
 }
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompactRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct MeasureRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MeasureResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: ::prost::alloc::vec::Vec<RewriteMessageSize>,
+    #[prost(uint64, tag = "2")]
+    pub projection_revision: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RewriteMessageSize {
+    #[prost(string, tag = "1")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "super::MessageRole", tag = "2")]
+    pub role: i32,
+    #[prost(uint64, tag = "3")]
+    pub tokens: u64,
+    #[prost(message, repeated, tag = "4")]
+    pub parts: ::prost::alloc::vec::Vec<RewritePartSize>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RewritePartSize {
+    #[prost(string, tag = "1")]
+    pub part_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+    #[prost(string, tag = "3")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub tool: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpillRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub part_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpillResponse {
+    #[prost(string, tag = "1")]
+    pub uri: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppendRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub events: ::prost::alloc::vec::Vec<super::Event>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompleteRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadTranscriptRequest {
     #[prost(string, tag = "1")]

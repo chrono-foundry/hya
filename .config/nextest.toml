@@ -11,6 +11,7 @@ archive.include = [
   { path = "debug/examples/libtest_v2_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libwrong_abi_v2_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libtest_v3_host_peer.so", relative-to = "target", on-missing = "error" },
+  { path = "debug/examples/libtest_v3_provider_peer.so", relative-to = "target", on-missing = "error" },
 ]
 
 [profile.ci-e2e]

@@ -305,7 +305,7 @@ async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
     .unwrap();
     env.set("HYA_HOME", "");
     env.set("XDG_CONFIG_HOME", root.to_str().unwrap());
-    let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
+    let kinds = std::sync::Arc::new(crate::provider_kinds::ProviderKinds::core());
     let loaded = resolve(parse().unwrap().unwrap(), &kinds).await.unwrap();
     assert_eq!(loaded.mcp["disabled"].enabled, Some(false));
     let _ = std::fs::remove_dir_all(root);

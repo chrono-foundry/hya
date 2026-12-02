@@ -183,7 +183,10 @@ pub(super) fn dispatch(
             );
             Ok(Packet::encoded(
                 encoding,
-                &provider::OpenDecoderResponse { decoder },
+                &provider::OpenDecoderResponse {
+                    decoder,
+                    ..Default::default()
+                },
             ))
         }
         DECODE_READ => decode_read(endpoint, input),

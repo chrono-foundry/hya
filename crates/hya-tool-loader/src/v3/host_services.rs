@@ -17,6 +17,10 @@ use super::{Attachment, HostRpc, Incoming, Reply, Slab};
 mod catalog;
 mod codec;
 mod events;
+pub use codec::{
+    decode_event as decode_v3_event, decode_message as decode_v3_message,
+    encode_message as encode_v3_message, model as wire_model_ref,
+};
 mod model;
 mod session;
 mod storage;

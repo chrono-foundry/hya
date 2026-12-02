@@ -792,6 +792,8 @@ pub struct RewriteContext {
     pub token_accounting: i32,
     #[prost(uint64, tag = "13")]
     pub projection_revision: u64,
+    #[prost(uint64, tag = "14")]
+    pub rewrite_token: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeforeRoundRequest {

@@ -4,6 +4,8 @@
 //! [`open_store`], assemble a [`BuiltSessionEngine`] via [`build_session_engine`], or
 //! use [`HyaRuntime::start`] for the full server-ready process path.
 
+use crate::provider_kinds::ProviderKinds;
+
 // allow: SIZE_OK — reviewed Phase 1 keeps backend bootstrap glue in this public API module.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,9 +24,7 @@ use hya_mcp::McpServerConfig;
 use hya_plugin::HostInfo;
 use hya_plugin::config::PluginSpec;
 use hya_proto::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
-use hya_provider::{
-    DevProvider, ProviderCatalogSnapshot, ProviderKinds, ProviderRouter, ReasoningEffort,
-};
+use hya_provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
 use hya_tool::{
     Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,

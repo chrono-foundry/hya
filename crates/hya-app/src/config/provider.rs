@@ -1,10 +1,11 @@
+use crate::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use hya_provider::{
     AuthPresence, HttpProvider, ModelCatalogSource, Protocol, ProviderAuthFlow, ProviderAuthState,
-    ProviderKinds, ReasoningEffort, RouteCredential,
+    ReasoningEffort, RouteCredential,
 };
 use serde::Deserialize;
 
@@ -867,7 +868,10 @@ pub(crate) fn unavailable_bundles(kinds: &ProviderKinds) -> String {
     format!("; provider bundles not loaded: {}", unavailable.join(", "))
 }
 
-fn variant_labels(protocol: &dyn Protocol) -> Vec<String> {
+fn variant_labels(kinds: &ProviderKinds, protocol: &dyn Protocol) -> Vec<String> {
+    if let Some(codec) = kinds.host_codec(protocol.kind()) {
+        return codec.reasoning_variant_labels().to_vec();
+    }
     protocol
         .reasoning_variant_labels()
         .iter()
@@ -917,7 +921,7 @@ pub(super) fn merge_provider_models(
         let mut model = model.clone();
         model.kind = protocol.kind().to_string();
         if !model.variants_configured {
-            model.reasoning_variants = variant_labels(protocol.as_ref());
+            model.reasoning_variants = variant_labels(kinds, protocol.as_ref());
             if let Some(default) = model.reasoning_default
                 && default != ReasoningEffort::Off
                 && !model
@@ -951,6 +955,7 @@ pub(super) fn merge_provider_models(
             continue;
         }
         out.push(effective_model(
+            kinds,
             provider,
             provider_protocol.as_ref(),
             id,
@@ -961,6 +966,7 @@ pub(super) fn merge_provider_models(
     for model in &configured {
         if seen.insert(model.id.as_str()) {
             out.push(effective_model(
+                kinds,
                 provider,
                 provider_protocol.as_ref(),
                 &model.id,
@@ -985,6 +991,7 @@ pub(super) fn merge_provider_models(
         for (id, _) in offline.chain(synced) {
             if provider.includes(id) && seen.insert(id) {
                 out.push(effective_model(
+                    kinds,
                     provider,
                     provider_protocol.as_ref(),
                     id,
@@ -1057,6 +1064,7 @@ impl ParsedProvider {
 }
 
 fn effective_model(
+    kinds: &ProviderKinds,
     provider: &ParsedProvider,
     protocol: &dyn Protocol,
     id: &str,
@@ -1077,7 +1085,7 @@ fn effective_model(
         Vec::new()
     } else {
         let fallback = config.map_or_else(
-            || variant_labels(protocol),
+            || variant_labels(kinds, protocol),
             |model| model.reasoning_variants.clone(),
         );
         row.map_or_else(|| fallback.clone(), |row| cached_variants(&fallback, row))
@@ -1262,6 +1270,9 @@ pub(super) fn route_for_models(
             .reasoning_declared
             .map(|declared| (model.id.clone(), declared))
     }));
+    if let Some(codec) = kinds.host_codec(route.kind()) {
+        route = route.with_host_codec(codec.clone());
+    }
     let auth = crate::auth::auth_dir()
         .as_deref()
         .map(crate::auth::cached_auth);

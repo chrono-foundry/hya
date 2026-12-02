@@ -4711,6 +4711,9 @@ impl serde::Serialize for Message {
         if self.system_content.is_some() {
             len += 1;
         }
+        if self.system_body.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.Message", len)?;
         if !self.message_id.is_empty() {
             struct_ser.serialize_field("messageId", &self.message_id)?;
@@ -4748,6 +4751,9 @@ impl serde::Serialize for Message {
         if let Some(v) = self.system_content.as_ref() {
             struct_ser.serialize_field("systemContent", v)?;
         }
+        if let Some(v) = self.system_body.as_ref() {
+            struct_ser.serialize_field("systemBody", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -4772,6 +4778,8 @@ impl<'de> serde::Deserialize<'de> for Message {
             "tokens",
             "system_content",
             "systemContent",
+            "system_body",
+            "systemBody",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4786,6 +4794,7 @@ impl<'de> serde::Deserialize<'de> for Message {
             Finish,
             Tokens,
             SystemContent,
+            SystemBody,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4818,6 +4827,7 @@ impl<'de> serde::Deserialize<'de> for Message {
                             "finish" => Ok(GeneratedField::Finish),
                             "tokens" => Ok(GeneratedField::Tokens),
                             "systemContent" | "system_content" => Ok(GeneratedField::SystemContent),
+                            "systemBody" | "system_body" => Ok(GeneratedField::SystemBody),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4847,6 +4857,7 @@ impl<'de> serde::Deserialize<'de> for Message {
                 let mut finish__ = None;
                 let mut tokens__ = None;
                 let mut system_content__ = None;
+                let mut system_body__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::MessageId => {
@@ -4911,6 +4922,12 @@ impl<'de> serde::Deserialize<'de> for Message {
                             }
                             system_content__ = map_.next_value()?;
                         }
+                        GeneratedField::SystemBody => {
+                            if system_body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("systemBody"));
+                            }
+                            system_body__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4927,6 +4944,7 @@ impl<'de> serde::Deserialize<'de> for Message {
                     finish: finish__.unwrap_or_default(),
                     tokens: tokens__,
                     system_content: system_content__,
+                    system_body: system_body__,
                 })
             }
         }

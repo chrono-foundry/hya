@@ -1,11 +1,12 @@
+use crate::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hya_provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, HttpProvider, ModelCatalogSource,
     Protocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
-    ProviderCatalogSource, ProviderCatalogState, ProviderDiscoveryOutcome, ProviderKinds,
-    ProviderModel, ProviderRouter, ReasoningEffort, discover_models,
+    ProviderCatalogSource, ProviderCatalogState, ProviderDiscoveryOutcome, ProviderModel,
+    ProviderRouter, ReasoningEffort, discover_models,
 };
 
 use super::ResolvedConfig;
@@ -174,6 +175,7 @@ impl DiscoveryResult {
 /// A 401/403 clears the provider's cached rows (they are not usable with this
 /// credential); a transport, status, or decode failure keeps them.
 async fn discover_provider(
+    kinds: &ProviderKinds,
     provider: &ParsedProvider,
     credential: &ProviderCredential,
     protocol: Arc<dyn Protocol>,
@@ -185,23 +187,32 @@ async fn discover_provider(
     let fetched_at = crate::model_cache::now_ms();
     let request = CatalogDiscoveryRequest::new(
         provider.id.clone(),
-        protocol,
+        protocol.clone(),
         provider.base_url.clone(),
         credential.route_credential(),
     )
     .with_headers(provider.headers.clone());
+    let discover = async {
+        match kinds.host_codec(protocol.kind()) {
+            Some(codec) => {
+                hya_provider::http::host_codec::discover(
+                    codec.as_ref(),
+                    &provider.base_url,
+                    credential.route_credential(),
+                    &provider.headers,
+                )
+                .await
+            }
+            None => discover_models(request).await,
+        }
+    };
     let result = if is_local_preset(&provider.id) {
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            discover_models(request),
-        )
-        .await
-        {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), discover).await {
             Ok(result) => result,
             Err(_) => return DiscoveryResult::timed_out(status_auth(credential)),
         }
     } else {
-        discover_models(request).await
+        discover.await
     };
     match result {
         ProviderDiscoveryOutcome::Discovered { models, auth } => {
@@ -314,7 +325,7 @@ pub async fn probe_provider(
         account_id: None,
         oauth_type: None,
     };
-    Ok(discover_provider(&provider, &credential, protocol).await)
+    Ok(discover_provider(kinds, &provider, &credential, protocol).await)
 }
 
 /// The error for a provider `kind` label that `kinds` does not have: the
@@ -691,7 +702,13 @@ pub async fn resolve(
         tasks.spawn(async move {
             let discovery = match tokio::time::timeout_at(deadline, async {
                 let _permit = semaphore.acquire_owned().await.ok();
-                discover_provider(&provider, &credential, Arc::clone(&support.protocol)).await
+                discover_provider(
+                    &kinds,
+                    &provider,
+                    &credential,
+                    Arc::clone(&support.protocol),
+                )
+                .await
             })
             .await
             {
@@ -882,6 +899,7 @@ pub async fn refresh_pending_catalogs(
             }
         };
         let discovery = discover_provider(
+            &entry.kinds,
             &entry.provider,
             &entry.credential,
             Arc::clone(&support.protocol),
@@ -1003,7 +1021,8 @@ pub async fn rebuild_providers(
             };
         let outcome = if fetch {
             let outcome =
-                discover_provider(&provider, &credential, Arc::clone(&support.protocol)).await;
+                discover_provider(kinds, &provider, &credential, Arc::clone(&support.protocol))
+                    .await;
             cached = apply_discovery(&provider.id, cached, &outcome).await;
             Some(outcome)
         } else {

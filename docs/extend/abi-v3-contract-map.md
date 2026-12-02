@@ -252,10 +252,10 @@ local tokenizer seam is listed for reference.
 | `DynamicUriHandler::write` | `bundle.UriHandler.Write` for custom handlers; use the scoped URI-write effect from a tool. |
 | `ExtensionPlane::into_stored` | Replaced by `bundle.ToolCallContext` lineage/roster data and host reservation capability. |
 | `ExtensionPlane::from_stored` | Use `host.ToolHost.ReadContext` for ParentSession and AgentRoster or send the scoped PostWrite effect. |
-| `SessionLog::projection` | `host.SessionStore.ReadProjection`, bounded and field-masked. |
-| `SessionLog::append` | `host.SessionStore.AppendEvents` / `AppendBatch`, under the call fence. |
+| `SessionLog::projection` | `host.RewriteHost.Measure` and `ReadTranscript` expose scoped sizes and messages. |
+| `SessionLog::append` | `host.RewriteHost.Append` and `Complete` stage a batch under the active rewrite token. |
 | `Transcript::messages` | `host.RewriteHost.ReadTranscript` at a returned projection revision. |
-| `ModelHost::compact_window` | `host.ModelCaller.CompactWindow` |
+| `ModelHost::compact_window` | `host.RewriteHost.CompactWindow` uses the rewrite scope and bound route. |
 | `CompactionHooks::before` | `host.RewriteHost.BeforeCompaction` |
 | `CompactionHooks::after` | `host.RewriteHost.AfterCompaction` |
 | `Rewriter::before_round` | `bundle.Rewriter.BeforeRound` |

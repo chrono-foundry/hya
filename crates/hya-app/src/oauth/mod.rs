@@ -6,11 +6,12 @@
 mod ensure;
 mod models_catalog;
 
+use crate::provider_kinds::ProviderKinds;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hya_provider::{OAuthLoginRequest, ProviderKinds};
+use hya_provider::OAuthLoginRequest;
 
 use crate::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
 use crate::config;
@@ -144,14 +145,29 @@ pub async fn login(
 
     // A login-time fetch may improve the confirmation output, but it is never
     // persisted. An empty provider list remains eligible for startup discovery.
-    let (model_ids, models_from_catalog) = match fetch_oauth_models(
-        Arc::clone(protocol),
-        &credential.access_token,
-        credential.account_id.as_deref(),
-        &base_url,
-    )
-    .await
-    {
+    let preview = if let Some(codec) = kinds.host_codec(protocol.kind()) {
+        models_catalog::preview_models_from_outcome(
+            hya_provider::http::host_codec::discover(
+                codec.as_ref(),
+                &base_url,
+                Some(hya_provider::RouteCredential::new(
+                    credential.access_token.clone(),
+                    credential.account_id.clone(),
+                )),
+                &Default::default(),
+            )
+            .await,
+        )
+    } else {
+        fetch_oauth_models(
+            Arc::clone(protocol),
+            &credential.access_token,
+            credential.account_id.as_deref(),
+            &base_url,
+        )
+        .await
+    };
+    let (model_ids, models_from_catalog) = match preview {
         Ok(models) if !models.is_empty() => (
             models.into_iter().map(|model| model.id).collect::<Vec<_>>(),
             true,

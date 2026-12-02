@@ -781,8 +781,14 @@ impl Call {
     }
 
     /// Await the terminal reply.
-    pub async fn wait(self) -> Reply {
-        self.result
+    pub async fn wait(mut self) -> Reply {
+        self.wait_ref().await
+    }
+
+    /// Wait without consuming the handle. The waiter may be dropped before
+    /// completion so the caller can signal cancellation and resume waiting.
+    pub async fn wait_ref(&mut self) -> Reply {
+        (&mut self.result)
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
     }
@@ -829,6 +835,11 @@ pub(super) fn next_call_id() -> Option<u64> {
     NEXT_CALL
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .ok()
+}
+
+/// Reserve a unique context token from the same allocator used by RPC calls.
+pub fn reserve_v3_scope_token() -> Option<u64> {
+    next_call_id()
 }
 
 impl Outbound {

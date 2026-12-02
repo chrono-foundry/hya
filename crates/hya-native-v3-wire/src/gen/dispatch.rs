@@ -153,6 +153,16 @@ pub const REWRITE_HOST_READ_TRANSCRIPT: u32 = 1;
 pub const REWRITE_HOST_BEFORE_COMPACTION: u32 = 2;
 /// Dispatch method ID for RewriteHost.AfterCompaction.
 pub const REWRITE_HOST_AFTER_COMPACTION: u32 = 3;
+/// Dispatch method ID for RewriteHost.Measure.
+pub const REWRITE_HOST_MEASURE: u32 = 4;
+/// Dispatch method ID for RewriteHost.Spill.
+pub const REWRITE_HOST_SPILL: u32 = 5;
+/// Dispatch method ID for RewriteHost.Append.
+pub const REWRITE_HOST_APPEND: u32 = 6;
+/// Dispatch method ID for RewriteHost.Complete.
+pub const REWRITE_HOST_COMPLETE: u32 = 7;
+/// Dispatch method ID for RewriteHost.CompactWindow.
+pub const REWRITE_HOST_COMPACT_WINDOW: u32 = 8;
 /// Dispatch interface ID for ToolHost.
 pub const INTERFACE_TOOL_HOST: u32 = 13;
 /// Dispatch method ID for ToolHost.ApplyEffects.
@@ -327,7 +337,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.host.BackgroundJobs", 9, 2),
     ("hya.native.v3.host.BusyLeases", 10, 1),
     ("hya.native.v3.host.StreamGovernor", 11, 1),
-    ("hya.native.v3.host.RewriteHost", 12, 1),
+    ("hya.native.v3.host.RewriteHost", 12, 2),
     ("hya.native.v3.host.ToolHost", 13, 2),
     ("hya.native.v3.handshake.Handshake", 100, 1),
     ("hya.native.v3.bundle.Service", 101, 1),
@@ -512,10 +522,15 @@ pub mod host {
         CONFIGURE: configure(crate::wire::host::ConfigureRequest) -> crate::wire::Empty = (1, 1);
     }
     crate::rpc::service! {
-        rewrite_host = (12, 1);
+        rewrite_host = (12, 2);
         READ_TRANSCRIPT: read_transcript(crate::wire::host::ReadTranscriptRequest) -> crate::wire::host::ReadTranscriptResponse = (1, 1);
         BEFORE_COMPACTION: before_compaction(crate::wire::host::BeforeCompactionRequest) -> crate::wire::Empty = (2, 1);
         AFTER_COMPACTION: after_compaction(crate::wire::host::AfterCompactionRequest) -> crate::wire::Empty = (3, 1);
+        MEASURE: measure(crate::wire::host::MeasureRequest) -> crate::wire::host::MeasureResponse = (4, 2);
+        SPILL: spill(crate::wire::host::SpillRequest) -> crate::wire::host::SpillResponse = (5, 2);
+        APPEND: append(crate::wire::host::AppendRewriteRequest) -> crate::wire::Empty = (6, 2);
+        COMPLETE: complete(crate::wire::host::CompleteRewriteRequest) -> crate::wire::Empty = (7, 2);
+        COMPACT_WINDOW: compact_window(crate::wire::host::CompactRewriteRequest) -> crate::wire::host::CompactWindowResponse = (8, 2);
     }
     crate::rpc::service! {
         tool_host = (13, 2);

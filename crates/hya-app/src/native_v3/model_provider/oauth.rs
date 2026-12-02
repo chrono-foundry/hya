@@ -1,0 +1,567 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use hya_native_v3_wire::{
+    dispatch::provider::{oauth, oauth_host},
+    ffi::*,
+    rpc::{CallError, Packet},
+    wire::provider as p,
+};
+use hya_provider::{
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
+};
+use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+use super::super::{Peer, attach_json, decode_json, scope_token};
+
+#[derive(Default)]
+pub(super) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
+
+impl Flows {
+    pub(super) fn offer(self: &Arc<Self>) -> HostRpc {
+        let flows = self.clone();
+        HostRpc {
+            interfaces: vec![(
+                "hya.native.v3.provider.OAuthHost",
+                oauth_host::ID,
+                oauth_host::REVISION,
+            )],
+            dispatch: Some(Arc::new(move |call, packet| {
+                let operation = flows
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&call.options.context_token)
+                    .cloned();
+                Box::pin(async move {
+                    let options = call.options;
+                    let Some(operation) = operation else {
+                        return Reply::new(STATUS_PERMISSION_DENIED, Vec::new());
+                    };
+                    if options.interface_id != oauth_host::ID {
+                        return Reply::new(STATUS_UNIMPLEMENTED, Vec::new());
+                    }
+                    if packet.message.len() > HOST_MESSAGE_BYTES {
+                        return Reply::new(STATUS_RESOURCE_EXHAUSTED, Vec::new());
+                    }
+                    tokio::select! {
+                        () = call.cancelled() => Reply::new(STATUS_CANCELLED, Vec::new()),
+                        reply = oauth_host::dispatch(operation.as_ref(), &call, oauth_host::REVISION,
+                            options.method_id, options.encoding, packet) => Reply::from(reply),
+                    }
+                })
+            })),
+        }
+    }
+}
+
+struct Operation {
+    http: Arc<dyn OAuthHttpClient>,
+    origins: Arc<HashSet<String>>,
+    oauth_type: String,
+    data: Mutex<OperationData>,
+}
+
+#[derive(Default)]
+struct OperationData {
+    flow: Option<u64>,
+    tokens: HashMap<u64, SecretString>,
+    credential: Option<(u64, OAuthCredential)>,
+}
+
+impl OperationData {
+    fn token(&self, token: u64) -> Result<String, CallError> {
+        self.tokens
+            .get(&token)
+            .map(|secret| secret.expose_secret().clone())
+            .ok_or_else(|| STATUS_PERMISSION_DENIED.into())
+    }
+
+    fn insert(&mut self, secret: String) -> u64 {
+        let token = scope_token();
+        self.tokens.insert(token, SecretString::new(secret));
+        token
+    }
+
+    fn check_flow(&self, handle: u64) -> Result<(), CallError> {
+        if self.flow.is_some_and(|flow| flow != handle) {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
+        Ok(())
+    }
+}
+
+impl oauth_host::Handler<Incoming, Attachment> for Operation {
+    async fn post(
+        &self,
+        _: &Incoming,
+        input: Packet<p::PostRequest, Attachment>,
+    ) -> Result<Packet<p::PostResponse, Attachment>, CallError> {
+        let request = &input.message;
+        let url = reqwest::Url::parse(&request.url).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        if !self.origins.contains(&url.origin().ascii_serialization())
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
+        let form = {
+            let data = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            data.check_flow(request.flow)?;
+            if data.credential.is_some() {
+                return Err(STATUS_FAILED_PRECONDITION.into());
+            }
+            request
+                .form
+                .iter()
+                .map(|field| {
+                    let value = match &field.value {
+                        Some(p::form_field::Value::Text(text)) => text.clone(),
+                        Some(p::form_field::Value::SecretToken(token)) => data.token(*token)?,
+                        None => return Err(STATUS_INVALID_ARGUMENT.into()),
+                    };
+                    Ok((field.name.clone(), value))
+                })
+                .collect::<Result<Vec<_>, CallError>>()?
+        };
+        let response = if let Some(reference) = &request.json {
+            if !form.is_empty() {
+                return Err(STATUS_INVALID_ARGUMENT.into());
+            }
+            let json = decode_json(&input, Some(reference))
+                .map_err(|_| STATUS_INVALID_ARGUMENT)?
+                .ok_or(STATUS_INVALID_ARGUMENT)?;
+            self.http.post_json(url.as_str(), &json).await
+        } else {
+            self.http.post_form(url.as_str(), &form).await
+        }
+        .map_err(|_| STATUS_UNAVAILABLE)?;
+        let mut body: Value = serde_json::from_str(&response.body).map_err(|_| STATUS_DATA_LOSS)?;
+        let fields = ["access_token", "refresh_token", "id_token"]
+            .into_iter()
+            .chain(request.secret_response_fields.iter().map(String::as_str));
+        let mut packet = Packet::new(p::PostResponse {
+            status: u32::from(response.status),
+            ..Default::default()
+        });
+        if let Some(object) = body.as_object_mut() {
+            let mut data = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for field in fields {
+                if let Some(value) = object.remove(field) {
+                    let token = value.as_str().ok_or(STATUS_DATA_LOSS)?;
+                    if !token.is_empty() {
+                        packet
+                            .message
+                            .secret_tokens
+                            .insert(field.into(), data.insert(token.into()));
+                    }
+                }
+            }
+        }
+        packet.message.public_body =
+            attach_json(&mut packet, &body).map_err(|_| STATUS_INTERNAL)?;
+        Ok(packet)
+    }
+
+    async fn save_credential(
+        &self,
+        _: &Incoming,
+        input: Packet<p::SaveCredentialRequest, Attachment>,
+    ) -> Result<Packet<p::OAuthCredentialReceipt, Attachment>, CallError> {
+        let request = input.message;
+        let mut data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        data.check_flow(request.flow)?;
+        if data.credential.is_some() {
+            return Err(STATUS_FAILED_PRECONDITION.into());
+        }
+        let credential_handle = scope_token();
+        let expires_at = request.expires_at_millis.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let formatted =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(expires_at) * 1_000_000)
+                .map_err(|_| STATUS_INVALID_ARGUMENT)?
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        let credential = OAuthCredential {
+            oauth_type: self.oauth_type.clone(),
+            access_token: data.token(request.access_token)?,
+            refresh_token: request
+                .refresh_token
+                .map(|token| data.token(token))
+                .transpose()?
+                .unwrap_or_default(),
+            id_token: request
+                .id_token
+                .map(|token| data.token(token))
+                .transpose()?,
+            expires_at: formatted,
+            account_id: request.account_id.clone(),
+        };
+        data.credential = Some((credential_handle, credential));
+        Ok(Packet::new(p::OAuthCredentialReceipt {
+            credential_handle,
+            expires_at_millis: Some(expires_at),
+            account_id: request.account_id,
+        }))
+    }
+}
+
+pub(super) struct Flow {
+    _generation: Arc<LoadedV3>,
+    peer: Peer,
+    handle: u64,
+    facts: p::OAuthRegistration,
+    origins: Arc<HashSet<String>>,
+    flows: Arc<Flows>,
+}
+
+impl Flow {
+    pub(super) fn register(
+        generation: Arc<LoadedV3>,
+        handle: u64,
+        facts: p::OAuthRegistration,
+        flows: Arc<Flows>,
+    ) -> anyhow::Result<Arc<dyn ProviderAuthFlow>> {
+        anyhow::ensure!(
+            !facts.oauth_type.is_empty() && !facts.http_origins.is_empty(),
+            "native OAuth registration requires a type and HTTP origins"
+        );
+        let origins = facts
+            .http_origins
+            .iter()
+            .map(|value| {
+                let url = reqwest::Url::parse(value)?;
+                anyhow::ensure!(
+                    url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && (url.scheme() == "https"
+                            || (url.scheme() == "http"
+                                && url.host_str().is_some_and(|host| matches!(
+                                    host,
+                                    "localhost" | "127.0.0.1" | "[::1]"
+                                )))),
+                    "native OAuth origin must be HTTPS or local HTTP"
+                );
+                Ok(url.origin().ascii_serialization())
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Arc::new(Self {
+            peer: Peer::new(&generation),
+            _generation: generation,
+            handle,
+            facts,
+            origins: Arc::new(origins),
+            flows,
+        }))
+    }
+
+    async fn run(
+        &self,
+        login: Option<OAuthLoginRequest>,
+        credential: Option<&OAuthCredential>,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        let context = scope_token();
+        let loopback = login.is_some_and(|login| login.loopback);
+        let mut listener = if loopback {
+            Some(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455)).await?)
+        } else {
+            None
+        };
+        let mut data = OperationData::default();
+        let credential_token =
+            credential.map(|credential| data.insert(credential.refresh_token.clone()));
+        let operation = Arc::new(Operation {
+            http,
+            oauth_type: self.facts.oauth_type.clone(),
+            origins: self.origins.clone(),
+            data: Mutex::new(data),
+        });
+        self.flows
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(context, operation.clone());
+        let mut guard = FlowGuard {
+            flow: self,
+            context,
+            handle: None,
+        };
+        let call = self
+            .peer
+            .start(
+                oauth::START,
+                Packet::new(p::StartRequest {
+                    handle: self.handle,
+                    operation: if credential.is_some() {
+                        p::OAuthOperation::OauthOperationRefresh
+                    } else {
+                        p::OAuthOperation::OauthOperationLogin
+                    } as i32,
+                    loopback,
+                    credential_token,
+                    redirect_uri: loopback
+                        .then(|| "http://localhost:1455/auth/callback".to_owned()),
+                }),
+                None,
+                context,
+            )
+            .map_err(protocol_error)?;
+        let mut reply = self
+            .peer
+            .finish::<p::OAuthStepResponse>(call, None)
+            .await
+            .map_err(protocol_error)?
+            .message;
+        if reply.flow == 0 {
+            return Err(protocol_error("native OAuth returned a zero flow handle"));
+        }
+        guard.handle = Some(reply.flow);
+        operation
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flow = guard.handle;
+        let flow = reply.flow;
+
+        loop {
+            use p::o_auth_step_response::Outcome;
+            let mut advance = p::AdvanceRequest {
+                flow,
+                ..Default::default()
+            };
+            match reply
+                .outcome
+                .ok_or_else(|| protocol_error("missing native OAuth outcome"))?
+            {
+                Outcome::Credential(receipt) => {
+                    let result = operation
+                        .data
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .credential
+                        .take()
+                        .filter(|(handle, _)| *handle == receipt.credential_handle)
+                        .map(|(_, credential)| credential);
+                    return result
+                        .ok_or_else(|| protocol_error("invalid OAuth credential receipt"));
+                }
+                Outcome::PollAfterMillis(delay) => {
+                    tokio::time::sleep(Duration::from_millis(delay.max(1))).await
+                }
+                Outcome::Prompt(prompt) => {
+                    let login =
+                        login.ok_or_else(|| protocol_error("refresh tried to prompt for login"))?;
+                    let url = reqwest::Url::parse(&prompt.url).map_err(protocol_error)?;
+                    if url.scheme() != "https"
+                        || !self.origins.contains(&url.origin().ascii_serialization())
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                    {
+                        return Err(protocol_error("unsafe OAuth browser URL"));
+                    }
+                    eprintln!("Open {url}");
+                    if let Some(code) = prompt.verification_code {
+                        eprintln!("Enter code {code}");
+                    }
+                    if login.browser.unwrap_or(prompt.loopback) {
+                        open_browser(url.as_str());
+                    }
+                    if prompt.loopback {
+                        let listener = listener
+                            .take()
+                            .ok_or_else(|| protocol_error("unexpected OAuth callback"))?;
+                        let state = prompt
+                            .callback_state
+                            .filter(|state| !state.is_empty())
+                            .ok_or_else(|| protocol_error("missing OAuth callback state"))?;
+                        let code = callback(listener, &state).await?;
+                        advance.redirect_token = Some(
+                            operation
+                                .data
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(code),
+                        );
+                    }
+                }
+            }
+            let call = self
+                .peer
+                .start(oauth::ADVANCE, Packet::new(advance), None, context)
+                .map_err(protocol_error)?;
+            reply = self
+                .peer
+                .finish::<p::OAuthStepResponse>(call, None)
+                .await
+                .map_err(protocol_error)?
+                .message;
+            if reply.flow != flow {
+                return Err(protocol_error("native OAuth changed its flow handle"));
+            }
+        }
+    }
+}
+
+struct FlowGuard<'a> {
+    flow: &'a Flow,
+    context: u64,
+    handle: Option<u64>,
+}
+
+impl Drop for FlowGuard<'_> {
+    fn drop(&mut self) {
+        self.flow
+            .flows
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.context);
+        if let Some(flow) = self.handle {
+            let _ = self.flow.peer.start(
+                oauth::RELEASE,
+                Packet::new(p::ReleaseRequest { flow }),
+                None,
+                0,
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl ProviderAuthFlow for Flow {
+    fn oauth_type(&self) -> &str {
+        &self.facts.oauth_type
+    }
+    fn default_base_url(&self) -> &str {
+        &self.facts.default_base_url
+    }
+    fn default_model(&self) -> &str {
+        &self.facts.default_model
+    }
+    fn supports_loopback(&self) -> bool {
+        self.facts.supports_loopback
+    }
+
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        tokio::time::timeout(request.timeout, self.run(Some(request), None, http))
+            .await
+            .map_err(|_| OAuthError::Timeout("native OAuth login".into()))?
+    }
+
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        if credential.oauth_type != self.facts.oauth_type {
+            return Err(protocol_error(
+                "OAuth credential type does not match the flow",
+            ));
+        }
+        let mut refreshed = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.run(None, Some(credential), http),
+        )
+        .await
+        .map_err(|_| OAuthError::Timeout("native OAuth refresh".into()))??;
+        if refreshed.refresh_token.is_empty() {
+            refreshed
+                .refresh_token
+                .clone_from(&credential.refresh_token);
+        }
+        Ok(refreshed)
+    }
+}
+
+fn protocol_error(error: impl std::fmt::Display) -> OAuthError {
+    OAuthError::Protocol(error.to_string())
+}
+
+fn open_browser(url: &str) {
+    let command = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        let _ = tokio::process::Command::new(command)
+            .arg(url)
+            .status()
+            .await;
+    });
+}
+
+async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthError> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut bytes = Vec::new();
+        use tokio::io::AsyncReadExt as _;
+        let mut reader = BufReader::new(&mut stream).take(8192);
+        let read =
+            tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes))
+                .await;
+        let line = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| matches!(read, Ok(Ok(_))) && bytes.ends_with(b"\n"));
+        let target = line
+            .and_then(|line| line.strip_prefix("GET "))
+            .and_then(|line| line.split_once(' '))
+            .map(|(target, _)| target);
+        let url = target
+            .filter(|target| target.starts_with("/auth/callback?"))
+            .and_then(|target| reqwest::Url::parse(&format!("http://localhost{target}")).ok());
+        let params: HashMap<_, _> = url
+            .as_ref()
+            .map(|url| url.query_pairs().into_owned().collect())
+            .unwrap_or_default();
+        let valid = params
+            .get("state")
+            .is_some_and(|received| received == state);
+        let status = if valid { "200 OK" } else { "400 Bad Request" };
+        let body = if valid {
+            "OAuth callback received. Return to Hya."
+        } else {
+            "Invalid OAuth callback."
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        if valid {
+            return params
+                .get("code")
+                .filter(|code| !code.is_empty())
+                .cloned()
+                .ok_or_else(|| protocol_error("OAuth callback did not grant authorization"));
+        }
+    }
+}

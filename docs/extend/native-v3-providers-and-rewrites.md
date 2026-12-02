@@ -1,0 +1,132 @@
+# Native ABI v3 providers and rewrites
+
+## Introduction
+
+A native v3 provider bundle translates between Hya's normalized transcript and
+an upstream API. The host owns HTTP, credentials, and SSE framing. An encoder
+can retain normalized messages and rendered body slices across rounds. A
+decoder consumes all complete SSE frames from one upstream read in one call
+and flushes its state at EOF.
+
+A context rewriter can inspect transcript measurements, spill selected tool
+output, and stage a durable summary or eviction record. A post-write
+normalizer runs while the writing tool still holds its file reservation.
+These interfaces use the [v3 C service bindings](native-v3-services.md).
+
+## Usage
+
+Declare the provider capability in the native bundle manifest. For a rewrite
+export declare `rewriters`, and for a post-write export declare `tools`.
+
+```yaml
+runtime:
+  kind: native
+  abi_version: 3
+  library: native/libexample.so
+  capabilities: [providers, rewriters, tools]
+```
+
+Register a `ProtocolRegistration` in `Handshake.Describe` and give it a unique
+`kind` such as `acme-messages`. After installing and enabling the bundle,
+reference that kind in `models.toml`.
+
+```toml
+schema_version = 1
+
+[providers.example]
+kind = "acme-messages"
+base_url = "https://api.example.com/v1"
+
+[[providers.example.models]]
+id = "example-model"
+```
+
+Hya runs the rewriter exports in registration order before model rounds and
+invokes `RewriteNow` for an explicit summarization request. A bundle can use
+`Measure` to select a completed tool part, use `Spill` to capture its output as
+`artifact://…`, then append an eviction event and a system summary before
+calling `Complete`. A normalizer export runs automatically after a filesystem
+`write`, `edit`, or the v3 ToolHost post-write effect and before file readback.
+
+## Interface definitions
+
+The protobuf source under `proto/hya/native/v3/` defines field types,
+presence, and method IDs. Attachment references index the attachment table
+of their own call or record.
+
+### Provider protocol
+
+| Interface and methods | Contract |
+| --- | --- |
+| `provider.Protocol.Encode` | The first call has no encoder handle. The reply supplies a nonzero handle, which subsequent calls echo. Apply `SegmentInvalidation` before replacements. System and tools each occupy slot 0. History slots are zero-based positions in the normalized transcript. An invalidation removes history starting at its revision. The host starts a fresh handle when the model, compatibility settings, or image support change. |
+| `provider.Protocol.ReleaseEncoder` | Discard the handle and any retained segments, including on a route switch or turn close. |
+| `provider.Protocol.OpenDecoder` | Return a decoder handle and the ID of a generation-scoped, lossless bundle-to-host conduit. Use the call's scope token when opening it. |
+| `provider.Protocol.DecodeRead` | Sends one batch for each upstream read, including reads with no complete frames. `data` is the concatenated UTF-8 SSE data payload. `frame_offsets` contains little-endian uint32 end offsets into that attachment. The first frame starts at zero. The bundle pushes `DecodeRecord` slabs and returns `records_emitted`. |
+| `provider.Protocol.ReleaseDecoder` | Discard the decoder after EOF, stream failure, or cancellation. |
+| `provider.Protocol.CatalogRequest`, `CatalogParse` | Build the first GET from `base_url`. Build subsequent GETs from the first endpoint and returned `next_cursor`. The host bounds HTTP responses and pagination. Return normalized `ModelDescriptor` rows and omit the cursor on the last page. |
+| `provider.Protocol.CompactRequest`, `CompactReply` | Available with `ProtocolRegistration.compact`. Return an encoded POST and parse the successful response into a JSON array in `marker`. A persisted native compact marker stores the upstream items and can carry a todo list across turns. |
+
+A bundle must revisit rendered segments whose output changes when a new turn
+begins. For example, a Messages codec drops prior-turn signed thinking and
+moves the final `cache_control` breakpoint. An image-capable codec replaces
+aged-out tool images with its history omission notice. The corresponding
+normalized message may still occupy the same history slot.
+
+Return a complete ordered `body_slices` list for each successful encode.
+`bytes` supplies a new JSON body slice. `previous_index` refers to a slice
+from the preceding successful encode on the same handle. Concatenating the
+slices must yield the upstream JSON request. For a one-shot body,
+`json_body` can carry a single JSON attachment. Large normalized bodies,
+including message text, media and tool payloads, arrive as attachments. Any
+body kept beyond the call needs bundle-owned storage.
+
+`EncodedRequest.headers` supplies post-encode header mutations.
+`auth_headers` binds a header name and value prefix to the call's
+`RequestAuthority.bearer_token`. The host checks the token and applies the
+actual credential when sending the same-origin HTTP request. The host
+suppresses provider session headers on foreign gateway partitions and applies
+explicitly configured request headers on the transport side.
+
+A `DecodeRecord` contains one `ObserverEvent` and its local attachment table.
+Use it for opaque reasoning data as well as ordinary event payloads. Emit only
+model events for the bound session and assistant message. Preserve event
+order and coalesce adjacent deltas for the same part. Wait for a writable
+edge under conduit backpressure. At normal stream end the host sends a
+separate `DecodeRead` with `eof = true` so the peer can flush pending events,
+including encrypted reasoning. On a generic SSE error, the host first
+delivers any events from frames preceding the error in that read.
+
+### OAuth
+
+Register `OAuthRegistration` with the linked `protocol_handle`, OAuth
+type, defaults, loopback support, and exact allowed `http_origins`.
+The bundle owns the protocol and PKCE state. `OAuth.Start` starts a login or
+refresh and returns a nonzero flow handle. `OAuth.Advance` processes the
+prompt or poll outcome. Echo the same handle through every step.
+`OAuth.Release` retires it.
+
+`OAuthHost.Post` sends form or JSON requests to declared origins. The host
+removes access, refresh, ID, and explicitly selected secret response fields
+before returning the public JSON. Use secret tokens in form fields and in
+`OAuthHost.SaveCredential`. Return its receipt as the terminal
+`OAuthStepResponse.credential`. Hya's login and refresh runners persist the
+result through the existing serialized `auth.json` store.
+
+For `--loopback`, the host binds `127.0.0.1:1455` before starting the flow and
+passes `http://localhost:1455/auth/callback` as `redirect_uri`. A loopback
+prompt supplies the expected callback state. The host validates it, mints a
+token for the authorization code, and passes it as `redirect_token` on
+`Advance`. Canceling the login or reaching its deadline closes the listener.
+
+### Rewriter and post-write normalizer
+
+| Interface and methods | Contract |
+| --- | --- |
+| `bundle.Rewriter.BeforeRound`, `RewriteNow` | `RewriteContext` gives session, model, revision, workdir, pressure, and a `rewrite_token`. Echo the scope token in reverse call headers. Return `log_changed` for a successful staged mutation. |
+| `host.RewriteHost.Measure` | Takes the rewrite token. Returns message and part identifiers, body sizes and estimated message tokens with the transcript revision. |
+| `host.RewriteHost.ReadTranscript` | Reads up to 64 normalized messages per page. Use `next_cursor` for further pages. The default mask and `messages` return content and attachments. `messages.message_id` selects identifiers. |
+| `host.RewriteHost.Spill` | Takes the rewrite token and a message and part ID. Stores a completed tool output under `.hya/tool-output` and returns its `artifact://` URI and byte count. |
+| `host.RewriteHost.Append`, `Complete` | Stage events in call order and seal the batch. The host appends them together through the originating actor's session log if the callback succeeds and reports a changed log. The batch can include the caller's extension events, new system summary events, and context-compaction markers. |
+| `host.RewriteHost.CompactWindow` | Takes the rewrite token. Use the current transcript and the bound model for route-native compaction. The returned text attachment contains the self-contained marker with any carried todos. An absent marker indicates that the route has no native compact window. |
+| `host.RewriteHost.BeforeCompaction`, `AfterCompaction` | Invoke the existing hooks in the rewrite session. The host issues the after hook after committing the staged events. |
+| `bundle.PostWrite.Normalize` | Receives its export handle, reservation token, workdir, and file path. Mutate only the supplied file and return `modified` and any `warnings`. Do not acquire that file's host lock. The host signals cancellation at the tool's cancellation or after at most 30 seconds, capped by the run's remaining time, and retains the reservation until the peer acknowledges termination. |

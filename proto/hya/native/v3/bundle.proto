@@ -712,9 +712,10 @@ message RewriteContext {
   bytes workdir = 11;
   TokenAccounting token_accounting = 12;
   uint64 projection_revision = 13;
+  uint64 rewrite_token = 14;
 }
 
-// Read projected state and transcripts through the scoped host services. Reread after durable mutations before estimating or rewriting again.
+// Read transcript data and stage durable changes through RewriteHost.
 service Rewriter {
   option (hya.native.v3.interface_id) = 109;
 

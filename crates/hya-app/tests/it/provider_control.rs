@@ -149,8 +149,8 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     }
 }
 
-fn full_kinds() -> Arc<hya_provider::ProviderKinds> {
-    let mut kinds = hya_provider::ProviderKinds::core();
+fn full_kinds() -> Arc<hya_app::provider_kinds::ProviderKinds> {
+    let mut kinds = hya_app::provider_kinds::ProviderKinds::core();
     kinds
         .register(
             "fixture/anthropic",
@@ -169,7 +169,7 @@ async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_
 
 async fn app_with_kinds(
     engine_router: hya_provider::ProviderRouter,
-    kinds: Arc<hya_provider::ProviderKinds>,
+    kinds: Arc<hya_app::provider_kinds::ProviderKinds>,
 ) -> (axum::Router, hya_server::AppState) {
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
@@ -262,7 +262,7 @@ impl hya_provider::ProviderAuthFlow for NoLoginFlow {
 async fn provider_list_carries_registered_kinds_without_aliases() {
     let _lock = env_lock().await;
     let _env = env("protocols", None);
-    let mut kinds = hya_provider::ProviderKinds::core();
+    let mut kinds = hya_app::provider_kinds::ProviderKinds::core();
     for (label, auth_flow) in [
         (
             "acme-wire",

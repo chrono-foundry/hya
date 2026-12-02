@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use hya_proto::{Event, MessageId};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Run once the staged event's transaction commits.
 pub type OnCommit = Option<Box<dyn FnOnce() + Send>>;
@@ -114,4 +114,22 @@ pub async fn acquire_bundle_slot(
         permit = slots.clone().acquire_owned() =>
             permit.map(Some).map_err(|_| crate::ToolError::Cancelled),
     }
+}
+
+tokio::task_local! {
+    static POST_WRITE_CANCEL: CancellationToken;
+}
+
+/// Make the current tool cancellation available to host-local normalizers
+/// while the file writer retains its reservation.
+pub async fn with_post_write_cancel<T>(
+    cancel: &CancellationToken,
+    normalize: impl std::future::Future<Output = T>,
+) -> T {
+    POST_WRITE_CANCEL.scope(cancel.clone(), normalize).await
+}
+
+/// Cancellation of the tool that holds the current post-write reservation.
+pub fn post_write_cancel() -> Option<CancellationToken> {
+    POST_WRITE_CANCEL.try_with(Clone::clone).ok()
 }

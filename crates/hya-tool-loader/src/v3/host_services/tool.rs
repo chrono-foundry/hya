@@ -506,7 +506,11 @@ async fn apply(
             let plane = ctx
                 .extension::<PostWritePlane>()
                 .ok_or(STATUS_UNAVAILABLE)?;
-            let outcome = plane.normalize(&ctx.workdir, &canonical).await;
+            let outcome = hya_tool::tool_host::with_post_write_cancel(
+                &ctx.cancel,
+                plane.normalize(&ctx.workdir, &canonical),
+            )
+            .await;
             O::PostWrite(h::PostWriteOutcome {
                 modified: outcome.modified,
                 warnings: outcome.warnings,

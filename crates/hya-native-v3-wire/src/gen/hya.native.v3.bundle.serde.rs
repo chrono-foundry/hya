@@ -6895,6 +6895,9 @@ impl serde::Serialize for RewriteContext {
         if self.projection_revision != 0 {
             len += 1;
         }
+        if self.rewrite_token != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.RewriteContext", len)?;
         if !self.session.is_empty() {
             struct_ser.serialize_field("session", &self.session)?;
@@ -6951,6 +6954,11 @@ impl serde::Serialize for RewriteContext {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("projectionRevision", ToString::to_string(&self.projection_revision).as_str())?;
         }
+        if self.rewrite_token != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("rewriteToken", ToString::to_string(&self.rewrite_token).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -6984,6 +6992,8 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
             "tokenAccounting",
             "projection_revision",
             "projectionRevision",
+            "rewrite_token",
+            "rewriteToken",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -7001,6 +7011,7 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
             Workdir,
             TokenAccounting,
             ProjectionRevision,
+            RewriteToken,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -7036,6 +7047,7 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
                             "workdir" => Ok(GeneratedField::Workdir),
                             "tokenAccounting" | "token_accounting" => Ok(GeneratedField::TokenAccounting),
                             "projectionRevision" | "projection_revision" => Ok(GeneratedField::ProjectionRevision),
+                            "rewriteToken" | "rewrite_token" => Ok(GeneratedField::RewriteToken),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -7068,6 +7080,7 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
                 let mut workdir__ = None;
                 let mut token_accounting__ = None;
                 let mut projection_revision__ = None;
+                let mut rewrite_token__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Session => {
@@ -7160,6 +7173,14 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::RewriteToken => {
+                            if rewrite_token__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("rewriteToken"));
+                            }
+                            rewrite_token__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -7179,6 +7200,7 @@ impl<'de> serde::Deserialize<'de> for RewriteContext {
                     workdir: workdir__.unwrap_or_default(),
                     token_accounting: token_accounting__.unwrap_or_default(),
                     projection_revision: projection_revision__.unwrap_or_default(),
+                    rewrite_token: rewrite_token__.unwrap_or_default(),
                 })
             }
         }

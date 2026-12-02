@@ -1,12 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::provider_kinds::ProviderKinds;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_provider::{
-    ModelCatalogSource, OpenAiChatProtocol, Protocol, ProviderCatalogSource, ProviderKinds,
-    ProviderRouter, ReasoningEffort,
+    ModelCatalogSource, OpenAiChatProtocol, Protocol, ProviderCatalogSource, ProviderRouter,
+    ReasoningEffort,
 };
 
 use super::catalog::{ProviderPlanResult, plan_for_provider};
@@ -814,7 +815,7 @@ async fn implicit_local_presets_start_without_models_dev_metadata() -> anyhow::R
 }
 
 fn bare_kinds() -> std::sync::Arc<ProviderKinds> {
-    std::sync::Arc::new(hya_provider::ProviderKinds::core())
+    std::sync::Arc::new(ProviderKinds::core())
 }
 
 const MIXED_KINDS: &str = "schema_version = 3\ndefault_model = \"local/qwen\"\n\n[providers.claude]\nkind = \"anthropic\"\nbase_url = \"https://anthropic.example.test/v1\"\napi_key = \"k\"\nmodels = [\"sonnet\"]\n\n[providers.codex]\nkind = \"openai\"\nbase_url = \"https://codex.example.test/v1\"\nmodels = [\"m\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"https://local.example.test/v1\"\napi_key = \"k\"\nmodels = [\"qwen\"]\n";
