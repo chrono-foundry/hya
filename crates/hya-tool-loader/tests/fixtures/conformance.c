@@ -9,6 +9,8 @@
 #define TEXT(s) ((hya_v3_bytes_t){(const uint8_t *)(s), sizeof(s) - 1})
 #define SESSION_STORE "hya.native.v3.host.SessionStore"
 #define STREAM_INTERFACE 4096
+#define SERVICE_HANDLE "\"18446744073709551615\""
+static const uint8_t conduit_bytes[] = {0xff, 0, 0xc0};
 
 enum fault {
     CLEAN, DOUBLE_COMPLETE, LATE_FRAME, OVER_CREDIT, DOUBLE_RELEASE,
@@ -114,15 +116,17 @@ static const char describe[] =
     "\"requires\":[{\"interface\":\"" SESSION_STORE "\",\"minRevision\":1}],"
     "\"optional\":[{\"interface\":\"hya.native.v3.host.CatalogReader\",\"minRevision\":1}],"
     "\"exports\":[{\"interface\":\"hya.native.v3.bundle.Service\",\"interfaceId\":101,"
-        "\"revision\":1,\"handle\":\"1\"},"
+        "\"revision\":1,\"handle\":" SERVICE_HANDLE "},"
         "{\"interface\":\"hya.conformance.Stream\",\"interfaceId\":4096,\"revision\":1,\"handle\":\"3\"}],"
     "\"registrations\":[{\"handle\":\"2\",\"interfaceId\":108,"
-        "\"tool\":{\"schema\":{\"name\":\"conformance\",\"description\":\"Conformance probe\"}}}]}";
+        "\"tool\":{\"schema\":{\"name\":\"conformance\",\"description\":\"Conformance probe\"}}}],"
+    "\"futureField\":{\"nested\":[1,true,null]}}";
 
 struct job {
     uint64_t id;
     hya_v3_handle_t token;
     hya_v3_bytes_t request;
+    hya_v3_bytes_t arguments;
     hya_v3_complete_fn complete;
     hya_v3_frame_batch_fn frame;
     void *user;
@@ -145,6 +149,7 @@ struct peer {
     int worker_started;
     int finishing;
     unsigned released;
+    hya_v3_handle_t readable;
     int reverse_done;
     uint32_t reverse_status;
 };
@@ -179,7 +184,7 @@ static uint32_t session_exists(struct peer *peer, const struct job *job, uint32_
         .encoding = HYA_V3_ENCODING_PROTOJSON,
         .context_token = job->token,
         .request = job->reverse_error ? TEXT("{\"session\":\"conformance-error\"}")
-                                      : TEXT("{\"session\":\"conformance\"}"),
+                                      : TEXT("{\"session\":\"conformance\",\"futureField\":[true,null]}"),
     };
     hya_v3_cancel_t cancel;
     peer->reverse_done = 0;
@@ -261,7 +266,7 @@ static void *work(void *opaque) {
 
         if (!job.frame && !job.stop && code == HYA_V3_STATUS_OK) {
             if (CONFORMANCE_FAULT != MISSING_TERMINAL) {
-                const hya_v3_bytes_t result = TEXT("{\"exists\":true}");
+                const hya_v3_bytes_t result = job.arguments;
                 hya_v3_attachment_t output = {
                     .kind = HYA_V3_ATTACHMENT_BORROWED, .media = HYA_V3_MEDIA_JSON,
                     .bytes = result,
@@ -343,12 +348,83 @@ static uint32_t service(struct peer *peer, uint32_t method, hya_v3_bytes_t *resp
     }
 }
 
+static void conduit_notify(void *opaque, hya_v3_handle_t id, uint32_t edge) {
+    struct peer *peer = opaque;
+    if (edge == HYA_V3_CONDUIT_READABLE) {
+        pthread_mutex_lock(&peer->lock);
+        peer->readable = id;
+        pthread_cond_broadcast(&peer->changed);
+        pthread_mutex_unlock(&peer->lock);
+    }
+}
+
+static uint32_t exercise_conduit(struct peer *peer, const hya_v3_call_header_t *header,
+                                 char *response, size_t capacity) {
+    const hya_v3_host_table_t *host = peer->host;
+    hya_v3_handle_t id = 0;
+    uint32_t status;
+    if (header->method_id <= 4) {
+        if (!equal(field(header->request, "\"handle\""), "\"3\""))
+            return HYA_V3_STATUS_INVALID_ARGUMENT;
+        const hya_v3_conduit_config_t config = {
+            .struct_size = sizeof(config),
+            .direction = header->method_id == 3 ? HYA_V3_BUNDLE_TO_HOST : HYA_V3_HOST_TO_BUNDLE,
+            .delivery_class = HYA_V3_DELIVERY_LOSSLESS_ORDERED, .record_kind = 1,
+            .session_byte_cap = 1024, .global_byte_cap = 2048,
+            .session_record_cap = 2, .global_record_cap = 4,
+        };
+        status = host->conduit_open_batch(host->ctx, header->context_token, &config, &id);
+        if (status != HYA_V3_STATUS_OK) return status;
+        if (header->method_id == 3) {
+            hya_v3_conduit_record_header_t items[2] = {
+                {.header_size = sizeof(items[0]), .kind = 1, .session_id = 1,
+                 .seq = UINT64_MAX - 1, .slab_offset = 1, .payload_len = sizeof(conduit_bytes)},
+                {.header_size = sizeof(items[0]), .kind = 1, .session_id = 1, .seq = UINT64_MAX},
+            };
+            uint8_t *slab;
+            status = host->alloc_batch_buf(host->ctx, 1 + sizeof(conduit_bytes), &items[0].slab_id, &slab);
+            if (status != HYA_V3_STATUS_OK) return status;
+            memcpy(slab + 1, conduit_bytes, sizeof(conduit_bytes));
+            hya_v3_conduit_push_batch_result_t pushed;
+            status = host->conduit_push_batch(host->ctx, id, items, 2, sizeof(items[0]), &pushed);
+            if (pushed.consumed == 0) host->release_batch_buf(host->ctx, items[0].slab_id);
+            if (status != HYA_V3_STATUS_OK || pushed.consumed != 2) return HYA_V3_STATUS_DATA_LOSS;
+        }
+        snprintf(response, capacity, "{\"id\":\"%llu\"}", (unsigned long long)id);
+        return HYA_V3_STATUS_OK;
+    }
+
+    hya_v3_bytes_t token = field(header->request, "\"id\"");
+    if (token.len < 3 || token.len > 22 || token.ptr[0] != '"' || token.ptr[token.len - 1] != '"')
+        return HYA_V3_STATUS_INVALID_ARGUMENT;
+    char decimal[21] = {0};
+    memcpy(decimal, token.ptr + 1, token.len - 2);
+    id = strtoull(decimal, NULL, 10);
+    if (header->method_id == 5) {
+        while (peer->readable != id) pthread_cond_wait(&peer->changed, &peer->lock);
+        hya_v3_conduit_read_t items[2];
+        size_t len = 0;
+        status = host->conduit_drain_batch(host->ctx, id, 1, items, 2, &len);
+        if (status != HYA_V3_STATUS_OK) return status;
+        if (len != 2 || items[0].header.seq != UINT64_MAX - 1 || items[1].header.seq != UINT64_MAX ||
+            items[0].payload.len != sizeof(conduit_bytes) || items[1].header.slab_id != 0 ||
+            memcmp(items[0].payload.ptr, conduit_bytes, sizeof(conduit_bytes)) != 0)
+            return HYA_V3_STATUS_DATA_LOSS;
+        host->release_batch_bufs(host->ctx, &items[0].header.slab_id, 1);
+    }
+    hya_v3_conduit_close_result_t closed;
+    status = host->conduit_close(host->ctx, id, &closed);
+    if (status != HYA_V3_STATUS_OK) return status;
+    return closed.undelivered_lossless == 0 ? HYA_V3_STATUS_OK : HYA_V3_STATUS_DATA_LOSS;
+}
+
 static void invoke(void *opaque, const hya_v3_call_header_t *header,
                    hya_v3_complete_fn complete, void *user, hya_v3_frame_batch_fn frame) {
     struct peer *peer = opaque;
     struct job job = {.id = header->call_id, .complete = complete, .user = user};
     uint32_t code = HYA_V3_STATUS_UNIMPLEMENTED;
     hya_v3_bytes_t response = TEXT("{}");
+    char conduit_reply[48];
 
     if (header->struct_size < HYA_V3_CALL_HEADER_V3_0_SIZE ||
         header->encoding != HYA_V3_ENCODING_PROTOJSON) {
@@ -375,7 +451,7 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
         break;
     case HYA_V3_INTERFACE_SERVICE:
         code = HYA_V3_STATUS_INVALID_ARGUMENT;
-        if (!equal(field(header->request, "\"handle\""), "\"1\"")) break;
+        if (!equal(field(header->request, "\"handle\""), SERVICE_HANDLE)) break;
         code = HYA_V3_STATUS_FAILED_PRECONDITION;
         if (!peer->negotiated) break;
         code = HYA_V3_STATUS_NOT_FOUND;
@@ -392,11 +468,49 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
             pthread_mutex_unlock(&peer->lock);
             return;
         }
-        code = service(peer, header->method_id, &response);
+        if (header->method_id == HYA_V3_SERVICE_CANCEL_SESSION ||
+            header->method_id == HYA_V3_SERVICE_WAIT_SESSION_IDLE) {
+            code = equal(field(header->request, "\"session\""), "\"idle\"")
+                ? HYA_V3_STATUS_OK : HYA_V3_STATUS_INVALID_ARGUMENT;
+        } else {
+            code = service(peer, header->method_id, &response);
+        }
         break;
     case HYA_V3_INTERFACE_TOOL:
     case STREAM_INTERFACE: {
         int stream = header->interface_id == STREAM_INTERFACE;
+        if (stream && header->method_id >= 2 && header->method_id <= 6) {
+            if (!peer->started || (peer->released & (1U << 3))) {
+                code = HYA_V3_STATUS_FAILED_PRECONDITION;
+            } else if (header->method_id == 2) {
+                hya_v3_bytes_t epoch = field(header->request, "\"epoch\"");
+                hya_v3_bytes_t expiry = field(header->request, "\"expiresAtMillis\"");
+                code = HYA_V3_STATUS_INVALID_ARGUMENT;
+                if ((equal(epoch, SERVICE_HANDLE) || equal(epoch, "18446744073709551615")) &&
+                    (equal(expiry, "\"-9223372036854775808\"") ||
+                     equal(expiry, "-9223372036854775808"))) {
+                    response = TEXT("{\"session\":\"conformance\",\"epoch\":" SERVICE_HANDLE ","
+                                    "\"expiresAtMillis\":\"-9223372036854775808\",\"futureField\":[true]}");
+                    code = HYA_V3_STATUS_OK;
+                }
+            } else {
+                code = exercise_conduit(peer, header, conduit_reply, sizeof(conduit_reply));
+                if (code == HYA_V3_STATUS_OK && header->method_id <= 4)
+                    response = (hya_v3_bytes_t){(const uint8_t *)conduit_reply, strlen(conduit_reply)};
+            }
+            break;
+        }
+        if (!stream && header->method_id == HYA_V3_TOOL_CANCEL_OPERATION) {
+            code = HYA_V3_STATUS_NOT_FOUND;
+            if (!(peer->released & (1U << 2)) && peer->job.wait_for_cancel && peer->job.id &&
+                equal(field(header->request, "\"handle\""), "\"2\"") &&
+                equal(field(header->request, "\"operationId\""), "\"wait\"")) {
+                peer->cancelled = 1;
+                pthread_cond_signal(&peer->changed);
+                code = HYA_V3_STATUS_OK;
+            }
+            break;
+        }
         if (header->method_id != (stream ? 1 : HYA_V3_TOOL_SUBMIT_BATCH)) break;
         code = HYA_V3_STATUS_INVALID_ARGUMENT;
         hya_v3_bytes_t handle = field(header->request, "\"handle\"");
@@ -410,6 +524,10 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
             hya_v3_bytes_t item = value(&json);
             if (!take(&json, ']') ||
                 !equal(field(field(item, "\"call\""), "\"tool\""), "\"conformance\"")) break;
+            hya_v3_bytes_t arguments = field(field(item, "\"call\""), "\"arguments\"");
+            if (!equal(arguments, "{}") || header->attachments.len != 1 ||
+                header->attachments.ptr[0].media != HYA_V3_MEDIA_JSON) break;
+            job.arguments = header->attachments.ptr[0].bytes;
             hya_v3_bytes_t operation = field(item, "\"operationId\"");
             job.wait_for_cancel = equal(operation, "\"wait\"");
             job.reverse_error = equal(operation, "\"reverse-error\"");
@@ -453,7 +571,8 @@ static void release_handles(void *opaque, const hya_v3_handle_t *handles, size_t
     if (CONFORMANCE_FAULT == NO_HANDLE_RELEASE) return;
     pthread_mutex_lock(&peer->lock);
     for (size_t i = 0; i < len; ++i)
-        if (handles[i] >= 1 && handles[i] <= 3) peer->released |= 1U << handles[i];
+        if (handles[i] == UINT64_MAX) peer->released |= 1U << 1;
+        else if (handles[i] == 2 || handles[i] == 3) peer->released |= 1U << handles[i];
     pthread_mutex_unlock(&peer->lock);
 }
 
@@ -500,7 +619,7 @@ uint32_t hya_v3_entry(const hya_v3_host_table_t *host, hya_v3_bundle_table_t *bu
     bundle->ctx = peer;
     bundle->call = call;
     bundle->cancel = cancel_call;
-    bundle->conduit_notify = NULL;
+    bundle->conduit_notify = conduit_notify;
 #define SET(field, fn) \
     if (HYA_V3_HAS_FIELD(bundle, hya_v3_bundle_table_t, field)) bundle->field = fn
     SET(grant, grant);

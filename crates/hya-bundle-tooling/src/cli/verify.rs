@@ -60,6 +60,33 @@ pub(super) fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Check a compiled library against the Native ABI v3 conformance profile.
+///
+/// # Errors
+/// Returns the worker diagnostic on invalid libraries, protocol violations or timeout.
+/// The worker entry must run outside a Tokio runtime.
+pub fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use hya_tool_loader::conformance;
+        if worker {
+            return conformance::run_worker(library).map_err(anyhow::Error::msg);
+        }
+        conformance::verify(
+            &["bundle", "verify", "--conformance", "--conformance-worker"],
+            library,
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!("ABI v3 conformance passed");
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (library, worker);
+        anyhow::bail!("Native ABI v3 conformance requires a Unix host")
+    }
+}
+
 /// Check that `package` (a `.hyabundle` file or bundle source directory) is valid
 /// and would install into `scope`, without installing it.
 pub(super) async fn verify(

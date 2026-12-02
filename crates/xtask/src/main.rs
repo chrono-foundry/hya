@@ -12,6 +12,7 @@ mod lifecycle_bench;
 mod load_driver;
 mod matrix_check;
 mod package_abi_sdk;
+mod package_abi_v3_kit;
 mod package_bundle;
 mod perf_gate;
 mod profiles;
@@ -33,6 +34,7 @@ const TASKS: &[(&str, Task)] = &[
     ("check-abi", abi_lock::run_check),
     ("update-abi-lock", abi_lock::run_update),
     ("package-abi-sdk", package_abi_sdk::run),
+    ("package-abi-v3-kit", package_abi_v3_kit::run),
     ("package-bundle", package_bundle::run),
     ("generate-profiles", profiles::run),
     (

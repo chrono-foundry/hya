@@ -6,7 +6,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use hya_native_v3_wire::{dispatch, panic::contain, wire};
+use hya_native_v3_wire::{
+    dispatch,
+    panic::contain,
+    rpc::{Packet, WireMessage},
+    wire,
+};
 use sha2::{Digest as _, Sha256};
 
 use super::control;
@@ -481,7 +486,7 @@ unsafe fn handshake(
 
 const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
 
-fn negotiate(
+pub(super) fn negotiate(
     describe: &DescribeResponse,
     host_interfaces: &[(&str, u32, u32)],
 ) -> Result<NegotiateRequest, V3Failure> {
@@ -734,7 +739,7 @@ fn exchange<Request, Reply>(
 ) -> Result<Reply, V3Failure>
 where
     Request: prost::Message + serde::Serialize,
-    Reply: prost::Message + Default + serde::de::DeserializeOwned,
+    Reply: WireMessage,
 {
     let request = if encoding == wire::Encoding::Protobuf {
         request.encode_to_vec()
@@ -797,12 +802,10 @@ where
         }
         return Err(V3Failure::Timeout { method, timeout });
     };
-    let response = response?;
-    if encoding == wire::Encoding::Protobuf {
-        Reply::decode(response.as_slice()).map_err(|error| manifest(method, error.to_string()))
-    } else {
-        serde_json::from_slice(&response).map_err(|error| manifest(method, error.to_string()))
-    }
+    Packet::<_, ()>::new(response?)
+        .decode(encoding as u32)
+        .map(|packet| packet.message)
+        .map_err(|error| manifest(method, error.to_string()))
 }
 
 #[cfg(test)]

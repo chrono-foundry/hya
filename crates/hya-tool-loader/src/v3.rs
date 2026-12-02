@@ -10,6 +10,8 @@ use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 #[cfg(unix)]
 mod conduit;
 #[cfg(unix)]
+pub mod conformance;
+#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod generation;

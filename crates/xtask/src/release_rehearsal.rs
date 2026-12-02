@@ -490,6 +490,19 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
     ];
     run_checked(OsStr::new("cargo"), &args, root, &[], &[])
         .context("run locked release build for hya-backend and hya-migration")?;
+    let mut runner = arg_list(&[
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "hya-tool-loader",
+        "--bin",
+        crate::package_abi_v3_kit::RUNNER,
+        "--target",
+    ]);
+    runner.push(target.to_owned());
+    run_checked(OsStr::new("cargo"), &runner, root, &[], &[])
+        .context("build Native ABI v3 conformance runner")?;
     Ok(())
 }
 
@@ -537,6 +550,15 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         dist.join(&sdk_archive),
     )?;
 
+    let kit = crate::package_abi_v3_kit::package(
+        root,
+        &dist,
+        &release_inputs.join(crate::package_abi_v3_kit::RUNNER),
+    )?;
+    let kit_name = kit
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("invalid ABI v3 kit name")?;
     let archive_name = format!("{package_name}.tar.gz");
     let archive = dist.join(&archive_name);
     run_checked(
@@ -555,10 +577,11 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     )
     .context("create release tar.gz archive")?;
 
+    write_and_verify_checksums(&dist, "SHA256SUMS", &[&archive_name, kit_name])?;
     write_and_verify_checksums(
         &dist,
-        &archive_name,
-        &[sdk_archive, target_manifest.clone()],
+        "ABI-SDK-SHA256SUMS",
+        &[&sdk_archive, &target_manifest, kit_name],
     )?;
 
     verify_package_layout(&package_root, target)?;
@@ -580,6 +603,7 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     .context("extract release archive")?;
     let extracted = extract_root.join(&package_name);
     verify_package_layout(&extracted, target)?;
+    crate::package_abi_v3_kit::smoke(&kit, &extracted.join("bin/hya"))?;
     verify_archive_listing(root, &archive, &package_name, &scratch)?;
     smoke_packaged_release(&extracted, &scratch, version, &dist.join(target_manifest))?;
     verify_tui_imports_resolve(&extracted, &scratch)?;
@@ -587,14 +611,12 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     Ok(())
 }
 
-/// Write SHA256SUMS for the archive and SDK assets, then verify it like CI.
-fn write_and_verify_checksums(dist: &Path, archive_name: &str, assets: &[String]) -> Result<()> {
+/// Write a release checksum manifest, then verify it like CI.
+fn write_and_verify_checksums(dist: &Path, sums_name: &str, assets: &[&str]) -> Result<()> {
     let mut files = arg_list(&["-a", "256"]);
-    files.push(archive_name.to_owned());
-    files.extend(assets.iter().cloned());
+    files.extend(assets.iter().map(|asset| format!("./{asset}")));
     let checksum = run_checked(OsStr::new("shasum"), &files, dist, &[], &[])?;
-    let sums_name = "SHA256SUMS".to_owned();
-    let sums = dist.join(&sums_name);
+    let sums = dist.join(sums_name);
     fs::write(&sums, &checksum.stdout)
         .with_context(|| format!("write checksum manifest {}", sums.display()))?;
     run_checked(
@@ -603,7 +625,7 @@ fn write_and_verify_checksums(dist: &Path, archive_name: &str, assets: &[String]
             "-a".to_owned(),
             "256".to_owned(),
             "-c".to_owned(),
-            sums_name,
+            sums_name.to_owned(),
         ],
         dist,
         &[],
@@ -971,12 +993,32 @@ fn smoke_claude_adapter(
             "schema_version = 3\n\n[plugins.claude-smoke]\nkind = \"claude\"\nplugin_dir = {plugin_dir}\n"
         ),
     )?;
+    // The configured runtime needs a provider even for a plugin-only smoke.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let (provider_url, _request) = runtime.block_on(hya_provider_test_support::start_sse_server(
+        concat!(
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ready"},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        ).into(),
+    ));
+    fs::write(
+        config_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n[providers.smoke]\nkind = \"openai-compatible\"\nbase_url = {provider_url:?}\napi_key = \"offline\"\nmodels = [\"echo\"]\n"
+        ),
+    )?;
     let removed_env = ["HYA_CLAUDE_ADAPTER_DIR", "BUN", "HYA_HOME"];
     run_checked(
         backend.as_os_str(),
         &arg_list(&[
+            "--bare",
             "--model",
-            "hya/offline",
+            "smoke/echo",
             "exec",
             "--time-budget",
             "30",

@@ -23,6 +23,7 @@ mod verify;
 use install::{InstallInput, install_dispatch, remove};
 use inventory::{info, info_file, list, search};
 use schema::schema;
+pub use verify::conformance as verify_conformance;
 use verify::{pack, verify};
 
 /// Target scope for mutating or verifying a bundle (`user` or `project`).
@@ -258,12 +259,17 @@ pub enum BundleCommand {
         #[arg(value_name = "OUTPUT")]
         output: PathBuf,
     },
-    /// Check that a package (`.hyabundle`) or source directory is valid and
-    /// would install into a scope, without installing it.
+    /// Check installability or run the Native ABI v3 conformance profile.
     Verify {
-        /// Bundle package (`.hyabundle`) or source directory.
-        #[arg(value_name = "PACKAGE")]
+        /// Bundle package, source directory, or compiled library with --conformance.
+        #[arg(value_name = "PACKAGE_OR_LIBRARY")]
         package: PathBuf,
+        /// Run the Native ABI v3 conformance profile against a compiled library.
+        #[arg(long, conflicts_with_all = ["overwrite", "strict", "protocol_smoke", "scope", "json"])]
+        conformance: bool,
+        /// Internal worker entry used by the conformance supervisor.
+        #[arg(long, hide = true, requires = "conformance")]
+        conformance_worker: bool,
         /// Check as `install --overwrite` would.
         #[arg(long)]
         overwrite: bool,
@@ -498,12 +504,20 @@ async fn run_inner(
         BundleCommand::Pack { source, output } => pack(&source, &output),
         BundleCommand::Verify {
             package,
+            conformance,
+            conformance_worker,
             overwrite,
             strict,
             protocol_smoke,
             scope,
             json,
         } => {
+            if conformance {
+                return tokio::task::spawn_blocking(move || {
+                    verify_conformance(&package, conformance_worker)
+                })
+                .await?;
+            }
             verify(
                 &package,
                 policy(overwrite),

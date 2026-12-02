@@ -862,6 +862,18 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
         cli_args::reject_bare_only_flags(&cli)?;
     }
     match cli.command.take() {
+        Some(Command::Bundle {
+            command:
+                hya_bundle_tooling::cli::BundleCommand::Verify {
+                    package,
+                    conformance: true,
+                    conformance_worker,
+                    ..
+                },
+        }) => {
+            validate_flag_caps(&cli, "hya bundle verify", FlagCaps::NONE)?;
+            hya_bundle_tooling::cli::verify_conformance(&package, conformance_worker)
+        }
         Some(Command::Trust { command }) => {
             validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
             permissions_cmd::trust(command)

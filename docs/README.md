@@ -54,6 +54,7 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Open Static Registry Protocol v1](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
 - **[Native Bundle Runtime ABI v2](extend/native-abi.md)** — Writing compiled Rust `cdylib` bundles with `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, `NativeRegistrations`, and `ExtensionPlanes`.
 - **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
+- **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.
 - **[Native ABI v3 batch conduits](extend/native-v3-conduits.md)** — Batch transfer, delivery classes, readiness, and slab ownership.
 - **[Native ABI v3 projection reducers](extend/native-v3-reducers.md)** — Bundle-owned state, batch folds, and checkpoints.
 - **[Native ABI v3 hooks and stream admission](extend/native-v3-hooks.md)** — Filtered observations, typed intercepts, and depth-reserved stream capacity.

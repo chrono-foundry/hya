@@ -390,10 +390,34 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML files in the running daemon. |
 | `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Build a deterministic public `.hyabundle` archive from a bundle source directory. |
 | `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run install and self-proof checks against a `.hyabundle` archive or source directory (`--strict` checks schema/descriptors/secret hygiene; `--protocol-smoke` verifies JS JSON-RPC `initialize`/`shutdown` parity). |
+| `hya bundle verify --conformance <CDYLIB>` | Execute the Native ABI v3 conformance profile against a compiled library in a supervised child process. |
 | `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List bundles across scopes (`NAME VERSION AGENT STATE KIND SCOPE`, or a JSON array with `--json`). |
 | `hya bundle info [--scope all\|builtin\|user\|project] [--registry <NAME_OR_URL>] [--json] <BUNDLE_ID \| PACKAGE>` | Inspect an installed bundle ID, a `.hyabundle` package file (auto-detected), or a remote registry manifest. |
 | `hya bundle search [--scope all\|builtin\|user\|project] [--remote] [--installed] [--registry <NAME_OR_URL>] [--json] <QUERY>` | Case-insensitive search across local or remote bundle, agent, skill, and tool IDs. |
 | `hya bundle schema [--scope all\|builtin\|user\|project] [--json] <BUNDLE_ID \| PACKAGE>` | Show custom URI schemes (`schemas:`) declared by a bundle. |
+
+#### Native ABI v3 conformance
+
+**Introduction.** Conformance verifies a compiled native library against the
+ABI v3 profile, including encoding, lifecycle, callbacks, cancellation,
+stream credit, handles, and conduit slab transfer.
+
+**Usage.** After compiling the C fixture from the
+[Native ABI v3 kit](../extend/native-v3-kit.md), run the following on a
+matching Unix host.
+
+```sh
+hya bundle verify --conformance ./conformance.so
+```
+
+**Interface definitions.** `--conformance` takes one positional shared library
+path. The library must export `hya_v3_entry` and implement the
+[conformance profile](../extend/native-v3-kit.md#conformance-profile).
+Success prints `ABI v3 conformance passed` and exits zero. A loader failure,
+protocol violation, crash, or timeout exits nonzero. This mode executes the
+library with the current user's permissions and leaves bundle installation
+state untouched. It conflicts with `--scope`, `--overwrite`, `--strict`,
+`--protocol-smoke`, and `--json`.
 
 #### Static registries
 

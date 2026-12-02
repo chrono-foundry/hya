@@ -151,7 +151,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn append_tree(
+pub(crate) fn append_tree(
     tar: &mut tar::Builder<impl std::io::Write>,
     root: &Path,
     relative: &Path,
