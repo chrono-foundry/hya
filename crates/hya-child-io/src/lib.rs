@@ -4,3 +4,5 @@
 pub mod codec;
 /// Composition tracking for connection readers and cleanup tasks.
 pub mod io_tasks;
+/// Shared RPC admission and response registration.
+pub mod rpc;

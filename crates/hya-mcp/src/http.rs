@@ -16,6 +16,7 @@ use std::time::Duration;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use hya_child_io::io_tasks;
+use hya_child_io::rpc::{METHOD_INITIALIZE, PendingReplies};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 
@@ -181,7 +182,7 @@ impl StreamableHttpTransport {
             params,
         };
         let body = serde_json::to_value(&request).map_err(|e| McpError::Json(e.to_string()))?;
-        let is_initialize = method == "initialize";
+        let is_initialize = method == METHOD_INITIALIZE;
 
         let fut = async {
             let response = self.send(body).await?;
@@ -290,7 +291,7 @@ impl ClassicSseTransport {
             let body = response.text().await.unwrap_or_default();
             return Err(http_error(status.as_u16(), body));
         }
-        let pending: Pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let pending = Arc::new(PendingReplies::default());
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
         let response_url = response.url().clone();
         let reader_task = io_tasks::spawn(run_sse_stream(
@@ -331,7 +332,7 @@ impl ClassicSseTransport {
             let _ = task.await;
         }
         task.take();
-        crate::client::close_pending(&self.pending, McpError::Closed).await;
+        self.pending.close(Err(McpError::Closed));
     }
 
     /// POST a request and await its response frame on the SSE stream.
@@ -348,38 +349,28 @@ impl ClassicSseTransport {
             method: method.to_string(),
             params,
         };
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        let response = self
-            .http
-            .post(&self.post_url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| McpError::Io(e.to_string()));
-        match response {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => {
-                let status = response.status();
+        let operation = async {
+            let (tx, rx) = oneshot::channel();
+            let _pending = self.pending.register(id, tx).ok_or(McpError::Closed)?;
+            let response = self
+                .http
+                .post(&self.post_url)
+                .json(&request)
+                .send()
+                .await
+                .map_err(|e| McpError::Io(e.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
                 let body = response.text().await.unwrap_or_default();
-                self.pending.lock().await.remove(&id);
                 return Err(http_error(status.as_u16(), body));
             }
-            Err(error) => {
-                self.pending.lock().await.remove(&id);
-                return Err(error);
-            }
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(McpError::Closed),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(McpError::Timeout {
-                    method: method.to_string(),
-                })
-            }
-        }
+            rx.await.map_err(|_| McpError::Closed)?
+        };
+        tokio::time::timeout(timeout, operation)
+            .await
+            .map_err(|_| McpError::Timeout {
+                method: method.to_string(),
+            })?
     }
 
     /// POST a notification; no response frame is awaited.
@@ -444,11 +435,11 @@ async fn run_sse_stream(
         let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data) else {
             continue;
         };
-        if let Some(tx) = pending.lock().await.remove(&parsed.id) {
+        if let Some(tx) = pending.take(parsed.id) {
             let _ = tx.send(response_result(parsed));
         }
     }
-    crate::client::close_pending(&pending, McpError::Closed).await;
+    pending.close(Err(McpError::Closed));
 }
 
 #[cfg(test)]
@@ -456,6 +447,41 @@ async fn run_sse_stream(
 mod ownership_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn classic_sse_post_cancellation_and_timeout_clear_reply_slots() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = Arc::new(ClassicSseTransport {
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                post_url: format!("http://{}/messages", listener.local_addr().unwrap()),
+                next_id: AtomicU64::new(1),
+                pending: Arc::default(),
+                reader_task: Mutex::new(None),
+            });
+            let deadline = Duration::from_secs(2);
+            for cancel in [true, false] {
+                let post = tokio::spawn({
+                    let transport = transport.clone();
+                    async move { transport.call("tools/list", json!({}), deadline).await }
+                });
+                let (_socket, _) = listener.accept().await.unwrap();
+                assert_eq!(transport.pending.pending_count(), 1);
+                if cancel {
+                    post.abort();
+                    assert!(post.await.unwrap_err().is_cancelled());
+                } else {
+                    tokio::time::pause();
+                    tokio::time::advance(deadline).await;
+                    assert!(matches!(post.await.unwrap(), Err(McpError::Timeout { .. })));
+                    tokio::time::resume();
+                }
+                assert_eq!(transport.pending.pending_count(), 0);
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn shutdown_joins_idle_sse_reader() {

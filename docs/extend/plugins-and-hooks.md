@@ -89,6 +89,20 @@ One JSON object per line on `stdin`/`stdout` (max 1 MiB per frame; write debug l
 | `host/capability` | Plugin → Host | Call back into Hya during an active `tool/call` or `api/request` using its temporary `host_capability` token. |
 | `hook/<name>` | Host → Plugin | Run a registered lifecycle hook (default 30s timeout, configurable via `extensions.process.timeout_ms`). |
 
+Register `hooks: [{ name: "event" }]` in the initialize reply to receive
+`event` notifications. For example, a plugin can update a progress display
+from transient envelopes with `seq: 0` and use committed envelopes with
+`seq > 0` for durable progress. Each process buffers up to 256 event
+notifications. A full queue drops the incoming notification and increments the
+process's drop counter, which Hya reports in backpressure warnings.
+
+Each connection admits up to 64 concurrent ordinary requests. A request above
+the limit fails locally with `PluginError::Overloaded`; a cancelled or timed-out
+call releases its slot and discards late replies. `initialize`, `shutdown`,
+and calls made by a validated `host/capability` handler bypass the limit. For
+example, a tool handling `tool/call` may invoke another plugin or MCP tool
+through `host/capability` while the ordinary request slots are occupied.
+
 ---
 
 ## Calling back into Hya (`host/capability`)
@@ -121,4 +135,4 @@ Register only the hooks you use in `initialize` (`hooks: [{ name: "..." }]`):
 | `message.user.before` / `command.execute.before` | Enrichment (fail-open) | Rewrite incoming user prompt or slash-command text before admission. Only a native hook can claim and run a command: `hya/direct-shell` claims a `!` shell turn (`command: "!"`, `text` is the command line), and only native hooks registered before it can rewrite that line. While a native hook claims `!`, JSON-RPC plugins do not see it. |
 | `compaction.before` / `compaction.after` | Observation | Notified in a balanced 1:1 pair before and after automatic 80% context window reductions (whether resolved by an extension or by kernel rewrite) and manual `/summarize` reductions. |
 | `<bundle-id>:<point>` (for example `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, `hya/multi-agent:spawn`) | Bundle-declared point | Answer a hook point another bundle declares; the declaring bundle defines the JSON payloads. The first plugin that returns a non-`null` reply wins; a failing plugin is skipped, and an observer that replies `null` lets the next one run. |
-| `session.start`, `session.end`, `event` | Observation | Observe session lifecycle and committed event envelopes. |
+| `session.start`, `session.end`, `event` | Observation | Observe session lifecycle or receive best-effort event envelopes. |

@@ -242,9 +242,7 @@ impl SessionEngine {
             .close_open_turns(session, cause, "stopped: the stop deadline passed")
             .await
         {
-            for envelope in envelopes {
-                self.publish_envelope(envelope);
-            }
+            self.publish_envelopes(envelopes);
         }
         true
     }
@@ -313,9 +311,7 @@ impl SessionEngine {
                 .close_open_turns(*session, cause, "stopped: the drain deadline passed")
                 .await
             {
-                for envelope in envelopes {
-                    self.publish_envelope(envelope);
-                }
+                self.publish_envelopes(envelopes);
             }
         }
         report
@@ -363,7 +359,7 @@ impl SessionEngine {
         tokens: Option<hya_proto::TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
-        let _message_guard = self.turn_gate.message_guard(session).await;
+        let message_guard = self.turn_gate.message_guard(session).await;
         let answers_prompt = self.turn_gate.answers_prompt(session, message);
         let projection = self.store.read_projection_shared(session).await?;
         let error_event = error.map(|error| Event::Error {
@@ -379,24 +375,36 @@ impl SessionEngine {
             .find(|entry| entry.id == message)
         else {
             if answers_prompt {
-                self.emit_batch_for_actor(
-                    actor_claim,
-                    session,
-                    unstarted_answer(session, message, finish, cause, error_event),
-                )
-                .await?;
+                let envelopes = self
+                    .commit_events(
+                        actor_claim,
+                        session,
+                        unstarted_answer(session, message, finish, cause, error_event),
+                    )
+                    .await?;
+                drop(message_guard);
+                self.publish_envelopes(envelopes);
             }
             return Ok(());
         };
         if entry.finish.is_some() {
             return Ok(());
         }
-        if let Some(error_event) = error_event
-            && let Err(record) = self.emit_for_actor(actor_claim, session, error_event).await
-        {
-            // The finish is what clients wait for; never skip it.
-            tracing::warn!(%session, "turn error record was not appended: {record:#}");
-        }
+        let mut recorded_error = if let Some(error_event) = error_event {
+            match self
+                .commit_events(actor_claim, session, vec![error_event])
+                .await
+            {
+                Ok(envelopes) => envelopes,
+                Err(record) => {
+                    // The finish is what clients wait for; never skip it.
+                    tracing::warn!(%session, "turn error record was not appended: {record:#}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let (reason, code) = match finish {
             FinishReason::Error => (
                 "the turn failed before this tool call finished",
@@ -407,7 +415,7 @@ impl SessionEngine {
                 "CANCELLED",
             ),
         };
-        let open_parts: Vec<_> = entry
+        let mut events: Vec<_> = entry
             .parts
             .iter()
             .filter_map(|part| match part {
@@ -416,37 +424,37 @@ impl SessionEngine {
                     call,
                     state: ToolPartState::Pending { .. } | ToolPartState::Running { .. },
                     ..
-                } => Some((*id, *call)),
+                } => Some(Event::ToolError {
+                    session,
+                    message,
+                    part: *id,
+                    call: *call,
+                    message_text: reason.to_string(),
+                    value: Some(serde_json::json!({ "code": code })),
+                }),
                 _ => None,
             })
             .collect();
-        for (part, call) in open_parts {
-            self.emit_for_actor(
-                actor_claim,
-                session,
-                Event::ToolError {
-                    session,
-                    message,
-                    part,
-                    call,
-                    message_text: reason.to_string(),
-                    value: Some(serde_json::json!({ "code": code })),
-                },
-            )
-            .await?;
-        }
-        self.emit_for_actor(
-            actor_claim,
+        events.push(Event::MessageFinished {
             session,
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish,
-                tokens,
-                cause,
-            },
-        )
-        .await
+            message,
+            role: Role::Assistant,
+            finish,
+            tokens,
+            cause,
+        });
+        let finished = self.commit_events(actor_claim, session, events).await;
+        drop(message_guard);
+        match finished {
+            Ok(envelopes) => {
+                recorded_error.extend(envelopes);
+                self.publish_envelopes(recorded_error);
+                Ok(())
+            }
+            Err(error) => {
+                self.publish_envelopes(recorded_error);
+                Err(error)
+            }
+        }
     }
 }

@@ -464,7 +464,7 @@ bundle holds a fence on a child session, appends the child's directive with
 | `session_store().append_batch(AppendBatch { fence: Option<ActorClaim>, expect: Vec<(SessionId, EventSeq)>, events: Vec<(SessionId, Event)>, acquire: Vec<BundleClaimRequest>, release: Vec<BundleClaimLease> })` | One transaction across sessions and leases. `fence` is a session fence, as for `run_turn`. It returns `StaleClaim` when `fence` no longer holds its session fence, or `Conflict` when a session in `expect` no longer ends at that sequence (`0` for an empty log). `acquire` takes leases as `acquire_claim` does and `release` gives them up as `release_claim` does (a released session fence ends its kept sidecar); a lease that cannot be taken or released fails the whole batch with that call's error. Otherwise it returns `AppendedBatch { envelopes, acquired }`, the envelopes in order (published after the commit, as the publication row below states) and the leases `acquire` took, in its order. `hya/multi-agent` registers members with their fences in one batch and archives a member with its fence released in the same batch. |
 | `model_caller().model_catalog() -> ModelCatalogSnapshot` | Returns a snapshot of the live provider catalog (`ModelCatalogSnapshot { default_model, providers, models: Vec<ModelCatalogEntry { provider_id, model_id, servable, reasoning_variants }>, categories: BTreeMap<String, Vec<ModelRef>> }`) so bundles (such as `hya/multi-agent`'s `spawn_policy`) can resolve target models and reasoning effort levels without core spawn-policy hooks. |
 | `catalog_reader().agent_call_options(session, agent) -> Option<AgentCallOptions { system, model, reasoning }>` | The call options of `agent` for a one-off model call billed to `session` (for example through `model_caller().complete`): its prepared prompt, its effective model (its configured model or category, else its eligible remembered preference; `None` leaves the model to the caller), and its reasoning effort label. It answers for any agent the session's binding resolves, private agents included, as `get_bundle` already exposes every agent's prompt and model policy; it neither spawns, lists, nor authorizes. `Ok(None)` when the binding resolves no `agent`. The default implementation returns `HostError::Unavailable`. Used by `hya/session-title` for `hya-title`. |
-| `session_store().append_events(session, claim, events)` and `append_batch(batch)` publication | After the commit, each appended envelope is published once, with its committed `seq` and in the order the call committed them, to the live bus and to an asynchronous FIFO dispatcher for every `event` hook chain (native `NativeHook::on_event`, global and session plugin `event` hooks) so slow event observers never block writers after persistence. Publications of concurrent writers to one session, the engine's included, may interleave, so a later `seq` can reach the bus first. `append_extension_event` appends through `append_events`. A bundle does not publish them again with `event_bus().publish`. |
+| `session_store().append_events(session, claim, events)` and `append_batch(batch)` publication | After commit, each envelope reaches the live bus with its committed `seq` and is offered to the bounded `event` hook FIFO. A full FIFO can shed hook delivery so an observer can append events from its own callback. Concurrent writers can interleave, so a later `seq` can reach the bus first. `append_extension_event` uses the same publication path. Use the returned envelopes or the durable log for exact processing. |
 | `NativeHook::model_stream_permit(NativeStreamPermitInput { session, root, depth }) -> Option<NativeStreamPermit>` (`model.stream.permit`) | Awaited before each model stream opens. Every hook's guard is held together and dropped when the round's stream is collected or before the round waits to retry. |
 | `NativeHook::turn_stop(NativeTurnStopInput { session, cause }) -> bool` (`turn.stop`) | Awaited by `SessionEngine::stop_user_turn` before it cancels the session's turn and its live descendants' turns. `true` means the stop held back work of the bundle's own (a member's owed turn): the stop reports that it took effect even when no turn was active. |
 | `NativeHook::session_close(NativeSessionCloseInput { session })` (`session.close.before`) | Awaited before a session is deleted, latest hook first; the first error refuses the deletion with its message. |
@@ -478,6 +478,30 @@ bundle holds a fence on a child session, appends the child's directive with
 | `NativeToolAfterInput::notices: bool` | Whether the host lets this `tool.execute.after` hook append notices to the result. It is `false` for a turn-ending call and the rest of its round, a call whose tool withholds notices (`Tool::notices`), a paged or altered result, and a user shell command. The unread-mail steer hook in `hya/agent-channels` adds unread mail only when it is `true`. |
 | `session_store().project_changes(project, since_ms, limit, exclude) -> ProjectChanges` | A kernel read with a default `Unavailable`: the sessions of a Project updated since `since_ms` (at most `limit`, without `exclude`) and the last `FilesChanged` per path. `hya/coding-extras`' `project_activity` tool builds its output from it, from `session_metadata` (relation, lineage root), and from `turn_status` (busy or idle). |
 | `Tool::notices(output: &Value) -> Notices` | Asked after a successful call. `NotInResult`: the result already shows everything pending, so its `tool.execute.after` hooks get `notices: false` for the call. `NotInRound`: the result shows part and leaves the rest to a later call, so no later result of the round gets a notice either. When a hook replaces a `NotInResult` or `NotInRound` result, the events staged with it are dropped and the rest of the round gets no notice. A successful turn-ending call (`Tool::ends_turn`) also suppresses notices for the rest of its round. |
+
+The `event` hook queue holds 256 entries and runs sequentially off the Tokio
+workers, on a dedicated Tokio runtime for callbacks and their spawned tasks.
+Native `NativeHook::on_event(&Envelope)` callbacks receive committed
+envelopes (`seq > 0`). Process hooks can also receive transient stream envelopes
+(`seq == 0`) while capacity is available. Engine emission broadcasts the
+entire batch before waiting asynchronously for durable observer capacity,
+with one 25 ms wait budget for the batch. The wait starts after SQLite
+commit and after store and turn-message locks are released. Turn teardown,
+RAM-acknowledged writes during store degradation, and emission from the
+observer runtime offer best-effort hook delivery without waiting for capacity.
+Scope refreshes resolve captured hooks while publishers continue to read the
+current map, then publish the replacement in a single swap.
+`HostEventBus::publish(Envelope)` publishes directly to the live bus.
+
+For example, an `event` hook can call `append_extension_event` to record a
+notice. The notice is immediately available through the live bus and session
+log after commit, even when the hook queue is full. Engine embedders can read
+the cumulative `(live, durable)` drop counts with
+`SessionEngine::dropped_observer_events() -> (u64, u64)`. The live count includes
+stream envelopes filtered from every registered observer. Observer deliveries
+abandoned by cancelled emitters count as durable drops. An external
+`flush_event_observers().await` waits for earlier accepted hook deliveries.
+Calls from the observer runtime return immediately.
 
 The host records a `native_service` startup-trace mark, with the service
 id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).

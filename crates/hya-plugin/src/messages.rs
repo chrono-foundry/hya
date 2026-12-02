@@ -22,10 +22,7 @@ pub use hya_proto::WorkspaceAdapterInfo;
 /// Host/plugin protocol major version; initialize must negotiate this value (`1`).
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// JSON-RPC method name for the host→plugin handshake request.
-pub const METHOD_INITIALIZE: &str = "initialize";
-/// JSON-RPC method name for graceful plugin teardown.
-pub const METHOD_SHUTDOWN: &str = "shutdown";
+pub use hya_child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
 /// Notification method used to fan session envelopes to plugins that registered `event`.
 pub const METHOD_EVENT: &str = "event";
 /// JSON-RPC method name for invoking a plugin-declared tool.

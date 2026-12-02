@@ -103,8 +103,9 @@ impl TurnBinding {
         hook: Arc<dyn crate::hooks::NativeHook>,
     ) -> Result<Option<crate::hooks::HookEntry>, BundleError> {
         let policy = self.agent_resource_policy(stable_agent_id)?;
-        Ok((!policy.canonical_hook_ids.is_empty())
-            .then(|| crate::hooks::HookEntry::scoped(hook, &policy.canonical_hook_ids)))
+        Ok((!policy.canonical_hook_ids.is_empty()).then(|| {
+            crate::hooks::HookEntry::scoped(hook, &policy.canonical_hook_ids).with_live_events()
+        }))
     }
 
     /// Hooks bound to one agent, in dispatch order.

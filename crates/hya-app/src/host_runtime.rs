@@ -127,9 +127,21 @@ impl AppHostRuntime {
     /// Poll `future` (and drop it on cancellation) with the host's Tokio runtime
     /// context entered, so ABI v2 native bundle tasks running on a `cdylib`'s
     /// internal Tokio pool can safely invoke host `sqlx`/engine futures.
+    /// Keep the host-owned observer runtime for callbacks so spawned engine work
+    /// detects its own FIFO and can make progress without waiting for it.
     fn on_host<F: std::future::Future>(&self, future: F) -> HostContextFuture<F> {
+        let handle = if self
+            .engine
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|engine| engine.in_event_observer_context())
+        {
+            tokio::runtime::Handle::current()
+        } else {
+            self.tokio_handle.clone()
+        };
         HostContextFuture {
-            handle: self.tokio_handle.clone(),
+            handle,
             future: std::mem::ManuallyDrop::new(future),
         }
     }

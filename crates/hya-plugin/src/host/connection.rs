@@ -53,6 +53,8 @@ pub(super) async fn connect_one(
         declaration_drift: std::sync::atomic::AtomicBool::new(false),
         event_tx,
         event_drops: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        event_clones: std::sync::atomic::AtomicU64::new(0),
         host_reads,
         event_task: std::sync::Mutex::new(None),
     });

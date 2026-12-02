@@ -223,7 +223,7 @@ impl SessionEngine {
                 },
             )
             .await?;
-        self.publish_envelopes(envelopes);
+        self.emit_committed(envelopes).await;
         Ok(root)
     }
 

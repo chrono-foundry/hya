@@ -135,7 +135,7 @@ pub struct SessionEngine {
     /// registration order. Per-binding bundle and plugin entries follow it.
     hooks: Arc<crate::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
-    session_bundle_hooks: Arc<RwLock<session_hooks::SessionHookMap>>,
+    session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
     /// Extension events staged by after-hooks of the tool result in flight.
     staged_events: host_runtime::StagedEvents,
@@ -233,7 +233,7 @@ impl SessionEngine {
             token_accounting: TokenAccounting::default(),
             rewriters: Arc::from([]),
             hooks: Arc::new(crate::hooks::HookChain::default()),
-            session_bundle_hooks: Arc::new(RwLock::new(HashMap::new())),
+            session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
             sidecar_environment: None,

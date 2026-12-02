@@ -950,19 +950,21 @@ impl SessionEngine {
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
             }
-            self.emit_for_actor(
-                actor_claim,
-                session,
-                Event::MessageStarted {
+            let started = self
+                .commit_events(
+                    actor_claim,
                     session,
-                    message,
-                    role: Role::Assistant,
-                    agent: agent_attribution,
-                    model: model_attribution,
-                },
-            )
-            .await?;
+                    vec![Event::MessageStarted {
+                        session,
+                        message,
+                        role: Role::Assistant,
+                        agent: agent_attribution,
+                        model: model_attribution,
+                    }],
+                )
+                .await?;
             drop(message_guard);
+            self.emit_committed(started).await;
 
             let execution = TurnExecution {
                 router,

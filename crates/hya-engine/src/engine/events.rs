@@ -1,102 +1,121 @@
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::runtime::{Builder, Handle, Id};
+use tokio::sync::{mpsc, oneshot};
 
 use hya_proto::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use hya_store::StoreHealth;
 
 use super::SessionEngine;
 use crate::error::CoreError;
-use crate::hooks::{HookChain, HookPoint, activation_hook_for};
+use crate::hooks::{HookChain, activation_hook_for};
 use crate::store_bridge::SessionStoreExt as _;
 
+const OBSERVER_QUEUE_CAP: usize = 256;
+// An observer can be waiting on the turn lease held by this emitter.
+const OBSERVER_BATCH_WAIT: Duration = Duration::from_millis(25);
+
 enum ObserverTask {
-    Deliver {
-        chains: Vec<Arc<HookChain>>,
-        envelope: Box<Envelope>,
-        runtime: Option<tokio::runtime::Handle>,
-    },
-    Flush(mpsc::SyncSender<()>),
+    Deliver(Vec<Arc<HookChain>>, Box<Envelope>),
+    Flush(oneshot::Sender<()>),
 }
 
-/// Off-thread sequential dispatcher for `HookPoint::EventObserve` observers.
-///
-/// Writers publish to the broadcast bus immediately and enqueue observer
-/// delivery onto this FIFO worker so a slow or blocking `on_event` hook never
-/// stalls `append_events` / `append_batch` or starves Tokio worker threads.
-#[derive(Default)]
+/// Bounded FIFO for sequential callbacks on a dedicated runtime.
 pub(super) struct EventObserverDispatcher {
-    sender: Mutex<Option<mpsc::Sender<ObserverTask>>>,
+    sender: mpsc::Sender<ObserverTask>,
+    runtime_id: Arc<OnceLock<Id>>,
+    dropped_live: AtomicU64,
+    dropped_durable: AtomicU64,
 }
 
-impl EventObserverDispatcher {
-    fn ensure_sender(&self) -> Option<mpsc::Sender<ObserverTask>> {
-        let mut guard = self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tx) = guard.as_ref() {
-            return Some(tx.clone());
-        }
-        let (tx, rx) = mpsc::channel::<ObserverTask>();
+impl Default for EventObserverDispatcher {
+    fn default() -> Self {
+        let (sender, mut receiver) = mpsc::channel(OBSERVER_QUEUE_CAP);
+        let runtime_id = Arc::new(OnceLock::new());
+        let worker_id = Arc::clone(&runtime_id);
         let spawn = std::thread::Builder::new()
             .name("hya-event-observers".to_string())
             .spawn(move || {
-                while let Ok(task) = rx.recv() {
-                    match task {
-                        ObserverTask::Deliver {
-                            chains,
-                            envelope,
-                            runtime,
-                        } => {
-                            let _guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
-                            for chain in chains {
-                                chain.dispatch_event(&envelope);
+                let runtime = match Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to build event observer runtime");
+                        return;
+                    }
+                };
+                let _ = worker_id.set(runtime.handle().id());
+                runtime.block_on(async {
+                    while let Some(task) = receiver.recv().await {
+                        match task {
+                            ObserverTask::Deliver(chains, envelope) => {
+                                // Keep the runtime driving tasks spawned and awaited by callbacks.
+                                let callback = tokio::task::spawn_blocking(move || {
+                                    for chain in chains {
+                                        chain.dispatch_event(&envelope);
+                                    }
+                                });
+                                if let Err(error) = callback.await {
+                                    tracing::warn!(%error, "event observer callback failed");
+                                }
+                            }
+                            ObserverTask::Flush(done) => {
+                                let _ = done.send(());
                             }
                         }
-                        ObserverTask::Flush(done) => {
-                            let _ = done.send(());
-                        }
                     }
-                }
+                });
             });
-        match spawn {
-            Ok(_handle) => {
-                *guard = Some(tx.clone());
-                Some(tx)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to spawn event observer thread; dispatching inline");
-                None
-            }
+        if let Err(error) = spawn {
+            tracing::warn!(%error, "failed to spawn event observer thread");
+        }
+        Self {
+            sender,
+            runtime_id,
+            dropped_live: AtomicU64::new(0),
+            dropped_durable: AtomicU64::new(0),
         }
     }
+}
 
-    fn dispatch(&self, chains: Vec<Arc<HookChain>>, envelope: Envelope) {
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        if let Some(tx) = self.ensure_sender()
-            && tx
-                .send(ObserverTask::Deliver {
-                    chains,
-                    envelope: Box::new(envelope),
-                    runtime,
-                })
-                .is_ok()
-        {
+impl EventObserverDispatcher {
+    fn in_callback_context(&self) -> bool {
+        self.runtime_id
+            .get()
+            .is_some_and(|id| Handle::try_current().is_ok_and(|current| current.id() == *id))
+    }
+
+    fn dropped(&self, live: bool) {
+        let counter = if live {
+            &self.dropped_live
+        } else {
+            &self.dropped_durable
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn flush(&self) {
+        // A callback or a task it spawned cannot wait for this FIFO.
+        if self.in_callback_context() {
             return;
         }
-        tracing::warn!("event observer channel closed; dropping event observer delivery");
+        let (done, finished) = oneshot::channel();
+        if self.sender.send(ObserverTask::Flush(done)).await.is_ok() {
+            let _ = finished.await;
+        }
     }
+}
 
-    /// Block until every previously queued observer delivery has finished.
-    pub(super) fn flush(&self) {
-        let tx = self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(tx) = tx {
-            let (done_tx, done_rx) = mpsc::sync_channel(1);
-            if tx.send(ObserverTask::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
+struct UndeliveredBatch<'a> {
+    counter: &'a AtomicU64,
+    remaining: u64,
+}
+
+impl Drop for UndeliveredBatch<'_> {
+    fn drop(&mut self) {
+        if self.remaining != 0 {
+            self.counter.fetch_add(self.remaining, Ordering::Relaxed);
         }
     }
 }
@@ -150,12 +169,21 @@ impl SessionEngine {
         session: SessionId,
         events: Vec<Event>,
     ) -> Result<(), CoreError> {
-        let envelopes = match actor_claim {
+        let envelopes = self.commit_events(actor_claim, session, events).await?;
+        self.emit_committed(envelopes).await;
+        Ok(())
+    }
+
+    pub(super) async fn commit_events(
+        &self,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<Vec<Envelope>, CoreError> {
+        Ok(match actor_claim {
             Some(claim) => self.store.commit_fenced(claim, session, events).await?,
             None => self.store.append_events(session, events).await?,
-        };
-        self.publish_envelopes(envelopes);
-        Ok(())
+        })
     }
 
     pub(super) async fn emit_tool_result_with_staged(
@@ -169,22 +197,90 @@ impl SessionEngine {
             .store
             .commit_tool_result_with_staged(actor_claim, session, events, staged)
             .await?;
-        self.publish_envelopes(envelopes);
+        self.emit_committed(envelopes).await;
         Ok(())
     }
 
-    /// Publish appended envelopes to host and streaming subscribers and dispatch
-    /// `event` hook observers asynchronously in commit order.
+    /// Publish engine events after releasing store and message locks.
+    pub(super) async fn emit_committed(&self, envelopes: Vec<Envelope>) {
+        let mut deliveries = Vec::new();
+        for envelope in envelopes {
+            let chains = self.observer_chains(&envelope, false);
+            if chains.is_empty() {
+                self.bus.publish(envelope);
+            } else {
+                self.bus.publish(envelope.clone());
+                deliveries.push((chains, envelope));
+            }
+        }
+        if deliveries.is_empty() {
+            return;
+        }
+
+        // Healthy means any RAM-acknowledged prefix has also reached SQLite.
+        let wait = !self.in_event_observer_context()
+            && matches!(self.store.health(), StoreHealth::Healthy);
+        let sender = &self.event_observers.sender;
+        let mut undelivered = UndeliveredBatch {
+            counter: &self.event_observers.dropped_durable,
+            remaining: deliveries.len() as u64,
+        };
+        let mut until = wait.then(|| tokio::time::Instant::now() + OBSERVER_BATCH_WAIT);
+        for (chains, envelope) in deliveries {
+            let permit = if let Some(deadline) = until {
+                match tokio::time::timeout_at(deadline, sender.reserve()).await {
+                    Ok(Ok(permit)) => Some(permit),
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        until = None;
+                        None
+                    }
+                }
+            } else {
+                sender.try_reserve().ok()
+            };
+            if let Some(permit) = permit {
+                permit.send(ObserverTask::Deliver(chains, Box::new(envelope)));
+                undelivered.remaining -= 1;
+            }
+        }
+    }
+
+    /// Whether the current runtime belongs to this engine's observer dispatcher.
+    ///
+    /// Host adapters preserve this runtime when entering engine calls from callbacks.
+    #[must_use]
+    pub fn in_event_observer_context(&self) -> bool {
+        self.event_observers.in_callback_context()
+    }
+
+    /// Publish onto the live bus immediately and offer best-effort hook delivery.
+    ///
+    /// Host-store callbacks use this path because an observer can itself append
+    /// events while the observer FIFO is full.
     pub fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
         for envelope in envelopes {
             self.publish_envelope(envelope);
         }
     }
 
-    /// Wait until all previously published `event` observer deliveries complete.
+    /// Wait until all prior accepted `event` observer deliveries complete.
+    ///
+    /// A call from an observer or a task on its runtime returns immediately.
     pub async fn flush_event_observers(&self) {
-        let dispatcher = Arc::clone(&self.event_observers);
-        let _ = tokio::task::spawn_blocking(move || dispatcher.flush()).await;
+        self.event_observers.flush().await;
+    }
+
+    /// Cumulative observer drops as `(live, durable)` for this engine.
+    ///
+    /// A live envelope filtered from all registered observers counts once.
+    /// Envelopes published with no observers registered do not count.
+    #[must_use]
+    pub fn dropped_observer_events(&self) -> (u64, u64) {
+        (
+            self.event_observers.dropped_live.load(Ordering::Relaxed),
+            self.event_observers.dropped_durable.load(Ordering::Relaxed),
+        )
     }
 
     /// Append and publish one event under an optional actor claim fence.
@@ -226,50 +322,308 @@ impl SessionEngine {
 
     pub(crate) fn publish_envelope(&self, envelope: Envelope) {
         #[cfg(test)]
-        let check_start = read_in_code_tests::start(read_in_code_tests::Phase::Check);
-        let mut observer_chains: Vec<Arc<HookChain>> = Vec::new();
-        if self.hooks.handles(HookPoint::EventObserve) {
-            observer_chains.push(Arc::clone(&self.hooks));
-        }
-        let global_plugins = self.runtime.global_plugin_hooks();
-        if !global_plugins.is_empty() {
-            let chain = HookChain::new(global_plugins);
-            if chain.handles(HookPoint::EventObserve) {
-                observer_chains.push(Arc::new(chain));
-            }
-        }
-        let session = envelope.event.session();
-        let session_chain = session
-            .and_then(activation_hook_for)
-            .or_else(|| session.and_then(|s| self.captured_session_hooks(s)));
-        if let Some(hooks) = session_chain
-            && hooks.handles(HookPoint::EventObserve)
-        {
-            observer_chains.push(hooks);
-        }
+        let check = read_in_code_tests::start(read_in_code_tests::Phase::Check);
+        let live = envelope.seq == EventSeq(0);
+        let chains = self.observer_chains(&envelope, live);
         #[cfg(test)]
-        read_in_code_tests::end(check_start);
-        if observer_chains.is_empty() {
-            #[cfg(test)]
-            let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
-            self.bus.publish(envelope);
-            #[cfg(test)]
-            read_in_code_tests::end(bus);
-        } else {
-            #[cfg(test)]
-            let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
-            self.bus.publish(envelope.clone());
-            #[cfg(test)]
-            read_in_code_tests::end(bus);
+        read_in_code_tests::end(check);
+
+        if !chains.is_empty() {
             #[cfg(test)]
             let dispatch = read_in_code_tests::start(read_in_code_tests::Phase::Dispatch);
-            self.event_observers.dispatch(observer_chains, envelope);
+            let permit = self.event_observers.sender.try_reserve();
             #[cfg(test)]
             read_in_code_tests::end(dispatch);
+            if let Ok(permit) = permit {
+                #[cfg(test)]
+                let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
+                self.bus.publish(envelope.clone());
+                #[cfg(test)]
+                read_in_code_tests::end(bus);
+                permit.send(ObserverTask::Deliver(chains, Box::new(envelope)));
+                return;
+            }
+            self.event_observers.dropped(live);
         }
+        #[cfg(test)]
+        let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
+        self.bus.publish(envelope);
+        #[cfg(test)]
+        read_in_code_tests::end(bus);
+    }
+
+    fn observer_chains(&self, envelope: &Envelope, live: bool) -> Vec<Arc<HookChain>> {
+        let mut chains = Vec::new();
+        if self.hooks.observes(live) {
+            chains.push(Arc::clone(&self.hooks));
+        }
+        let global = HookChain::new(self.runtime.global_plugin_hooks());
+        let global_observes = global.observes(false);
+        if global.observes(live) {
+            chains.push(Arc::new(global));
+        }
+        let session = envelope.event.session();
+        let scoped = session
+            .and_then(activation_hook_for)
+            .or_else(|| session.and_then(|s| self.captured_session_hooks(s)));
+        if let Some(hooks) = scoped.as_ref().filter(|hooks| hooks.observes(live)) {
+            chains.push(Arc::clone(hooks));
+        }
+        if live
+            && chains.is_empty()
+            && (self.hooks.observes(false)
+                || global_observes
+                || scoped.is_some_and(|hooks| hooks.observes(false)))
+        {
+            self.event_observers.dropped(true);
+        }
+        chains
     }
 }
 
 #[cfg(test)]
 #[path = "event_read_in_code_tests.rs"]
 mod read_in_code_tests;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::engine::read_in_code_tests::engine;
+    use crate::hooks::{HookEntry, HookPoint};
+    use hya_runtime_abi::NativeHook;
+    use std::future::{Future, poll_fn};
+    use std::sync::Mutex;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    fn title(session: SessionId, text: &str) -> Event {
+        Event::SessionTitled {
+            session,
+            title: text.into(),
+        }
+    }
+
+    struct HeldObserver {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<SessionEngine>>,
+        delivered: AtomicU64,
+    }
+
+    impl NativeHook for HeldObserver {
+        fn id(&self) -> &str {
+            "held-observer"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::EventObserve]
+        }
+
+        fn on_event(&self, envelope: &Envelope) {
+            self.delivered.fetch_add(1, Ordering::Relaxed);
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                let engine = self.resume.lock().unwrap().recv_timeout(DEADLINE).unwrap();
+                let session = envelope.event.session().unwrap();
+                let callback = tokio::spawn(async move {
+                    engine
+                        .emit(session, title(session, "spawned callback"))
+                        .await
+                        .unwrap();
+                    engine.flush_event_observers().await;
+                    let host = engine.host_runtime();
+                    host.session_store()
+                        .append_events(session, None, vec![title(session, "callback")])
+                        .await
+                        .unwrap();
+                    host.event_bus()
+                        .publish(Envelope {
+                            seq: EventSeq(0),
+                            ts_millis: 0,
+                            event: title(session, "callback broadcast"),
+                        })
+                        .unwrap();
+                });
+                Handle::current().block_on(callback).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_observer_bounds_ingress_and_allows_reentrant_store_and_flush() {
+        tokio::time::timeout(DEADLINE, async {
+            let (entered, ready) = oneshot::channel();
+            let (resume, wait) = std::sync::mpsc::sync_channel(1);
+            let observer = Arc::new(HeldObserver {
+                entered: Mutex::new(Some(entered)),
+                resume: Mutex::new(wait),
+                delivered: AtomicU64::new(0),
+            });
+            let mut engine = engine().await.with_hooks(observer.clone());
+            let session = SessionId::new();
+
+            // A native-only live update never takes a slot in the FIFO.
+            engine.publish_live(title(session, "filtered"));
+            assert_eq!(engine.event_observers.sender.capacity(), OBSERVER_QUEUE_CAP);
+            assert_eq!(engine.dropped_observer_events(), (1, 0));
+
+            let live_observer = Arc::new(read_in_code_tests::Observer::default());
+            Arc::make_mut(&mut engine.hooks)
+                .push(HookEntry::new(live_observer.clone()).with_live_events());
+
+            engine.emit(session, title(session, "hold")).await.unwrap();
+            ready.await.unwrap();
+            let durable = OBSERVER_QUEUE_CAP / 2;
+            for _ in durable..OBSERVER_QUEUE_CAP {
+                engine.publish_live(title(session, "queued live"));
+            }
+            engine
+                .emit_batch_for_actor(
+                    None,
+                    session,
+                    vec![title(session, "queued durable"); durable],
+                )
+                .await
+                .unwrap();
+            assert_eq!(engine.event_observers.sender.capacity(), 0);
+
+            let mut bus = engine.bus.subscribe();
+            let extra = OBSERVER_QUEUE_CAP * 4;
+            for _ in 0..extra {
+                engine.publish_live(title(session, "shed live"));
+            }
+            for _ in 0..extra {
+                assert_eq!(bus.try_recv().unwrap().seq, EventSeq(0));
+            }
+            assert_eq!(engine.dropped_observer_events(), (1 + extra as u64, 0));
+
+            let cancelled_batch = tokio::spawn({
+                let engine = engine.clone();
+                async move {
+                    engine
+                        .emit_batch_for_actor(
+                            None,
+                            session,
+                            vec![title(session, "batch first"), title(session, "batch last")],
+                        )
+                        .await
+                }
+            });
+            assert_eq!(
+                bus.recv().await.unwrap().event,
+                title(session, "batch first")
+            );
+            // The full batch has reached the bus while observer capacity is still zero.
+            assert_eq!(bus.try_recv().unwrap().event, title(session, "batch last"));
+            assert!(!cancelled_batch.is_finished());
+            cancelled_batch.abort();
+            assert!(cancelled_batch.await.unwrap_err().is_cancelled());
+            assert_eq!(engine.dropped_observer_events(), (1 + extra as u64, 2));
+
+            let emitter = tokio::spawn({
+                let engine = engine.clone();
+                async move {
+                    engine
+                        .emit(session, title(session, "waiting durable"))
+                        .await
+                }
+            });
+            let committed = bus.recv().await.unwrap();
+            assert_eq!(committed.event, title(session, "waiting durable"));
+            assert!(!emitter.is_finished());
+
+            let mut flush = std::pin::pin!(engine.flush_event_observers());
+            poll_fn(|cx| {
+                assert!(flush.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            resume.send(engine.clone()).unwrap();
+            emitter.await.unwrap().unwrap();
+            flush.await;
+            assert_eq!(
+                observer.delivered.load(Ordering::Relaxed),
+                (durable + 2) as u64
+            );
+            assert_eq!(
+                live_observer.0.load(Ordering::Relaxed),
+                OBSERVER_QUEUE_CAP + 2
+            );
+            assert_eq!(engine.dropped_observer_events(), (1 + extra as u64, 4));
+            let spawned = bus.recv().await.unwrap();
+            assert_eq!(spawned.event, title(session, "spawned callback"));
+            let callback = bus.recv().await.unwrap();
+            assert!(callback.seq.0 > spawned.seq.0 && spawned.seq.0 > committed.seq.0);
+            assert_eq!(callback.event, title(session, "callback"));
+            assert_eq!(
+                bus.recv().await.unwrap().event,
+                title(session, "callback broadcast")
+            );
+            assert!(engine.replay(session).await.unwrap().contains(&callback));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_and_drain_close_messages_with_a_full_observer_fifo() {
+        use hya_proto::{FinishCause, FinishReason, MessageId, Role};
+
+        for drain in [false, true] {
+            tokio::time::timeout(DEADLINE, async {
+                let (entered, ready) = oneshot::channel();
+                let (resume, wait) = std::sync::mpsc::sync_channel(1);
+                let engine = engine().await.with_hooks(Arc::new(HeldObserver {
+                    entered: Mutex::new(Some(entered)),
+                    resume: Mutex::new(wait),
+                    delivered: AtomicU64::new(0),
+                }));
+                let session = SessionId::new();
+                let message = MessageId::new();
+                let lease = engine.try_begin_turn(session).unwrap();
+                let cancel = lease.bind_cancel(&tokio_util::sync::CancellationToken::new());
+                // Cover both the registered message and the store-based fallback.
+                if !drain {
+                    lease.set_message(message, true);
+                }
+                engine.emit(session, Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                }).await.unwrap();
+                ready.await.unwrap();
+                let queued = engine.store.append_events(
+                    session, vec![title(session, "queued"); OBSERVER_QUEUE_CAP]
+                ).await.unwrap();
+                engine.publish_envelopes(queued);
+                assert_eq!(engine.event_observers.sender.capacity(), 0);
+
+                let cause = FinishCause::Shutdown;
+                if drain {
+                    let report = engine.drain_turns(cause, Duration::ZERO).await;
+                    assert_eq!(report.cancelled, vec![session]);
+                    assert_eq!(report.stragglers, vec![session]);
+                } else {
+                    assert!(engine.stop_turn(session, cause, Duration::ZERO).await);
+                }
+                assert!(cancel.is_cancelled());
+                assert_eq!(engine.dropped_observer_events(), (0, 1));
+                assert!(engine.replay(session).await.unwrap().iter().any(|envelope| matches!(
+                    &envelope.event,
+                    Event::MessageFinished {
+                        message: id, finish: FinishReason::Cancelled, cause: Some(FinishCause::Shutdown), ..
+                    } if *id == message
+                )));
+                drop(lease);
+                resume.send(engine.clone()).unwrap();
+                engine.flush_event_observers().await;
+            }).await.unwrap();
+        }
+    }
+}

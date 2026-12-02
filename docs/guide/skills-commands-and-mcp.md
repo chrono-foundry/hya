@@ -75,6 +75,16 @@ url = "https://mcp.example.com/mcp"
 
 Every tool from an MCP server appears to Hya as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and goes through Hya's normal permission checks.
 
+Each stdio, Streamable HTTP, or HTTP+SSE MCP connection admits 64 concurrent
+ordinary requests. For example, a 65th simultaneous call to `mcp__github__list_issues`
+fails immediately with `McpError::Overloaded` while all slots are occupied.
+A reply, timeout, or cancellation frees the slot. The request timeout covers
+both sending the request and waiting for a reply. A stdio send interrupted
+during a frame write closes the write pipe to preserve NDJSON framing.
+The JSON-RPC `initialize`
+and `shutdown` methods and calls from a validated plugin reverse-RPC handler
+bypass the limit.
+
 ### Managing MCP servers inside Hya (`/mcp`)
 
 Type **`/mcp`** in the TUI to see every configured server:

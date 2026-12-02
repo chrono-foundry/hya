@@ -480,3 +480,117 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
 
     built.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
+    use hya_proto::{Envelope, Event, FinishReason};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct CallbackTurn {
+        host: Arc<dyn HostRuntime>,
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        finished: Mutex<Option<oneshot::Sender<TurnFinish>>>,
+    }
+
+    type TurnFinish = Result<Option<FinishReason>, HostError>;
+
+    impl hya_engine::NativeHook for CallbackTurn {
+        fn id(&self) -> &str {
+            "callback-turn"
+        }
+
+        fn hook_points(&self) -> &[hya_engine::HookPoint] {
+            &[hya_engine::HookPoint::EventObserve]
+        }
+
+        fn on_event(&self, envelope: &Envelope) {
+            let Some(entered) = self.entered.lock().unwrap().take() else {
+                return;
+            };
+            let finished = self.finished.lock().unwrap().take().unwrap();
+            let session = envelope.event.session().unwrap();
+            let result = tokio::runtime::Handle::current().block_on(async {
+                let turn = self.host.turn_runner().run_turn(
+                    prompted(session, None, TurnStart::Always),
+                    CancellationToken::new(),
+                );
+                entered.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), turn)
+                    .await
+                    .expect("callback turn remained blocked")
+                    .map(|outcome| outcome.finish_reason)
+            });
+            finished.send(result).unwrap();
+        }
+    }
+
+    let mut fx = fixture().await;
+    let engine = fx.built.engine().clone();
+    let hold = engine.try_begin_turn(fx.root).unwrap();
+    let (entered, ready) = oneshot::channel();
+    let (finished, mut result) = oneshot::channel();
+    engine
+        .runtime_registry()
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![
+                hya_engine::RuntimeSource::new(
+                    hya_engine::RuntimeSourceId::plugin("callback-turn"),
+                    [8; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_hooks(Arc::new(CallbackTurn {
+                    host: fx.host.clone(),
+                    entered: Mutex::new(Some(entered)),
+                    finished: Mutex::new(Some(finished)),
+                })),
+            ])
+        })
+        .unwrap();
+    let titled = |title: &str| Event::SessionTitled {
+        session: fx.root,
+        title: title.into(),
+    };
+    fx.host
+        .session_store()
+        .append_events(fx.root, None, vec![titled("callback")])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.host
+        .session_store()
+        .append_events(fx.root, None, vec![titled("fill"); 256])
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let before = engine.dropped_observer_events().1;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.emit_for_actor(None, fx.root, titled("lease holder")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(engine.dropped_observer_events().1, before + 1);
+    drop(hold);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(FinishReason::Stop)
+    );
+    engine.flush_event_observers().await;
+    fx.built.shutdown().await.unwrap();
+}
