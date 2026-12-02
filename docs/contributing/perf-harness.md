@@ -4,7 +4,7 @@
 
 The harness measures tool dispatch, SQLite writes, projection cache misses,
 request preparation, SSE decoding, event fan-out, and Git workspace capture.
-Each experiment is an ignored Rust test that reports measurements on stdout.
+Each component experiment is an ignored Rust test that reports measurements on stdout.
 The harness uses scripted model responses, locally generated fixtures, and a
 loopback SSE server. The SQLite tests use Linux's `/proc/self/status` for RSS
 and the Git capture test requires `git` on PATH.
@@ -82,3 +82,86 @@ before-and-after snapshots to measure a sample in isolation.
 | `PERF_CTX` | E4. Optional directory containing `ctx_512.jsonl`, `ctx_1024.jsonl`, and `ctx_2048.jsonl`, each with one serialized `Event` per line in replay order. Unset generates roughly 0.5, 1, and 2 MiB of request context with reasoning and read tool calls and results. |
 | `PERF_FRAMES` | E5. Positive frame count, default 200,000. |
 | `PERF_SUBS`, `PERF_EVENTS` | E6. Comma-separated positive subscriber counts (default `1,10,100,1000`) and a positive event count per run (default 100,000). Five repetitions per subscriber count. |
+
+## Whole-process load driver
+
+`xtask load-driver` launches a real Linux `hya` backend against a loopback
+OpenAI-compatible model. It measures provider pacing, backend resource use,
+SQLite commits, tool dispatch and client SSE delivery in one run. It creates
+a fresh home, database and fixture workdir, then stops and reaps the backend
+process group on completion, failure, timeout, SIGINT or SIGTERM. The
+[whole-process baseline](perf-baselines/whole-process-baseline.md) records the
+release-build sweep and its comparison with CHR-97.
+
+### Usage
+
+Build and run from the repository root. The soft file descriptor limit must
+be at least 4,096.
+
+```sh
+ulimit -n 4096
+cargo build --release -p hya-backend
+cargo run --release -p xtask -- load-driver --preset ci --mode bare
+
+cargo run --release -p xtask -- load-driver \
+  --preset target --mode default --bundles-dir ~/Projects/hya-bundles \
+  --subscribers per-session --duration-secs 15 --timeout-secs 90 \
+  --out /tmp/hya-target.json
+```
+
+CI offers 8 root sessions, 500 logical tokens/s per stream, 250 logical
+tokens and 16 tool calls per step. Target offers 1,000 root sessions,
+5,000 logical tokens/s per stream, 5,000 logical tokens and 2,560 tool calls
+per step. Both presets use one token per frame and one step per session.
+
+| Flag | Contract |
+| --- | --- |
+| `--preset ci\|target` | Default `ci`. Sets the workload and hard timeout defaults. |
+| `--mode bare\|default` | Default `bare`, which runs `hya --bare`. Default mode runs `hya --profile default` with a locally installed bundle registry. |
+| `--hya-bin PATH` | Backend executable, default `target/release/hya`. |
+| `--bundles-dir PATH` | Offline default bundle source checkout with prebuilt ABI-compatible `target/release/lib*.so` libraries. Defaults to `~/Projects/hya-bundles`. The driver packages and installs the sources under `bundles/builtin` into a fresh registry with local provenance. |
+| `--data-dir PATH` | Alternative to `--bundles-dir`. Snapshot the installed registry at `PATH/bundles/registry.sqlite3` into the temporary home. Supply a clean data directory containing the enabled default bundle set. |
+| `--subscribers none\|global\|per-session` | Default `per-session`. Open zero subscriptions, one `GET /v2/events/stream`, or one `GET /v2/sessions/{session}/events/stream` per root. |
+| `--concurrent-streams N`, `--tokens-per-sec N`, `--tokens-per-frame N`, `--tokens-per-step N`, `--steps N` | Positive integers overriding preset values. |
+| `--tool-calls-per-step N`, `--padding-bytes N` | Nonnegative integers. Zero tool calls exercises text only. Padding adds this many spaces to each marked content delta. |
+| `--duration-secs N` | Optional positive load window starting after session and SSE setup. A deliberate duration cutoff writes telemetry and succeeds even with steps in progress. |
+| `--timeout-secs N` | Positive hard wall-clock budget including setup. Defaults to 15 for CI and 120 for target, with a 120-second ceiling for target. The driver reserves two seconds for final sampling, reporting and teardown. A deadline hit reports a timeout and exits unsuccessfully. |
+| `--out PATH` | Additionally write the JSON object to a file. Stdout always contains the Markdown summary and JSON when measurement starts successfully. |
+
+### Interfaces
+
+The synthetic listener binds `127.0.0.1:0`. It accepts
+`POST /v1/chat/completions` with an OpenAI-compatible JSON `messages` array.
+A root request identifies its stream with a user message
+`load-driver synthetic step <zero-based index>`. The provider paces
+`choices[0].delta.content` frames against absolute deadlines and adds
+`~ht:<index>:<monotonic microseconds>~` to each frame. Logical token counts
+are configured pacing units. Marker text and padding change the byte size
+and the model tokenizer's token count. Timer wakeups and socket buffering
+can coalesce closely spaced emissions.
+
+After the text, a tool step emits indexed OpenAI `delta.tool_calls` for
+`read({"path":"fixture.txt"})` and finishes with `tool_calls`. A follow-up
+carrying the expected number of tool results receives a short completion
+with finish reason `stop`. Text-only steps finish directly with `stop`.
+Every response ends with `data: [DONE]`. System or developer messages
+containing `You are a title generator.` receive an immediate fixed title
+on a separate counter. The driver creates root sessions with
+`POST /v2/sessions`, submits one prompt per step via `POST
+/v2/sessions/{session}/turns`, and detects terminal state via the
+`POST /v2/sessions/{session}/turns/{turn}/wait` endpoint.
+
+The report is a JSON object with `schema_version: 1`. Numeric memory
+values use MiB and latencies use milliseconds.
+
+| Field | Meaning |
+| --- | --- |
+| `options`, `load` | Parsed CLI options and effective workload values. |
+| `outcome` | Status `completed\|duration\|timeout\|failed`, measured seconds, starting host load average, completed sessions, failure count and first error (string or null). |
+| `backend_pid`, `peak_rss_mib`, `final_rss_mib` | PID, kernel high-water RSS and last observed RSS before teardown. |
+| `committed_events_per_sec` | Event-log SQLite autoincrement watermark delta since setup divided by the latest sample's elapsed seconds. Includes title and tool activity. |
+| `peak_admitted_turns`, `peak_active_provider_streams` | Highest simultaneous admitted turns observed by the client and active root provider response bodies. Background title requests affect neither count. |
+| `root_provider_requests`, `title_provider_requests`, `observed_tool_results`, `emitted_delta_frames`, `emitted_logical_tokens` | Cumulative counters. Tool results are counted when they arrive in a follow-up model request. |
+| `delta_latency_ms`, `step_latency_ms` | Each is `{samples, p50, p95, p99, max}`. Delta latency runs from provider emission to live SSE receipt of the marker, and step latency runs from prompt submission through terminal turn response. Percentiles are histogram upper bounds capped at the exact maximum. Empty distributions have null latency fields. |
+| `live_part_appended_frames`, `live_part_appended_frames_per_sec`, `streams[]` | Aggregate and per-stream counts and rates for live `partAppended` frames for root sessions, including tool-argument fragments, plus per-stream index and completed step count. Counts and rates are null for `none`. Rates divide by the measured load window. |
+| `subscription_resyncs`, `samples[]` | Resync count and approximately 250 ms snapshots. Each sample has elapsed seconds, current and high-water RSS, process user and system CPU in cores, committed events (nullable if SQLite is temporarily busy), WAL bytes, current provider requests and admitted turns, emitted delta frames and cumulative resyncs. In-flight turns, provider requests, resyncs and WAL bytes are backlog proxies. |

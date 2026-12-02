@@ -112,6 +112,7 @@ export default defineConfig({
           { label: 'Testing & Verification', slug: 'contributing/testing' },
           { label: 'Performance Bottleneck Harness', slug: 'contributing/perf-harness' },
           { label: 'Performance Bottleneck Report', slug: 'contributing/perf-baselines/report' },
+          { label: 'Whole-process Load Baseline', slug: 'contributing/perf-baselines/whole-process-baseline' },
           { label: 'Dev Tooling & Docs Site', slug: 'contributing/tooling-and-docs-site' },
           { label: 'Versioning & Release Guide', slug: 'contributing/release' },
         ],
