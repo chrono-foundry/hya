@@ -114,6 +114,7 @@ export default defineConfig({
           { label: 'Plan Template', slug: 'templates/plan' },
           { label: 'Testing & Verification', slug: 'contributing/testing' },
           { label: 'Performance Bottleneck Harness', slug: 'contributing/perf-harness' },
+          { label: 'Native ABI v3 Prototype Benchmark', slug: 'contributing/perf-baselines/abi-v3-prototype-bench' },
           { label: 'Read-in-code Baseline', slug: 'contributing/perf-baselines/read-in-code-baseline' },
           { label: 'Performance Bottleneck Report', slug: 'contributing/perf-baselines/report' },
           { label: 'Whole-process Load Baseline', slug: 'contributing/perf-baselines/whole-process-baseline' },

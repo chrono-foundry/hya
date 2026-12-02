@@ -1922,7 +1922,10 @@ dependencies = [
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "heck",
+ "hya-runtime-abi",
+ "libc",
  "pbjson",
  "pbjson-build",
  "prost",

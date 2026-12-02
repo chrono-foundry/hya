@@ -174,3 +174,8 @@ values use MiB and latencies use milliseconds.
 | `delta_latency_ms`, `step_latency_ms` | Each is `{samples, p50, p95, p99, max}`. Delta latency runs from provider emission to live SSE receipt of the marker, and step latency runs from prompt submission through terminal turn response. Percentiles are histogram upper bounds capped at the exact maximum. Empty distributions have null latency fields. |
 | `live_part_appended_frames`, `live_part_appended_frames_per_sec`, `streams[]` | Aggregate and per-stream counts and rates for live `partAppended` frames for root sessions, including tool-argument fragments, plus per-stream index and completed step count. Counts and rates are null for `none`. Rates divide by the measured load window. |
 | `subscription_resyncs`, `samples[]` | Resync count and approximately 250 ms snapshots. Each sample has elapsed seconds, current and high-water RSS, process user and system CPU in cores, committed events (nullable if SQLite is temporarily busy), WAL bytes, current provider requests and admitted turns, emitted delta frames and cumulative resyncs. In-flight turns, provider requests, resyncs and WAL bytes are backlog proxies. |
+
+## Native ABI v3 prototype
+
+The [HT-12.4 benchmark](perf-baselines/abi-v3-prototype-bench.md) compares
+the protobuf and protojson C call paths with direct Native ABI v2 calls.

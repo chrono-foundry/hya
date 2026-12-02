@@ -13,6 +13,9 @@ and the [whole-process baseline](../contributing/perf-baselines/whole-process-ba
 inventory is the source; where it states a measurement, the two baseline
 pages are the source.
 
+The [HT-12.4 prototype benchmark](../contributing/perf-baselines/abi-v3-prototype-bench.md)
+exercises the call and conduit paths described here.
+
 The page has three parts:
 
 1. [Introduction](#1-introduction): why v2 is replaced, what was measured,

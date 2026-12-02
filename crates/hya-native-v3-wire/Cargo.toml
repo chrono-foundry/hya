@@ -25,5 +25,8 @@ prost-build.workspace = true
 protoc-bin-vendored.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+hya-runtime-abi.workspace = true
+libc.workspace = true
 prost-types.workspace = true
 serde_json.workspace = true
