@@ -399,7 +399,7 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
     let mut observer = Observer {
         root,
         signals: signal_rx,
-        events: engine.bus().subscribe(),
+        events: engine.bus().subscribe_stream(),
     };
     let cancel = CancellationToken::new();
     let lead_engine = engine.clone();

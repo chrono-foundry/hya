@@ -1126,7 +1126,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
             .await
             .unwrap();
         provider.script(session, Script::PartialText);
-        let mut live = engine.bus().subscribe();
+        let mut live = engine.bus().subscribe_stream();
         let turn = {
             let (e, a) = (engine.clone(), agent.clone());
             tokio::spawn(async move { e.run_turn(session, &a, CancellationToken::new()).await })
@@ -1583,7 +1583,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         let root = make_session(&engine, None, "hya-main").await;
         let child = make_session(&engine, Some(root), "hya-task").await;
         let claim = acquire_fence(&store, child).await;
-        let mut live = engine.bus().subscribe();
+        let mut live = engine.bus().subscribe_stream();
         let binding = engine
             .bind_session_runtime(root, Path::new("/tmp"))
             .await

@@ -173,7 +173,7 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Publish appended envelopes onto the live bus immediately and dispatch
+    /// Publish appended envelopes to host and streaming subscribers and dispatch
     /// `event` hook observers asynchronously in commit order.
     pub fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
         for envelope in envelopes {

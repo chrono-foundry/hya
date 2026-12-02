@@ -195,6 +195,14 @@ impl AppState {
             .clone()
     }
 
+    /// Number of resync frames emitted to SSE and gRPC clients after lag.
+    #[must_use]
+    pub fn gap_fill_requests(&self) -> u64 {
+        self.server
+            .get()
+            .map_or(0, |state| state.frames.gap_fill_requests())
+    }
+
     /// How many server states — each with its own background drivers
     /// (reclaim driver, Project busy watcher, session-list tracker,
     /// ephemeral reaper) — were built from this state and its clones. A
@@ -407,6 +415,10 @@ impl AppState {
 pub(crate) struct ServerState {
     #[cfg(test)]
     pub(crate) admission_reply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) fail_busy_read: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
+    #[cfg(test)]
+    pub(crate) fail_busy_scan: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     #[cfg(test)]
@@ -444,6 +456,10 @@ impl ServerState {
         Self {
             #[cfg(test)]
             admission_reply_hook: None,
+            #[cfg(test)]
+            fail_busy_read: None,
+            #[cfg(test)]
+            fail_busy_scan: None,
             tasks: app.handlers.tasks.clone(),
             stop: app.handlers.stop.clone(),
             #[cfg(test)]
@@ -522,6 +538,46 @@ impl ServerState {
         self.runs.is_busy(session)
             || self.engine.has_active_service_work(session)
             || self.engine.turn_active(session)
+    }
+
+    pub(crate) async fn busy_projection(
+        &self,
+        session: hya_proto::SessionId,
+    ) -> Result<Arc<hya_proto::Projection>, hya_engine::CoreError> {
+        #[cfg(test)]
+        if let Some((enabled, failed)) = self.fail_busy_read.as_deref()
+            && enabled.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            failed.notify_one();
+            return Err(hya_store::StoreError::StoreDegraded {
+                reason: "test metadata read".into(),
+            }
+            .into());
+        }
+        self.engine.read_projection_shared(session).await
+    }
+
+    /// Return the unarchived Project of a session, if it has one.
+    pub(crate) async fn busy_project(
+        &self,
+        session: hya_proto::SessionId,
+    ) -> Result<Option<hya_proto::ProjectId>, hya_engine::CoreError> {
+        let view = self.busy_projection(session).await?;
+        Ok(view.session.project.filter(|_| !view.session.is_archived()))
+    }
+
+    /// Rebuild the set of potentially busy sessions after a missed signal.
+    pub(crate) async fn active_sessions(&self) -> (Vec<hya_proto::SessionId>, bool) {
+        #[cfg(test)]
+        if let Some((enabled, failed)) = self.fail_busy_scan.as_deref()
+            && enabled.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            failed.notify_one();
+            return (self.runs.active_sessions(), false);
+        }
+        let (mut sessions, complete) = self.engine.active_sessions().await;
+        sessions.extend(self.runs.active_sessions());
+        (sessions, complete)
     }
 
     /// Public deletion owns the writer -> resident -> store ordering for both

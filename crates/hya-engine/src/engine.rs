@@ -587,6 +587,39 @@ impl SessionEngine {
             .any(|service| service.is_session_busy(session))
     }
 
+    /// Snapshot sessions with an active engine turn or native service run.
+    ///
+    /// Native services expose per-session checks, so recovering after a
+    /// missed notification checks both acknowledged and persisted sessions.
+    /// The second result is false when the disk listing failed. The first
+    /// still includes known active sessions and callers can retry the scan.
+    pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
+        let has_services = !self
+            .native_services
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let mut active = std::collections::HashSet::new();
+        let mut complete = true;
+        if has_services {
+            let mut candidates = self.store.in_memory_session_ids();
+            match self.store.list_sessions().await {
+                Ok(sessions) => candidates.extend(sessions.into_iter().map(|info| info.session)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not list persisted sessions for busy resync");
+                    complete = false;
+                }
+            }
+            active.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&session| self.has_active_service_work(session)),
+            );
+        }
+        active.extend(self.turn_gate.active_sessions());
+        (active.into_iter().collect(), complete)
+    }
+
     /// Cancel active background work on `session` across all registered native services.
     #[must_use]
     pub fn cancel_service_work(&self, session: SessionId) -> bool {
@@ -641,7 +674,7 @@ impl SessionEngine {
         self
     }
 
-    /// Live event bus for this engine.
+    /// The host event bus and ordered client feed for this engine.
     #[must_use]
     pub fn bus(&self) -> &EventBus {
         &self.bus

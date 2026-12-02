@@ -9,15 +9,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use hya_proto::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_proto::{Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::time::{sleep, timeout};
 
 #[cfg(test)]
 mod output_limit_tests;
@@ -946,12 +942,7 @@ impl Provider for HttpProvider {
             )
             .await?;
         let decoder = self.protocol.decoder(session, message, req.reasoning);
-        let idle_timeout = self.stream_idle_timeout;
-        let (tx, rx) = mpsc::channel::<Result<Event, ProviderError>>(64);
-        tokio::spawn(async move {
-            stream::pump(resp, decoder, tx, idle_timeout).await;
-        });
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(stream::start(resp, decoder, self.stream_idle_timeout))
     }
 
     async fn compact_responses(

@@ -364,6 +364,12 @@ pub trait HostRuntime: Send + Sync {
 | **`HostCatalogReader`** | `list_agents(session)`, `get_agent(name, session)`, `list_skills(session)`, `list_bundles()`, `get_bundle(id)`, `bundle_config(bundle_id)`, `global_config()`, `resolve_scope_catalog(session, directory)`, `agent_call_options(session, agent)`, `authorize_agent_run(session, caller, agent)`, `authorize_permission(action, resource, tool, read_only)` | `AgentCallOptions`, `BundleCatalogSummary`, `ScopeCatalogSnapshot`, `AgentDef`, `PreparedAgent`, `SkillCatalogEntry`, `Bundle` |
 | **`HostExtensionRegistry`** | `list_extensions(kind)`, `has_bundle(bundle_id)`, `invoke_bundle_api(call)`, `invoke_tool(session, tool_name, input, cancel)`, and bundle-declared hook dispatch: `has_hook(session, point)` and `invoke_hook(session, point, input) -> Option<Value>` (first answer wins; an undeclared point is `InvalidInput`) | `ExtensionKind`, `ExtensionEntry`, `BundleApiInvocation`, `BundleApiResult` |
 
+`HostEventBus::subscribe()` delivers durable envelopes and transient non-delta
+envelopes. The HTTP and gRPC client feed carries live `TextDelta`,
+`ReasoningDelta`, and `ToolInputDelta` envelopes with sequence zero. A slow
+host observer can still lag and should refresh its state from the host store
+when Tokio returns `RecvError::Lagged`.
+
 ### Caller identity binding (`ScopedHostRuntime`)
 
 Every native bundle receives a `ScopedHostRuntime` (`hya_runtime_abi::ScopedHostRuntime`) wrapping the host's `Arc<dyn HostRuntime>` and bound to that bundle's verified `bundle_id` at registration (`invoke_register_v2`) and service startup (`NativeService::start`).

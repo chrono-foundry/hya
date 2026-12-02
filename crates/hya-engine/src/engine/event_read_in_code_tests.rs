@@ -95,7 +95,7 @@ async fn read_in_code_event_publish() {
                     let ready = Arc::new(tokio::sync::Barrier::new(subscribers + 1));
                     let mut readers = Vec::new();
                     for _ in 0..subscribers {
-                        let mut rx = engine.bus.subscribe();
+                        let mut rx = engine.bus.subscribe_stream();
                         let ready = Arc::clone(&ready);
                         readers.push(tokio::spawn(async move {
                             use pb::stream_event::Payload;

@@ -397,7 +397,7 @@ for line in sys.stdin:
         )
         .with_sidecar_environment(Arc::new(HookedEnvironment)),
     );
-    let mut live = engine.bus().subscribe();
+    let mut live = engine.bus().subscribe_stream();
     let root_agent = AgentSpec {
         name: AgentName::new("hya-main"),
         model: ModelRef::new("fake"),

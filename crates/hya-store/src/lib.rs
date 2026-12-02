@@ -878,6 +878,19 @@ impl SessionStore {
         Ok(projection)
     }
 
+    /// Session IDs known from acknowledged writes or cached projections.
+    /// Take this snapshot before a disk listing so a concurrent flush cannot
+    /// move an acknowledged session out of view.
+    pub fn in_memory_session_ids(&self) -> std::collections::HashSet<SessionId> {
+        let queued = self.write_queue.as_ref().map(|q| q.acknowledged_batches());
+        let mut sessions = std::collections::HashSet::new();
+        for batch in queued.into_iter().flatten() {
+            sessions.extend(batch.events.iter().map(|(session, _, _)| *session));
+        }
+        sessions.extend(self.projections.known_sessions());
+        sessions
+    }
+
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
         let rows = sqlx::query(

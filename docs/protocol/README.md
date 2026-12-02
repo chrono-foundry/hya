@@ -64,6 +64,21 @@ Each SSE `data:` line is a JSON `StreamFrame`:
 - **`seq > "0"` (durable events):** Committed messages, tool calls/results, usage records (`tokensRecorded`), todo updates, `extensionEvent` frames, and `messageFinished`.
 - **`resync`:** Emitted if a slow consumer lagged behind the in-memory ring buffer—catch up via `GET /v2/sessions/{session}/events?sinceSeq=<last_seq>` or re-read `GET /v2/sessions/{session}/messages`.
 
+The server sends committed events and transient deltas through one ordered
+client feed. ABI v2 host observers receive durable events and transient
+non-delta notifications through a separate broadcast. After a missed
+notification, the Project and session-list busy trackers reconcile against
+current engine turns, native service work, and server runs. This includes
+sessions whose creation the store has acknowledged in memory while SQLite
+is stalled. Project reads also consider those sessions when reporting
+`busy`. The trackers retry failed metadata reads and incomplete active-session
+snapshots during their next sweep.
+
+Rust server embeddings can sample `AppState::gap_fill_requests() -> u64`. It
+counts `resync` frames emitted to SSE and gRPC clients due to lag, starting at
+zero for each initialized server state. For example, one stalled client
+receiving a `resync` with no other lagged clients advances the count by one.
+
 Rapid provider deltas are batched to reduce live frame traffic. A quiet model
 stream publishes its first delta immediately. Under sustained load, timed
 flushes send at most one concatenated fragment across the stream every 17 ms.

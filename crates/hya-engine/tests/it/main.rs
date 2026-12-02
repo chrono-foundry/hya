@@ -11,5 +11,6 @@ mod reasoning_deadline_guard;
 mod retry_fallback;
 mod revert_and_usage;
 mod shell_and_attachments;
+mod stream_backpressure;
 mod turn_end_and_recovery;
 mod turn_loop;
