@@ -62,7 +62,7 @@ describe("permission & question prompts, returning chat, and permission modes", 
             id: "perm_1", session: "hysec_1", type: "INTERACTION_TYPE_PERMISSION",
             title: "Run bash command", detail: "echo prompt-once",
             options: ["Allow once", "Always allow", "Deny"],
-            payload: { tool: "bash", action: "bash", resource: "echo prompt-once", agent: "hya-main" },
+            payload: { tool: "bash", action: "bash", resource: "echo prompt-once", always: ["echo prompt-once"], agent: "hya-main" },
           },
           {
             id: "perm_2", session: "hysec_1", type: "INTERACTION_TYPE_PERMISSION",
@@ -126,7 +126,7 @@ describe("permission & question prompts, returning chat, and permission modes", 
       id: "perm_other", session: "hysec_2", type: "INTERACTION_TYPE_PERMISSION",
       title: "Run bash", detail: "echo elsewhere",
       options: ["Allow once", "Always allow", "Deny"],
-      payload: { tool: "bash", action: "bash", resource: "echo elsewhere", agent: "hya-main" },
+      payload: { tool: "bash", action: "bash", resource: "echo elsewhere", always: ["echo elsewhere"], agent: "hya-main" },
     }
     app.backend.interactions.push(otherAsk)
     app.backend.emitGlobal({ session: "hysec_2", permissionRequested: { interaction: otherAsk } })

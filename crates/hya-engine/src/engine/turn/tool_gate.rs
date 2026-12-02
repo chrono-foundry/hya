@@ -7,13 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
-use hya_tool::permission_batch::{BatchDecision, BatchInvocation, CallApproval, CallConsent};
-use hya_tool::{AgentDef, Invocation, PermissionPlane, ResolvedTool, ToolCtx, ToolError};
+use hya_tool::permission_batch::{
+    BatchDecision, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk, ParkedApproval,
+};
+use hya_tool::{
+    AgentDef, Invocation, PermissionError, PermissionPlane, ResolvedTool, ToolCtx, ToolError,
+};
 use tokio::sync::Mutex;
 
 use super::super::file_snapshot::{FileCapture, observation};
-use super::super::permissions::ToolPermission;
+use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::ToolHookContext;
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
@@ -28,6 +33,7 @@ use crate::hooks::{
 use crate::kernel::{ToolCall, WorkspaceWatches};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use tokio_util::sync::CancellationToken;
 
 /// One round's tool calls.
 pub(super) struct TurnToolGate<'a> {
@@ -63,6 +69,7 @@ pub(super) struct ToolState {
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
     step: PreparedStep,
+    step_lifetime: Option<Arc<()>>,
 }
 
 #[derive(Default)]
@@ -82,6 +89,46 @@ struct PreparedCall {
 struct PreparedApproval {
     decision: CallApproval,
     paths: PathFence,
+}
+
+struct DeferredApproval {
+    asks: Vec<GroupedAsk>,
+    wait: ParkedApproval,
+    consent: CallConsent,
+    generation: u64,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum CallProgress {
+    Complete(bool, Option<String>),
+    Parked(ToolCall, DeferredApproval),
+}
+
+async fn wait_for_approval(
+    call: ToolCall,
+    wait: ParkedApproval,
+    consent: CallConsent,
+    predecessors: Vec<CancellationToken>,
+    done: CancellationToken,
+) -> (
+    ToolCall,
+    Result<CallConsent, PermissionError>,
+    CancellationToken,
+) {
+    let result = match hya_tool::deadline::current() {
+        Some(run) if !wait.is_empty() => {
+            let deadline =
+                tokio::time::Instant::now() + run.remaining().saturating_sub(run.grace());
+            wait.wait_until(consent, deadline).await
+        }
+        _ => wait.wait(consent).await,
+    };
+    if result.is_ok() {
+        for predecessor in predecessors {
+            predecessor.cancelled().await;
+        }
+    }
+    (call, result, done)
 }
 
 struct PathFence {
@@ -181,12 +228,22 @@ impl PreparedStep {
         message: MessageId,
         mut prepared: Option<PreparedApproval>,
         consent: &mut CallConsent,
-    ) -> Result<(PermissionPlane, u64, Option<PathFence>), ToolError> {
+        deferred: &mut Option<DeferredApproval>,
+    ) -> Result<
+        (
+            PermissionPlane,
+            u64,
+            Option<PathFence>,
+            Vec<GrantId>,
+            Option<LiveParentRoots>,
+        ),
+        ToolError,
+    > {
         let permission = self.permission();
         let mut prepared_generation = self.generation;
         loop {
             let (generation, plane, snapshot) = permission.step_view();
-            let Some(snapshot) = snapshot else {
+            if snapshot.is_none() && (call.own_call || plane.invocation_model().is_none()) {
                 return authorize_invocation(
                     call.invocation,
                     permission,
@@ -195,7 +252,13 @@ impl PreparedStep {
                     call.own_call,
                 )
                 .await
-                .map(|(plane, generation)| (plane, generation, None));
+                .map(|(plane, generation)| (plane, generation, None, Vec::new(), None));
+            }
+            let plane = plane.for_tool_call(message, call.call);
+            let plane = if call.own_call {
+                plane.approving_own_call()
+            } else {
+                plane
             };
             let PreparedApproval {
                 mut decision,
@@ -208,34 +271,57 @@ impl PreparedStep {
                     result
                 }
                 _ => {
-                    let batch =
-                        decide_batch(snapshot.as_ref(), std::slice::from_ref(&call), workdir);
-                    let Some((_, decision)) = authorizations(batch).next() else {
-                        unreachable!("one invocation produces one decision");
+                    let decision = if let Some(snapshot) = &snapshot {
+                        let batch =
+                            decide_batch(snapshot.as_ref(), std::slice::from_ref(&call), workdir);
+                        authorizations(batch)
+                            .next()
+                            .unwrap_or_else(|| unreachable!("one invocation produces one decision"))
+                            .1
+                    } else {
+                        plane.legacy_call_approval(call.invocation).await
                     };
                     let paths = PathFence::new(&decision, workdir, watches, self.fs_generation);
                     PreparedApproval { decision, paths }
                 }
             };
-            let plane = plane.for_tool_call(message, call.call);
-            let plane = if call.own_call {
-                plane.approving_own_call()
-            } else {
-                plane
-            };
+            let parent_roots = permission.live_parent_roots().await;
+            permission.apply_grants(call.call, &mut decision, parent_roots.as_ref());
+            let mut grants: Vec<_> = decision.grants().collect();
+            grants.sort_unstable_by_key(|id| id.0);
+            grants.dedup();
+            if !call.own_call {
+                let (asks, wait, accepted) = decision
+                    .park_with_consent(&plane, std::mem::take(consent))
+                    .await?;
+                if !wait.is_empty() {
+                    *deferred = Some(DeferredApproval {
+                        asks,
+                        wait,
+                        consent: accepted,
+                        generation,
+                    });
+                    return Err(ToolError::Cancelled);
+                }
+                *consent = accepted;
+            }
+            let model = plane
+                .invocation_model()
+                .unwrap_or(hya_tool::PermissionModel::Default);
             let plane = permission
                 .approve_step_call(
                     &mut decision,
                     plane,
                     call.invocation,
-                    snapshot.mode(),
+                    model,
                     generation,
                     consent,
+                    !call.own_call,
                 )
                 .await?;
             match plane {
                 Some(plane) if permission.generation() == generation => {
-                    return Ok((plane, generation, Some(paths)));
+                    return Ok((plane, generation, Some(paths), grants, parent_roots));
                 }
                 Some(_) => {}
                 None => {
@@ -249,7 +335,21 @@ impl PreparedStep {
 }
 
 impl TurnToolGate<'_> {
+    pub(super) fn begin_step(&mut self) {
+        self.state.step_lifetime = Some(
+            self.engine
+                .session_permissions
+                .grants
+                .begin_step(self.session),
+        );
+    }
+
+    pub(super) fn end_step(&mut self) {
+        self.state.step_lifetime = None;
+    }
+
     pub(super) async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
+        self.state.step = PreparedStep::default();
         let mut step = PreparedStep::default();
         self.engine.validate_actor_claim(self.actor_claim).await?;
         let activation_hooks = activation_hook_for(self.session);
@@ -282,6 +382,25 @@ impl TurnToolGate<'_> {
                 Ok(call.input.clone())
             };
             inputs.push((call, input));
+        }
+        let rewritten = inputs
+            .iter()
+            .filter_map(|(call, input)| {
+                let input = input.as_ref().ok()?;
+                (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
+                    session: self.session,
+                    message: self.message,
+                    part: call.part,
+                    state: hya_proto::ToolPartState::Running {
+                        input: input.clone(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        if !rewritten.is_empty() {
+            self.engine
+                .emit_batch_for_actor(self.actor_claim, self.session, rewritten)
+                .await?;
         }
         for (call, input) in inputs {
             let prepared = input.map(|input| {
@@ -321,30 +440,196 @@ impl TurnToolGate<'_> {
                     activation_hooks.as_ref(),
                 )
                 .await?;
-            let (generation, _, snapshot) = permission.step_view();
-            if let Some(snapshot) = snapshot {
-                let decision = decide_batch(snapshot.as_ref(), &batch, self.binding.workdir());
-                for (call, approval) in authorizations(decision) {
-                    let Some(Ok(prepared)) = step.calls.get_mut(&call) else {
-                        unreachable!("vetoed calls are excluded from decisions");
-                    };
-                    let paths = PathFence::new(
-                        &approval,
-                        self.binding.workdir(),
-                        &self.engine.workspace_watches,
-                        step.fs_generation,
-                    );
-                    prepared.approval = Some(PreparedApproval {
-                        decision: approval,
-                        paths,
-                    });
+            let (generation, plane, snapshot) = permission.step_view();
+            let decisions: Vec<_> = if let Some(snapshot) = snapshot {
+                authorizations(decide_batch(
+                    snapshot.as_ref(),
+                    &batch,
+                    self.binding.workdir(),
+                ))
+                .collect()
+            } else if !self.own_call {
+                let mut decisions = Vec::with_capacity(batch.len());
+                for call in &batch {
+                    decisions.push((call.call, plane.legacy_call_approval(call.invocation).await));
                 }
+                decisions
+            } else {
+                Vec::new()
+            };
+            for (call, approval) in decisions {
+                let Some(Ok(prepared)) = step.calls.get_mut(&call) else {
+                    unreachable!("vetoed calls are excluded from decisions");
+                };
+                let paths = PathFence::new(
+                    &approval,
+                    self.binding.workdir(),
+                    &self.engine.workspace_watches,
+                    step.fs_generation,
+                );
+                prepared.approval = Some(PreparedApproval {
+                    decision: approval,
+                    paths,
+                });
             }
             step.permission = Some(permission);
             step.generation = generation;
             hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
         }
         self.state.step = step;
+        Ok(())
+    }
+
+    pub(super) async fn execute_step(&mut self, calls: Vec<ToolCall>) -> Result<(), CoreError> {
+        let result = self.partition_step_boxed(calls).await;
+        self.state.step = PreparedStep::default();
+        result
+    }
+
+    #[inline(never)]
+    fn partition_step_boxed<'b>(
+        &'b mut self,
+        calls: Vec<ToolCall>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send + 'b>>
+    {
+        Box::pin(self.partition_step(calls))
+    }
+
+    #[inline(never)]
+    fn call_ready_boxed<'b>(
+        &'b mut self,
+        tc: ToolCall,
+        consent: Result<CallConsent, PermissionError>,
+        refresh: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<CallProgress, CoreError>> + Send + 'b>,
+    > {
+        Box::pin(self.call_ready(tc, consent, refresh))
+    }
+
+    async fn partition_step(&mut self, calls: Vec<ToolCall>) -> Result<(), CoreError> {
+        self.prepare_step(&calls.iter().collect::<Vec<_>>()).await?;
+        let finished = self.cancel.child_token();
+        let _finish = finished.clone().drop_guard();
+        let mut asks = Vec::new();
+        let mut ready = Vec::new();
+        let mut parked = FuturesUnordered::new();
+        let mut earlier_writes = HashMap::<PathBuf, tokio_util::sync::CancellationToken>::new();
+        if let Some(permission) = &self.state.step.permission {
+            let plane = permission.plane();
+            let parent_roots = permission.live_parent_roots().await;
+            for call in calls {
+                let approval = self
+                    .state
+                    .step
+                    .calls
+                    .get_mut(&call.call)
+                    .and_then(|call| call.as_mut().ok())
+                    .and_then(|call| call.approval.as_mut());
+                let Some(approval) = approval else {
+                    ready.push((call, Ok(CallConsent::default())));
+                    continue;
+                };
+                // Test the grant overlay without changing the prepared decision.
+                // Authorization selects and charges the live grants again.
+                let mut decision = approval.decision.clone();
+                permission.apply_grants(call.call, &mut decision, parent_roots.as_ref());
+                let call_plane = plane.for_tool_call(self.message, call.call);
+                let prepare = decision.park(&call_plane);
+                let result = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Ok(()),
+                    result = prepare => result,
+                };
+                match result {
+                    Ok((pending, wait, consent)) => {
+                        let paths = decision.file_targets().collect::<Vec<_>>();
+                        let writes = matches!(call.name.as_str(), "write" | "edit" | "apply_patch");
+                        let predecessors: Vec<_> = if writes {
+                            paths
+                                .iter()
+                                .filter_map(|&path| earlier_writes.get(path).cloned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if wait.is_empty() && predecessors.is_empty() {
+                            ready.push((call, Ok(consent)));
+                            continue;
+                        }
+                        asks.extend(pending);
+                        let done = tokio_util::sync::CancellationToken::new();
+                        if writes {
+                            for path in paths {
+                                earlier_writes.insert(path.to_owned(), done.clone());
+                            }
+                        }
+                        parked.push(wait_for_approval(call, wait, consent, predecessors, done));
+                    }
+                    Err(error) => ready.push((call, Err(error))),
+                }
+            }
+            if !asks.is_empty() {
+                self.engine
+                    .publish_step_approvals(
+                        permission,
+                        &plane,
+                        self.state.step.generation,
+                        asks,
+                        finished.clone(),
+                    )
+                    .await;
+            }
+        } else {
+            ready.extend(
+                calls
+                    .into_iter()
+                    .map(|call| (call, Ok(CallConsent::default()))),
+            );
+        }
+        let mut ready = ready.into_iter();
+        loop {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let (call, consent, done, refresh) = if let Some((call, consent)) = ready.next() {
+                (call, consent, CancellationToken::new(), false)
+            } else {
+                let next = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => break,
+                    next = parked.next() => next,
+                };
+                let Some((call, consent, done)) = next else {
+                    break;
+                };
+                (call, consent, done, true)
+            };
+            match self.call_ready_boxed(call, consent, refresh).await? {
+                CallProgress::Complete(..) => done.cancel(),
+                CallProgress::Parked(
+                    call,
+                    DeferredApproval {
+                        asks,
+                        wait,
+                        consent,
+                        generation,
+                    },
+                ) => {
+                    let permission = self.state.step.permission();
+                    self.engine
+                        .publish_step_approvals(
+                            permission,
+                            &permission.plane(),
+                            generation,
+                            asks,
+                            finished.clone(),
+                        )
+                        .await;
+                    parked.push(wait_for_approval(call, wait, consent, Vec::new(), done));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -376,13 +661,26 @@ impl TurnToolGate<'_> {
 
     /// Run `tc` and record its outcome; returns `(succeeded, error_message)`.
     /// An `Err` ends the turn.
-    pub(super) async fn call(
+    pub(super) async fn call(&mut self, tc: ToolCall) -> Result<(bool, Option<String>), CoreError> {
+        self.begin_step();
+        let result = match self.prepare_step(&[&tc]).await {
+            Ok(()) => Box::pin(self.call_ready(tc, Ok(CallConsent::default()), false)).await,
+            Err(error) => Err(error),
+        };
+        self.state.step = PreparedStep::default();
+        self.end_step();
+        match result? {
+            CallProgress::Complete(succeeded, error) => Ok((succeeded, error)),
+            CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
+        }
+    }
+
+    async fn call_ready(
         &mut self,
         mut tc: ToolCall,
-    ) -> Result<(bool, Option<String>), CoreError> {
-        if !self.state.step.calls.contains_key(&tc.call) {
-            self.prepare_step(&[&tc]).await?;
-        }
+        consent: Result<CallConsent, PermissionError>,
+        refresh: bool,
+    ) -> Result<CallProgress, CoreError> {
         let Some(prepared) = self.state.step.calls.remove(&tc.call) else {
             unreachable!("step contains call");
         };
@@ -433,25 +731,9 @@ impl TurnToolGate<'_> {
                         tc.error_event(session, message, message_text.clone(), Some(value)),
                     )
                     .await?;
-                return Ok((false, Some(message_text)));
+                return Ok(CallProgress::Complete(false, Some(message_text)));
             }
         };
-        if !own_call && input != tc.input {
-            engine
-                .emit_for_actor(
-                    actor_claim,
-                    session,
-                    Event::ToolPartUpdated {
-                        session,
-                        message,
-                        part: tc.part,
-                        state: hya_proto::ToolPartState::Running {
-                            input: input.clone(),
-                        },
-                    },
-                )
-                .await?;
-        }
         tc.input = input;
         if own_call {
             let envelopes = engine
@@ -481,13 +763,20 @@ impl TurnToolGate<'_> {
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut notices = hya_tool::Notices::Allowed;
         let mut ran_mutating_tool = false;
+        let mut deferred = None;
         let collect_tool = async {
-            Ok::<_, CoreError>(match tool {
+            Ok::<_, CoreError>(match &tool {
                 Ok((resolved, invocation)) => {
                     let result_policy = resolved.tool.result_policy();
-                    let mut consent = CallConsent::default();
+                    let (mut consent, rejected) = match consent {
+                        Ok(consent) => (consent, None),
+                        Err(error) => (CallConsent::default(), Some(error)),
+                    };
                     let authorized =
-                        match engine.stream_governor.check_leaf(&resolved, session, depth) {
+                        match engine.stream_governor.check_leaf(resolved, session, depth) {
+                            _ if rejected.is_some() => Err(ToolError::Permission(
+                                rejected.unwrap_or_else(|| unreachable!("parked denial")),
+                            )),
                             Err(error) => Err(error),
                             Ok(()) => {
                                 let perm_t = hya_proto::bench::phase::start();
@@ -500,8 +789,9 @@ impl TurnToolGate<'_> {
                                         binding.workdir(),
                                         &engine.workspace_watches,
                                         message,
-                                        approval,
+                                        if refresh { None } else { approval },
                                         &mut consent,
+                                        &mut deferred,
                                     )
                                     .await;
                                 hya_proto::bench::phase::end(
@@ -511,14 +801,25 @@ impl TurnToolGate<'_> {
                                 authorized
                             }
                         };
-                    let admitted = authorized.and_then(|(authorized, generation, paths)| {
-                        engine
-                            .stream_governor
-                            .leaf(&resolved, session, depth)
-                            .map(|permit| (authorized, generation, paths, permit))
-                    });
+                    let admitted = authorized.and_then(
+                        |(authorized, generation, paths, grants, parent_roots)| {
+                            engine
+                                .stream_governor
+                                .leaf(resolved, session, depth)
+                                .map(|permit| {
+                                    (authorized, generation, paths, grants, parent_roots, permit)
+                                })
+                        },
+                    );
                     let result = match admitted {
-                        Ok((authorized, mut generation, mut paths, permit)) => {
+                        Ok((
+                            authorized,
+                            mut generation,
+                            mut paths,
+                            mut grants,
+                            mut parent_roots,
+                            permit,
+                        )) => {
                             let mut extensions =
                                 hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
@@ -617,10 +918,19 @@ impl TurnToolGate<'_> {
                                             message,
                                             None,
                                             &mut consent,
+                                            &mut deferred,
                                         )
                                         .await
                                     {
-                                        Ok((authorized, current, current_paths)) => {
+                                        Ok((
+                                            authorized,
+                                            current,
+                                            current_paths,
+                                            current_grants,
+                                            current_roots,
+                                        )) => {
+                                            parent_roots = current_roots;
+                                            grants = current_grants;
                                             ctx.permission = authorized;
                                             generation = current;
                                             paths = current_paths;
@@ -635,23 +945,28 @@ impl TurnToolGate<'_> {
                                     }
                                 }
                                 let result = permission
-                                    .dispatch(generation, async {
-                                        ran_mutating_tool = resolved.permission
-                                            != hya_tool::ToolPermission::ReadOnly;
-                                        let exec_t = hya_proto::bench::phase::start();
-                                        let result = staged_guard
-                                            .scope(
-                                                resolved
-                                                    .tool
-                                                    .execute(&ctx, std::mem::take(&mut tc.input)),
-                                            )
-                                            .await;
-                                        hya_proto::bench::phase::end(
-                                            hya_proto::bench::phase::EXECUTE,
-                                            exec_t,
-                                        );
-                                        result
-                                    })
+                                    .dispatch_granted(
+                                        generation,
+                                        &grants,
+                                        parent_roots.as_ref(),
+                                        async {
+                                            ran_mutating_tool = resolved.permission
+                                                != hya_tool::ToolPermission::ReadOnly;
+                                            let exec_t = hya_proto::bench::phase::start();
+                                            let result =
+                                                staged_guard
+                                                    .scope(resolved.tool.execute(
+                                                        &ctx,
+                                                        std::mem::take(&mut tc.input),
+                                                    ))
+                                                    .await;
+                                            hya_proto::bench::phase::end(
+                                                hya_proto::bench::phase::EXECUTE,
+                                                exec_t,
+                                            );
+                                            result
+                                        },
+                                    )
                                     .await;
                                 if let Some(result) = result {
                                     break result;
@@ -669,13 +984,31 @@ impl TurnToolGate<'_> {
                     };
                     (result, result_policy)
                 }
-                Err(error) => (Err(error), hya_tool::ToolResultPolicy::Default),
+                Err(_) => (
+                    Err(ToolError::Cancelled),
+                    hya_tool::ToolResultPolicy::Default,
+                ),
             })
         };
         let (result, result_policy) = tokio::select! {
             biased;
             () = cancel.cancelled() => (Err(ToolError::Cancelled), hya_tool::ToolResultPolicy::Default),
             result = collect_tool => result?,
+        };
+        if let Some(deferred) = deferred {
+            state.step.calls.insert(
+                tc.call,
+                Ok(PreparedCall {
+                    input: tc.input.clone(),
+                    tool,
+                    approval: None,
+                }),
+            );
+            return Ok(CallProgress::Parked(tc, deferred));
+        }
+        let result = match tool {
+            Err(error) if !cancel.is_cancelled() => Err(error),
+            _ => result,
         };
         state.overloaded |= matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
@@ -887,7 +1220,7 @@ impl TurnToolGate<'_> {
         if let Some(error) = cleanup_error {
             return Err(error);
         }
-        Ok((tool_succeeded, error_text))
+        Ok(CallProgress::Complete(tool_succeeded, error_text))
     }
 }
 

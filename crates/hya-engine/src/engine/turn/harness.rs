@@ -157,14 +157,18 @@ impl SessionEngine {
                 depth,
                 own_call: true,
             };
-            let (succeeded, error_text) = gate
+            let result = gate
                 .call(ToolCall {
                     part,
                     call: user_call.call,
                     name: user_call.name.as_str().to_string(),
                     input: user_call.input,
                 })
-                .await?;
+                .await;
+            let (succeeded, error_text) = match result {
+                Err(CoreError::Cancelled) if cancel.is_cancelled() => (false, None),
+                other => other?,
+            };
             let finish = if cancel.is_cancelled() {
                 FinishReason::Cancelled
             } else if !succeeded {
@@ -618,8 +622,24 @@ impl EngineHarness<'_> {
 
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
+    fn begin_step(&mut self) {
+        self.tool_gate().begin_step();
+    }
+
+    fn end_step(&mut self) {
+        self.tool_gate().end_step();
+    }
+
     async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
         self.tool_gate().prepare_step(calls).await
+    }
+
+    async fn execute_step(
+        &mut self,
+        calls: Vec<ToolCall>,
+        _cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        self.tool_gate().execute_step(calls).await
     }
 
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {

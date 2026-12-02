@@ -955,18 +955,26 @@ async fn list_saved_rules(
 
 /// Saved permission rules shared with the bootstrap snapshot.
 pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRule>, V2Error> {
+    let mut rules = Vec::new();
     if let Some(control) = &st.permissions_control {
-        let mut rows = control.list_rules().map_err(V2Error::internal)?;
-        rows.sort_by(|a, b| a.id.cmp(&b.id));
-        return Ok(rows.into_iter().map(toml_rule).collect());
+        rules.extend(
+            control
+                .list_rules()
+                .map_err(V2Error::internal)?
+                .into_iter()
+                .map(toml_rule),
+        );
     }
-    Ok(st
-        .permission_requests
-        .list_saved(None)
-        .await?
-        .into_iter()
-        .map(saved_rule)
-        .collect())
+    rules.extend(
+        st.permission_requests
+            .list_saved(None)
+            .await?
+            .into_iter()
+            .filter(|row| st.permissions_control.is_none() || crate::pending::is_group_rule(row))
+            .map(saved_rule),
+    );
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(rules)
 }
 
 fn toml_rule(row: crate::StoredRuleView) -> pb::SavedRule {
@@ -1002,9 +1010,13 @@ fn toml_rule(row: crate::StoredRuleView) -> pb::SavedRule {
 
 fn saved_rule(row: hya_store::SavedPermission) -> pb::SavedRule {
     let exact = row.resource != "*";
+    let group = row.id.starts_with("psv_selector_");
     let project_id = row.project_id;
     let (tool, pattern) = match row.action.as_str() {
         "tool" | "mcp" if exact => (row.resource, String::new()),
+        "bash_simple" | "bash_exact" if group => ("bash".into(), row.resource),
+        "webfetch_origin" if group => ("webfetch".into(), row.resource),
+        "websearch_exact" if group => ("websearch".into(), row.resource),
         _ => (row.action, row.resource),
     };
     pb::SavedRule {
@@ -1022,19 +1034,17 @@ async fn delete_saved_rule(
     State(st): State<ServerState>,
     AxumPath(rule): AxumPath<String>,
 ) -> Result<Json<pb::DeleteSavedRuleResponse>, V2Error> {
-    if let Some(control) = &st.permissions_control {
-        if control
+    if let Some(control) = &st.permissions_control
+        && control
             .delete_rule(&rule)
             .await
             .map_err(V2Error::internal)?
-        {
-            st.notify_catalog_updated();
-        }
-    } else {
-        st.permission_requests
-            .remove_saved(&rule, st.engine.permission_plane())
-            .await?;
+    {
+        st.notify_catalog_updated();
     }
+    st.permission_requests
+        .remove_saved(&rule, st.engine.permission_plane())
+        .await?;
     Ok(Json(pb::DeleteSavedRuleResponse {}))
 }
 

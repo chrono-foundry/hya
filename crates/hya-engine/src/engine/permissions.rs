@@ -4,10 +4,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use hya_proto::{AgentName, Event, SessionId};
+use hya_proto::{AgentName, Event, SessionId, ToolCallId};
 use hya_tool::{Action, GrantScope, Mode, PermissionModel, PermissionPlane, Rule};
 
-use hya_tool::permission_batch::{BatchSnapshot, CallApproval, CallConsent};
+use hya_tool::permission_batch::{
+    BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::hooks::HookChain;
 use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
@@ -24,6 +28,21 @@ pub(super) struct SessionPermissions {
     modes: RwLock<HashMap<SessionId, RecordedMode>>,
     changes: AtomicU64,
     sessions: Mutex<HashMap<SessionId, SessionPolicyCell>>,
+    pub(super) grants: super::scoped_grants::ScopedGrants,
+    step_approvals: RwLock<Option<mpsc::UnboundedSender<StepApprovalBatch>>>,
+}
+
+/// A model step's pending checks. The bridge acknowledges once the prompt
+/// heads are visible to legacy interaction clients.
+pub struct StepApprovalBatch {
+    /// Concrete checks with group identities.
+    pub asks: Vec<GroupedAsk>,
+    /// Cancels when the step or its owning turn ends.
+    pub finished: CancellationToken,
+    /// Notification that registration and publication have completed.
+    pub published: oneshot::Sender<()>,
+    /// Whether the decisions still reflect the session’s live policy.
+    pub policy_current: Box<dyn Fn() -> bool + Send>,
 }
 
 struct RecordedMode {
@@ -71,16 +90,24 @@ struct SessionPolicy {
     binding: TurnBinding,
     workdir: PathBuf,
     roots: Vec<PathBuf>,
+    scope: hya_tool::ProjectScope,
     external_dirs: Vec<PathBuf>,
     grant_scope: GrantScope,
     view: Arc<dyn Fn() -> StepView + Send + Sync>,
     ask_hooks: Option<Arc<HookChain>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LiveParentRoots {
+    pub(super) project: hya_proto::ProjectId,
+    pub(super) roots: Vec<PathBuf>,
+}
+
 pub(super) struct ToolPermission {
     current: PolicyView,
     step: Arc<dyn Fn() -> StepView + Send + Sync>,
     approver: Arc<LiveModeApprover>,
+    store: hya_store::SessionStore,
 }
 
 impl ToolPermission {
@@ -138,6 +165,7 @@ impl ToolPermission {
         model: PermissionModel,
         generation: u64,
         consent: &mut CallConsent,
+        parked: bool,
     ) -> Result<Option<PermissionPlane>, hya_tool::PermissionError> {
         approval
             .authorize_next(
@@ -147,8 +175,79 @@ impl ToolPermission {
                 generation,
                 self.current.clone(),
                 consent,
+                parked,
             )
             .await
+    }
+
+    pub(super) async fn live_parent_roots(&self) -> Option<LiveParentRoots> {
+        let root = self.approver.root;
+        if self.approver.session == root {
+            return None;
+        }
+        let project = self.approver.modes.grants.inherited_project(root)?;
+        // A missing or unreadable project cannot provide inherited authority.
+        let roots = match self.store.get_project(project).await {
+            Ok(Some(found)) if !found.archived => found
+                .roots
+                .into_iter()
+                .map(PathBuf::from)
+                .map(|root| hya_tool::project_scope::resolve_path(&root).unwrap_or(root))
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%project, %error, "could not refresh inherited grant roots");
+                Vec::new()
+            }
+        };
+        Some(LiveParentRoots { project, roots })
+    }
+
+    pub(super) fn apply_grants(
+        &self,
+        call: ToolCallId,
+        approval: &mut CallApproval,
+        parent_roots: Option<&LiveParentRoots>,
+    ) {
+        let policy = self
+            .approver
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.approver.modes.grants.apply(
+            self.approver.session,
+            self.approver.root,
+            &policy.scope,
+            call,
+            approval,
+            parent_roots,
+        );
+    }
+
+    pub(super) async fn dispatch_granted<T>(
+        &self,
+        generation: u64,
+        grants: &[GrantId],
+        parent_roots: Option<&LiveParentRoots>,
+        execution: impl Future<Output = T>,
+    ) -> Option<T> {
+        if !grants.is_empty() && self.live_parent_roots().await.as_ref() != parent_roots {
+            return None;
+        }
+        self.dispatch(generation, async {
+            if self
+                .approver
+                .modes
+                .grants
+                .charge(grants, self.approver.session, self.approver.root)
+            {
+                Some(execution.await)
+            } else {
+                None
+            }
+        })
+        .await
+        .flatten()
     }
 
     pub(super) fn follow_approval(
@@ -198,6 +297,7 @@ impl SessionPermissions {
     }
 
     pub(super) fn remove(&self, sessions: &[SessionId]) {
+        self.grants.remove(sessions);
         let mut cached = self
             .sessions
             .lock()
@@ -652,6 +752,96 @@ impl SessionEngine {
         Ok(derive_plane(&plane, &mode, approver))
     }
 
+    /// Install the host bridge for a server that owns legacy interaction views.
+    pub fn attach_step_approvals(&self) -> mpsc::UnboundedReceiver<StepApprovalBatch> {
+        let (send, receive) = mpsc::unbounded_channel();
+        *self
+            .session_permissions
+            .step_approvals
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(send);
+        receive
+    }
+
+    pub(super) async fn publish_step_approvals(
+        &self,
+        permission: &ToolPermission,
+        plane: &PermissionPlane,
+        generation: u64,
+        asks: Vec<GroupedAsk>,
+        finished: CancellationToken,
+    ) {
+        let send = self
+            .session_permissions
+            .step_approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(send) = send {
+            let (published, ack) = oneshot::channel();
+            let current = permission.current.clone();
+            if send
+                .send(StepApprovalBatch {
+                    asks,
+                    finished: finished.clone(),
+                    published,
+                    policy_current: Box::new(move || current().0 == generation),
+                })
+                .is_ok()
+            {
+                tokio::select! {
+                    _ = finished.cancelled() => {}
+                    _ = ack => {}
+                }
+            }
+        } else {
+            for ask in asks {
+                plane.send_grouped_ask(ask);
+            }
+        }
+    }
+
+    /// Issue a process-local grant against a bound session. A Call grant
+    /// requires a call id. Step and Turn grants require a live scope.
+    pub fn issue_scoped_grant(
+        &self,
+        session: SessionId,
+        mut grant: ScopedGrant,
+        call: Option<ToolCallId>,
+    ) -> Option<GrantId> {
+        use hya_tool::permission_batch::ApprovalScope;
+        if (grant.scope == ApprovalScope::Call) != call.is_some() {
+            return None;
+        }
+        let sessions = self
+            .session_permissions
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy = sessions
+            .get(&session)?
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        grant.issued_at_generation = (policy.view)().0;
+        let turn = self.turn_gate.grant_lifetime(session);
+        self.session_permissions.grants.issue(
+            session,
+            grant,
+            call,
+            turn,
+            policy.scope.roots().to_vec(),
+            match &policy.grant_scope {
+                GrantScope::Project(project) => Some(project.parse().ok()?),
+                GrantScope::Session(_) => None,
+            },
+        )
+    }
+
+    /// Revoke one grant issued by this session.
+    pub fn revoke_scoped_grant(&self, session: SessionId, id: GrantId) -> bool {
+        self.session_permissions.grants.revoke(session, id)
+    }
+
     pub(super) async fn tool_call_permission(
         &self,
         binding: &TurnBinding,
@@ -742,6 +932,7 @@ impl SessionEngine {
                 binding: binding.clone(),
                 workdir: binding.workdir().to_path_buf(),
                 roots: workspace.roots.clone(),
+                scope: hya_tool::ProjectScope::new(binding.workdir(), &workspace.roots),
                 external_dirs: external_dirs.to_vec(),
                 grant_scope: workspace.grant_scope.clone(),
                 view,
@@ -789,6 +980,7 @@ impl SessionEngine {
             })
         };
         Ok(ToolPermission {
+            store: self.store.clone(),
             current,
             step,
             approver: Arc::new(LiveModeApprover {
@@ -1133,6 +1325,147 @@ mod tests {
         .unwrap();
         assert!(result.0.is_err());
         assert!(result.1.is_err());
+    }
+
+    #[tokio::test]
+    async fn inherited_grants_stop_covering_a_child_after_project_roots_shrink() {
+        inherited_grants_follow_project_roots(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherited_grants_follow_symlinked_project_roots() {
+        inherited_grants_follow_project_roots(true).await;
+    }
+
+    async fn inherited_grants_follow_project_roots(symlinked: bool) {
+        use hya_tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
+
+        let base_dir = std::env::temp_dir().join(SessionId::new().to_string());
+        let kept = base_dir.join("kept");
+        let removed = base_dir.join("removed");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&removed).unwrap();
+
+        let (base, _) = PermissionPlane::new(PermissionRules::default());
+        let base =
+            base.with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
+        let (engine, _, _, agent, _) = permission_fixture(base).await;
+        let workdirs =
+            [kept.clone(), removed.clone()].map(|root| root.to_str().unwrap().to_owned());
+        let mut registered_roots = workdirs.clone();
+        #[cfg(unix)]
+        if symlinked {
+            let link = base_dir.join("linked");
+            std::os::unix::fs::symlink(&removed, &link).unwrap();
+            registered_roots[1] = link.to_str().unwrap().to_owned();
+        }
+        #[cfg(not(unix))]
+        let _ = symlinked;
+        let project = engine
+            .store
+            .create_project("test", &registered_roots)
+            .await
+            .unwrap();
+        let create = |parent, workdir: String| {
+            engine.create(crate::CreateSession {
+                parent,
+                project: Some(project.id),
+                kind: SessionKind::Project,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir,
+            })
+        };
+        let root = create(None, workdirs[0].clone()).await.unwrap();
+        let child = create(Some(root), workdirs[1].clone()).await.unwrap();
+        let runtime = engine.runtime_registry();
+        let root_binding = runtime.bind_turn(&kept).unwrap();
+        let child_binding = runtime.bind_turn(&removed).unwrap();
+        let scope = GrantScope::Project(project.id.to_string());
+        let root_workspace = SessionWorkspace {
+            roots: vec![kept.clone(), removed.clone()],
+            grant_scope: scope.clone(),
+        };
+        let child_workspace = SessionWorkspace {
+            roots: vec![removed.clone()],
+            grant_scope: scope,
+        };
+        engine
+            .tool_call_permission(&root_binding, root, &agent, &[], &root_workspace, None)
+            .await
+            .unwrap();
+        let handle = engine
+            .tool_call_permission(&child_binding, child, &agent, &[], &child_workspace, None)
+            .await
+            .unwrap();
+        let (_, _, snapshot) = handle.step_view();
+        let snapshot = snapshot.unwrap();
+        let invocation = Invocation::command("bash", "git status");
+        let call = ToolCallId::new();
+        let mut batch = snapshot.batch_decide(snapshot.resolve_step(
+            &[BatchInvocation {
+                call,
+                invocation: &invocation,
+                tool: "bash",
+                permission: hya_tool::ToolPermission::Command,
+                own_call: false,
+                input: None,
+            }],
+            &removed,
+        ));
+        let key = batch.groups.pop().unwrap().key;
+        let approval = batch.needs_approval.pop().unwrap().approval;
+        let id = engine
+            .issue_scoped_grant(
+                root,
+                ScopedGrant::new(key, ApprovalScope::Session, Some(1), 0),
+                None,
+            )
+            .unwrap();
+
+        let selected = |roots: Option<LiveParentRoots>| {
+            let mut decision = approval.clone();
+            handle.apply_grants(call, &mut decision, roots.as_ref());
+            decision.grants().collect::<Vec<_>>()
+        };
+        let before = handle.live_parent_roots().await;
+        assert_eq!(selected(before.clone()), [id]);
+
+        if symlinked {
+            assert_eq!(
+                handle
+                    .dispatch_granted(handle.generation(), &[id], before.as_ref(), async { true })
+                    .await,
+                Some(true),
+            );
+            std::fs::remove_dir_all(base_dir).unwrap();
+            return;
+        }
+
+        engine
+            .store
+            .update_project(project.id, None, Some(&workdirs[..1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            handle
+                .dispatch_granted(handle.generation(), &[id], before.as_ref(), async { true })
+                .await,
+            None,
+            "a launch admitted under the removed roots was fenced",
+        );
+        let after = handle.live_parent_roots().await;
+        assert_ne!(
+            before, after,
+            "dispatch must invalidate the previous authorization"
+        );
+        assert!(selected(after).is_empty());
+        assert!(
+            engine.revoke_scoped_grant(root, id),
+            "the rejected start did not charge the grant"
+        );
+        std::fs::remove_dir_all(base_dir).unwrap();
     }
 
     async fn permission_fixture(

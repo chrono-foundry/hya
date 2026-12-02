@@ -634,3 +634,189 @@ async fn refused_delete_keeps_the_open_session_and_active_turn() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn acp_answers_rotated_file_approvals_once_per_id() {
+    let cwd = std::env::current_dir().unwrap();
+    let (streams, mut opened) = mpsc::unbounded_channel();
+    let (writes, _) = mpsc::unbounded_channel();
+    let (replies, mut answered) = mpsc::unbounded_channel();
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let daemon = Arc::new(TabDaemon {
+        info: Mutex::new(pb::SessionInfo {
+            id: "s".into(),
+            workdir: cwd.to_string_lossy().into_owned(),
+            model: Some(model("one", "")),
+            ..Default::default()
+        }),
+        events: Mutex::default(),
+        streams,
+        writes,
+    });
+    let router = TabDaemon::app(daemon)
+        .route(
+            "/v2/sessions/:id/turns",
+            post(|| async {
+                Json(pb::CreateTurnResponse {
+                    turn: Some(pb::TurnInfo {
+                        id: "turn".into(),
+                        ..Default::default()
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v2/sessions/:id/turns/:turn/wait",
+            post({
+                let completed = completed.clone();
+                move || {
+                    let completed = completed.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let state = if completed.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+                            pb::TurnState::Finished
+                        } else {
+                            pb::TurnState::Running
+                        };
+                        Json(pb::TurnInfo {
+                            state: state as i32,
+                            ..Default::default()
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/interactions",
+            get(|| async { Json(pb::ListInteractionsResponse::default()) }),
+        )
+        .route(
+            "/v2/interactions/:id/respond",
+            post(
+                move |RoutePath(id): RoutePath<String>,
+                      Json(reply): Json<pb::RespondInteractionRequest>| {
+                    let replies = replies.clone();
+                    async move {
+                        replies.send((id, reply)).unwrap();
+                        Json(pb::RespondInteractionResponse { applied: true })
+                    }
+                },
+            ),
+        );
+    let (url, server) = mock_daemon(router).await;
+    let agent = Arc::new(Agent {
+        url,
+        temp: true,
+        ..Default::default()
+    });
+    let (mut editor, task) = connect(&agent).await;
+    request(
+        &editor,
+        2,
+        "session/new",
+        json!({"cwd":cwd, "mcpServers":[]}),
+    );
+    assert_eq!(next(&mut editor).await["result"]["sessionId"], "s");
+    let _ = next(&mut editor).await;
+    let _ = timeout(Duration::from_secs(5), opened.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request(
+        &editor,
+        3,
+        "session/prompt",
+        json!({"sessionId":"s","prompt":[{"type":"text","text":"review"}]}),
+    );
+    let (_, stream) = timeout(Duration::from_secs(5), opened.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let send = |payload| {
+        stream
+            .send(pb::StreamFrame {
+                frame: Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
+                    session: "s".into(),
+                    payload: Some(payload),
+                    ..Default::default()
+                })),
+            })
+            .unwrap()
+    };
+    use pb::stream_event::Payload as P;
+    send(P::MessageStarted(pb::MessageStarted {
+        message: "turn".into(),
+        role: pb::Role::Assistant as i32,
+        ..Default::default()
+    }));
+    for index in 0..3 {
+        let id = format!("perm_{index}");
+        let call_id = format!("call_{index}");
+        let payload = serde_json::from_value(
+            json!({"callId":call_id,"always":[],"action":"edit","resource":format!("src/{index}")}),
+        )
+        .unwrap();
+        let interaction = pb::Interaction {
+            id: id.clone(),
+            session: "s".into(),
+            r#type: pb::InteractionType::Permission as i32,
+            payload: Some(payload),
+            title: "edit".into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            send(P::PermissionRequested(pb::PermissionRequested {
+                interaction: Some(interaction.clone()),
+                ..Default::default()
+            }));
+        }
+        let request = loop {
+            let message = next(&mut editor).await;
+            if message["method"] == "session/request_permission" {
+                break message;
+            }
+            assert_ne!(message["id"], 3, "{message}");
+        };
+        assert_eq!(request["params"]["toolCall"]["toolCallId"], call_id);
+        assert_eq!(
+            request["params"]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["optionId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["allow", "deny"]
+        );
+        let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}});
+        editor
+            .tx
+            .unbounded_send(TransportFrame::Single(
+                serde_json::from_value(response).unwrap(),
+            ))
+            .unwrap();
+        let (actual, reply) = timeout(Duration::from_secs(5), answered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, id);
+        let Some(pb::respond_interaction_request::Response::Permission(permission)) =
+            reply.response
+        else {
+            panic!("expected permission reply")
+        };
+        assert!(permission.allowed);
+        assert!(!permission.persist);
+    }
+    completed.store(3, std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let message = next(&mut editor).await;
+        assert_ne!(message["method"], "session/request_permission");
+        if message["id"] == 3 {
+            assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+            break;
+        }
+    }
+    drop(stream);
+    disconnect(&agent, editor, task).await;
+    server.abort();
+}

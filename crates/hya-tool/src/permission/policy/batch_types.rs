@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 
 use hya_proto::ToolCallId;
 use smallvec::SmallVec;
+use tokio::sync::oneshot;
 
-use crate::{Action, ExactSubject, Invocation, Mode, PermissionError, Resource, ToolPermission};
+use crate::{
+    Action, AskRequest, Decision, ExactSubject, Invocation, Mode, PermissionError, Resource,
+    ToolPermission,
+};
 
 /// Static effect of a tool for the step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +31,22 @@ pub struct ApprovalGroupKey {
     pub(crate) shell_prefix: bool,
     pub(crate) operation: Option<String>,
     pub(crate) directory: Option<std::ffi::OsString>,
+}
+
+/// An ABI-compatible ask with a host-only grouping identity.
+pub struct GroupedAsk {
+    pub key: ApprovalGroupKey,
+    pub request: AskRequest,
+    pub(crate) direct: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Replies to the outstanding checks of one invocation.
+pub struct ParkedApproval(pub(crate) Vec<PendingCheckReply>);
+
+pub(crate) struct PendingCheckReply {
+    pub(crate) checks: Vec<Check>,
+    pub(crate) reply: oneshot::Receiver<Decision>,
+    pub(crate) direct: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Requests sharing one approval identity, in order of first occurrence.
@@ -66,17 +86,22 @@ pub struct BatchInvocation<'a> {
 }
 
 /// Decisions for the concrete capability checks of one call.
+#[derive(Clone)]
 pub struct CallApproval(pub(crate) SmallVec<[Check; 2]>);
 
 /// Concrete capabilities accepted by the user or a hook in this call.
 #[derive(Default)]
 pub struct CallConsent(pub(crate) SmallVec<[Check; 2]>);
 
+#[derive(Clone)]
 pub(crate) struct Check {
     pub(crate) action: Action,
     pub(crate) resource: Resource,
     pub(crate) mode: Mode,
     pub(crate) resolved_path: Option<PathBuf>,
+    pub(crate) key: Option<ApprovalGroupKey>,
+    pub(crate) grant: Option<GrantId>,
+    pub(crate) remember: Option<crate::RememberScope>,
 }
 
 /// The immutable session policy pinned for a tool step.
@@ -144,4 +169,14 @@ pub(crate) struct ResolvedCall {
     pub(crate) directory: Option<PathBuf>,
     pub(crate) resolved_path: Option<PathBuf>,
     pub(crate) additional: Vec<ResolvedCall>,
+}
+
+#[path = "scoped_grant.rs"]
+mod scoped_grant;
+pub use scoped_grant::{ApprovalScope, GrantId, MatchMode, ScopedGrant};
+
+/// Internal storage scope of host saved selectors, disjoint from Project ids.
+pub fn saved_selector_scope(project: &str, normalized: bool) -> crate::GrantScope {
+    let kind = if normalized { "normalized" } else { "exact" };
+    crate::GrantScope::Project(format!("hya:approval:{kind}:{project}"))
 }

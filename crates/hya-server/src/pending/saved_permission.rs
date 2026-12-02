@@ -39,6 +39,44 @@ impl SavedPermissions {
         Ok(())
     }
 
+    pub(super) async fn remember_group(
+        &self,
+        request: &str,
+        remember: &RememberScope,
+        kind: &str,
+        pattern: &str,
+        plane: Option<&PermissionPlane>,
+    ) -> Result<(), StoreError> {
+        let project = saved_project(remember);
+        self.save(
+            format!("psv_selector_{request}"),
+            project,
+            Action::custom(kind),
+            pattern.to_owned(),
+            plane,
+        )
+        .await
+    }
+
+    pub(super) async fn remember_exact(
+        &self,
+        request: &str,
+        remember: &RememberScope,
+        action: Action,
+        pattern: &str,
+        plane: Option<&PermissionPlane>,
+    ) -> Result<(), StoreError> {
+        let project = saved_project(remember);
+        self.save(
+            format!("psv_group_{request}"),
+            project,
+            action,
+            pattern.to_owned(),
+            plane,
+        )
+        .await
+    }
+
     /// Persist an "allow always" reply. Legacy and exact grants are stored
     /// under [`GLOBAL_PROJECT`]; a Project-scoped grant (ADR-0026) under its
     /// Project; a session-scoped grant is not persisted.
@@ -49,7 +87,6 @@ impl SavedPermissions {
         remember: &RememberScope,
         plane: Option<&PermissionPlane>,
     ) -> Result<(), StoreError> {
-        let _mutation = self.mutation.lock().await;
         let Some((project_id, resource)) = saved_row(remember) else {
             if let Some(plane) = plane
                 && let RememberScope::Scoped {
@@ -57,12 +94,32 @@ impl SavedPermissions {
                     pattern,
                 } = remember
             {
+                let _mutation = self.mutation.lock().await;
                 plane.grant_scoped(scope.clone(), action, pattern).await;
             }
             return Ok(());
         };
+        self.save(
+            format!("psv_{request_id}"),
+            project_id,
+            action,
+            resource,
+            plane,
+        )
+        .await
+    }
+
+    async fn save(
+        &self,
+        id: String,
+        project_id: String,
+        action: Action,
+        resource: String,
+        plane: Option<&PermissionPlane>,
+    ) -> Result<(), StoreError> {
+        let _mutation = self.mutation.lock().await;
         let entry = SavedPermission {
-            id: format!("psv_{request_id}"),
+            id,
             project_id,
             action: action_name(action),
             resource,
@@ -91,13 +148,32 @@ pub(crate) fn saved_row(remember: &RememberScope) -> Option<(String, String)> {
     }
 }
 
+/// Rule forms whose exact semantics require SQLite even with a TOML control.
+fn saved_project(remember: &RememberScope) -> String {
+    saved_row(remember).map_or_else(|| GLOBAL_PROJECT.to_owned(), |(project, _)| project)
+}
+
+pub(crate) fn is_group_rule(row: &SavedPermission) -> bool {
+    row.id.starts_with("psv_group_")
+        || row.id.starts_with("psv_selector_")
+        || (row.action == "externaldirectory" && row.resource != "*")
+}
+
+fn selector_scope(row: &SavedPermission) -> Option<GrantScope> {
+    let normalized = row.id.starts_with("psv_selector_");
+    (normalized || row.id.starts_with("psv_group_"))
+        .then(|| hya_tool::permission_batch::saved_selector_scope(&row.project_id, normalized))
+}
+
 /// Install one saved row on `plane`: global rows for every session, Project
 /// rows only for that Project's sessions. Returns whether the action parsed.
 pub(crate) async fn install(plane: &PermissionPlane, row: &SavedPermission) -> bool {
     let Some(action) = parse_action(&row.action) else {
         return false;
     };
-    if row.project_id == GLOBAL_PROJECT {
+    if let Some(scope) = selector_scope(row) {
+        plane.grant_scoped(scope, action, &row.resource).await;
+    } else if row.project_id == GLOBAL_PROJECT {
         plane.grant_saved(action, &row.resource).await;
     } else {
         plane
@@ -116,7 +192,9 @@ pub(crate) async fn uninstall(plane: &PermissionPlane, row: &SavedPermission) {
     let Some(action) = parse_action(&row.action) else {
         return;
     };
-    if row.project_id == GLOBAL_PROJECT {
+    if let Some(scope) = selector_scope(row) {
+        plane.revoke_scoped(&scope, action, &row.resource).await;
+    } else if row.project_id == GLOBAL_PROJECT {
         plane.revoke_saved(action, &row.resource).await;
     } else {
         plane
@@ -226,6 +304,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normalized_builtins_never_authorize_custom_actions_with_the_same_name() {
+        use hya_store::SavedPermission;
+        use hya_tool::{Invocation, Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec};
+
+        let (plane, _) = PermissionPlane::new(PermissionRules::default());
+        let dir = std::env::current_dir().unwrap();
+        let session = SessionId::new();
+        let compiled = plane
+            .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap())
+            .for_session(session)
+            .with_permission_workdir(dir.clone())
+            .compile_for_session(
+                &[],
+                &[],
+                |_| (0, PermissionModel::Default, None),
+                |path| hya_tool::project_scope::resolve_path(path).ok(),
+            );
+        let web = Invocation::tool("webfetch", Mode::Ask).with_resource(
+            Action::WebFetch,
+            Resource::Url("https://hya.test/docs".into()),
+        );
+        for (kind, pattern, builtin) in [
+            (
+                "bash_simple",
+                "git status *",
+                Invocation::command("bash", "git status --short"),
+            ),
+            ("webfetch_origin", "https://hya.test/*", web),
+        ] {
+            let row = SavedPermission {
+                id: format!("psv_selector_{kind}"),
+                project_id: "global".into(),
+                action: kind.into(),
+                resource: pattern.into(),
+                time_created_ms: None,
+            };
+            assert!(super::install(&plane, &row).await);
+            assert_eq!(compiled().1.evaluate_invocation(&builtin).mode, Mode::Allow);
+            let custom = Invocation::tool("bundle-probe", Mode::Ask)
+                .with_resource(Action::custom(kind), Resource::Command(pattern.into()));
+            assert_eq!(compiled().1.evaluate_invocation(&custom).mode, Mode::Ask);
+            assert!(
+                plane
+                    .check_non_interactive(
+                        Action::custom(kind),
+                        &Resource::Command(pattern.into()),
+                        None
+                    )
+                    .await
+                    .is_err()
+            );
+            super::uninstall(&plane, &row).await;
+            assert_eq!(compiled().1.evaluate_invocation(&builtin).mode, Mode::Ask);
+        }
+    }
+
+    #[tokio::test]
     async fn allow_always_persists_project_grants_and_keeps_legacy_global() {
         assert_eq!(
             saved_row(&RememberScope::LegacyAction),
@@ -302,7 +437,7 @@ mod tests {
                 .unwrap();
         }
         let (plane, requests, _owner) = bridge(&store);
-        assert_eq!(requests.restore_saved(&plane).await.unwrap(), 2);
+        assert_eq!(requests.restore_saved(&plane, false).await.unwrap(), 2);
 
         let a = SessionId::new();
         let b = SessionId::new();

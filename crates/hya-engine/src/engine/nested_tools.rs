@@ -431,17 +431,22 @@ impl NestedTools for TurnNestedTools {
             .map_err(core_error)?;
 
         let child_cancel = self.base.cancel.child_token();
+        let _cancel_guard = child_cancel.clone().drop_guard();
         let timeout_secs = request.timeout_secs.unwrap_or(600).min(1800);
-        let run_future = self.engine.run_bound_turn(
-            child,
-            &spec,
-            self.binding.clone(),
-            child_cancel.clone(),
-            None,
-        );
+        let engine = Arc::clone(&self.engine);
+        let binding = self.binding.clone();
+        let run_cancel = child_cancel.clone();
+        let handle = tokio::spawn(async move {
+            engine
+                .run_bound_turn(child, &spec, binding, run_cancel, None)
+                .await
+        });
         let turn_result =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), run_future).await {
-                Ok(result) => result,
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    return Err(ToolError::Other(format!("child turn panicked: {error}")));
+                }
                 Err(_) => {
                     child_cancel.cancel();
                     return Ok(NestedAgentRunOutcome {

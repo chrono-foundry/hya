@@ -273,6 +273,7 @@ async fn external_and_provider_approvals_are_concrete_and_call_scoped() {
                         1,
                         current.clone(),
                         &mut consent,
+                        false,
                     )
                     .await
                     .unwrap()
@@ -605,6 +606,7 @@ async fn batch_matches_serial_authorize_and_resource_assertions() {
                                             1,
                                             current.clone(),
                                             &mut consent,
+                                            false,
                                         )
                                         .await?
                                         .is_some()

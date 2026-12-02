@@ -86,6 +86,7 @@ impl SessionEngine {
         if !self.set_session_archived(session, true).await? {
             return Ok(false);
         }
+        self.session_permissions.grants.remove(&[session]);
         if self.turn_active(session) {
             // The running turn still reads the session's captured bundle
             // hooks and channel policy: fire `session.end` without the

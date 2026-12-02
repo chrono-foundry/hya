@@ -314,6 +314,8 @@ impl AppState {
             Some(self.engine.clone()),
             &self.handlers,
         );
+        self.permission_requests
+            .set_permissions_control(self.permissions_control.is_some());
         self.reconfigured()
     }
 
@@ -325,11 +327,11 @@ impl AppState {
     /// # Errors
     /// Returns the store error when the saved rows cannot be read.
     pub async fn restore_saved_permissions(&self) -> Result<usize, hya_store::StoreError> {
-        if self.permissions_control.is_some() {
-            return Ok(0);
-        }
         self.permission_requests
-            .restore_saved(self.engine.permission_plane())
+            .restore_saved(
+                self.engine.permission_plane(),
+                self.permissions_control.is_some(),
+            )
             .await
     }
 
@@ -363,6 +365,7 @@ impl AppState {
     #[must_use]
     pub fn with_permissions_control(mut self, control: Arc<dyn crate::PermissionsControl>) -> Self {
         self.permissions_control = Some(control);
+        self.permission_requests.set_permissions_control(true);
         self.reconfigured()
     }
 

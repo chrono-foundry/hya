@@ -91,7 +91,13 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
         for call in step.0 {
             let call_id = call.call;
             let effect = call.effect;
-            let (approval, keys) = self.decide_call(call);
+            let approval = self.decide_call(call);
+            let keys: SmallVec<[ApprovalGroupKey; 2]> = approval
+                .0
+                .iter()
+                .filter(|check| check.mode == Mode::Ask)
+                .filter_map(|check| check.key.clone())
+                .collect();
             if let Some(check) = approval.0.iter().find(|check| check.mode == Mode::Deny) {
                 result.denied.push((
                     call_id,
@@ -265,71 +271,184 @@ impl CompiledPermissionSnapshot {
         }
     }
 
-    fn decide_call(
-        &self,
-        mut call: ResolvedCall,
-    ) -> (CallApproval, SmallVec<[ApprovalGroupKey; 2]>) {
+    fn decide_call(&self, mut call: ResolvedCall) -> CallApproval {
         let additional = std::mem::take(&mut call.additional);
         let mut checks = SmallVec::new();
-        let mut keys = SmallVec::new();
-        for mut call in std::iter::once(call).chain(additional) {
+        for call in std::iter::once(call).chain(additional) {
             let mode = self.decide(&call.primary);
-            if mode == Mode::Ask {
-                let directory = if call.external.is_some() {
-                    call.directory.clone()
-                } else {
-                    call.directory.take()
-                };
-                keys.push(group_key(
+            let key = self.grantable(&call.primary, mode).then(|| {
+                group_key(
                     call.tool.as_deref().unwrap_or_default(),
                     &call.primary,
-                    directory,
-                ));
-            }
+                    call.directory.clone(),
+                )
+            });
+            let canonical_directory = call.resolved_path.as_ref().and(call.directory.as_ref());
             checks.push(Check {
                 action: call.primary.action,
                 resource: call.primary.resource,
                 mode,
                 resolved_path: call.resolved_path,
+                key,
+                grant: None,
+                remember: None,
             });
             if let Some(external) = call.external {
                 let mode = self.decide(&external);
-                if mode == Mode::Ask {
+                let key = self.grantable(&external, mode).then(|| {
                     let mut key = ApprovalGroupKey::new(
                         "ExternalDir",
                         grant_directory(&external.resource.pattern()).to_owned(),
                     );
-                    key.directory = call
-                        .directory
-                        .as_ref()
-                        .map(|path| path.as_os_str().to_owned());
-                    keys.push(key);
-                }
+                    key.directory = canonical_directory.map(|path| path.as_os_str().to_owned());
+                    key
+                });
                 checks.push(Check {
                     action: external.action,
                     resource: external.resource,
                     mode,
                     resolved_path: call.directory,
+                    key,
+                    grant: None,
+                    remember: None,
                 });
             }
             if let Some(bridge) = call.bridge {
                 let mode = self.bridge_mode(&bridge);
-                if mode == Mode::Ask {
-                    keys.push(group_key("", &bridge, None));
-                }
+                let key = self
+                    .grantable(&bridge, mode)
+                    .then(|| group_key("", &bridge, None));
                 checks.push(Check {
                     action: bridge.action,
                     resource: bridge.resource,
                     mode,
                     resolved_path: None,
+                    key,
+                    grant: None,
+                    remember: None,
                 });
             }
         }
-        (CallApproval(checks), keys)
+        CallApproval(checks)
     }
 }
 
 impl CallApproval {
+    /// Apply scoped grants only to checks that can be satisfied by approval.
+    pub fn apply_grants(
+        &mut self,
+        grant_for: impl Fn(&ApprovalGroupKey, Option<&Path>) -> Option<GrantId>,
+    ) {
+        for check in &mut self.0 {
+            if let Some(key) = &check.key
+                && let Some(id) = grant_for(key, check.resolved_path.as_deref())
+            {
+                check.mode = Mode::Allow;
+                check.grant = Some(id);
+            }
+        }
+    }
+
+    /// Grant ids selected for execution-start charging.
+    pub fn grants(&self) -> impl Iterator<Item = GrantId> + '_ {
+        self.0.iter().filter_map(|check| check.grant)
+    }
+
+    /// Resolve hook answers and construct every outstanding ask before waiting
+    /// on any answer. A denied call contributes no asks.
+    pub async fn park(
+        &self,
+        plane: &PermissionPlane,
+    ) -> Result<(Vec<GroupedAsk>, ParkedApproval, CallConsent), PermissionError> {
+        self.park_with_consent(plane, CallConsent::default()).await
+    }
+
+    /// Prepare a fresh prompt for checks that prior replies no longer cover.
+    pub async fn park_with_consent(
+        &self,
+        plane: &PermissionPlane,
+        mut consent: CallConsent,
+    ) -> Result<(Vec<GroupedAsk>, ParkedApproval, CallConsent), PermissionError> {
+        use crate::{AskRequest, RememberScope};
+        if self.0.iter().any(|check| check.mode == Mode::Deny) {
+            return Ok((Vec::new(), ParkedApproval(Vec::new()), consent));
+        }
+        let mut asks: Vec<GroupedAsk> = Vec::new();
+        let mut waiting: Vec<PendingCheckReply> = Vec::new();
+        for check in self.0.iter().filter(|check| check.mode == Mode::Ask) {
+            if consent.covers(check) {
+                continue;
+            }
+            let Some(key) = check.key.as_ref() else {
+                unreachable!("ask checks are compiled with a grouping identity");
+            };
+            if let Some(interceptor) = &plane.interceptor
+                && let Some(decision) = interceptor
+                    .intercept(plane.session, check.action.clone(), &check.resource)
+                    .await
+            {
+                if decision == crate::Decision::AllowAlways
+                    && let Some(remember) = &check.remember
+                {
+                    plane
+                        .apply_decision(
+                            check.action.clone(),
+                            check.resource.clone(),
+                            remember.clone(),
+                            decision.clone(),
+                        )
+                        .await?;
+                }
+                let decision = match decision {
+                    crate::Decision::AllowAlways => crate::Decision::AllowOnce,
+                    other => other,
+                };
+                accept(check, decision, &mut consent)?;
+                continue;
+            }
+            if let Some(index) = asks.iter().position(|ask| ask.key == *key) {
+                waiting[index].checks.push(check.clone());
+                continue;
+            }
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let direct = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            asks.push(GroupedAsk {
+                key: key.clone(),
+                direct: direct.clone(),
+                request: AskRequest {
+                    id: hya_proto::PermissionRequestId::new(),
+                    session: plane.session,
+                    message_id: plane.message_id,
+                    call_id: plane.call_id,
+                    action: check.action.clone(),
+                    resource: check.resource.clone(),
+                    remember: check
+                        .remember
+                        .clone()
+                        .unwrap_or_else(|| RememberScope::Scoped {
+                            pattern: check.resource.pattern(),
+                            scope: plane.grant_scope(),
+                        }),
+                    reply,
+                },
+            });
+            waiting.push(PendingCheckReply {
+                checks: vec![check.clone()],
+                reply: receiver,
+                direct,
+            });
+        }
+        Ok((asks, ParkedApproval(waiting), consent))
+    }
+
+    /// Canonical file targets used to preserve same-path write order.
+    pub fn file_targets(&self) -> impl Iterator<Item = &Path> {
+        self.0
+            .iter()
+            .filter(|check| is_file_action(&check.action))
+            .filter_map(|check| check.resolved_path.as_deref())
+    }
+
     /// Lexical and canonical paths whose watch revisions can invalidate this decision.
     pub fn watched_paths(&self, workdir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         let workdir = workdir.to_path_buf();
@@ -362,15 +481,25 @@ impl CallApproval {
         generation: u64,
         current: super::snapshot::PolicyView,
         consent: &mut CallConsent,
+        parked: bool,
     ) -> Result<Option<PermissionPlane>, PermissionError> {
+        if parked && let Some(check) = self.0.iter().find(|check| check.mode == Mode::Deny) {
+            return Err(PermissionError::Denied {
+                action: check.action.clone(),
+                resource: check.resource.clone(),
+                feedback: None,
+            });
+        }
         for check in &self.0 {
-            let accepted = check.mode == Mode::Ask
-                && consent.0.iter().any(|prior| {
-                    prior.action == check.action
-                        && prior.resource == check.resource
-                        && prior.resolved_path == check.resolved_path
-                });
+            let accepted = check.mode == Mode::Ask && consent.covers(check);
             if !accepted {
+                if parked && check.mode == Mode::Ask {
+                    return Err(PermissionError::Denied {
+                        action: check.action.clone(),
+                        resource: check.resource.clone(),
+                        feedback: Some("The approval no longer covers this call. Submit the request again for review.".into()),
+                    });
+                }
                 plane
                     .enforce_policy_decision(
                         model,
@@ -380,12 +509,7 @@ impl CallApproval {
                     )
                     .await?;
                 if check.mode == Mode::Ask {
-                    consent.0.push(Check {
-                        action: check.action.clone(),
-                        resource: check.resource.clone(),
-                        mode: check.mode,
-                        resolved_path: check.resolved_path.clone(),
-                    });
+                    consent.0.push(check.clone());
                     return Ok(None);
                 }
             }
@@ -395,14 +519,187 @@ impl CallApproval {
             .map(|check| (check.action, check.resource))
             .collect();
         let mut plane = plane.authorized();
-        plane.invoked_operation = invocation.operation();
+        if plane.current_policy().is_some() {
+            plane.invoked_operation = invocation.operation();
+        }
         Ok(Some(
             plane.follow_session_checks(generation, current, approved),
         ))
     }
 }
 
+impl CallConsent {
+    fn covers(&self, check: &Check) -> bool {
+        self.0.iter().any(|prior| {
+            prior.action == check.action
+                && prior.resource == check.resource
+                && prior.resolved_path == check.resolved_path
+        })
+    }
+}
+
+impl ParkedApproval {
+    /// Whether all permission checks have already been decided.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Bound approval waiting by the execution deadline when a run has one.
+    pub async fn wait_until(
+        self,
+        consent: CallConsent,
+        deadline: tokio::time::Instant,
+    ) -> Result<CallConsent, PermissionError> {
+        let Some(rejected) = self
+            .0
+            .first()
+            .and_then(|entry| entry.checks.first())
+            .map(|check| PermissionError::Denied {
+                action: check.action.clone(),
+                resource: check.resource.clone(),
+                feedback: Some("Approval expired at the run deadline.".into()),
+            })
+        else {
+            // Nothing is outstanding, so there is nothing to bound.
+            return self.wait(consent).await;
+        };
+        match tokio::time::timeout_at(deadline, self.wait(consent)).await {
+            Ok(result) => result,
+            Err(_) => Err(rejected),
+        }
+    }
+
+    /// Wait for the call’s checks and fail as soon as any is rejected.
+    pub async fn wait(self, mut consent: CallConsent) -> Result<CallConsent, PermissionError> {
+        use std::future::{Future, poll_fn};
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        let mut waiting = self.0;
+        poll_fn(|cx| {
+            let mut index = 0;
+            while index < waiting.len() {
+                if let Poll::Ready(reply) = Pin::new(&mut waiting[index].reply).poll(cx) {
+                    let entry = waiting.swap_remove(index);
+                    let decision = match reply.map_err(|_| PermissionError::Unavailable)? {
+                        // Direct embedders can grant a concrete call without a
+                        // server-owned store that installs durable selectors.
+                        crate::Decision::AllowAlways
+                            if entry.direct.load(std::sync::atomic::Ordering::Relaxed) =>
+                        {
+                            crate::Decision::AllowOnce
+                        }
+                        decision => decision,
+                    };
+                    for check in entry.checks {
+                        accept(&check, decision.clone(), &mut consent)?;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            if waiting.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+        Ok(consent)
+    }
+}
+
+fn accept(
+    check: &Check,
+    decision: crate::Decision,
+    consent: &mut CallConsent,
+) -> Result<(), PermissionError> {
+    match decision {
+        crate::Decision::AllowOnce => consent.0.push(check.clone()),
+        // A durable reply takes effect only through the live saved selector.
+        crate::Decision::AllowAlways => {}
+        crate::Decision::Reject { feedback } => {
+            return Err(PermissionError::Denied {
+                action: check.action.clone(),
+                resource: check.resource.clone(),
+                feedback,
+            });
+        }
+    }
+    Ok(())
+}
+
+impl PermissionPlane {
+    /// Prepare invocation-policy checks for a plane without a compiled snapshot.
+    pub async fn legacy_call_approval(&self, invocation: &Invocation) -> CallApproval {
+        use crate::RememberScope;
+
+        let Some(policy) = &self.invocation_policy else {
+            return CallApproval(SmallVec::new());
+        };
+        let decision = policy.evaluate(invocation);
+        let (action, resource) = decision.subject.permission();
+        let remembered = decision.mode == Mode::Ask
+            && self.native_grants.lock().await.contains(&decision.subject);
+        let mode = if decision.mode == Mode::Ask && (remembered || self.approves_own(&action)) {
+            Mode::Allow
+        } else {
+            decision.mode
+        };
+        CallApproval(smallvec::smallvec![Check {
+            key: (mode == Mode::Ask).then(|| ApprovalGroupKey::exact(&action, &resource)),
+            action,
+            resource,
+            mode,
+            resolved_path: None,
+            grant: None,
+            remember: Some(RememberScope::Exact(decision.subject)),
+        }])
+    }
+
+    /// Use the original ABI channel when no host batch bridge is attached.
+    pub fn send_grouped_ask(&self, ask: GroupedAsk) {
+        ask.direct.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _sent = self.asks.send(ask.request);
+    }
+}
+
 impl ApprovalGroupKey {
+    /// Build a conservative identity for an unbatched ABI request.
+    pub fn exact(action: &Action, resource: &Resource) -> Self {
+        let mut key = Self::new(action.as_str(), resource.pattern());
+        key.operation = Some("legacy".into());
+        key
+    }
+
+    /// Whether this identity uses the legacy invocation selector.
+    pub fn is_legacy(&self) -> bool {
+        self.operation.as_deref() == Some("legacy")
+    }
+
+    /// Canonical directory identity for an external-directory request.
+    pub fn canonical_directory(&self) -> Option<&Path> {
+        (self.tool == "ExternalDir")
+            .then(|| self.directory.as_deref().map(Path::new))
+            .flatten()
+    }
+
+    /// Whether a web fetch key has an HTTP(S) origin selector.
+    pub fn is_web_origin(&self) -> bool {
+        self.tool == "WebFetch"
+            && web_origin(&self.pattern).as_deref() == Some(self.pattern.as_str())
+    }
+
+    /// Whether the key represents only simple shell commands.
+    pub fn is_shell_prefix(&self) -> bool {
+        self.shell_prefix
+    }
+
+    /// Whether a file capability groups the direct members of a directory.
+    pub fn is_file_directory(&self) -> bool {
+        self.tool != "ExternalDir" && self.directory.is_some()
+    }
+
     fn new(tool: &str, pattern: String) -> Self {
         Self {
             tool: tool.into(),
@@ -474,10 +771,7 @@ fn group_key(
         Action::Edit => file_key("Edit"),
         Action::WebFetch => {
             let pattern = pattern();
-            let origin = url::Url::parse(&pattern)
-                .ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https"))
-                .map(|url| format!("{}/*", url.origin().ascii_serialization()));
+            let origin = web_origin(&pattern);
             ApprovalGroupKey::new("WebFetch", origin.unwrap_or(pattern))
         }
         Action::WebSearch => ApprovalGroupKey::new("WebSearch", pattern().trim().to_owned()),
@@ -499,8 +793,14 @@ fn group_key(
     }
 }
 
+pub(super) fn web_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https")
+        .then(|| format!("{}/*", url.origin().ascii_serialization()))
+}
+
 impl ShellCommand {
-    fn group_prefix(&self) -> Option<String> {
+    pub(super) fn group_prefix(&self) -> Option<String> {
         // Keep any shell syntax in the full-text bucket, including a
         // separator at the end that yields only one nonempty parsed unit.
         if self.is_compound()

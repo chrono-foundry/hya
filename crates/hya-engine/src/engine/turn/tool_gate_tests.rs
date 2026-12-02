@@ -737,8 +737,12 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
         })
         .collect();
     assert_eq!(errors.len(), 2);
-    assert!(errors[0].contains("reject rewritten edit"));
-    assert_eq!(errors[1], "blocked by plugin: test veto");
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("reject rewritten edit"))
+    );
+    assert!(errors.contains(&"blocked by plugin: test veto"));
     std::fs::remove_dir_all(outside).unwrap();
 }
 
@@ -943,9 +947,11 @@ async fn later_checks_follow_live_policy_and_keep_same_capability_consent() {
                 );
             }
             first.reply.send(Decision::AllowOnce).unwrap();
-            if !deny_after_first {
-                let second = asks.recv().await.unwrap();
-                assert_eq!(second.action, Action::ExternalDirectory);
+            let second = asks.recv().await.unwrap();
+            assert_eq!(second.action, Action::ExternalDirectory);
+            if deny_after_first {
+                second.reply.send(Decision::AllowOnce).unwrap();
+            } else {
                 let RememberScope::Scoped {
                     pattern,
                     scope: Some(scope),
@@ -1049,13 +1055,16 @@ async fn bundled_mcp_saves_and_reports_the_public_selector() {
                     ask.reply.send(Decision::AllowOnce).unwrap();
                 }
             } else if !deny {
-                let ask = asks.recv().await.unwrap();
-                assert_eq!(ask.resource, Resource::Command(PUBLIC.into()));
+                let first = asks.recv().await.unwrap();
+                let second = asks.recv().await.unwrap();
                 engine
                     .permission_plane()
                     .grant_saved(Action::Mcp, PUBLIC)
                     .await;
-                ask.reply.send(Decision::AllowAlways).unwrap();
+                for ask in [first, second] {
+                    assert_eq!(ask.resource, Resource::Command(PUBLIC.into()));
+                    ask.reply.send(Decision::AllowAlways).unwrap();
+                }
             }
         };
         let (run, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1166,7 +1175,7 @@ pub(super) fn record_batch_size(size: usize) {
 
 #[tokio::test]
 async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
-    use hya_tool::{Action, Decision, PermissionRuleSpec};
+    use hya_tool::PermissionRuleSpec;
 
     struct WriteMarker(std::path::PathBuf);
 
@@ -1212,29 +1221,20 @@ async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
         tools,
         calls,
         PermissionRuleSpec {
-            allow: vec!["Tool(mark)".into()],
+            allow: vec!["Tool(mark)".into(), "Read(*)".into()],
             ..PermissionRuleSpec::default()
         },
     )
     .await;
 
     BATCH_SIZES.with_borrow_mut(|sizes| *sizes = Some(Vec::new()));
-    let replies = async {
-        for _ in 0..2 * READS {
-            let ask = asks.recv().await.unwrap();
-            assert_eq!(ask.action, Action::Read);
-            ask.reply.send(Decision::AllowOnce).unwrap();
-        }
-    };
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(
-            engine.run_turn(session, &agent, CancellationToken::new()),
-            replies
-        )
-    })
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
     .await;
     let actual = BATCH_SIZES.with_borrow_mut(|sizes| sizes.take().unwrap());
-    result.unwrap().0.unwrap();
+    result.unwrap().unwrap();
 
     // First 24 reads and the writer use the original preparation. Each
     // subsequent read resolves once and uses that result at dispatch.
@@ -1250,5 +1250,41 @@ async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
             .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
             .count(),
         2 * READS + 1
+    );
+}
+
+#[tokio::test]
+async fn direct_allow_always_reply_releases_the_call_without_reparking() {
+    use hya_tool::{Decision, PermissionRuleSpec};
+
+    let tools = hya_tool::ToolRegistry::default();
+    tools.register(Arc::new(ProbeTool)).unwrap();
+    let dir = TestDir::new();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        dir.path(),
+        tools,
+        vec![model_call("probe", json!({}))],
+        PermissionRuleSpec::default(),
+    )
+    .await;
+    let client = async {
+        let ask = asks.recv().await.unwrap();
+        ask.reply.send(Decision::AllowAlways).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            client
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(asks.try_recv().is_err());
+    let events = engine.store().replay(session).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|entry| matches!(entry.event, Event::ToolResult { .. }))
     );
 }

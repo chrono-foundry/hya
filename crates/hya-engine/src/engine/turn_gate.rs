@@ -48,6 +48,7 @@ tokio::task_local! {
 /// the cause recorded when the engine cancelled it.
 struct ActiveTurn {
     id: u64,
+    grant_lifetime: Arc<()>,
     cancel: CancellationToken,
     cause: Option<FinishCause>,
     message: Option<MessageId>,
@@ -102,6 +103,7 @@ impl TurnGate {
             session,
             ActiveTurn {
                 id,
+                grant_lifetime: Arc::new(()),
                 cancel: CancellationToken::new(),
                 cause: None,
                 message: None,
@@ -147,6 +149,15 @@ impl TurnGate {
                 () = &mut released => {}
             }
         }
+    }
+
+    pub(super) fn grant_lifetime(&self, session: SessionId) -> std::sync::Weak<()> {
+        self.state()
+            .active
+            .get(&session)
+            .map_or_else(std::sync::Weak::new, |turn| {
+                Arc::downgrade(&turn.grant_lifetime)
+            })
     }
 
     pub(crate) fn is_active(&self, session: SessionId) -> bool {
