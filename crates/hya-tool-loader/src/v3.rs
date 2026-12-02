@@ -51,8 +51,20 @@ pub struct LoadedV3 {
     pub encoding: hya_native_v3_wire::wire::Encoding,
     /// Negotiated interface and handle pairs, in declaration order.
     pub registrations: Vec<(u32, u64)>,
+    /// Host-to-bundle conduits granted during negotiation.
+    pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
+    #[cfg(unix)]
+    grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
     #[cfg(unix)]
     lifecycle: std::sync::Arc<generation::Lifecycle>,
+}
+
+#[cfg(unix)]
+impl LoadedV3 {
+    /// Whether the bundle negotiated a reverse interface.
+    pub fn granted(&self, id: u32) -> bool {
+        self.grants.iter().any(|grant| grant.interface_id == id)
+    }
 }
 
 impl std::fmt::Debug for LoadedV3 {

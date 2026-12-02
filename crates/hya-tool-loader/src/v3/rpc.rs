@@ -847,7 +847,19 @@ impl Outbound {
         session: Option<(SessionId, Option<Arc<EventStager>>)>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with(options, |_| Ok(payload), frame, session, teardown)
+    }
+
+    pub(super) fn invoke_with(
+        self: &Arc<Self>,
+        options: CallOptions,
+        payload: impl FnOnce(u64) -> Result<Payload, ffi::StatusCode>,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        session: Option<(SessionId, Option<Arc<EventStager>>)>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        let payload = payload(id)?;
         self.invoke_scoped(
             id,
             options,

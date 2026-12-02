@@ -79,7 +79,7 @@ pub struct RuntimeSource {
     pub(super) skills: Vec<RuntimeSourceSkill>,
     pub(super) resources: Arc<BTreeMap<String, Value>>,
     pub(super) schemas: Vec<SourceSchema>,
-    pub(super) hooks: Option<crate::hooks::HookEntry>,
+    pub(super) hooks: Vec<crate::hooks::HookEntry>,
     pub(super) apis: Option<crate::bundle_apis::SourceApis>,
     pub(super) permission_modes: Vec<crate::permission_mode::RuntimePermissionMode>,
 }
@@ -538,7 +538,7 @@ impl RuntimeSource {
             skills: Vec::new(),
             resources: Arc::new(BTreeMap::new()),
             schemas: Vec::new(),
-            hooks: None,
+            hooks: Vec::new(),
             apis: None,
             permission_modes: Vec::new(),
             project_plugin: false,
@@ -615,8 +615,19 @@ impl RuntimeSource {
     /// Attach process hooks retained by this immutable runtime generation.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn crate::hooks::NativeHook>) -> Self {
-        self.hooks = Some(
+        self.hooks = vec![
             crate::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner)).with_live_events(),
+        ];
+        self
+    }
+
+    /// Attach negotiated native hook entries to this runtime generation.
+    #[must_use]
+    pub fn with_hook_entries(mut self, hooks: Vec<crate::hooks::HookEntry>) -> Self {
+        self.hooks.extend(
+            hooks
+                .into_iter()
+                .map(|entry| entry.retain_owner(Arc::clone(&self.owner))),
         );
         self
     }
@@ -664,11 +675,12 @@ fn sources_match(
             right.get(id).is_some_and(|right| {
                 left.declaration_digest == right.declaration_digest
                     && Arc::ptr_eq(&left.owner, &right.owner)
-                    && match (&left.hooks, &right.hooks) {
-                        (Some(left), Some(right)) => Arc::ptr_eq(left.hook(), right.hook()),
-                        (None, None) => true,
-                        _ => false,
-                    }
+                    && left.hooks.len() == right.hooks.len()
+                    && left
+                        .hooks
+                        .iter()
+                        .zip(&right.hooks)
+                        .all(|(left, right)| Arc::ptr_eq(left.hook(), right.hook()))
                     && match (&left.apis, &right.apis) {
                         (Some(left), Some(right)) => {
                             left.apis == right.apis && Arc::ptr_eq(&left.provider, &right.provider)

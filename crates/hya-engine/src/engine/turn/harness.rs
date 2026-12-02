@@ -955,9 +955,10 @@ impl Harness for EngineHarness<'_> {
             );
         }
         self.stream_permit = Some(
-            if let Some(hooks) = engine
-                .active_hook_dispatcher(session)
-                .filter(|hooks| hooks.handles(HookPoint::ModelStreamPermit))
+            if engine.stream_governor.uses_legacy_permits()
+                && let Some(hooks) = engine
+                    .active_hook_dispatcher(session)
+                    .filter(|hooks| hooks.handles(HookPoint::ModelStreamPermit))
             {
                 let depth = self.depth;
                 let (permit, legacy) = engine

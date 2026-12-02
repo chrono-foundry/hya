@@ -21,6 +21,8 @@ use serde_json::Value;
 use crate::host_runtime::AppHostRuntime;
 
 mod exports;
+pub(crate) mod governor;
+pub(crate) mod hooks;
 
 pub(crate) use exports::Service;
 
@@ -65,9 +67,22 @@ pub(crate) fn load_scoped(
     Ok(Arc::new(loaded))
 }
 
+#[cfg(test)]
 pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
+) -> anyhow::Result<(
+    LoadedV3,
+    hya_runtime_abi::NativeRegistrations,
+    Vec<Arc<Service>>,
+)> {
+    load_with_governor(bundle, host, None)
+}
+
+pub(crate) fn load_with_governor(
+    bundle: &Bundle,
+    host: &Arc<AppHostRuntime>,
+    governor: Option<&Arc<governor::Control>>,
 ) -> anyhow::Result<(
     LoadedV3,
     hya_runtime_abi::NativeRegistrations,
@@ -83,8 +98,12 @@ pub(crate) fn load(
             events.subscribe_native_events(interest)
         })),
     );
-    let loaded =
-        hya_tool_loader::load_bundle_v3_with_host(bundle, leases.offer(rpc, host.clone()))?;
+    let rpc = leases.offer(rpc, host.clone());
+    let rpc = match governor {
+        Some(governor) => governor.offer(&bundle.identity().id, rpc),
+        None => rpc,
+    };
+    let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
     loaded.manage_services_externally();
     let (registrations, services) = exports::exports(bundle, &loaded, &leases)?;
     Ok((loaded, registrations, services))

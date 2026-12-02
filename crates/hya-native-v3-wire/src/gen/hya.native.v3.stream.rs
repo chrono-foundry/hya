@@ -120,3 +120,15 @@ pub mod model_chunk {
         ReasoningBody(super::super::AttachmentRef),
     }
 }
+/// Host-filtered hook observation. The JSON body uses the documented domain shape.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HookObservation {
+    #[prost(uint64, tag = "1")]
+    pub handle: u64,
+    #[prost(string, tag = "2")]
+    pub hook_point_id: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub session: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub payload_json: ::prost::alloc::vec::Vec<u8>,
+}

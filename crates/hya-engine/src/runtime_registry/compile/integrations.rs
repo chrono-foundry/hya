@@ -57,13 +57,19 @@ impl TurnBinding {
         {
             return None;
         }
-        self.bundle_hooks(bundle_id)
-            .map(|entry| Arc::new(crate::hooks::HookChain::new(vec![entry])))
+        let hooks = self.bundle_hook_entries(bundle_id);
+        (!hooks.is_empty()).then(|| Arc::new(crate::hooks::HookChain::new(hooks.to_vec())))
     }
 
-    /// Retain one explicitly selected bundle's process hooks from this generation.
+    /// Retain the first dispatcher for an explicitly selected bundle.
     #[must_use]
     pub fn bundle_hooks(&self, bundle_id: &str) -> Option<crate::hooks::HookEntry> {
+        self.bundle_hook_entries(bundle_id).first().cloned()
+    }
+
+    /// Borrow the registered hook entries for an explicitly selected bundle.
+    #[must_use]
+    pub fn bundle_hook_entries(&self, bundle_id: &str) -> &[crate::hooks::HookEntry] {
         if !self
             .snapshot
             .catalog
@@ -72,13 +78,12 @@ impl TurnBinding {
             .iter()
             .any(|bundle| bundle.identity().id == bundle_id)
         {
-            return None;
+            return &[];
         }
         self.snapshot
             .sources
-            .get(&RuntimeSourceId::bundle(bundle_id))?
-            .hooks
-            .clone()
+            .get(&RuntimeSourceId::bundle(bundle_id))
+            .map_or(&[], |source| &source.hooks)
     }
 
     /// Read a bundle-owned Skill from this immutable generation.
@@ -156,15 +161,19 @@ impl TurnBinding {
             })
             .collect::<Vec<_>>();
         if let Some(bundle_id) = owner
-            && let Some(owner_hooks) = self.bundle_hooks(bundle_id)
             && let Ok(policy) = self.agent_resource_policy(stable_agent_id)
             && !policy.canonical_hook_ids.is_empty()
         {
-            hooks.push(BoundAgentHook {
-                source: Arc::clone(owner_hooks.hook()),
-                dispatcher: owner_hooks.restrict(&policy.canonical_hook_ids),
-                hook_ids: Some(Arc::clone(&policy.canonical_hook_ids)),
-            });
+            hooks.extend(
+                self.bundle_hook_entries(bundle_id)
+                    .iter()
+                    .cloned()
+                    .map(|entry| BoundAgentHook {
+                        source: Arc::clone(entry.hook()),
+                        dispatcher: entry.restrict(&policy.canonical_hook_ids),
+                        hook_ids: Some(Arc::clone(&policy.canonical_hook_ids)),
+                    }),
+            );
         }
         hooks
     }
@@ -178,7 +187,7 @@ impl TurnBinding {
             .filter(|source| {
                 source.id.kind() == RuntimeSourceKind::Plugin && !source.project_plugin
             })
-            .filter_map(|source| source.hooks.clone())
+            .flat_map(|source| source.hooks.iter().cloned())
             .collect()
     }
 
@@ -223,7 +232,7 @@ impl TurnBinding {
                                     && bundle.agents().is_empty()
                             }))
             })
-            .filter_map(|source| source.hooks.clone())
+            .flat_map(|source| source.hooks.iter().cloned())
             .collect()
     }
 }

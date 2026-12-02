@@ -502,6 +502,21 @@ impl V3Client {
         }
     }
 
+    /// Build a staged request with the same token supplied in its call header.
+    pub fn invoke_with_staging_token(
+        &self,
+        session: SessionId,
+        options: CallOptions,
+        stage: Arc<EventStager>,
+        payload: impl FnOnce(u64) -> Result<Payload, ffi::StatusCode>,
+    ) -> Result<Call, ffi::StatusCode> {
+        if !self.encodings.contains(&options.encoding) {
+            return Err(ffi::STATUS_INVALID_ARGUMENT);
+        }
+        self.outbound
+            .invoke_with(options, payload, None, Some((session, Some(stage))), false)
+    }
+
     /// Signal advisory cancellation without freeing request state.
     pub fn cancel(&self, call_id: u64) {
         self.outbound.cancel(call_id);

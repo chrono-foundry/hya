@@ -309,7 +309,7 @@ impl TurnBinding {
         if policy
             .bundle_id
             .as_deref()
-            .is_some_and(|id| self.bundle_hooks(id).is_some())
+            .is_some_and(|id| !self.bundle_hook_entries(id).is_empty())
         {
             // Process extensions already own the complete declared executable surface.
             return Ok(false);

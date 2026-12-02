@@ -79,6 +79,7 @@ export default defineConfig({
           { label: 'Native ABI v2 Usage Inventory', slug: 'extend/abi-v2-inventory' },
           { label: 'Native ABI v3 batch conduits', slug: 'extend/native-v3-conduits' },
           { label: 'Native ABI v3 projection reducers', slug: 'extend/native-v3-reducers' },
+          { label: 'Native ABI v3 hooks and stream admission', slug: 'extend/native-v3-hooks' },
           { label: 'Native ABI v3 service bindings', slug: 'extend/native-v3-services' },
           { label: 'Native ABI v2 to v3 Contract Map', slug: 'extend/abi-v3-contract-map' },
           { label: 'Plugins, Tools & Hooks', slug: 'extend/plugins-and-hooks' },

@@ -95,6 +95,11 @@ message HookInterest {
   repeated string tools = 3;
   repeated string agents = 4;
   repeated string event_kinds = 5;
+  string hook_point_id = 6;
+  string observe_conduit = 7;
+  ChatHistory chat_history = 8;
+  FieldMask chat_fields = 9;
+  string tool_matcher = 10;
 }
 
 // Declared points are fully qualified bundle-owned names. Permission identity is 32 bytes when present.
@@ -103,6 +108,71 @@ message HookRegistration {
   repeated string declared_points = 2;
   optional bytes permission_identity = 3;
   optional uint64 health_service_handle = 4;
+}
+
+enum ChatHistory {
+  CHAT_HISTORY_PARAMS_ONLY = 0;
+  CHAT_HISTORY_LAST_MESSAGE = 1;
+  CHAT_HISTORY_FULL_HISTORY = 2;
+}
+
+message ToolBeforeInput {
+  string message_id = 1;
+  ToolInvocation call = 2;
+}
+
+message ToolBeforeOutcome {
+  oneof decision {
+    AttachmentRef arguments = 1;
+    string veto = 2;
+    TurnGrant grant = 3;
+  }
+}
+
+message TurnGrant {
+  optional bytes directory = 1;
+}
+
+message CompactionInput {
+  string trigger = 1;
+  uint64 messages_token_estimate = 2;
+}
+
+message CompactionOutcome {
+  oneof decision {
+    string replacement_instructions = 1;
+    string skip_reason = 2;
+  }
+}
+
+message TextCompleteInput {
+  string message_id = 1;
+  string part_id = 2;
+  string text = 3;
+}
+
+message ModelFallbackInput {
+  string root_session = 1;
+  optional string agent = 2;
+  string message_id = 3;
+  ModelRef model = 4;
+  string error_class = 5;
+  string error_message = 6;
+  uint32 attempt = 7;
+  repeated ModelRef tried = 8;
+}
+
+message PermissionApproveInput {
+  string root_session = 1;
+  optional string agent = 2;
+  string mode = 3;
+  PermissionAskInput permission = 4;
+}
+
+enum DecisionScope {
+  DECISION_SCOPE_CALL = 0;
+  DECISION_SCOPE_TURN = 1;
+  DECISION_SCOPE_SESSION = 2;
 }
 
 message ToolAfterInput {
@@ -208,10 +278,16 @@ message InterceptRequest {
     HeadlessInput headless = 13;
     Empty session_restore = 14;
     Empty runtime_restored = 15;
+    ToolBeforeInput tool_before = 16;
+    CompactionInput compaction_before = 17;
+    TextCompleteInput text_complete = 18;
+    ModelFallbackInput model_fallback = 19;
+    PermissionApproveInput permission_approve = 20;
   }
 }
 
 message InterceptResponse {
+  DecisionScope decision_scope = 16;
   oneof outcome {
     ToolResult tool_after = 1;
     VisibilityOutcome visibility = 2;
@@ -223,6 +299,11 @@ message InterceptResponse {
     bool held_work = 8;
     string pending_line = 9;
     string restore_text = 10;
+    ToolBeforeOutcome tool_before = 11;
+    CompactionOutcome compaction_before = 12;
+    string text_complete = 13;
+    ModelRef model_fallback = 14;
+    PermissionOutcome permission_approve = 15;
   }
 }
 

@@ -47,13 +47,18 @@ runtime:
   kind: native
   abi_version: 3
   library: native/libhost-peer.so
-  capabilities: [apis]
+  capabilities: [apis, hooks, services]
+resources:
+  hooks: [{ id: permission.approve, path: approve.json }]
+permission_modes:
+  - { id: careful, title: Careful, description: Approves reads }
 default_agent: build
 agents:
   - path: agents/build.md
   - path: agents/worker.md
 "#.as_slice()),
             SourceFile::new("native/libhost-peer.so", library),
+            SourceFile::new("approve.json", "{}"),
             SourceFile::new("agents/build.md", b"---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse the tools available.\n".as_slice()),
             SourceFile::new("agents/worker.md", b"---\nid: worker\nrole: subagent\n---\nHandle the delegated task.\n".as_slice()),
         ])).unwrap()
@@ -78,6 +83,15 @@ impl Fixture {
         scripts: Vec<Vec<FakeStep>>,
         hook: Option<Arc<StageHook>>,
         sidecars: Option<Arc<SidecarCounts>>,
+    ) -> Self {
+        Self::build(scripts, hook, sidecars, false).await
+    }
+
+    async fn build(
+        scripts: Vec<Vec<FakeStep>>,
+        hook: Option<Arc<StageHook>>,
+        sidecars: Option<Arc<SidecarCounts>>,
+        install_hooks: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
@@ -126,7 +140,15 @@ impl Fixture {
             engine = engine.with_sidecar_environment(Arc::new(CounterEnvironment(sidecars)));
         }
         let hook = hook.unwrap_or_default();
-        engine = engine.with_hooks(hook.clone());
+        let bundle = &prepared().bundles()[0];
+        let (loaded, _, _) = super::load(bundle, &host).unwrap();
+        engine = if install_hooks {
+            engine.with_hook_chain(hya_engine::HookChain::new(
+                super::hooks::entries(bundle, &loaded, &host, false).unwrap(),
+            ))
+        } else {
+            engine.with_hooks(hook.clone())
+        };
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
         let root = engine
@@ -140,8 +162,6 @@ impl Fixture {
             })
             .await
             .unwrap();
-        let bundle = &prepared().bundles()[0];
-        let (loaded, _, _) = super::load(bundle, &host).unwrap();
         let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
         engine
             .runtime_registry()
@@ -2247,4 +2267,714 @@ async fn unary_event_subscription_filters_replay_and_live_before_crossing_c_abi(
     .unwrap();
     assert_eq!(read().await.unwrap_err().code, STATUS_CLOSED);
     fixture.loaded.shutdown().await;
+}
+
+async fn hook_probe<O: WireMessage>(f: &Fixture, method: u32, session: String) -> O {
+    relay(
+        &f.loaded.client(),
+        703,
+        method,
+        Packet::new(w::SessionRef { session }),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap()
+    .message
+}
+
+#[tokio::test]
+async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
+    use hya_engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    for point in HookPoint::ALL {
+        assert_eq!(
+            chain.handles(point),
+            point != HookPoint::ModelStreamPermit,
+            "{}",
+            point.name()
+        );
+    }
+    assert_eq!(
+        chain.entries()[0].hook().permission_identity(),
+        Some([3; 32])
+    );
+    assert_eq!(
+        chain
+            .invoke_declared("test/host-peer:custom", json!({"test": 5}))
+            .await,
+        Some(json!({"test": 5}))
+    );
+
+    let command = chain
+        .command_execute_before(hya_engine::hooks::NativeCommandBeforeInput {
+            session: f.root,
+            command: "!".into(),
+            arguments: "printf test".into(),
+            text: "!printf test".into(),
+        })
+        .await;
+    assert_eq!(
+        command,
+        hya_engine::hooks::NativeCommandBeforeOutcome::ExecuteUserTool {
+            tool: "bash".into(),
+            input: json!({"command": "printf test"}),
+        }
+    );
+
+    let nonmatch = chain
+        .tool_visibility(ToolVisibilityInput {
+            session: f.root,
+            agent: Some(AgentName::new("other")),
+            candidate_tools: vec!["read".into()],
+            interactive: false,
+            depth: 0,
+        })
+        .await;
+    assert!(matches!(nonmatch, ToolVisibilityOutcome::Preserve));
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(counts.handle, 0, "nonmatching agent crossed FFI");
+
+    for seq in 1..=2560 {
+        chain.dispatch_event(&hya_proto::Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event: Event::SessionTitled {
+                session: f.root,
+                title: "no match".into(),
+            },
+        });
+    }
+    let edges: b::AwaitReadinessRequest = hook_probe(&f, 5, f.session()).await;
+    assert_eq!(
+        edges.readiness_handle, 0,
+        "nonmatching events signalled the peer"
+    );
+
+    for seq in 2561..=2624 {
+        chain.dispatch_event(&hya_proto::Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event: Event::TodosUpdated {
+                session: f.root,
+                todos: vec![],
+            },
+        });
+    }
+    let edges: b::AwaitReadinessRequest = hook_probe(&f, 6, f.session()).await;
+    assert_eq!(edges.handle, 64, "only matching events reached the peer");
+    assert!((1..=64).contains(&edges.readiness_handle));
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let resource = hya_tool::Resource::Path("/project/file".into());
+    let first = f.engine.try_begin_turn(f.root).unwrap();
+    for _ in 0..2560 {
+        assert_eq!(
+            chain
+                .permission_ask(Some(f.root), Action::Read, &resource)
+                .await,
+            Some(hya_tool::Decision::AllowOnce)
+        );
+    }
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 1,
+        "2560 turn-scoped matches must make one peer call"
+    );
+
+    chain
+        .permission_ask(Some(f.root), Action::Edit, &resource)
+        .await
+        .unwrap();
+    drop(first);
+    let _second = f.engine.try_begin_turn(f.root).unwrap();
+    chain
+        .permission_ask(Some(f.root), Action::Edit, &resource)
+        .await
+        .unwrap();
+    chain
+        .permission_ask(Some(f.root), Action::Read, &resource)
+        .await
+        .unwrap();
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 3,
+        "session decision survived, turn decision expired"
+    );
+    chain.session_end(f.root).await;
+    assert_eq!(
+        chain
+            .permission_ask(Some(f.root), Action::Edit, &resource)
+            .await,
+        Some(hya_tool::Decision::AllowOnce),
+    );
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 4,
+        "session end evicted the session decision"
+    );
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_deferred_admission_wakes_and_headless_intercept_cancels() {
+    use hya_engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput};
+    use hya_runtime_abi::NativeTurnAdmitInput;
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    {
+        let mut admission = std::pin::pin!(chain.turn_admit(NativeTurnAdmitInput {
+            session,
+            root: session,
+            agent: None,
+            actor_claim: None,
+        }));
+        tokio::select! {
+            result = &mut admission => panic!("admitted before readiness {result:?}"),
+            _ = hook_probe::<w::Empty>(&f, 2, f.session()) => {}
+        }
+        let _: w::Empty = hook_probe(&f, 9, f.session()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let headless = tokio::spawn(async move {
+        chain
+            .headless_run(NativeHeadlessRunInput {
+                session,
+                phase: HeadlessRunPhase::Start,
+            })
+            .await
+    });
+    let _: w::Empty = hook_probe(&f, 7, f.session()).await;
+    headless.abort();
+    assert!(headless.await.unwrap_err().is_cancelled());
+    let _: w::Empty = hook_probe(&f, 8, f.session()).await;
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_chat_params_projects_and_applies_compact_patch() {
+    use hya_engine::hooks::ChatParamsContext;
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let message = hya_proto::MessageId::new();
+    let mut request = hya_core::kernel::request::request_with_messages(
+        "original",
+        vec![],
+        &ModelRef::new("fake"),
+        vec![hya_proto::Message::System {
+            id: message,
+            content: "x".repeat(2_000_000),
+        }],
+        None,
+    );
+    let original = request.messages.as_ptr();
+    chain
+        .chat_params(
+            ChatParamsContext {
+                session: f.root,
+                root_session: f.root,
+                agent: None,
+                message,
+            },
+            &mut request,
+        )
+        .await;
+    assert_eq!(request.system.as_deref(), Some("from v3"));
+    assert_eq!(request.messages.as_ptr(), original);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
+    let f = Fixture::build(
+        vec![vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "hello.txt"}),
+            },
+            FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+        ]],
+        None,
+        None,
+        true,
+    )
+    .await;
+    let target = f
+        .engine
+        .create(CreateSession {
+            parent: Some(f.root),
+            agent: "worker".into(),
+            model: "fake".into(),
+            workdir: f._dir.path().to_str().unwrap().into(),
+            project: Some(f.project),
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let _: w::Empty = hook_probe(&f, 3, format!("{}/{target}", f.root)).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("read hello.txt".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _: w::Empty = hook_probe(&f, 4, f.session()).await;
+    let tool_result = f
+        .engine
+        .replay(f.root)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| matches!(&entry.event, Event::ToolResult { .. }))
+        .unwrap();
+    let event = f.engine.replay(target).await.unwrap().into_iter()
+        .find(|entry| matches!(&entry.event, Event::Extension { session, kind, .. } if session == &target && kind == "hook-stage")).unwrap();
+    assert!(event.seq.0 > tool_result.seq.0);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
+    let f = Fixture::new(vec![], None).await;
+    let bundle = &prepared().bundles()[0];
+    let request = h::ConfigureRequest {
+        tiers: [1, 2, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(depth, capacity)| h::StreamTier {
+                min_depth: depth as u32,
+                max_depth: (depth < 2).then_some(depth as u32),
+                capacity,
+                reserved: capacity,
+            })
+            .collect(),
+        total_capacity: 6,
+    };
+    let rejected = unary(
+        &f.loaded.client(),
+        stream_governor::CONFIGURE,
+        Packet::new(request.clone()),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.code, STATUS_UNIMPLEMENTED);
+
+    for host_override in [false, true] {
+        let mut policy = hya_engine::StreamGovernorPolicy::default();
+        policy.depths[1].streams = 1000;
+        policy.queue_capacity = 0;
+        let control = Arc::new(super::governor::Control::new(policy, host_override));
+        control.attach(&f.engine).unwrap();
+        let peer = control.load(bundle, &f.host).unwrap();
+        super::governor::start_governor_services(&peer)
+            .await
+            .unwrap();
+        let err = unary(
+            &peer.client(),
+            stream_governor::CONFIGURE,
+            Packet::new(request.clone()),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, STATUS_ALREADY_EXISTS);
+        let count = if host_override { 1000 } else { 2 };
+        let mut permits = Vec::with_capacity(count);
+        for _ in 0..count {
+            permits.push(
+                f.engine
+                    .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            f.engine.stream_governor_metrics()[1].streams.active,
+            count as u32
+        );
+        assert!(matches!(
+            f.engine
+                .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                .await,
+            Err(hya_tool::ToolError::Overloaded(_))
+        ));
+        drop(permits);
+        assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
+        peer.shutdown().await;
+    }
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_remaining_interceptors_round_trip_over_ffi() {
+    use hya_engine::hooks::*;
+    use hya_proto::{FinishCause, MessageId, PartId, ToolCallId};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    let message = MessageId::new();
+    let agent = Some(AgentName::new("eligible"));
+    let before = |path| NativeToolBeforeInput {
+        session,
+        message,
+        call: ToolCallId::new(),
+        tool: "read".into(),
+        input: json!({"path": path}),
+    };
+    assert_eq!(
+        chain.tool_execute_before(before("fixture-rewrite")).await,
+        NativeToolBeforeOutcome::Continue {
+            input: json!({"path":"rewritten"})
+        },
+    );
+    assert_eq!(
+        chain.tool_execute_before(before("fixture-veto")).await,
+        NativeToolBeforeOutcome::Veto {
+            reason: "blocked by v3".into()
+        },
+    );
+    assert_eq!(
+        chain
+            .compaction_before(NativeCompactionBeforeInput {
+                session,
+                trigger: NativeCompactionTrigger::Proactive,
+                messages_token_estimate: 123,
+            })
+            .await,
+        NativeCompactionDecision::Replace {
+            instructions: "summarize v3".into()
+        },
+    );
+    assert_eq!(
+        chain
+            .message_user_before(NativeMessageUserBeforeInput {
+                session,
+                text: "user".into(),
+            })
+            .await,
+        "user from v3"
+    );
+    assert_eq!(
+        chain
+            .text_complete(NativeTextCompleteInput {
+                session,
+                message,
+                part: PartId::new(),
+                text: "assistant".into(),
+            })
+            .await,
+        "assistant from v3"
+    );
+    assert_eq!(
+        chain
+            .model_fallback(NativeModelFallbackInput {
+                session,
+                root_session: session,
+                agent: agent.clone(),
+                message,
+                model: ModelRef::new("fixture/original"),
+                error_class: "retryable".into(),
+                error_message: "fixture failure".into(),
+                attempt: 2,
+                tried: vec![ModelRef::new("fixture/prior")],
+            })
+            .await,
+        Some(ModelRef::new("fixture/fallback"))
+    );
+    assert_eq!(
+        chain
+            .permission_approve(NativePermissionApproveInput {
+                session,
+                root_session: session,
+                agent: agent.clone(),
+                mode: "careful".into(),
+                action: Action::Read,
+                resource: hya_tool::Resource::Path("/fixture".into()),
+            })
+            .await,
+        Some(hya_tool::Decision::Reject {
+            feedback: Some("rejected by v3".into())
+        })
+    );
+    assert!(matches!(chain.tool_visibility(ToolVisibilityInput {
+        session, agent, candidate_tools: vec!["read".into(), "grep".into()],
+        interactive: true, depth: 1,
+    }).await, ToolVisibilityOutcome::Hide { tools } if tools == ["read", "grep"]));
+    assert!(
+        chain
+            .turn_stop(NativeTurnStopInput {
+                session,
+                cause: FinishCause::UserCancel
+            })
+            .await
+    );
+    chain
+        .session_close(NativeSessionCloseInput { session })
+        .await
+        .unwrap();
+    assert_eq!(chain.session_restore(session).await, ["restore v3"]);
+    chain.runtime_restored().await.unwrap();
+    let calls: b::AwaitReadinessRequest = hook_probe(&f, 13, f.session()).await;
+    assert_eq!((calls.handle, calls.readiness_handle), (1, 1));
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
+    let f = Fixture::build(
+        vec![vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "grant-scope/a"}),
+            },
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "grant-scope/b"}),
+            },
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "hello.txt"}),
+            },
+            FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+        ]],
+        None,
+        None,
+        true,
+    )
+    .await;
+    let directory = f._dir.path().join("grant-scope");
+    std::fs::create_dir(&directory).unwrap();
+    for file in ["a", "b"] {
+        std::fs::write(directory.join(file), "granted").unwrap();
+    }
+    let _: w::Empty = hook_probe(&f, 9, f.session()).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("read files".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let calls: b::AwaitReadinessRequest = hook_probe(&f, 14, f.session()).await;
+    assert_eq!(calls.handle, 2);
+    let results = f.engine.replay(f.root).await.unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        3
+    );
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_observes_every_lifecycle_point_over_the_conduit() {
+    use hya_engine::hooks::*;
+    use hya_proto::{FinishReason, MessageId, Role};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    chain.session_start(session).await;
+    for (seq, event) in [
+        Event::MessageFinished {
+            session,
+            message: MessageId::new(),
+            role: Role::Assistant,
+            finish: FinishReason::Stop,
+            tokens: None,
+            cause: None,
+        },
+        Event::Error {
+            session: Some(session),
+            code: "fixture".into(),
+            message: "fixture error".into(),
+            failed_message: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chain.dispatch_event(&hya_proto::Envelope {
+            event,
+            seq: EventSeq(seq as u64 + 1),
+            ts_millis: 0,
+        });
+    }
+    chain
+        .compaction_after(NativeCompactionAfterInput {
+            session,
+            summary_tokens: 17,
+        })
+        .await;
+    chain.session_end(session).await;
+    let reply: stream::HookObservation = hook_probe(&f, 12, "5".into()).await;
+    let observations: Vec<stream::HookObservation> =
+        serde_json::from_slice(&reply.payload_json).unwrap();
+    let mut observed = std::collections::BTreeMap::new();
+    for observation in observations {
+        assert_eq!(observation.session.as_deref(), Some(f.session().as_str()));
+        observed.insert(
+            observation.hook_point_id,
+            serde_json::from_slice::<Value>(&observation.payload_json).unwrap(),
+        );
+    }
+    assert_eq!(observed.len(), 5);
+    assert_eq!(observed["session.start"]["session"], json!(session));
+    assert_eq!(observed["session.end"]["session"], json!(session));
+    assert_eq!(
+        observed["session.idle"]["event"]["type"],
+        "message_finished"
+    );
+    assert_eq!(observed["session.error"]["event"]["code"], "fixture");
+    assert_eq!(observed["compaction.after"]["summary_tokens"], 17);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_different_permission_keys_in_one_session_can_enter_the_peer_concurrently() {
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let resources = [
+        hya_tool::Resource::Tool("parallel-first".into()),
+        hya_tool::Resource::Tool("parallel-second".into()),
+    ];
+    let decisions = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            chain.permission_ask(Some(f.root), Action::Tool, &resources[0]),
+            chain.permission_ask(Some(f.root), Action::Tool, &resources[1]),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        decisions,
+        (
+            Some(hya_tool::Decision::AllowOnce),
+            Some(hya_tool::Decision::AllowOnce)
+        )
+    );
+    f.loaded.shutdown().await;
+}
+
+async fn stalled_observations(name: &str, count: usize) -> (Vec<stream::HookObservation>, u64) {
+    use super::hooks::observe::ObservationSink;
+    let f = Fixture::new(vec![], None).await;
+    let id = f
+        .loaded
+        .conduits
+        .iter()
+        .find(|grant| grant.name == name)
+        .unwrap()
+        .conduit
+        .as_ref()
+        .unwrap()
+        .id;
+    let sink = ObservationSink::new(
+        f.loaded.client().take_conduit(id).unwrap(),
+        ENCODING_PROTOBUF,
+    );
+    let _: w::Empty = hook_probe(&f, 10, f.session()).await;
+    for seq in 0..count {
+        sink.send(1, 45, "event", Some(f.root), &seq);
+    }
+    let reply: stream::HookObservation = hook_probe(&f, 11, id.to_string()).await;
+    let records = serde_json::from_slice(&reply.payload_json).unwrap();
+    let dropped = sink.dropped();
+    f.loaded.shutdown().await;
+    (records, dropped)
+}
+
+#[tokio::test]
+async fn v3_stalled_lossless_observer_keeps_bounded_fifo_and_counts_overflow() {
+    let (records, dropped) = stalled_observations("hooks", 4096).await;
+    assert_eq!(records.len(), 256);
+    assert_eq!(dropped, 4096 - 256);
+    for (seq, item) in records.iter().enumerate() {
+        assert_eq!(
+            serde_json::from_slice::<usize>(&item.payload_json).unwrap(),
+            seq
+        );
+    }
+}
+
+#[tokio::test]
+async fn v3_stalled_conflatable_observer_keeps_only_the_latest_pending_record() {
+    let (records, dropped) = stalled_observations("latest", 4096).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        serde_json::from_slice::<usize>(&records[0].payload_json).unwrap(),
+        4095
+    );
+}
+
+#[tokio::test]
+async fn installed_permission_mode_reuses_the_startup_hook_dispatcher() {
+    use crate::bundle_config::BundleConfigResolver;
+    use crate::installed_bundle_refresh::{InstalledBundleRefresh, compose};
+    let f = Fixture::new(vec![], None).await;
+    let bundle = &prepared().bundles()[0];
+    let startup = super::hooks::entries(bundle, &f.loaded, &f.host, true).unwrap();
+    let refresh = InstalledBundleRefresh::new(f._dir.path().join("registry.sqlite3"))
+        .with_startup_native_hooks(BTreeMap::from([(
+            bundle.digest().to_owned(),
+            startup.clone(),
+        )]));
+    let resolver = BundleConfigResolver::new(f._dir.path().join("config.toml"), BTreeMap::new());
+    let composition = compose(
+        &[],
+        &[prepared()],
+        &Default::default(),
+        &resolver,
+        refresh.source_cache(),
+        None,
+        Some(&f.host),
+    )
+    .await
+    .unwrap();
+    let registry = f.engine.runtime_registry();
+    registry
+        .refresh(|candidate| candidate.upsert_sources(composition.runtime_sources()))
+        .unwrap();
+    let binding = registry.bind_turn(f._dir.path()).unwrap();
+    let approver = binding.permission_mode_hooks(ID, "careful").unwrap();
+    assert_eq!(approver.entries().len(), 1);
+    assert!(Arc::ptr_eq(approver.entries()[0].hook(), startup[0].hook()));
+    assert!(approver.handles(HookPoint::PermissionApprove));
+    assert!(!approver.handles(HookPoint::EventObserve));
+    f.loaded.shutdown().await;
 }

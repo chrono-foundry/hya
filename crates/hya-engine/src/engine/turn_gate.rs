@@ -691,6 +691,16 @@ impl SessionEngine {
         self.turn_gate.is_active(session)
     }
 
+    /// Identity of the live turn lease for a session, if one exists.
+    #[must_use]
+    pub fn active_turn_identity(&self, session: SessionId) -> Option<u64> {
+        self.turn_gate
+            .state()
+            .active
+            .get(&session)
+            .map(|turn| turn.id)
+    }
+
     /// The [`crate::TurnBinding`] pinned by `session`'s active turn, if any.
     #[must_use]
     pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::TurnBinding> {

@@ -335,9 +335,10 @@ and `stream_governor_metrics()`. Policy replacement affects new admissions
 and preserves running permits. A stream waiting on a legacy hook appears in the queue until both permits
 are ready. The snapshot reports admitted, queued, rejected,
 and timed-out counts, active permits and queue depth, and cumulative and
-maximum completed wait time in microseconds, per resource and depth. Native ABI
-v2 `model.stream.permit` hooks still apply when configured. A hook that enforces
-a lower limit can constrain the effective stream count in the example.
+maximum completed wait time in microseconds, per resource and depth. An explicit `streams` value selects host-owned stream admission and takes
+precedence over the [ABI v3 startup policy](../extend/native-v3-hooks.md#stream-governor).
+When neither policy is selected, native ABI v2 stream-permit hooks still
+participate in admission.
 
 ### `mcp.<server>`
 

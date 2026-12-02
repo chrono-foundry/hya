@@ -175,6 +175,7 @@ pub(crate) type SourceKey = (String, [u8; 32]);
 /// their processes once no binding retains them either.
 #[derive(Default)]
 pub(crate) struct SourceCache {
+    startup_native_hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
     state: std::sync::Mutex<SourceCacheState>,
 }
 
@@ -432,6 +433,13 @@ pub(crate) async fn compose(
                         permission_modes,
                         reads: reads.cloned(),
                         host_runtime,
+                        startup_native_hooks: cache
+                            .startup_native_hooks
+                            .get(bundle.digest())
+                            .map(Vec::as_slice),
+                        project_native_hooks: project_bundles
+                            .iter()
+                            .any(|bundle| bundle.identity().id == *id),
                     },
                     &config,
                 )
@@ -496,6 +504,18 @@ impl InstalledBundleRefresh {
             host_reads: None,
             host_runtime: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_startup_native_hooks(
+        mut self,
+        hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
+    ) -> Self {
+        self.sources = Arc::new(SourceCache {
+            startup_native_hooks: hooks,
+            ..SourceCache::default()
+        });
+        self
     }
 
     pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {

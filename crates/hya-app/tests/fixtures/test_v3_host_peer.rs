@@ -1,16 +1,21 @@
 //! The test client and endpoint use the published v3 bundle runtime and C ABI.
 #![allow(missing_docs, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
     dispatch::{
         self,
-        bundle::{admission, bundle_api, commit_observer, reducer},
-        host::{bundle_storage, event_bus, model_caller, turn_runner},
+        bundle::{admission, bundle_api, commit_observer, hook, reducer, service},
+        host::{
+            bundle_storage, event_bus, model_caller, session_store, stream_governor, turn_runner,
+        },
     },
     ffi::*,
     rpc::{CallError, Encoded, FrameBatch, Method, Packet, WireMessage},
@@ -21,6 +26,106 @@ const ID: &str = "test/host-peer";
 const ADMIT: u64 = 41;
 const COMMIT: u64 = 42;
 static RECEIPTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const HOOK: u64 = 45;
+const HOOK_COMMIT: u64 = 46;
+const GOVERNOR_SERVICE: u64 = 47;
+static HOOKS: LazyLock<Mutex<HashMap<String, HookProbe>>> = LazyLock::new(Mutex::default);
+static HOOK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static OBSERVERS: LazyLock<Mutex<HashMap<usize, PeerConduit>>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone)]
+struct PeerConduit {
+    observer: Arc<Observer>,
+    host: usize,
+    drain: ConduitDrainBatchFn,
+    release: ReleaseBatchBufFn,
+}
+
+#[derive(Default)]
+struct Observer {
+    edges: AtomicU64,
+    pause: AtomicBool,
+    restored: AtomicU64,
+    conduit_ids: Mutex<HashSet<u64>>,
+    records: Mutex<Vec<Vec<u8>>>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct HookProbe {
+    permission_calls: u64,
+    concurrent_permissions: u64,
+    before_calls: u64,
+    close_calls: u64,
+    visibility_calls: u64,
+    readiness_started: bool,
+    readiness_requested: bool,
+    ready: bool,
+    staging_target: Option<String>,
+    staging_token: u64,
+    committed: bool,
+    headless_started: bool,
+    headless_cancelled: bool,
+}
+
+unsafe extern "C" fn observe_notify(ctx: *mut c_void, id: u64, edge: u32) {
+    CONDUIT_EDGE.notify_waiters();
+    let key = ctx as usize;
+    let Some(peer) = OBSERVERS.lock().unwrap().get(&key).cloned() else {
+        return;
+    };
+    if !peer.observer.conduit_ids.lock().unwrap().contains(&id) {
+        return;
+    }
+    if edge == CONDUIT_CLOSED {
+        let empty = {
+            let mut ids = peer.observer.conduit_ids.lock().unwrap();
+            ids.remove(&id);
+            ids.is_empty()
+        };
+        if empty {
+            OBSERVERS.lock().unwrap().remove(&key);
+        }
+        return;
+    }
+    if edge != CONDUIT_READABLE {
+        return;
+    }
+    peer.observer.edges.fetch_add(1, Ordering::SeqCst);
+    if !peer.observer.pause.load(Ordering::SeqCst) {
+        drain_observations(&peer, id);
+    }
+    peer.observer.changed.notify_waiters();
+}
+
+fn drain_observations(peer: &PeerConduit, id: u64) {
+    let host = peer.host as *mut c_void;
+    let mut records = peer.observer.records.lock().unwrap();
+    loop {
+        let mut batch = [MaybeUninit::<ConduitRead>::uninit(); 64];
+        let mut count = 0;
+        let status = unsafe {
+            (peer.drain)(
+                host,
+                id,
+                0,
+                batch.as_mut_ptr().cast(),
+                batch.len(),
+                &mut count,
+            )
+        };
+        if status != STATUS_OK || count == 0 {
+            break;
+        }
+        for entry in &batch[..count] {
+            let entry = unsafe { entry.assume_init_ref() };
+            let bytes = unsafe { std::slice::from_raw_parts(entry.payload.ptr, entry.payload.len) };
+            records.push(bytes.to_vec());
+            unsafe { (peer.release)(host, entry.header.slab_id) };
+        }
+    }
+}
+
 static COMMITTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// # Safety
@@ -32,6 +137,8 @@ pub unsafe extern "C" fn hya_v3_entry(
     host: *const HostTable,
     bundle: *mut BundleTable,
 ) -> StatusCode {
+    let observer = Arc::new(Observer::default());
+    let dispatch_observer = observer.clone();
     let status = unsafe {
         let conduits = PeerConduits {
             ctx: (*host).ctx as usize,
@@ -45,13 +152,30 @@ pub unsafe extern "C" fn hya_v3_entry(
                 concurrency: hs::Concurrency::Concurrent,
                 bootstrap_encoding: ENCODING_PROTOBUF,
                 dispatch: Box::new(move |request| {
-                    Box::pin(serve(request, states.clone(), conduits))
+                    Box::pin(serve(
+                        request,
+                        states.clone(),
+                        conduits,
+                        dispatch_observer.clone(),
+                    ))
                 }),
             }
         })
     };
     if status == STATUS_OK {
-        unsafe { (*bundle).conduit_notify = Some(conduit_notify) };
+        unsafe {
+            let peer = PeerConduit {
+                observer,
+                host: (*host).ctx as usize,
+                drain: (*host).conduit_drain_batch.unwrap(),
+                release: (*host).release_batch_buf.unwrap(),
+            };
+            OBSERVERS
+                .lock()
+                .unwrap()
+                .insert((*bundle).ctx as usize, peer);
+            (*bundle).conduit_notify = Some(observe_notify);
+        }
     }
     status
 }
@@ -60,6 +184,7 @@ async fn serve(
     mut req: Request<'_>,
     states: Arc<Mutex<ReducerFixture>>,
     conduits: PeerConduits,
+    observer: Arc<Observer>,
 ) -> Response {
     let encoding = req.context.encoding;
     match (req.interface, req.method) {
@@ -76,6 +201,8 @@ async fn serve(
             let exports = [
                 ("Admission", admission::ID, ADMIT),
                 ("CommitObserver", commit_observer::ID, COMMIT),
+                ("CommitObserver", commit_observer::ID, HOOK_COMMIT),
+                ("Service", service::ID, GOVERNOR_SERVICE),
             ]
             .into_iter()
             .map(|(name, id, handle)| hs::Export {
@@ -83,6 +210,7 @@ async fn serve(
                 interface_id: id,
                 revision: 1,
                 handle,
+                name: format!("{}-{handle}", name.to_ascii_lowercase()),
                 ..Default::default()
             })
             .collect();
@@ -92,6 +220,25 @@ async fn serve(
                 encodings: vec![ENCODING_PROTOBUF as i32, ENCODING_PROTOJSON as i32],
                 concurrency: hs::Concurrency::Concurrent as i32,
                 requires,
+                optional: vec![hs::InterfaceRequirement {
+                    interface: "hya.native.v3.host.StreamGovernor".into(),
+                    min_revision: 1,
+                    ..Default::default()
+                }],
+                conduits: [
+                    ("hooks", w::DeliveryClass::LosslessOrdered),
+                    ("latest", w::DeliveryClass::Conflatable),
+                ]
+                .into_iter()
+                .map(|(name, class)| hs::ConduitDeclaration {
+                    name: name.into(),
+                    direction: w::Direction::HostToBundle as i32,
+                    class: class as i32,
+                    message_type: "hya.native.v3.stream.HookObservation".into(),
+                    session_byte_cap: 65536,
+                    ..Default::default()
+                })
+                .collect(),
                 exports,
                 registrations: vec![
                     hs::Registration {
@@ -105,6 +252,7 @@ async fn serve(
                             },
                         )),
                     },
+                    hook_registration(),
                     hs::Registration {
                         interface_id: bundle_api::ID,
                         handle: 43,
@@ -124,7 +272,17 @@ async fn serve(
             .encode(encoding)
             .into()
         }
-        (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_NEGOTIATE) => Response::ok(Vec::new()),
+        (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_NEGOTIATE) => {
+            if let Ok(negotiate) = req.take_packet().decode::<hs::NegotiateRequest>(encoding) {
+                let mut ids = observer.conduit_ids.lock().unwrap();
+                for grant in negotiate.message.conduits {
+                    if let Some(conduit) = grant.conduit {
+                        ids.insert(conduit.id);
+                    }
+                }
+            }
+            Response::ok(Vec::new())
+        }
         (reducer::ID, method) => {
             states
                 .lock()
@@ -209,9 +367,22 @@ async fn serve(
                 .decode::<b::CommitNotice>(encoding)
                 .unwrap()
                 .message;
-            assert_eq!(notice.receipt_id, COMMIT);
-            RECEIPTS.lock().unwrap().push(notice.staging_token);
-            COMMITTED.notify_waiters();
+            match notice.receipt_id {
+                COMMIT => {
+                    RECEIPTS.lock().unwrap().push(notice.staging_token);
+                    COMMITTED.notify_waiters();
+                }
+                HOOK_COMMIT => {
+                    let mut probes = HOOKS.lock().unwrap();
+                    let probe = probes
+                        .values_mut()
+                        .find(|probe| probe.staging_token == notice.staging_token)
+                        .unwrap();
+                    probe.committed = true;
+                    HOOK_CHANGED.notify_waiters();
+                }
+                _ => unreachable!(),
+            }
             Response::ok(Vec::new())
         }
         (bundle_api::ID, _) => {
@@ -243,6 +414,256 @@ async fn serve(
                     payload: Some(payload),
                 });
             packet.encode(encoding).into()
+        }
+        (service::ID, dispatch::SERVICE_START) => {
+            let request = req.take_packet().decode::<b::ExportRef>(encoding).unwrap();
+            assert_eq!(request.message.handle, GOVERNOR_SERVICE);
+            let tiers = [1, 2, 3]
+                .into_iter()
+                .enumerate()
+                .map(|(depth, capacity)| h::StreamTier {
+                    min_depth: depth as u32,
+                    max_depth: (depth < 2).then_some(depth as u32),
+                    capacity,
+                    reserved: capacity,
+                })
+                .collect();
+            req.call_host_typed(
+                stream_governor::CONFIGURE,
+                Packet::new(h::ConfigureRequest {
+                    tiers,
+                    total_capacity: 6,
+                }),
+            )
+            .await
+            .and_then(|packet| packet.encode(encoding))
+            .into()
+        }
+        (service::ID, dispatch::SERVICE_STOP) => Response::ok(Vec::new()),
+        (service::ID, dispatch::SERVICE_HEALTH) => {
+            Packet::<_, AttachmentData>::new(b::HealthResponse {
+                healthy: true,
+                status: "ok".into(),
+                details: None,
+            })
+            .encode(encoding)
+            .into()
+        }
+        (hook::ID, dispatch::HOOK_INTERCEPT) => intercept(req, &observer).await,
+        (hook::ID, dispatch::HOOK_AWAIT_READINESS) => {
+            let request = req
+                .take_packet()
+                .decode::<b::AwaitReadinessRequest>(encoding)
+                .unwrap();
+            assert_eq!(request.message.readiness_handle, 123);
+            let session = HOOKS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, probe)| probe.readiness_started)
+                .map(|(key, _)| key.clone())
+                .unwrap();
+            HOOKS
+                .lock()
+                .unwrap()
+                .get_mut(&session)
+                .unwrap()
+                .readiness_requested = true;
+            HOOK_CHANGED.notify_waiters();
+            loop {
+                let changed = HOOK_CHANGED.notified();
+                if HOOKS.lock().unwrap()[&session].ready {
+                    break;
+                }
+                changed.await;
+            }
+            Response::ok(Vec::new())
+        }
+        (hook::ID, dispatch::HOOK_INVOKE_DECLARED) => {
+            let packet = req
+                .take_packet()
+                .decode::<b::InvokeDeclaredRequest>(encoding)
+                .unwrap();
+            let declared = packet.message.declared.as_ref().unwrap();
+            assert_eq!(declared.point, "test/host-peer:custom");
+            let mut reply = Packet::new(b::InvokeDeclaredResponse::default());
+            let input = packet.attachment(declared.input.as_ref().unwrap()).unwrap();
+            reply.message.output = Some(
+                reply
+                    .attach(AttachmentData {
+                        media: input.media,
+                        bytes: input.bytes.clone(),
+                    })
+                    .unwrap(),
+            );
+            reply.encode(encoding).into()
+        }
+        (703, method) => {
+            let session = req
+                .take_packet()
+                .decode::<w::SessionRef>(encoding)
+                .unwrap()
+                .message
+                .session;
+            match method {
+                1 => {
+                    let probes = HOOKS.lock().unwrap();
+                    let (permission, visibility) = probes.get(&session).map_or((0, 0), |probe| {
+                        (probe.permission_calls, probe.visibility_calls)
+                    });
+                    Packet::<_, AttachmentData>::new(b::AwaitReadinessRequest {
+                        handle: visibility,
+                        readiness_handle: permission,
+                    })
+                    .encode(encoding)
+                    .into()
+                }
+                2 => {
+                    loop {
+                        let changed = HOOK_CHANGED.notified();
+                        if HOOKS
+                            .lock()
+                            .unwrap()
+                            .get(&session)
+                            .is_some_and(|probe| probe.readiness_requested)
+                        {
+                            break;
+                        }
+                        changed.await;
+                    }
+                    Response::ok(Vec::new())
+                }
+                9 => {
+                    HOOKS.lock().unwrap().entry(session).or_default().ready = true;
+                    HOOK_CHANGED.notify_waiters();
+                    Response::ok(Vec::new())
+                }
+                3 => {
+                    let (session, target) = session.split_once('/').unwrap();
+                    HOOKS
+                        .lock()
+                        .unwrap()
+                        .entry(session.into())
+                        .or_default()
+                        .staging_target = Some(target.into());
+                    Response::ok(Vec::new())
+                }
+                4 | 7 | 8 => {
+                    loop {
+                        let changed = HOOK_CHANGED.notified();
+                        if HOOKS
+                            .lock()
+                            .unwrap()
+                            .get(&session)
+                            .is_some_and(|probe| match method {
+                                4 => probe.committed,
+                                7 => probe.headless_started,
+                                _ => probe.headless_cancelled,
+                            })
+                        {
+                            break;
+                        }
+                        changed.await;
+                    }
+                    Response::ok(Vec::new())
+                }
+                5 | 6 => {
+                    if method == 6 {
+                        loop {
+                            let changed = observer.changed.notified();
+                            if observer.records.lock().unwrap().len() >= 64 {
+                                break;
+                            }
+                            changed.await;
+                        }
+                    }
+                    let records = observer.records.lock().unwrap();
+                    for record in records.iter() {
+                        let observation = Encoded::<AttachmentData> {
+                            message: record.clone(),
+                            attachments: vec![],
+                        }
+                        .decode::<stream::HookObservation>(encoding)
+                        .unwrap()
+                        .message;
+                        assert_eq!(observation.hook_point_id, "event");
+                        let value: serde_json::Value =
+                            serde_json::from_slice(&observation.payload_json).unwrap();
+                        assert_eq!(value["event"]["type"], "todos_updated");
+                    }
+                    Packet::<_, AttachmentData>::new(b::AwaitReadinessRequest {
+                        handle: records.len() as u64,
+                        readiness_handle: observer.edges.load(Ordering::SeqCst),
+                    })
+                    .encode(encoding)
+                    .into()
+                }
+                10 => {
+                    observer.pause.store(true, Ordering::SeqCst);
+                    Response::ok(Vec::new())
+                }
+                11 | 12 => {
+                    if method == 11 {
+                        let peer = OBSERVERS
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .find(|peer| Arc::ptr_eq(&peer.observer, &observer))
+                            .unwrap()
+                            .clone();
+                        drain_observations(&peer, session.parse().unwrap());
+                    } else {
+                        let count = session.parse::<usize>().unwrap();
+                        loop {
+                            let changed = observer.changed.notified();
+                            if observer.records.lock().unwrap().len() >= count {
+                                break;
+                            }
+                            changed.await;
+                        }
+                    }
+                    let observations: Vec<_> = observer
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|record| {
+                            Encoded::<AttachmentData> {
+                                message: record.clone(),
+                                attachments: vec![],
+                            }
+                            .decode::<stream::HookObservation>(encoding)
+                            .unwrap()
+                            .message
+                        })
+                        .collect();
+                    Packet::<_, AttachmentData>::new(stream::HookObservation {
+                        payload_json: serde_json::to_vec(&observations).unwrap(),
+                        ..Default::default()
+                    })
+                    .encode(encoding)
+                    .into()
+                }
+                13 => {
+                    let probes = HOOKS.lock().unwrap();
+                    Packet::<_, AttachmentData>::new(b::AwaitReadinessRequest {
+                        handle: probes.get(&session).map_or(0, |probe| probe.close_calls),
+                        readiness_handle: observer.restored.load(Ordering::SeqCst),
+                    })
+                    .encode(encoding)
+                    .into()
+                }
+                14 => {
+                    let probes = HOOKS.lock().unwrap();
+                    Packet::<_, AttachmentData>::new(b::AwaitReadinessRequest {
+                        handle: probes.get(&session).map_or(0, |probe| probe.before_calls),
+                        readiness_handle: 0,
+                    })
+                    .encode(encoding)
+                    .into()
+                }
+                _ => Response::status(STATUS_UNIMPLEMENTED),
+            }
         }
         (701, method) => {
             let packet = req.take_packet();
@@ -353,10 +774,6 @@ struct PeerConduits {
 }
 
 static CONDUIT_EDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
-unsafe extern "C" fn conduit_notify(_: *mut std::ffi::c_void, _: u64, _: u32) {
-    CONDUIT_EDGE.notify_waiters();
-}
 
 impl PeerConduits {
     async fn read(self, id: u64) -> Response {
@@ -548,4 +965,348 @@ impl ReducerFixture {
             _ => Response::status(STATUS_UNIMPLEMENTED),
         }
     }
+}
+
+fn hook_registration() -> hs::Registration {
+    use b::{HookMode, HookPoint as P};
+    let mut interests = Vec::new();
+    for point in [
+        P::ToolExecuteBefore,
+        P::ToolExecuteAfter,
+        P::ToolVisibility,
+        P::CompactionBefore,
+        P::CompactionAfter,
+        P::SessionStart,
+        P::SessionEnd,
+        P::CommandExecuteBefore,
+        P::MessageUserBefore,
+        P::TurnAdmit,
+        P::TextComplete,
+        P::ChatParams,
+        P::ModelFallback,
+        P::PermissionAsk,
+        P::PermissionApprove,
+        P::EventObserve,
+        P::TurnStop,
+        P::SessionClose,
+        P::HeadlessRun,
+        P::SessionRestore,
+        P::RuntimeRestored,
+    ] {
+        let observe = matches!(
+            point,
+            P::CompactionAfter | P::SessionStart | P::SessionEnd | P::EventObserve
+        );
+        let mut row = b::HookInterest {
+            point: point as i32,
+            mode: if observe {
+                HookMode::Observe
+            } else {
+                HookMode::Intercept
+            } as i32,
+            observe_conduit: if observe {
+                "hooks".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        match point {
+            P::EventObserve => row.event_kinds = vec!["todos_updated".into()],
+            P::ToolVisibility => row.agents = vec!["eligible".into()],
+            P::ChatParams => {
+                row.chat_fields = Some(w::FieldMask {
+                    paths: vec!["system".into()],
+                })
+            }
+            P::ToolExecuteBefore | P::ToolExecuteAfter => row.tools = vec!["read".into()],
+            _ => {}
+        }
+        interests.push(row);
+    }
+    for point in ["session.idle", "session.error", "test/host-peer:custom"] {
+        let custom = point.contains(':');
+        interests.push(b::HookInterest {
+            hook_point_id: point.into(),
+            mode: if custom {
+                HookMode::Intercept
+            } else {
+                HookMode::Observe
+            } as i32,
+            observe_conduit: if custom {
+                String::new()
+            } else {
+                "hooks".into()
+            },
+            ..Default::default()
+        });
+    }
+    hs::Registration {
+        interface_id: hook::ID,
+        handle: HOOK,
+        descriptor: Some(hs::registration::Descriptor::Hook(b::HookRegistration {
+            interests,
+            permission_identity: Some(vec![3; 32]),
+            ..Default::default()
+        })),
+    }
+}
+
+async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
+    use b::intercept_request::Input;
+    use b::intercept_response::Outcome;
+    let encoding = req.context.encoding;
+    let request = req
+        .take_packet()
+        .decode::<b::InterceptRequest>(encoding)
+        .unwrap();
+    assert_eq!(request.message.handle, HOOK);
+    let session = request.message.session.as_deref().unwrap_or("");
+    let mut reply = Packet::new(b::InterceptResponse::default());
+    reply.message.outcome = match request.message.input.as_ref().unwrap() {
+        Input::PermissionAsk(ask) => {
+            HOOKS
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .permission_calls += 1;
+            if ask
+                .resource
+                .as_ref()
+                .and_then(|resource| resource.identifier.as_deref())
+                .is_some_and(|name| name.starts_with("parallel-"))
+            {
+                HOOKS
+                    .lock()
+                    .unwrap()
+                    .get_mut(session)
+                    .unwrap()
+                    .concurrent_permissions += 1;
+                HOOK_CHANGED.notify_waiters();
+                loop {
+                    let changed = HOOK_CHANGED.notified();
+                    if HOOKS.lock().unwrap()[session].concurrent_permissions >= 2 {
+                        break;
+                    }
+                    changed.await;
+                }
+            }
+            reply.message.decision_scope = if ask.action.as_ref().unwrap().name == "edit" {
+                b::DecisionScope::Session
+            } else {
+                b::DecisionScope::Turn
+            } as i32;
+            Some(Outcome::PermissionAsk(w::PermissionOutcome {
+                decision: w::PermissionDecision::AllowOnce as i32,
+                feedback: None,
+            }))
+        }
+        Input::Visibility(input) => {
+            assert_eq!(input.agent.as_deref(), Some("eligible"));
+            HOOKS
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .visibility_calls += 1;
+            Some(Outcome::Visibility(b::VisibilityOutcome {
+                decision: b::VisibilityDecision::Hide as i32,
+                tools: input.candidate_tools.clone(),
+            }))
+        }
+        Input::TurnAdmit(_) => {
+            let mut probes = HOOKS.lock().unwrap();
+            let active = probes.entry(session.into()).or_default();
+            if active.ready || active.staging_target.is_some() {
+                Some(Outcome::TurnAdmit(b::TurnAdmitOutcome {
+                    decision: Some(b::turn_admit_outcome::Decision::Admit(w::Empty {})),
+                }))
+            } else {
+                active.readiness_started = true;
+                HOOK_CHANGED.notify_waiters();
+                Some(Outcome::TurnAdmit(b::TurnAdmitOutcome {
+                    decision: Some(b::turn_admit_outcome::Decision::ReadinessHandle(123)),
+                }))
+            }
+        }
+        Input::Command(input) => {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({ "command": input.arguments })).unwrap();
+            let arguments = reply
+                .attach(AttachmentData {
+                    media: MEDIA_JSON,
+                    bytes,
+                })
+                .unwrap();
+            Some(Outcome::Command(b::CommandOutcome {
+                decision: Some(b::command_outcome::Decision::ExecuteUserTool(
+                    w::ToolInvocation {
+                        tool: "bash".into(),
+                        arguments: Some(arguments),
+                        ..Default::default()
+                    },
+                )),
+            }))
+        }
+        Input::Headless(_) => {
+            HOOKS
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .headless_started = true;
+            HOOK_CHANGED.notify_waiters();
+            req.cancelled().await;
+            HOOKS
+                .lock()
+                .unwrap()
+                .get_mut(session)
+                .unwrap()
+                .headless_cancelled = true;
+            HOOK_CHANGED.notify_waiters();
+            return Response::status(STATUS_CANCELLED);
+        }
+        Input::ChatParams(input) => {
+            let attachment = request.attachment(input.params.as_ref().unwrap()).unwrap();
+            let params: serde_json::Value = serde_json::from_slice(&attachment.bytes).unwrap();
+            assert_eq!(
+                params.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["system"]
+            );
+            Some(Outcome::ChatParams(
+                reply
+                    .attach(AttachmentData {
+                        media: MEDIA_JSON,
+                        bytes: br#"{"system":"from v3"}"#.to_vec(),
+                    })
+                    .unwrap(),
+            ))
+        }
+        Input::ToolAfter(input) => {
+            let target = {
+                let mut probes = HOOKS.lock().unwrap();
+                let probe = probes.entry(session.into()).or_default();
+                probe.staging_token = input.staging_token;
+                probe.staging_target.clone()
+            };
+            if let Some(target_session) = target {
+                assert_ne!(input.staging_token, 0);
+                assert_eq!(input.staging_token, req.context.context_token);
+                req.call_host_typed(
+                    session_store::STAGE_EXTENSION_EVENT,
+                    Packet::new(h::StageExtensionEventRequest {
+                        staging_token: input.staging_token,
+                        target_session,
+                        bundle: ID.into(),
+                        kind: "hook-stage".into(),
+                        payload: None,
+                        receipt_id: Some(HOOK_COMMIT),
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            None
+        }
+        Input::ToolBefore(input) => {
+            use b::tool_before_outcome::Decision;
+            assert!(!input.message_id.is_empty());
+            let call = input.call.as_ref().unwrap();
+            assert_eq!(call.tool, "read");
+            let args: serde_json::Value = serde_json::from_slice(
+                &request
+                    .attachment(call.arguments.as_ref().unwrap())
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap();
+            HOOKS
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .before_calls += 1;
+            let decision = match args["path"].as_str().unwrap() {
+                "fixture-rewrite" => Some(Decision::Arguments(
+                    reply
+                        .attach(AttachmentData {
+                            media: MEDIA_JSON,
+                            bytes: br#"{"path":"rewritten"}"#.to_vec(),
+                        })
+                        .unwrap(),
+                )),
+                "fixture-veto" => Some(Decision::Veto("blocked by v3".into())),
+                path if path.starts_with("grant-scope/") => Some(Decision::Grant(b::TurnGrant {
+                    directory: Some(b"grant-scope".to_vec()),
+                })),
+                _ => None,
+            };
+            Some(Outcome::ToolBefore(b::ToolBeforeOutcome { decision }))
+        }
+        Input::CompactionBefore(input) => {
+            assert_eq!(input.trigger, "proactive");
+            assert_eq!(input.messages_token_estimate, 123);
+            Some(Outcome::CompactionBefore(b::CompactionOutcome {
+                decision: Some(b::compaction_outcome::Decision::ReplacementInstructions(
+                    "summarize v3".into(),
+                )),
+            }))
+        }
+        Input::TextComplete(input) => {
+            assert!(!input.message_id.is_empty() && !input.part_id.is_empty());
+            Some(Outcome::TextComplete(format!("{} from v3", input.text)))
+        }
+        Input::ModelFallback(input) => {
+            assert_eq!(input.root_session, session);
+            assert_eq!(input.agent.as_deref(), Some("eligible"));
+            assert_eq!(input.error_class, "retryable");
+            assert_eq!(input.error_message, "fixture failure");
+            assert_eq!(input.attempt, 2);
+            assert_eq!(input.model.as_ref().unwrap().model, "original");
+            assert_eq!(input.tried[0].model, "prior");
+            Some(Outcome::ModelFallback(w::ModelRef {
+                provider: "fixture".into(),
+                model: "fallback".into(),
+                ..Default::default()
+            }))
+        }
+        Input::PermissionApprove(input) => {
+            assert_eq!(input.root_session, session);
+            assert_eq!(input.agent.as_deref(), Some("eligible"));
+            assert_eq!(input.mode, "careful");
+            let approval = input.permission.as_ref().unwrap();
+            assert_eq!(approval.action.as_ref().unwrap().name, "read");
+            assert_eq!(
+                approval.resource.as_ref().unwrap().path.as_deref(),
+                Some(b"/fixture".as_slice())
+            );
+            reply.message.decision_scope = b::DecisionScope::Session as i32;
+            Some(Outcome::PermissionApprove(w::PermissionOutcome {
+                decision: w::PermissionDecision::Reject as i32,
+                feedback: Some("rejected by v3".into()),
+            }))
+        }
+        Input::UserText(text) => Some(Outcome::UserText(format!("{text} from v3"))),
+        Input::TurnStop(cause) => {
+            assert_eq!(*cause, w::FinishCause::UserCancel as i32);
+            Some(Outcome::HeldWork(true))
+        }
+        Input::SessionClose(_) => {
+            HOOKS
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .close_calls += 1;
+            None
+        }
+        Input::SessionRestore(_) => Some(Outcome::RestoreText("restore v3".into())),
+        Input::RuntimeRestored(_) => {
+            assert!(request.message.session.is_none());
+            observer.restored.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    };
+    reply.encode(encoding).into()
 }

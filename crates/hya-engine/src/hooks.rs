@@ -19,7 +19,7 @@ pub(crate) use activation::{
     activation_hook_for, activation_hook_generation, replace_activation_hooks,
     scope_activation_hooks, scope_optional_activation_hooks,
 };
-pub use chain::{HookChain, HookEntry};
+pub use chain::{HookChain, HookEntry, ScopedHook};
 pub use hya_runtime_abi::{
     HeadlessRunPhase, HookPoint, NativeChatParamsInput, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,

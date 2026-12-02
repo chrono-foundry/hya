@@ -77,6 +77,9 @@
     "receiptId": "18446744073709551615",
     "stagingToken": "18446744073709551615"
   },
+  "hya.native.v3.bundle.CompactionInput": {
+    "messagesTokenEstimate": "18446744073709551615"
+  },
   "hya.native.v3.bundle.ExportRef": {
     "handle": "18446744073709551615"
   },
@@ -383,6 +386,9 @@
   "hya.native.v3.stream.CommitReceipt": {
     "stagingToken": "18446744073709551615",
     "receiptId": "18446744073709551615"
+  },
+  "hya.native.v3.stream.HookObservation": {
+    "handle": "18446744073709551615"
   },
   "hya.native.v3.stream.SessionLifecycle": {
     "watermark": "18446744073709551615"

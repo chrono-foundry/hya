@@ -64,7 +64,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
             );)+
         };
     }
-    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
+    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, CompactionInput, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
     messages!(
         SequenceRange,
         TokenUsage,
@@ -85,7 +85,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
     messages!(handshake: Export, Registration, ConduitDeclaration);
     messages!(host: SessionSummary, ExpectedSequence, ClaimRequest, ClaimLease, ProjectFileChange, ProjectSessionChange, ProjectionView, TodoView, UsageTotals, ProjectedMessage, ReadEventsResponse, ReadExtensionStateResponse, StageExtensionEventRequest, ProjectChangesRequest, StateEntry, PutStateRequest, RenewClaimRequest, ResolvedModelRoute, RunTurnWithAdmissionRequest, SubscribeRequest, GetWatermarksResponse, AdmitResponse, CancelRequest, DrainResponse, JobRef, RegisterJobResponse, AcquireRequest, AcquireResponse, ReleaseRequest, ReadTranscriptResponse, BeforeCompactionRequest, AfterCompactionRequest, FileReservation, PostWriteEffect, ToolEffect, EffectCompletion, RunAgentRequest);
     messages!(provider: HeaderBinding, RequestAuthority, EncodeInput, EncodeSegment, SegmentInvalidation, EncodeRequest, EncodeResponse, OpenDecoderRequest, OpenDecoderResponse, DecodeReadRequest, DecodeReadResponse, ReleaseDecoderRequest, ReleaseEncoderRequest, CatalogPageRequest, CatalogParseRequest, CompactReplyRequest, OAuthCredentialReceipt, OAuthStepResponse, StartRequest, AdvanceRequest, ReleaseRequest, FormField, PostRequest, PostResponse, SaveCredentialRequest);
-    messages!(stream: SessionLifecycle, TransientState, CommitReceipt);
+    messages!(stream: SessionLifecycle, TransientState, CommitReceipt, HookObservation);
     assert!(goldens.is_empty(), "unexercised golden types: {goldens:?}");
 }
 

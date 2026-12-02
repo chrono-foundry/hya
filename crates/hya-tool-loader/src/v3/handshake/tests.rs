@@ -212,6 +212,7 @@ fn append_only_tables_work_in_both_directions() {
             BOOTSTRAP_TIMEOUT,
             &[],
             &mut false,
+            &anchor.get().conduits,
         )
     }
     .unwrap();
@@ -232,6 +233,7 @@ fn append_only_tables_work_in_both_directions() {
                 BOOTSTRAP_TIMEOUT,
                 &[],
                 &mut false,
+                &anchor.get().conduits,
             )
         },
         Err(V3Failure::TableSize { table: "host", .. }),

@@ -46,6 +46,16 @@ pub struct HookInterest {
     pub agents: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "5")]
     pub event_kinds: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "6")]
+    pub hook_point_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub observe_conduit: ::prost::alloc::string::String,
+    #[prost(enumeration = "ChatHistory", tag = "8")]
+    pub chat_history: i32,
+    #[prost(message, optional, tag = "9")]
+    pub chat_fields: ::core::option::Option<super::FieldMask>,
+    #[prost(string, tag = "10")]
+    pub tool_matcher: ::prost::alloc::string::String,
 }
 /// Declared points are fully qualified bundle-owned names. Permission identity is 32 bytes when present.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -58,6 +68,96 @@ pub struct HookRegistration {
     pub permission_identity: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(uint64, optional, tag = "4")]
     pub health_service_handle: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ToolBeforeInput {
+    #[prost(string, tag = "1")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub call: ::core::option::Option<super::ToolInvocation>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ToolBeforeOutcome {
+    #[prost(oneof = "tool_before_outcome::Decision", tags = "1, 2, 3")]
+    pub decision: ::core::option::Option<tool_before_outcome::Decision>,
+}
+/// Nested message and enum types in `ToolBeforeOutcome`.
+pub mod tool_before_outcome {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Decision {
+        #[prost(message, tag = "1")]
+        Arguments(super::super::AttachmentRef),
+        #[prost(string, tag = "2")]
+        Veto(::prost::alloc::string::String),
+        #[prost(message, tag = "3")]
+        Grant(super::TurnGrant),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TurnGrant {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub directory: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactionInput {
+    #[prost(string, tag = "1")]
+    pub trigger: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub messages_token_estimate: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactionOutcome {
+    #[prost(oneof = "compaction_outcome::Decision", tags = "1, 2")]
+    pub decision: ::core::option::Option<compaction_outcome::Decision>,
+}
+/// Nested message and enum types in `CompactionOutcome`.
+pub mod compaction_outcome {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Decision {
+        #[prost(string, tag = "1")]
+        ReplacementInstructions(::prost::alloc::string::String),
+        #[prost(string, tag = "2")]
+        SkipReason(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TextCompleteInput {
+    #[prost(string, tag = "1")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub part_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ModelFallbackInput {
+    #[prost(string, tag = "1")]
+    pub root_session: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    pub agent: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "4")]
+    pub model: ::core::option::Option<super::ModelRef>,
+    #[prost(string, tag = "5")]
+    pub error_class: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub error_message: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "7")]
+    pub attempt: u32,
+    #[prost(message, repeated, tag = "8")]
+    pub tried: ::prost::alloc::vec::Vec<super::ModelRef>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PermissionApproveInput {
+    #[prost(string, tag = "1")]
+    pub root_session: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    pub agent: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    pub mode: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "4")]
+    pub permission: ::core::option::Option<PermissionAskInput>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolAfterInput {
@@ -186,7 +286,7 @@ pub struct InterceptRequest {
     pub point: i32,
     #[prost(
         oneof = "intercept_request::Input",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
     )]
     pub input: ::core::option::Option<intercept_request::Input>,
 }
@@ -218,13 +318,25 @@ pub mod intercept_request {
         SessionRestore(super::super::Empty),
         #[prost(message, tag = "15")]
         RuntimeRestored(super::super::Empty),
+        #[prost(message, tag = "16")]
+        ToolBefore(super::ToolBeforeInput),
+        #[prost(message, tag = "17")]
+        CompactionBefore(super::CompactionInput),
+        #[prost(message, tag = "18")]
+        TextComplete(super::TextCompleteInput),
+        #[prost(message, tag = "19")]
+        ModelFallback(super::ModelFallbackInput),
+        #[prost(message, tag = "20")]
+        PermissionApprove(super::PermissionApproveInput),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InterceptResponse {
+    #[prost(enumeration = "DecisionScope", tag = "16")]
+    pub decision_scope: i32,
     #[prost(
         oneof = "intercept_response::Outcome",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub outcome: ::core::option::Option<intercept_response::Outcome>,
 }
@@ -252,6 +364,16 @@ pub mod intercept_response {
         PendingLine(::prost::alloc::string::String),
         #[prost(string, tag = "10")]
         RestoreText(::prost::alloc::string::String),
+        #[prost(message, tag = "11")]
+        ToolBefore(super::ToolBeforeOutcome),
+        #[prost(message, tag = "12")]
+        CompactionBefore(super::CompactionOutcome),
+        #[prost(string, tag = "13")]
+        TextComplete(::prost::alloc::string::String),
+        #[prost(message, tag = "14")]
+        ModelFallback(super::super::ModelRef),
+        #[prost(message, tag = "15")]
+        PermissionApprove(super::super::PermissionOutcome),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -786,6 +908,64 @@ impl HookMode {
             "HOOK_MODE_UNSPECIFIED" => Some(Self::Unspecified),
             "HOOK_MODE_OBSERVE" => Some(Self::Observe),
             "HOOK_MODE_INTERCEPT" => Some(Self::Intercept),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ChatHistory {
+    ParamsOnly = 0,
+    LastMessage = 1,
+    FullHistory = 2,
+}
+impl ChatHistory {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ParamsOnly => "CHAT_HISTORY_PARAMS_ONLY",
+            Self::LastMessage => "CHAT_HISTORY_LAST_MESSAGE",
+            Self::FullHistory => "CHAT_HISTORY_FULL_HISTORY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CHAT_HISTORY_PARAMS_ONLY" => Some(Self::ParamsOnly),
+            "CHAT_HISTORY_LAST_MESSAGE" => Some(Self::LastMessage),
+            "CHAT_HISTORY_FULL_HISTORY" => Some(Self::FullHistory),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DecisionScope {
+    Call = 0,
+    Turn = 1,
+    Session = 2,
+}
+impl DecisionScope {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Call => "DECISION_SCOPE_CALL",
+            Self::Turn => "DECISION_SCOPE_TURN",
+            Self::Session => "DECISION_SCOPE_SESSION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DECISION_SCOPE_CALL" => Some(Self::Call),
+            "DECISION_SCOPE_TURN" => Some(Self::Turn),
+            "DECISION_SCOPE_SESSION" => Some(Self::Session),
             _ => None,
         }
     }

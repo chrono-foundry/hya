@@ -807,14 +807,19 @@ impl BuiltSessionEngine {
             };
             let (report, _, ()) =
                 tokio::join!(engine.drain_turns(cause, DRAIN_DEADLINE), stops, stop_v3);
-            #[cfg(unix)]
-            futures::future::join_all(
-                v3_generations
-                    .iter()
-                    .map(|generation| generation.shutdown()),
-            )
-            .await;
             engine.runtime_registry().shutdown_sources().await;
+            #[cfg(unix)]
+            futures::future::join_all(v3_generations.iter().map(|loaded| async move {
+                let report = loaded.shutdown().await;
+                if !report.service_errors.is_empty() {
+                    tracing::warn!(
+                        bundle = loaded.description.bundle_id,
+                        ?report,
+                        "native v3 service stop failed"
+                    );
+                }
+            }))
+            .await;
             io_tasks.close();
             io_tasks.wait().await;
             report
@@ -1095,11 +1100,18 @@ async fn build_session_engine_with_mcp_defer(
     let mut native = crate::native_bundles::NativeInstall::default();
     let mut native_v3 = Vec::new();
     #[cfg(unix)]
+    let governor = Arc::new(crate::native_v3::governor::Control::new(
+        settings.admission(),
+        settings.has_stream_override(),
+    ));
+    #[cfg(unix)]
     let mut native_v3_apis = Vec::new();
     #[cfg(unix)]
     let mut native_v3_services = Vec::new();
-    for catalog in &active.installed {
-        for bundle in catalog
+    let mut startup_native_hooks = BTreeMap::new();
+    let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
+    for prepared in &active.installed {
+        for bundle in prepared
             .bundles()
             .iter()
             .filter(|bundle| is_engine_native_bundle(bundle))
@@ -1107,8 +1119,14 @@ async fn build_session_engine_with_mcp_defer(
             if hya_tool_loader::is_v3_bundle(bundle) {
                 #[cfg(unix)]
                 {
-                    let (loaded, regs, services) =
-                        crate::native_v3::load(bundle, &app_host_runtime)?;
+                    let (loaded, regs, services) = crate::native_v3::load_with_governor(
+                        bundle,
+                        &app_host_runtime,
+                        catalog
+                            .bundles()
+                            .is_official(&bundle.identity().id)
+                            .then_some(&governor),
+                    )?;
                     hya_tool_loader::register_v3_tools(&registry, bundle, &loaded)
                         .map_err(anyhow::Error::msg)?;
                     native.add(&app_host_runtime, bundle, regs)?;
@@ -1119,6 +1137,20 @@ async fn build_session_engine_with_mcp_defer(
                             hya_engine::SourceApis::from_provider(apis, provider),
                         ));
                     }
+                    let entries = crate::native_v3::hooks::entries(
+                        bundle,
+                        &loaded,
+                        &app_host_runtime,
+                        !prepared
+                            .bundle_permission_modes(&bundle.identity().id)
+                            .is_empty(),
+                    )?;
+                    for entry in &entries {
+                        app_host_runtime
+                            .declare_native_v3_hook_points(entry.hook().declared_points());
+                        native.hooks.push(entry.clone());
+                    }
+                    startup_native_hooks.insert(bundle.digest().to_owned(), entries);
                     let loaded = Arc::new(loaded);
                     app_host_runtime.register_native_generation(bundle, &loaded);
                     native_v3.push(loaded);
@@ -1160,7 +1192,6 @@ async fn build_session_engine_with_mcp_defer(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
     let command_bundles = active
         .installed
         .iter()
@@ -1219,21 +1250,22 @@ async fn build_session_engine_with_mcp_defer(
     let permission = permissions
         .as_ref()
         .map_or(permission, |config| config.global().clone());
+    let installed_refresh = InstalledBundleRefresh::new(bundle_registry_path())
+        .with_builtin_selection(if options.pure {
+            hya_bundle::BuiltinBundleSelection::bare()
+        } else {
+            builtins
+        })
+        .with_config_file(settings.resolved_config_file())
+        .with_io_tasks(lifecycle.io_tasks.clone())
+        .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
+        .with_host_runtime(app_host_runtime.clone());
+    #[cfg(unix)]
+    let installed_refresh = installed_refresh.with_startup_native_hooks(startup_native_hooks);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
-        crate::ProjectScopeRefresh::new(Arc::new(
-            InstalledBundleRefresh::new(bundle_registry_path())
-                .with_builtin_selection(if options.pure {
-                    hya_bundle::BuiltinBundleSelection::bare()
-                } else {
-                    builtins
-                })
-                .with_config_file(settings.resolved_config_file())
-                .with_io_tasks(lifecycle.io_tasks.clone())
-                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
-                .with_host_runtime(app_host_runtime.clone()),
-        ))
-        .with_project_plugins(project_plugins)
-        .with_permissions(permissions),
+        crate::ProjectScopeRefresh::new(Arc::new(installed_refresh))
+            .with_project_plugins(project_plugins)
+            .with_permissions(permissions),
         reconciler.clone(),
         options.pure,
     )?);
@@ -1252,6 +1284,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_post_write_normalizers(std::mem::take(
             &mut native.registrations.post_write_normalizers,
         ));
+    #[cfg(not(unix))]
     engine.configure_stream_governor(settings.admission())?;
     let engine_builder = engine
         .with_pure_context(options.pure)
@@ -1289,6 +1322,8 @@ async fn build_session_engine_with_mcp_defer(
     );
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
+    #[cfg(unix)]
+    governor.attach(&engine)?;
     native.register_with(&engine)?;
     #[cfg(unix)]
     {

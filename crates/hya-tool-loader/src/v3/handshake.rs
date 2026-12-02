@@ -121,6 +121,7 @@ fn load_entry(
             timeout,
             &interfaces,
             &mut quiesced,
+            &anchor.get().conduits,
         )
     };
     let negotiated = match negotiated {
@@ -139,7 +140,7 @@ fn load_entry(
         registrations,
         request,
     } = negotiated;
-    anchor.get().conduits.activate(table);
+    anchor.get().conduits.activate(table, &inbound.runtime);
     anchor.get().allocating.store(true, Ordering::Release);
     let lifecycle = Lifecycle::new(
         anchor,
@@ -182,6 +183,8 @@ fn load_entry(
         description,
         encoding: request.encoding(),
         registrations,
+        conduits: request.conduits,
+        grants: request.granted,
         lifecycle,
     })
 }
@@ -332,6 +335,7 @@ unsafe fn handshake(
     timeout: Duration,
     host_interfaces: &[(&str, u32, u32)],
     quiesced: &mut bool,
+    conduits: &super::conduit::Conduits,
 ) -> Result<Negotiated, V3Failure> {
     let mut output = ffi::BundleTable {
         abi_major: 0,
@@ -390,7 +394,55 @@ unsafe fn handshake(
                 ),
             ));
         }
-        let request = negotiate(&describe, host_interfaces)?;
+        let mut request = negotiate(&describe, host_interfaces)?;
+        let mut names = HashSet::new();
+        for declaration in &describe.conduits {
+            if declaration.message_type != "hya.native.v3.stream.HookObservation" {
+                continue;
+            }
+            let invalid = || {
+                manifest(
+                    "Describe",
+                    format!("invalid hook conduit {:?}", declaration.name),
+                )
+            };
+            let session_byte_cap = declaration.session_byte_cap;
+            if table.conduit_notify.is_none()
+                || declaration.name.is_empty()
+                || !names.insert(&declaration.name)
+                || declaration.direction != wire::Direction::HostToBundle as i32
+                || !matches!(
+                    declaration.class(),
+                    wire::DeliveryClass::LosslessOrdered | wire::DeliveryClass::Conflatable
+                )
+                || declaration.filter.is_some()
+                || !(1024..=16 * 1024 * 1024).contains(&session_byte_cap)
+            {
+                return Err(invalid());
+            }
+            let global_byte_cap = session_byte_cap * 16;
+            let id = conduits
+                .reserve(ffi::ConduitConfig {
+                    struct_size: size_of::<ffi::ConduitConfig>() as u32,
+                    direction: ffi::HOST_TO_BUNDLE,
+                    delivery_class: declaration.class as u32,
+                    record_kind: 1,
+                    session_byte_cap,
+                    global_byte_cap,
+                    session_record_cap: 256,
+                    global_record_cap: 4096,
+                })
+                .map_err(|_| invalid())?;
+            request.conduits.push(wire::handshake::ConduitGrant {
+                name: declaration.name.clone(),
+                conduit: Some(wire::ConduitRef {
+                    id,
+                    conduit_cap: global_byte_cap,
+                    max_record_bytes: session_byte_cap
+                        - size_of::<ffi::ConduitRecordHeader>() as u64,
+                }),
+            });
+        }
         let registrations = registrations(&describe, providers)?;
         let _: wire::Empty = exchange(
             &table,
