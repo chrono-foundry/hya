@@ -179,7 +179,25 @@ export function hookRegistrationsFrom(hooks: ClaudeHooks): readonly HookRegistra
   return Object.keys(hooks.groups)
     .filter((name) => (hooks.groups[name]?.length ?? 0) > 0)
     .sort()
-    .map((name) => ({ name: name as WireHookName }))
+    .map((name) => {
+      const registration = { name: name as WireHookName }
+      if (name !== "tool.execute.before" && name !== "tool.execute.after") return registration
+      const groups = hooks.groups[name] ?? []
+      if (groups.some(({ matcher }) => matcher.trim() === "" || matcher.trim() === "*")) {
+        return registration
+      }
+      const names = new Set(groups.flatMap(({ matcher }) =>
+        matcher.split("|").map((part) => part.trim()).filter(Boolean),
+      ))
+      // The Claude adapter still checks each command group in its original order.
+      if (names.size === 0 || [...names].some((name) => !/^[-a-zA-Z0-9_.:/]+$/.test(name))) {
+        return registration
+      }
+      for (const [native, claude] of Object.entries(CLAUDE_TOOL_NAMES)) {
+        if (names.has(claude)) names.add(native)
+      }
+      return { ...registration, matcher: [...names].join("|") }
+    })
 }
 
 /** CC matcher matching: `""`/`*` match everything, else `|`-separated names. */
@@ -194,17 +212,18 @@ export function matcherMatches(matcher: string, toolName: string): boolean {
     .includes(toolName)
 }
 
+const CLAUDE_TOOL_NAMES: Readonly<Record<string, string>> = {
+  read: "Read",
+  bash: "Bash",
+  write: "Write",
+  edit: "Edit",
+  glob: "Glob",
+  grep: "Grep",
+}
+
 /** Translate canonical hya builtin names into Claude Code's tool vocabulary. */
 export function claudeToolName(nativeName: string): string {
-  const builtin: Readonly<Record<string, string>> = {
-    read: "Read",
-    bash: "Bash",
-    write: "Write",
-    edit: "Edit",
-    glob: "Glob",
-    grep: "Grep",
-  }
-  return builtin[nativeName] ?? nativeName
+  return CLAUDE_TOOL_NAMES[nativeName] ?? nativeName
 }
 
 /** Build the CC stdin payload for one dispatched hya hook call. */
@@ -249,7 +268,7 @@ export async function runClaudeHookCommand(
     env: pluginRoot === undefined
       ? process.env
       : { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot },
-    stdin: "pipe",
+    stdin: new Blob([JSON.stringify(payload)]),
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -257,9 +276,6 @@ export async function runClaudeHookCommand(
     process_.kill()
   }, hook.timeoutSeconds * 1000)
   try {
-    process_.stdin.write(JSON.stringify(payload))
-    await process_.stdin.flush()
-    process_.stdin.end()
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(process_.stdout).text(),
       new Response(process_.stderr).text(),

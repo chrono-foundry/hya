@@ -4,6 +4,7 @@ import path from "node:path"
 
 import { runChatParamsHooks } from "../src/chat_params_hooks"
 import { runToolExecuteAfterHooks, runToolExecuteBeforeHooks } from "../src/hooks"
+import { hookRegistrationsFrom } from "../src/registration"
 import { loadExtensionContributions } from "../src/loader/init"
 import type { ExtensionHooks } from "../src/loader/init"
 import {
@@ -469,4 +470,81 @@ test("a scalar-only full_history hook shares read-only history and gets a privat
   expect(Object.isFrozen(seen?.tools[0]?.input_schema)).toBe(true)
   expect(extra["x-test"]).toBe("original")
   expect(reply).toEqual({ outcome: "continue", patch: { system: "edited" } })
+})
+
+test("routes each matcher to its handlers and returns a scoped grant", async () => {
+  const hooks: ExtensionHooks[] = [
+    {
+      "tool.execute.before.registration": { matcher: "read", cache_grants: true },
+      "tool.execute.before": () => ({ outcome: "grant", directory: "docs" }),
+    },
+    {
+      "tool.execute.before.registration": { matcher: "edit|write" },
+      "tool.execute.before": () => ({ outcome: "veto", reason: "read-only workspace" }),
+    },
+  ]
+  const params = { session: "s", message: "m", call: "c", input: {} }
+  expect(await runToolExecuteBeforeHooks(hooks, { ...params, tool: "read", matcher: "read" }))
+    .toEqual({ outcome: "grant", directory: "docs" })
+  expect(await runToolExecuteBeforeHooks(hooks, { ...params, tool: "write", matcher: "edit|write" }))
+    .toEqual({ outcome: "veto", reason: "read-only workspace" })
+})
+
+test("null matchers register as wildcards and dispatch at both tool hook points", async () => {
+  const result = { status: "ok" as const, output: "original", time_ms: 0 }
+  const hooks: ExtensionHooks[] = [{
+    "tool.execute.before.registration": { matcher: null },
+    "tool.execute.before": () => ({ outcome: "veto", reason: "wildcard guard" }),
+    "tool.execute.after.registration": { matcher: null },
+    "tool.execute.after": () => ({ ...result, output: "wildcard after" }),
+  }]
+  expect(hookRegistrationsFrom(hooks)).toEqual([
+    { name: "tool.execute.before", registration_id: "0" },
+    { name: "tool.execute.after", registration_id: "0" },
+  ])
+  const params = { session: "s", message: "m", call: "c", tool: "read", input: {} }
+  expect(await runToolExecuteBeforeHooks(hooks, params))
+    .toEqual({ outcome: "veto", reason: "wildcard guard" })
+  expect(await runToolExecuteAfterHooks(hooks, { ...params, matcher: null, result }))
+    .toEqual({ outcome: "continue", result: { ...result, output: "wildcard after" } })
+})
+
+test("overlapping registrations keep earlier vetoes ahead of later identical matchers", async () => {
+  const calls: string[] = []
+  const hooks: ExtensionHooks[] = [
+    {
+      "tool.execute.before.registration": { matcher: "r*" },
+      "tool.execute.before": () => { calls.push("A"); return { input: "A" } },
+    },
+    {
+      "tool.execute.before.registration": { matcher: "*" },
+      "tool.execute.before": ({ input }: { input: unknown }) => {
+        calls.push("B")
+        expect(input).toBe("A")
+        return { outcome: "veto", reason: "B" }
+      },
+    },
+    {
+      "tool.execute.before.registration": { matcher: "r*" },
+      "tool.execute.before": () => { calls.push("C"); return { outcome: "veto", reason: "C" } },
+    },
+  ]
+  const registrations = hookRegistrationsFrom(hooks)
+  expect(registrations.map(({ matcher, registration_id }) => [matcher, registration_id])).toEqual([
+    ["r*", "0"], ["*", "1"], ["r*", "2"],
+  ])
+  let input: unknown = {}
+  let veto: string | undefined
+  for (const { matcher, registration_id } of registrations) {
+    const result = await runToolExecuteBeforeHooks(hooks, {
+      session: "s", message: "m", call: "c", tool: "read", input, matcher, registration_id,
+    })
+    if (result.outcome === "veto") {
+      veto = result.reason
+      break
+    }
+    if (result.outcome === "continue") input = result.input
+  }
+  expect(veto).toBe("B")
+  expect(calls).toEqual(["A", "B"])
 })

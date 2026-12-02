@@ -33,7 +33,7 @@ use super::turn::tool_gate::{call_effects, execute_body};
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
 use crate::TurnBinding;
 use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
-use crate::hooks::HookChain;
+use crate::hooks::{HookChain, TurnHookGrants};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::ToolResultBatch;
 
@@ -54,6 +54,7 @@ pub(super) struct TurnNestedTools {
     pub(super) activation_hooks: Option<Arc<HookChain>>,
     pub(super) before_hooks: Option<Arc<HookChain>>,
     pub(super) after_hooks: Option<Arc<HookChain>>,
+    pub(super) hook_grants: TurnHookGrants,
     pub(super) shell_jobs: TaskTracker,
     pub(super) parent_reservation: Arc<std::sync::Mutex<std::sync::Weak<ToolReservation>>>,
     /// Canonical name of the calling tool.
@@ -121,7 +122,12 @@ impl NestedTools for TurnNestedTools {
         }
         self.release_leaf();
         let call = ToolCallId::new();
-        let hook_context = ToolHookContext {
+        let mut hook_context = ToolHookContext {
+            effect: self
+                .before_hooks
+                .as_ref()
+                .filter(|hooks| hooks.needs_before_effects(name, false))
+                .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class),
             session: self.session,
             message: self.message,
             call,
@@ -135,7 +141,9 @@ impl NestedTools for TurnNestedTools {
             let rewritten = tokio::select! {
                 biased;
                 () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
-                result = hook_context.apply_tool_execute_before_hooks(hooks, input) => result,
+                result = hook_context.apply_tool_execute_before_hooks(
+                    hooks, input, &self.hook_grants, self.binding.workdir(),
+                ) => result,
             };
             if self
                 .activation_hooks
@@ -167,7 +175,15 @@ impl NestedTools for TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
-        let input_for_after = self.after_hooks.as_ref().map(|_| input.clone());
+        hook_context.effect = self
+            .after_hooks
+            .as_ref()
+            .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class);
+        let mut after_hooks = self
+            .after_hooks
+            .as_deref()
+            .filter(|hooks| hooks.has_tool_after(name, hook_context.effect));
+        let mut input_for_after = after_hooks.map(|_| input.clone());
         let mut input = input;
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
@@ -239,8 +255,29 @@ impl NestedTools for TurnNestedTools {
         }
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut capture = Some(capture);
+        let parallel_replacement = if after_hooks
+            .is_some_and(|hooks| !hooks.needs_ordered_tool_after(name, hook_context.effect))
+        {
+            hook_context
+                .apply_tool_execute_after_hooks(
+                    after_hooks
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after hooks")),
+                    None,
+                    input_for_after
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after input")),
+                    &result,
+                    time_ms,
+                    false,
+                    &ctx.cancel,
+                )
+                .await
+        } else {
+            None
+        };
         // File history still belongs to the outer transcript part.
-        let mut pre_capture = if self.after_hooks.is_none() {
+        let mut pre_capture = if after_hooks.is_none() {
             Some(
                 Box::pin(
                     capture
@@ -269,12 +306,12 @@ impl NestedTools for TurnNestedTools {
         let notices = result
             .as_ref()
             .map_or(Notices::Allowed, |output| resolved.tool.notices(output));
-        let replacement = match (self.after_hooks.as_deref(), input_for_after) {
+        let replacement = match (after_hooks, input_for_after) {
             (Some(hooks), Some(input)) => {
                 hook_context
                     .apply_tool_execute_after_hooks(
                         hooks,
-                        &staged_guard,
+                        Some(&staged_guard),
                         input,
                         &result,
                         time_ms,
@@ -284,7 +321,7 @@ impl NestedTools for TurnNestedTools {
                     )
                     .await
             }
-            _ => None,
+            _ => parallel_replacement,
         };
         let (blobs, changed, stamps) = match pre_capture.take() {
             Some(captured) => captured,
@@ -668,6 +705,7 @@ mod tests {
             activation_hooks: None,
             before_hooks: None,
             after_hooks: None,
+            hook_grants: TurnHookGrants::default(),
             shell_jobs: TaskTracker::new(),
             parent_reservation: Default::default(),
             caller: "code-mode__run".to_string(),

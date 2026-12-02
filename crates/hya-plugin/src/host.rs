@@ -114,6 +114,32 @@ impl PreparedPlugin {
         serde_json::from_value(reply).map_err(|error| error.to_string())
     }
 
+    /// Track an accepted observation, or return `None` when shutdown has closed admission.
+    pub fn track_observation(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let observations = self
+            .conn
+            .tool_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!observations.is_closed()).then(|| observations.token())
+    }
+
+    /// Deliver best-effort observation to the connected process.
+    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
+        let client = self
+            .conn
+            .lock_live()
+            .as_ref()
+            .map(|live| live.client.clone())
+            .ok_or_else(|| PluginError::Closed.to_string())?;
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        client
+            .call_observation(&hook.method(), params, self.conn.timeout)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// Deliver a notification-style hook and log any failure.
     pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
         let value = match serde_json::to_value(params) {
@@ -215,6 +241,7 @@ pub(crate) struct PluginConn {
     stopped: AtomicBool,
     activation_loss: Option<tokio_util::sync::CancellationToken>,
     declaration_drift: AtomicBool,
+    tool_observations: std::sync::Mutex<tokio_util::task::TaskTracker>,
     event_tx: mpsc::Sender<Envelope>,
     event_drops: AtomicU64,
     #[cfg(test)]
@@ -249,6 +276,10 @@ impl Drop for PluginConn {
 impl PluginConn {
     async fn shutdown(&self, force: bool) -> Result<(), PluginError> {
         self.stopped.store(true, Ordering::Relaxed);
+        let observations = self.close_tool_observations();
+        if !force {
+            observations.wait().await;
+        }
         let _connecting = self.connecting.lock().await;
         let task = self
             .event_task
@@ -267,6 +298,15 @@ impl PluginConn {
             }
         }
         Ok(())
+    }
+
+    fn close_tool_observations(&self) -> tokio_util::task::TaskTracker {
+        let observations = self
+            .tool_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observations.close();
+        observations.clone()
     }
 
     pub(crate) fn is_activation(&self) -> bool {
@@ -622,6 +662,7 @@ impl PluginHost {
     pub fn stop_now(&self) {
         for conn in &self.plugins {
             conn.stopped.store(true, Ordering::Relaxed);
+            conn.close_tool_observations();
             if let Some(task) = conn
                 .event_task
                 .lock()
@@ -1108,10 +1149,20 @@ for line in sys.stdin:
                     HookRegistration {
                         scope: Default::default(),
                         name: HookName::PermissionAsk.into(),
+                        mode: None,
+                        matcher: None,
+                        cache_grants: None,
+                        registration_id: None,
+                        parallel: None,
                     },
                     HookRegistration {
                         scope: Default::default(),
                         name: HookName::CommandExecuteBefore.into(),
+                        mode: None,
+                        matcher: None,
+                        cache_grants: None,
+                        registration_id: None,
+                        parallel: None,
                     },
                 ],
                 tools: vec![

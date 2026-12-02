@@ -1590,10 +1590,20 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
             HookRegistration {
                 scope: Default::default(),
                 name: HookName::Event.into(),
+                mode: None,
+                matcher: None,
+                cache_grants: None,
+                registration_id: None,
+                parallel: None,
             },
             HookRegistration {
                 scope: Default::default(),
                 name: HookName::Event.into(),
+                mode: None,
+                matcher: None,
+                cache_grants: None,
+                registration_id: None,
+                parallel: None,
             },
         ],
     );
@@ -1861,10 +1871,20 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
         HookRegistration {
             scope: Default::default(),
             name: HookName::ToolExecuteBefore.into(),
+            mode: None,
+            matcher: None,
+            cache_grants: None,
+            registration_id: None,
+            parallel: None,
         },
         HookRegistration {
             scope: Default::default(),
             name: HookName::Event.into(),
+            mode: None,
+            matcher: None,
+            cache_grants: None,
+            registration_id: None,
+            parallel: None,
         },
     ];
     assert!(validate_bundle_sidecar_hooks(&ord_binding, "alpha", &regs).is_ok());
@@ -1899,6 +1919,11 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
         &[HookRegistration {
             scope: Default::default(),
             name: HookName::Event.into(),
+            mode: None,
+            matcher: None,
+            cache_grants: None,
+            registration_id: None,
+            parallel: None,
         }],
     )
     .await;

@@ -51,6 +51,7 @@ pub(super) async fn connect_one(
         stopped: std::sync::atomic::AtomicBool::new(false),
         activation_loss,
         declaration_drift: std::sync::atomic::AtomicBool::new(false),
+        tool_observations: Default::default(),
         event_tx,
         event_drops: std::sync::atomic::AtomicU64::new(0),
         #[cfg(test)]

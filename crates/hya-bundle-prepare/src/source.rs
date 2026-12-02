@@ -463,6 +463,8 @@ pub(crate) struct SourceHookEntry {
     pub event: String,
     #[serde(default)]
     pub matcher: Option<String>,
+    #[serde(default)]
+    pub mode: Option<hya_tool::hook_matcher::HookMode>,
     pub handler: SourceHookHandler,
     #[serde(default)]
     pub failure_mode: Option<SourceHookFailureMode>,

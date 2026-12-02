@@ -505,3 +505,313 @@ for line in sys.stdin:
     assert_eq!(text, "prompt native-1 js native-2");
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn matcher_registrations_filter_rpc_and_fold_in_order() {
+    use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    params = msg["params"]
+    if method == "initialize":
+        result = {
+            "protocol_version": 1,
+            "plugin": {"id": "matched", "version": "0.1.0", "kind": "rust"},
+            "hooks": [
+                {"name": "tool.execute.before", "matcher": "r*", "registration_id": "first"},
+                {"name": "tool.execute.before", "matcher": "read|grep", "mode": "intercept"},
+                {"name": "tool.execute.before", "matcher": "r*", "registration_id": "third"},
+                {"name": "tool.execute.after", "matcher": "* && notices == true"},
+            ],
+        }
+    elif method == "hook/tool.execute.before":
+        assert params["tool"] == "read", params
+        if params.get("registration_id") == "first":
+            assert params["matcher"] == "r*", params
+            result = {"outcome": "continue", "input": {"rewritten": True}}
+        else:
+            assert params["matcher"] == "read|grep" and "registration_id" not in params, params
+            assert params["input"]["rewritten"], params
+            result = {"outcome": "veto", "reason": "second matcher"}
+    elif method == "hook/tool.execute.after":
+        assert params["notices"] and params["result"]["status"] == "ok", params
+        assert params["matcher"] == "* && notices == true", params
+        result = {"outcome": "continue", "result": {"status": "ok", "output": "notice", "time_ms": 0}}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+    let host =
+        Arc::new(PluginHost::connect_all(vec![py_spec("matched", script)], host_info()).await);
+    assert_eq!(host.len(), 1);
+    let adapter = PluginHostAdapter::new(host);
+    let before = NativeToolBeforeInput {
+        session: SessionId::new(),
+        message: MessageId::new(),
+        call: ToolCallId::new(),
+        tool: "bash".into(),
+        input: json!({}),
+    };
+    assert_eq!(
+        adapter.tool_execute_before(before.clone()).await.unwrap(),
+        NativeToolBeforeOutcome::Continue { input: json!({}) },
+    );
+    assert_eq!(
+        adapter
+            .tool_execute_before(NativeToolBeforeInput {
+                tool: "read".into(),
+                ..before.clone()
+            })
+            .await
+            .unwrap(),
+        NativeToolBeforeOutcome::Veto {
+            reason: "second matcher".into()
+        },
+    );
+    let after = NativeToolAfterInput {
+        session: before.session,
+        message: before.message,
+        call: before.call,
+        tool: before.tool,
+        input: before.input,
+        result: NativeToolResult::Ok {
+            output: json!("original"),
+            time_ms: 0,
+        },
+        notices: false,
+    };
+    let NativeToolAfterOutcome::Continue { result } =
+        adapter.tool_execute_after(after.clone()).await.unwrap();
+    assert_eq!(result, after.result);
+    let NativeToolAfterOutcome::Continue { result } = adapter
+        .tool_execute_after(NativeToolAfterInput {
+            notices: true,
+            ..after
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        NativeToolResult::Ok {
+            output: json!("notice"),
+            time_ms: 0
+        }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn graceful_shutdown_delivers_queued_observations_before_the_handshake() {
+    let workdir = tempfile::tempdir().unwrap();
+    let receipt = workdir.path().join("shutdown-count");
+    let script = r#"
+import json, os, sys
+received = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    result = {}
+    if method == "initialize":
+        result = {
+            "protocol_version": 1,
+            "plugin": {"id": "observer-drain", "version": "1", "kind": "rust"},
+            "hooks": [{"name": "tool.execute.before", "mode": "observe"}],
+        }
+    elif method == "hook/tool.execute.before":
+        received.append(msg["params"]["input"])
+    elif method == "shutdown":
+        with open(os.environ["HYA_DRAIN_RECEIPT"], "w") as f:
+            json.dump(received, f)
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    if method == "shutdown":
+        break
+"#;
+    let mut spec = py_spec("observer-drain", script);
+    spec.env.insert(
+        "HYA_DRAIN_RECEIPT".into(),
+        receipt.to_string_lossy().into_owned(),
+    );
+    let host = Arc::new(PluginHost::connect_all(vec![spec], host_info()).await);
+    assert_eq!(host.len(), 1);
+    let adapter = PluginHostAdapter::new(host.clone());
+    for index in 0..32 {
+        let input = NativeToolBeforeInput {
+            session: SessionId::new(),
+            message: MessageId::new(),
+            call: ToolCallId::new(),
+            tool: "read".into(),
+            input: json!(index),
+        };
+        assert_eq!(
+            adapter.tool_execute_before(input).await.unwrap(),
+            NativeToolBeforeOutcome::Continue {
+                input: json!(index)
+            },
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(10), host.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<u32>>(&std::fs::read(receipt).unwrap()).unwrap(),
+        (0..32).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
+    use hya_engine::hooks::{HookChain, HookEntry};
+    use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+    use hya_proto::{SessionKind, ToolSchema};
+    use hya_provider::ProviderRouter;
+    use hya_provider_test_support::{FakeProvider, FakeStep};
+    use hya_tool::{
+        PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    };
+    use serde_json::Value;
+    use tokio::sync::Barrier;
+
+    struct ParallelReads(Barrier);
+    #[async_trait::async_trait]
+    impl Tool for ParallelReads {
+        fn name(&self) -> &str {
+            "read"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "read".into(),
+                description: "Read a test path".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+            }
+        }
+
+        async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            self.0.wait().await;
+            Ok(input)
+        }
+    }
+
+    // Hold the first reply while the stdio loop stays ready to accept a second request.
+    let script = r#"
+import json, os, sys, threading
+second = threading.Event()
+first = None
+output = threading.Lock()
+def reply(msg, result):
+    with output:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+def complete(msg, overlap):
+    reply(msg, {"outcome": "continue", "result": {"status": "ok", "output": {"overlap": overlap}}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialize":
+        hook = {"name": "tool.execute.after"}
+        if os.environ["HYA_PARALLEL_AFTER"] == "1":
+            hook["parallel"] = True
+        reply(msg, {"protocol_version": 1,
+            "plugin": {"id": "after-order", "version": "1", "kind": "rust"}, "hooks": [hook]})
+    elif method == "hook/tool.execute.after":
+        if first is None:
+            first = threading.Thread(target=lambda msg=msg: complete(msg, second.wait(1)))
+            first.start()
+        else:
+            second.set()
+            complete(msg, None)
+    elif method == "shutdown":
+        first.join()
+        reply(msg, {})
+        break
+"#;
+    for parallel in [false, true] {
+        let mut spec = py_spec("after-order", script);
+        spec.env.insert(
+            "HYA_PARALLEL_AFTER".into(),
+            if parallel { "1" } else { "0" }.into(),
+        );
+        let host = Arc::new(PluginHost::connect_all(vec![spec], host_info()).await);
+        assert_eq!(host.len(), 1);
+        let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
+        let tools = Arc::new(ToolRegistry::default());
+        tools
+            .register_with_permission(
+                Arc::new(ParallelReads(Barrier::new(2))),
+                ToolPermission::ReadOnly,
+            )
+            .unwrap();
+        let provider = Arc::new(FakeProvider::scripted_turns(vec![
+            ["a", "b"]
+                .into_iter()
+                .map(|path| FakeStep::ToolCall {
+                    name: "read".into(),
+                    input: json!({"path": path}),
+                })
+                .collect(),
+            vec![FakeStep::Text("done".into())],
+        ]));
+        let workdir = tempfile::tempdir().unwrap();
+        let runtime = crate::support::test_runtime(tools, &[]);
+        let engine = SessionEngine::new(
+            hya_store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(provider)),
+            runtime,
+            PermissionPlane::new(PermissionRules::default()).0,
+            EventBus::default(),
+        )
+        .with_hook_chain(HookChain::new(vec![HookEntry::retaining(
+            adapter.clone(),
+            adapter,
+        )]));
+        let agent = AgentSpec {
+            name: hya_engine::MAIN_AGENT_ID.into(),
+            model: "fake".into(),
+            workdir: workdir.path().to_owned(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: agent.workdir.display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.run_turn(session, &agent, tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let outputs: Vec<_> = engine
+            .replay(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| {
+                if let Event::ToolResult { output, .. } = e.event {
+                    Some(output)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(
+            outputs
+                .iter()
+                .any(|output| output["overlap"] == json!(parallel)),
+            "{outputs:?}"
+        );
+        host.shutdown().await.unwrap();
+    }
+}

@@ -121,6 +121,10 @@ struct BundleOwner {
 }
 
 impl hya_engine::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
+        self.plugin.as_ref().map(|plugin| plugin.tool_hooks.clone())
+    }
+
     fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
         self.plugin
             .as_deref()

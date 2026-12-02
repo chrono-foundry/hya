@@ -4,12 +4,16 @@
 //! or a core built-in) is an [`hya_runtime_abi::NativeHook`]. A [`HookChain`]
 //! holds [`HookEntry`] values in dispatch order; an entry adds the scope (which
 //! hook names it admits, whether it sees events) and keeps its source alive.
-//! The `hya-runtime-abi` input and outcome types are the only hook payloads.
+//! Tool hooks share immutable payloads through the host dispatch model.
 
 use hya_provider::ProviderError;
 
 mod activation;
 mod chain;
+mod tool;
+pub use hya_tool::hook_matcher::{HookMatcher, HookMode};
+pub(crate) use tool::TurnHookGrants;
+pub use tool::{BeforeHookOutcome, HostHook, HostToolHook};
 
 pub(crate) use activation::{
     activation_hook_for, activation_hook_generation, replace_activation_hooks,

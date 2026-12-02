@@ -5,13 +5,90 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_engine::SessionEngine;
-use hya_engine::hooks::{HookChain, HookEntry};
+use hya_engine::hooks::{HookChain, HookEntry, HookMatcher, HookMode, HookPoint, HostToolHook};
 use hya_runtime_abi::{
     HostRuntime, NativeBundleApiHandler, NativeRegistrations, NativeService, ProjectionReducer,
     ScopedHostRuntime,
 };
 
 use crate::host_runtime::AppHostRuntime;
+
+struct NativeToolHint {
+    target: String,
+    point: HookPoint,
+    mode: HookMode,
+    matcher: HookMatcher,
+}
+
+fn tool_hook_hints(
+    bundle: &hya_bundle::Bundle,
+) -> Result<Vec<NativeToolHint>, hya_bundle::BundleError> {
+    #[derive(serde::Deserialize)]
+    struct Descriptor {
+        #[serde(default)]
+        hooks: Vec<DescriptorHook>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct DescriptorHook {
+        event: String,
+        mode: Option<HookMode>,
+        matcher: Option<String>,
+        handler: Handler,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Handler {
+        Native {
+            target: String,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    let mut hints = Vec::new();
+    for resource in bundle.hooks() {
+        let Some(point @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
+            HookPoint::from_name(&resource.local_id)
+        else {
+            continue;
+        };
+        let invalid = |detail: String| hya_bundle::BundleError::InvalidManifest {
+            source_name: bundle.identity().id.clone(),
+            detail: format!("hook descriptor `{}`: {detail}", resource.source_path),
+        };
+        let descriptor: Descriptor = if resource.source_path.ends_with(".json") {
+            serde_json::from_str(&resource.content).map_err(|error| invalid(error.to_string()))?
+        } else if resource.source_path.ends_with(".yaml") || resource.source_path.ends_with(".yml")
+        {
+            serde_norway::from_str(&resource.content).map_err(|error| invalid(error.to_string()))?
+        } else {
+            continue;
+        };
+        for entry in descriptor.hooks {
+            if entry.event != point.name() {
+                continue;
+            }
+            if (entry.mode.is_some() || entry.matcher.is_some())
+                && let Handler::Native { target } = entry.handler
+            {
+                let matcher = HookMatcher::parse(
+                    entry.matcher.as_deref().unwrap_or("*"),
+                    point == HookPoint::ToolExecuteAfter,
+                )
+                .map_err(|error| invalid(error.into()))?;
+                hints.push(NativeToolHint {
+                    target,
+                    point,
+                    matcher,
+                    mode: entry.mode.unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(hints)
+}
 
 /// Registrations collected from the loaded native bundles, before the engine
 /// exists. Tools are already in the tool registry.
@@ -35,6 +112,7 @@ impl NativeInstall {
     ) -> Result<(), hya_bundle::BundleError> {
         let bundle_id = bundle.identity().id.as_str();
         let scope = hya_bundle::native_chat_params_scope(bundle)?;
+        let hints = tool_hook_hints(bundle)?;
         let NativeRegistrations {
             tools: _,
             rewriters,
@@ -50,6 +128,21 @@ impl NativeInstall {
             providers: _,
             post_write_normalizers,
         } = regs;
+        for hint in &hints {
+            if !hooks
+                .iter()
+                .any(|hook| hook.id() == hint.target && hook.hook_points().contains(&hint.point))
+            {
+                return Err(hya_bundle::BundleError::InvalidManifest {
+                    source_name: bundle_id.to_owned(),
+                    detail: format!(
+                        "hook target `{}` does not register {}",
+                        hint.target,
+                        hint.point.name()
+                    ),
+                });
+            }
+        }
         crate::startup_trace::mark(
             "native_bundle",
             Some(
@@ -63,8 +156,43 @@ impl NativeInstall {
         );
         self.registrations.rewriters.extend(rewriters);
         for hook in hooks {
-            self.hooks
-                .push(HookEntry::new(hook).with_chat_params_scope(scope));
+            let entry = HookEntry::new(hook.clone()).with_chat_params_scope(scope);
+            if !hints.iter().any(|hint| hint.target == hook.id()) {
+                self.hooks.push(entry);
+                continue;
+            }
+            let mut registered = Vec::new();
+            for &point in hook.hook_points() {
+                if !matches!(
+                    point,
+                    HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter
+                ) {
+                    continue;
+                }
+                let start = registered.len();
+                registered.extend(
+                    hints
+                        .iter()
+                        .filter(|hint| hint.target == hook.id() && hint.point == point)
+                        .map(|hint| {
+                            HostToolHook::native(
+                                point,
+                                hint.matcher.clone(),
+                                hint.mode,
+                                hook.clone(),
+                            )
+                        }),
+                );
+                if registered.len() == start {
+                    registered.push(HostToolHook::native(
+                        point,
+                        HookMatcher::default(),
+                        HookMode::Intercept,
+                        hook.clone(),
+                    ));
+                }
+            }
+            self.hooks.push(entry.with_tool_hooks(registered.into()));
         }
         self.registrations
             .uri_schema_handlers
@@ -152,6 +280,54 @@ mod tests {
     use hya_store::SessionStore;
     use hya_tool::{PermissionPlane, PermissionRules};
     use serde_json::Value;
+
+    #[test]
+    fn prepared_native_tool_descriptor_preserves_mode_and_predicate() {
+        use hya_bundle::{BundleSource, SourceFile};
+        let bundle = r#"
+kind: Bundle
+schema_version: 2
+identity: { id: acme/notifier, version: 1.0.0, publisher: acme }
+runtime: { kind: native, abi_version: 2, capabilities: [hooks] }
+resources:
+  hooks: [{ id: tool.execute.after, path: hook.yaml }]
+"#;
+        let descriptor = r#"
+hooks:
+  - event: tool.execute.after
+    mode: intercept
+    matcher: "* && notices == true"
+    handler: { kind: native, target: notifier }
+"#;
+        let prepare = |descriptor: &str| {
+            hya_bundle_prepare::prepare_package(BundleSource::new(
+                "native-tool-hook",
+                vec![
+                    SourceFile::new("bundle.yaml", bundle.as_bytes().to_vec()),
+                    SourceFile::new("hook.yaml", descriptor.as_bytes().to_vec()),
+                ],
+            ))
+        };
+        let catalog = prepare(descriptor).unwrap();
+        let hints = tool_hook_hints(&catalog.bundles()[0]).unwrap();
+        let [hint] = hints.as_slice() else {
+            panic!("expected one tool hook hint")
+        };
+        assert_eq!(hint.target, "notifier");
+        assert_eq!(hint.point, HookPoint::ToolExecuteAfter);
+        assert_eq!(hint.mode, HookMode::Intercept);
+        assert!(hint.matcher.matches_tool("any_tool", None));
+        assert!(hint.matcher.matches_notices(true));
+        assert!(!hint.matcher.matches_notices(false));
+
+        assert!(prepare(&descriptor.replace("notices == true", "notices == maybe")).is_err());
+        let placeholder = prepare("{}").unwrap();
+        assert!(
+            tool_hook_hints(&placeholder.bundles()[0])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn prepared_native_chat_scope_reaches_hook_and_unchanged_arrays_stay_in_place() {

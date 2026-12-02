@@ -198,7 +198,7 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                     .binding
                     .sidecar_hook_view(&self.stable_agent_id, adapter.clone())
                     .map_err(CoreError::bundle)?
-                    .map(|entry| entry.with_chat_params_hook(adapter));
+                    .map(|entry| entry.with_tool_hooks(adapter.tool_hooks.clone()).with_chat_params_hook(adapter));
                 Ok(ActivationBindings { tools, hooks })
             },
         ).await?;

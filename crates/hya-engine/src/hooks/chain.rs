@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use hya_tool::{Action, Decision, Resource};
+use hya_tool::{Action, Decision, Resource, effects::EffectClass};
 use serde_json::Value;
 
 use super::*;
@@ -20,6 +20,7 @@ pub struct HookEntry {
     _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
     chat_params_scope: ChatParamsScope,
     chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
+    tool_hooks: Option<Arc<[HostToolHook]>>,
 }
 
 impl HookEntry {
@@ -34,6 +35,7 @@ impl HookEntry {
             _owner: None,
             chat_params_scope: ChatParamsScope::default(),
             chat_params_hook: None,
+            tool_hooks: None,
         }
     }
 
@@ -58,7 +60,9 @@ impl HookEntry {
     /// Keep `owner` (the source process handle) alive with the entry.
     #[must_use]
     pub fn retaining(hook: Arc<dyn NativeHook>, owner: Arc<dyn crate::RuntimeSourceOwner>) -> Self {
+        let tool_hooks = owner.tool_hooks();
         Self {
+            tool_hooks,
             _owner: Some(owner),
             ..Self::new(hook)
         }
@@ -91,6 +95,13 @@ impl HookEntry {
     #[must_use]
     pub fn with_chat_params_hook(mut self, hook: Arc<dyn ChatParamsHook>) -> Self {
         self.chat_params_hook = Some(hook);
+        self
+    }
+
+    /// Use explicit host registrations for tool dispatch on this entry.
+    #[must_use]
+    pub fn with_tool_hooks(mut self, hooks: Arc<[HostToolHook]>) -> Self {
+        self.tool_hooks = Some(hooks);
         self
     }
 
@@ -141,6 +152,11 @@ impl HookEntry {
 #[derive(Clone, Default)]
 pub struct HookChain {
     entries: Vec<HookEntry>,
+}
+
+enum AfterEntry<'a> {
+    Host(&'a HostToolHook),
+    Native(&'a Arc<dyn NativeHook>),
 }
 
 fn warn(hook: &dyn NativeHook, point: &str, error: &HostError) {
@@ -417,27 +433,147 @@ impl HookChain {
     /// `tool.execute.before`: rewrites arguments; the first veto wins.
     pub async fn tool_execute_before(
         &self,
-        mut input: NativeToolBeforeInput,
+        input: NativeToolBeforeInput,
     ) -> NativeToolBeforeOutcome {
-        for hook in self.matching(HookPoint::ToolExecuteBefore) {
-            match hook.tool_execute_before(input.clone()).await {
-                Ok(NativeToolBeforeOutcome::Continue { input: next }) => input.input = next,
-                Ok(veto @ NativeToolBeforeOutcome::Veto { .. }) => return veto,
-                Err(error) => warn(hook.as_ref(), "tool.execute.before", &error),
+        self.dispatch_tool_before(
+            input,
+            None,
+            &TurnHookGrants::default(),
+            std::path::Path::new("."),
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_tool_before(
+        &self,
+        input: NativeToolBeforeInput,
+        effect: Option<EffectClass>,
+        cache: &TurnHookGrants,
+        workdir: &std::path::Path,
+    ) -> NativeToolBeforeOutcome {
+        let mut shared = Arc::new(input);
+        for entry in &self.entries {
+            if !entry.handles(HookPoint::ToolExecuteBefore) {
+                continue;
+            }
+            if let Some(hooks) = &entry.tool_hooks {
+                for hook in hooks
+                    .iter()
+                    .filter(|hook| hook.handles(HookPoint::ToolExecuteBefore))
+                {
+                    if !hook.matches(&shared.tool, effect, None) {
+                        continue;
+                    }
+                    match hook.before(&shared, cache, effect, workdir).await {
+                        BeforeHookOutcome::Rewrite(input) => {
+                            Arc::make_mut(&mut shared).input = input
+                        }
+                        BeforeHookOutcome::Veto(reason) => {
+                            return NativeToolBeforeOutcome::Veto { reason };
+                        }
+                        BeforeHookOutcome::Continue | BeforeHookOutcome::Grant { .. } => {}
+                    }
+                }
+            } else {
+                match entry.hook.tool_execute_before((*shared).clone()).await {
+                    Ok(NativeToolBeforeOutcome::Continue { input }) => {
+                        Arc::make_mut(&mut shared).input = input
+                    }
+                    Ok(veto @ NativeToolBeforeOutcome::Veto { .. }) => return veto,
+                    Err(error) => warn(entry.hook.as_ref(), "tool.execute.before", &error),
+                }
             }
         }
-        NativeToolBeforeOutcome::Continue { input: input.input }
+        NativeToolBeforeOutcome::Continue {
+            input: Arc::unwrap_or_clone(shared).input,
+        }
+    }
+
+    pub(crate) fn needs_before_effects(&self, name: &str, parallel: bool) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.handles(HookPoint::ToolExecuteBefore)
+                && entry.tool_hooks.as_ref().map_or(parallel, |hooks| {
+                    hooks
+                        .iter()
+                        .any(|hook| hook.needs_before_effects(name, parallel))
+                })
+        })
+    }
+
+    pub(crate) fn has_tool_after(&self, name: &str, effect: Option<EffectClass>) -> bool {
+        self.after_entries(name, effect, None).any(|_| true)
+    }
+
+    pub(crate) fn needs_ordered_tool_after(&self, name: &str, effect: Option<EffectClass>) -> bool {
+        self.after_entries(name, effect, None)
+            .any(|entry| match entry {
+                AfterEntry::Host(hook) => hook.requires_ordered_completion(),
+                AfterEntry::Native(_) => true,
+            })
+    }
+
+    fn after_entries<'a>(
+        &'a self,
+        name: &'a str,
+        effect: Option<EffectClass>,
+        notices: Option<bool>,
+    ) -> impl Iterator<Item = AfterEntry<'a>> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.handles(HookPoint::ToolExecuteAfter))
+            .flat_map(move |entry| {
+                let explicit = entry
+                    .tool_hooks
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .filter(move |hook| {
+                        hook.handles(HookPoint::ToolExecuteAfter)
+                            && hook.matches(name, effect, notices)
+                    })
+                    .map(AfterEntry::Host);
+                let legacy = entry
+                    .tool_hooks
+                    .is_none()
+                    .then_some(AfterEntry::Native(&entry.hook));
+                legacy.into_iter().chain(explicit)
+            })
     }
 
     /// `tool.execute.after`: rewrites the tool result.
-    pub async fn tool_execute_after(&self, mut input: NativeToolAfterInput) -> NativeToolResult {
-        for hook in self.matching(HookPoint::ToolExecuteAfter) {
-            match hook.tool_execute_after(input.clone()).await {
-                Ok(NativeToolAfterOutcome::Continue { result }) => input.result = result,
-                Err(error) => warn(hook.as_ref(), "tool.execute.after", &error),
+    pub async fn tool_execute_after(&self, input: NativeToolAfterInput) -> NativeToolResult {
+        match self.dispatch_tool_after(input.clone(), None).await {
+            Some(result) => result,
+            None => input.result,
+        }
+    }
+
+    pub(crate) async fn dispatch_tool_after(
+        &self,
+        input: NativeToolAfterInput,
+        effect: Option<EffectClass>,
+    ) -> Option<NativeToolResult> {
+        let shared = Arc::new(input);
+        let mut current = Arc::clone(&shared);
+        for entry in self.after_entries(&shared.tool, effect, Some(shared.notices)) {
+            let result = match entry {
+                AfterEntry::Host(hook) => hook.after(&current).await,
+                AfterEntry::Native(hook) => match hook.tool_execute_after((*current).clone()).await
+                {
+                    Ok(NativeToolAfterOutcome::Continue { result }) => Some(result),
+                    Err(error) => {
+                        warn(hook.as_ref(), "tool.execute.after", &error);
+                        None
+                    }
+                },
+            };
+            if let Some(result) = result
+                && result != current.result
+            {
+                Arc::make_mut(&mut current).result = result;
             }
         }
-        input.result
+        (current.result != shared.result).then(|| Arc::unwrap_or_clone(current).result)
     }
 
     /// `model.fallback`: the first named model wins.

@@ -44,6 +44,11 @@ pub trait RuntimeSourceOwner: Send + Sync {
         None
     }
 
+    /// Host registrations for this process's tool hooks.
+    fn tool_hooks(&self) -> Option<Arc<[crate::hooks::HostToolHook]>> {
+        None
+    }
+
     /// Static sources have no connection work to stop.
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})

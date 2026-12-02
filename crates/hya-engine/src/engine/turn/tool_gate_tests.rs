@@ -694,12 +694,15 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
     let (session, agent) = root_session(&engine, "test-agent").await;
     let approvals = async {
         let edit = asks.recv().await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), [before, vetoed]);
+        assert_eq!(*seen.lock().unwrap(), [before.clone(), vetoed.clone()]);
         {
             let classified = effect_inputs.lock().unwrap();
-            assert!(!classified.is_empty());
+            // Before-hook waves classify proposed inputs. Only the rewritten,
+            // non-vetoed call is classified again for execution and approval.
+            assert_eq!(&classified[..2], [before, vetoed]);
+            assert!(!classified[2..].is_empty());
             assert!(
-                classified
+                classified[2..]
                     .iter()
                     .all(|input| *input == json!({"path": path}))
             );
@@ -1398,6 +1401,123 @@ fn cap(engine: &SessionEngine, capacity: u32) {
         .unwrap();
 }
 
+struct ToolHookPoints;
+
+#[async_trait]
+impl NativeHook for ToolHookPoints {
+    fn id(&self) -> &str {
+        "test-tool-hook-points"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteBefore, HookPoint::ToolExecuteAfter]
+    }
+}
+
+#[tokio::test]
+async fn parallel_wave_overlaps_before_and_after_interceptors() {
+    use crate::hooks::{
+        BeforeHookOutcome, HookChain, HookEntry, HookMatcher, HookMode, HostHook, HostToolHook,
+        NativeToolBeforeInput, NativeToolResult,
+    };
+    use tokio::sync::Barrier;
+
+    struct Rendezvous {
+        before: Barrier,
+        after: Barrier,
+    }
+
+    #[async_trait]
+    impl HostHook for Rendezvous {
+        fn id(&self) -> &str {
+            "rendezvous"
+        }
+
+        async fn before(
+            &self,
+            _: Arc<NativeToolBeforeInput>,
+        ) -> Result<BeforeHookOutcome, HostError> {
+            self.before.wait().await;
+            Ok(BeforeHookOutcome::Continue)
+        }
+
+        async fn after(
+            &self,
+            _: Arc<NativeToolAfterInput>,
+        ) -> Result<Option<NativeToolResult>, HostError> {
+            self.after.wait().await;
+            Ok(None)
+        }
+    }
+
+    let temp = TestDir::new();
+    for path in ["a", "b"] {
+        std::fs::write(temp.path().join(path), path).unwrap();
+    }
+    let (tools, _) = counted_tool("read", 2);
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        ["a", "b"]
+            .map(|path| model_call("read", json!({"path": path})))
+            .into(),
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let callback = Arc::new(Rendezvous {
+        before: Barrier::new(2),
+        after: Barrier::new(2),
+    });
+    let registrations = ToolHookPoints
+        .hook_points()
+        .iter()
+        .map(|&point| {
+            HostToolHook::new(
+                point,
+                HookMatcher::parse("r* && effect == read_only", false).unwrap(),
+                HookMode::Intercept,
+                callback.clone(),
+            )
+        })
+        .collect();
+    let engine = engine.with_hook_chain(HookChain::new(vec![
+        HookEntry::new(Arc::new(ToolHookPoints)).with_tool_hooks(registrations),
+    ]));
+    cap(&engine, 2);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(engine.stream_governor_metrics()[0].tools.admitted, 2);
+}
+
+#[derive(Default)]
+struct AllowReadScope(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl crate::hooks::HostHook for AllowReadScope {
+    fn id(&self) -> &str {
+        "allow-read-scope"
+    }
+
+    async fn before(
+        &self,
+        _: Arc<crate::hooks::NativeToolBeforeInput>,
+    ) -> Result<crate::hooks::BeforeHookOutcome, HostError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Ok(crate::hooks::BeforeHookOutcome::Grant {
+            directory: Some(".".into()),
+        })
+    }
+}
+
 #[tokio::test]
 async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_order() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1423,6 +1543,18 @@ async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_or
         },
     )
     .await;
+    use crate::hooks::{HookChain, HookEntry, HookMatcher, HookMode, HostToolHook};
+    let grant = Arc::new(AllowReadScope::default());
+    let registered = HostToolHook::new(
+        HookPoint::ToolExecuteBefore,
+        HookMatcher::parse("read", false).unwrap(),
+        HookMode::Intercept,
+        grant.clone(),
+    )
+    .caching_grants();
+    let engine = engine.with_hook_chain(HookChain::new(vec![
+        HookEntry::new(Arc::new(ToolHookPoints)).with_tool_hooks(Arc::from([registered])),
+    ]));
     cap(&engine, CAPACITY as u32);
     let started = std::time::Instant::now();
     tokio::time::timeout(
@@ -1468,6 +1600,9 @@ async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_or
         engine.stream_governor_metrics()[0].tools.admitted,
         CALLS as u64
     );
+    let invocations = grant.0.load(Relaxed);
+    assert_eq!(invocations, 1);
+    eprintln!("{CALLS} matching calls, {invocations} interceptor invocation");
     eprintln!("{CALLS} filesystem reads in {elapsed:?}, peak in flight {peak}");
 }
 

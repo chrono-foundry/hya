@@ -37,7 +37,7 @@ use super::bash_artifact::BashArtifactGuard;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
-use crate::hooks::{HookChain, HookPoint, activation_hook_for};
+use crate::hooks::{HookChain, HookPoint, TurnHookGrants, activation_hook_for};
 use crate::kernel::{ToolCall, WorkspaceWatches};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
@@ -79,6 +79,7 @@ pub(super) struct ToolState {
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
     step: PreparedStep,
+    hook_grants: TurnHookGrants,
     step_lifetime: Option<super::super::scoped_grants::GrantLifetime>,
     step_number: u32,
     mixed_audit: Option<BatchAudit>,
@@ -90,6 +91,8 @@ struct PreparedStep {
     permission: Option<ToolPermission>,
     generation: u64,
     fs_generation: AtomicU64,
+    activation_hooks: Option<Arc<HookChain>>,
+    tool_hooks: Option<Arc<HookChain>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -430,6 +433,8 @@ struct RanCall<'a> {
     activation_hooks: Option<Arc<HookChain>>,
     after_hooks: Option<Arc<HookChain>>,
     input_for_after: Option<serde_json::Value>,
+    effect: Option<EffectClass>,
+    parallel_replacement: Option<Result<serde_json::Value, ToolError>>,
     file_capture: CompletionCapture,
     artifact_guard: BashArtifactGuard,
     staged_guard: StagedEventsGuard<'a>,
@@ -784,33 +789,42 @@ impl TurnToolGate<'_> {
         let before = tool_hooks
             .as_ref()
             .filter(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
-        let mut inputs = Vec::with_capacity(calls.len());
-        for &call in calls {
+        let inputs = if let Some(hooks) = before {
+            let mut inputs = Vec::with_capacity(calls.len());
+            let mut wave: Vec<(&ToolCall, Option<ToolCallEffects>)> = Vec::new();
+            let capacity = self
+                .engine
+                .stream_governor
+                .step_tool_capacity(self.depth, false);
+            for &call in calls {
+                let effects = if hooks.needs_before_effects(&call.name, calls.len() > 1) {
+                    self.resources
+                        .resolve_tool(&call.name)
+                        .map(|tool| self.effects_for(&tool, &call.input))
+                } else {
+                    None
+                };
+                if wave.len() == capacity
+                    || wave
+                        .iter()
+                        .any(|(_, previous)| schedule_conflict(previous.as_ref(), effects.as_ref()))
+                {
+                    inputs.extend(self.intercept_wave(hooks, &activation_hooks, &wave).await?);
+                    wave.clear();
+                }
+                wave.push((call, effects));
+            }
+            inputs.extend(self.intercept_wave(hooks, &activation_hooks, &wave).await?);
+            inputs
+        } else {
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let input = if let Some(hooks) = before {
-                let context = ToolHookContext {
-                    session: self.session,
-                    message: self.message,
-                    call: call.call,
-                    tool: &call.name,
-                };
-                let input = context
-                    .apply_tool_execute_before_hooks(hooks, call.input.clone())
-                    .await;
-                if activation_hooks
-                    .as_ref()
-                    .is_some_and(|hooks| !hooks.is_healthy())
-                {
-                    return Err(CoreError::Cancelled);
-                }
-                input
-            } else {
-                Ok(call.input.clone())
-            };
-            inputs.push((call, input));
-        }
+            calls
+                .iter()
+                .map(|&call| (call, Ok(call.input.clone())))
+                .collect()
+        };
         let rewritten = inputs
             .iter()
             .filter_map(|(call, input)| {
@@ -906,8 +920,48 @@ impl TurnToolGate<'_> {
             step.generation = generation;
             hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
         }
+        step.activation_hooks = activation_hooks;
+        step.tool_hooks = tool_hooks;
         self.state.step = step;
         Ok(())
+    }
+
+    async fn intercept_wave<'a>(
+        &self,
+        hooks: &HookChain,
+        activation_hooks: &Option<Arc<HookChain>>,
+        wave: &[(&'a ToolCall, Option<ToolCallEffects>)],
+    ) -> Result<Vec<(&'a ToolCall, Result<serde_json::Value, String>)>, CoreError> {
+        let calls = futures::future::join_all(wave.iter().map(|(call, effects)| async move {
+            let context = ToolHookContext {
+                session: self.session,
+                message: self.message,
+                call: call.call,
+                tool: &call.name,
+                effect: effects.as_ref().map(|effects| effects.effect_class),
+            };
+            let input = context
+                .apply_tool_execute_before_hooks(
+                    hooks,
+                    call.input.clone(),
+                    &self.state.hook_grants,
+                    self.binding.workdir(),
+                )
+                .await;
+            (*call, input)
+        }));
+        let inputs = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+            inputs = calls => inputs,
+        };
+        if activation_hooks
+            .as_ref()
+            .is_some_and(|hooks| !hooks.is_healthy())
+        {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(inputs)
     }
 
     pub(super) async fn execute_step(
@@ -1458,6 +1512,8 @@ impl TurnToolGate<'_> {
             own_call,
             ..
         } = *self;
+        let defer_notices = self.state.defer_notices || self.state.done;
+        let hook_grants = self.state.hook_grants.clone();
         Box::pin(async move {
             (
                 index,
@@ -1476,6 +1532,8 @@ impl TurnToolGate<'_> {
                     parent_session,
                     depth,
                     own_call,
+                    defer_notices,
+                    hook_grants,
                     slot,
                     step,
                     nested_engine,
@@ -1503,6 +1561,8 @@ impl TurnToolGate<'_> {
         parent_session: Option<SessionId>,
         depth: u32,
         own_call: bool,
+        defer_notices: bool,
+        hook_grants: TurnHookGrants,
         ScheduledCall {
             mut call,
             prepared,
@@ -1517,8 +1577,8 @@ impl TurnToolGate<'_> {
         let tc = &mut call;
         let consent = consent.unwrap_or_else(|| unreachable!("ready call has consent"));
         engine.validate_actor_claim(actor_claim).await?;
-        let activation_hooks = activation_hook_for(session);
-        let dispatcher = engine.active_hook_dispatcher(session);
+        let activation_hooks = &step.activation_hooks;
+        let dispatcher = &step.tool_hooks;
         let before_hooks = dispatcher
             .as_ref()
             .filter(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
@@ -1557,7 +1617,11 @@ impl TurnToolGate<'_> {
                 .await?;
             engine.emit_committed(envelopes).await;
         }
-        let input_for_after = tool_hooks.as_ref().map(|_| tc.input.clone());
+        let effect = effects.as_ref().map(|effects| effects.effect_class);
+        let mut after_hooks = tool_hooks
+            .as_ref()
+            .filter(|hooks| hooks.has_tool_after(&tc.name, effect));
+        let mut input_for_after = after_hooks.map(|_| tc.input.clone());
         let staged_guard = engine.open_staged_events(session, tc.call);
         let started = std::time::Instant::now();
         let mut file_capture = FileCapture::default();
@@ -1666,6 +1730,7 @@ impl TurnToolGate<'_> {
                                 activation_hooks: activation_hooks.clone(),
                                 before_hooks: before_hooks.cloned(),
                                 after_hooks: tool_hooks.clone(),
+                                hook_grants: hook_grants.clone(),
                                 shell_jobs: shell_jobs.clone(),
                                 parent_reservation: Arc::clone(&parent_reservation),
                                 caller: resolved.tool.name().to_string(),
@@ -1881,7 +1946,35 @@ impl TurnToolGate<'_> {
         let artifact_guard =
             BashArtifactGuard::capture(tc.name.as_str(), result.as_ref().ok(), binding.workdir());
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let file_capture = if tool_hooks.is_some() || file_capture.may_capture_blobs() {
+        let may_notify =
+            !(own_call || ends_turn || notices != hya_tool::Notices::Allowed || defer_notices);
+        let parallel_replacement =
+            if after_hooks.is_some_and(|hooks| !hooks.needs_ordered_tool_after(&tc.name, effect)) {
+                ToolHookContext {
+                    session,
+                    message,
+                    call: tc.call,
+                    tool: &tc.name,
+                    effect,
+                }
+                .apply_tool_execute_after_hooks(
+                    after_hooks
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after hooks")),
+                    None,
+                    input_for_after
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after input")),
+                    &result,
+                    time_ms,
+                    may_notify,
+                    cancel,
+                )
+                .await
+            } else {
+                None
+            };
+        let file_capture = if after_hooks.is_some() || file_capture.may_capture_blobs() {
             CompletionCapture::Before(file_capture)
         } else {
             let cap_t = hya_proto::bench::phase::start();
@@ -1898,6 +1991,7 @@ impl TurnToolGate<'_> {
             CompletionCapture::Finished(captured)
         };
         let stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
+        let after_hooks = after_hooks.cloned();
         Ok(CallProgress::Complete(CompletedCall::Ran(Box::new(
             RanCall {
                 call,
@@ -1906,9 +2000,11 @@ impl TurnToolGate<'_> {
                 notices,
                 ends_turn,
                 overloaded,
-                activation_hooks,
-                after_hooks: tool_hooks,
+                activation_hooks: activation_hooks.clone(),
+                after_hooks,
                 input_for_after,
+                effect,
+                parallel_replacement,
                 file_capture,
                 artifact_guard,
                 staged_guard,
@@ -2048,6 +2144,8 @@ impl TurnToolGate<'_> {
             activation_hooks,
             after_hooks,
             input_for_after,
+            effect,
+            parallel_replacement,
             file_capture,
             mut artifact_guard,
             staged_guard,
@@ -2103,13 +2201,14 @@ impl TurnToolGate<'_> {
             message,
             call: tc.call,
             tool: &tc.name,
+            effect,
         };
         let replacement = match (after_hooks.as_deref(), input_for_after) {
             (Some(hooks), Some(input)) => {
                 hook_context
                     .apply_tool_execute_after_hooks(
                         hooks,
-                        &staged_guard,
+                        Some(&staged_guard),
                         input,
                         &result,
                         time_ms,
@@ -2123,7 +2222,7 @@ impl TurnToolGate<'_> {
                     )
                     .await
             }
-            _ => None,
+            _ => parallel_replacement,
         };
         let staged_eligible = result.is_ok();
         let (blobs, changed, stamps) = match file_capture {

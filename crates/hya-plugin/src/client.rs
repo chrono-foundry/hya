@@ -557,15 +557,41 @@ impl PluginClient {
         timeout: Duration,
         limit: usize,
     ) -> Result<Value, PluginError> {
+        if self.is_closed() {
+            return Err(PluginError::Closed);
+        }
+        let _admission = self
+            .inner
+            .admission
+            .try_acquire(method)
+            .map_err(|_| PluginError::Overloaded)?;
+        self.call_admitted(method, params, timeout, limit).await
+    }
+
+    pub(crate) async fn call_observation(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, PluginError> {
+        let closed = self.closed_token();
+        let _admission = tokio::select! {
+            biased;
+            () = closed.cancelled() => return Err(PluginError::Closed),
+            permit = self.inner.admission.wait() => permit,
+        };
+        self.call_admitted(method, params, timeout, MAX_LINE_BYTES)
+            .await
+    }
+
+    async fn call_admitted(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<Value, PluginError> {
         let operation = async {
-            if self.is_closed() {
-                return Err(PluginError::Closed);
-            }
-            let _admission = self
-                .inner
-                .admission
-                .try_acquire(method)
-                .map_err(|_| PluginError::Overloaded)?;
             let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
             let request = JsonRpcRequest::new(id, method, params);
             let (tx, rx) = oneshot::channel();
