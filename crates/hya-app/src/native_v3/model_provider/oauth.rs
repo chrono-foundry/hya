@@ -159,6 +159,20 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
             ..Default::default()
         });
         if let Some(object) = body.as_object_mut() {
+            let mut extracted_account_id: Option<String> = None;
+            let mut extracted_exp_secs: Option<i64> = None;
+            for token_field in ["id_token", "access_token"] {
+                if let Some(token) = object.get(token_field).and_then(Value::as_str)
+                    && let Some(claims) = decode_jwt_payload(token)
+                {
+                    if extracted_account_id.is_none() {
+                        extracted_account_id = extract_jwt_account_id(&claims);
+                    }
+                    if extracted_exp_secs.is_none() {
+                        extracted_exp_secs = extract_jwt_exp_secs(&claims);
+                    }
+                }
+            }
             let mut data = self
                 .data
                 .lock()
@@ -172,6 +186,25 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
                             .secret_tokens
                             .insert(field.into(), data.insert(token.into()));
                     }
+                }
+            }
+            if !object
+                .get("account_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+                && let Some(account_id) = extracted_account_id
+            {
+                object.insert("account_id".into(), Value::String(account_id));
+            }
+            let has_valid_expires_in = object
+                .get("expires_in")
+                .and_then(Value::as_i64)
+                .is_some_and(|secs| secs > 0);
+            if !has_valid_expires_in && let Some(exp) = extracted_exp_secs {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                let remaining = exp.saturating_sub(now);
+                if remaining > 0 {
+                    object.insert("expires_in".into(), Value::from(remaining));
                 }
             }
         }
@@ -195,7 +228,20 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
             return Err(STATUS_FAILED_PRECONDITION.into());
         }
         let credential_handle = scope_token();
-        let expires_at = request.expires_at_millis.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let access_token = data.token(request.access_token)?;
+        let id_token = request
+            .id_token
+            .map(|token| data.token(token))
+            .transpose()?;
+        let expires_at = request
+            .expires_at_millis
+            .or_else(|| {
+                jwt_exp_millis(id_token.as_deref()).or_else(|| jwt_exp_millis(Some(&access_token)))
+            })
+            .ok_or(STATUS_INVALID_ARGUMENT)?;
+        let account_id = request.account_id.filter(|id| !id.is_empty()).or_else(|| {
+            jwt_account_id(id_token.as_deref()).or_else(|| jwt_account_id(Some(&access_token)))
+        });
         let formatted =
             time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(expires_at) * 1_000_000)
                 .map_err(|_| STATUS_INVALID_ARGUMENT)?
@@ -203,24 +249,21 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
                 .map_err(|_| STATUS_INVALID_ARGUMENT)?;
         let credential = OAuthCredential {
             oauth_type: self.oauth_type.clone(),
-            access_token: data.token(request.access_token)?,
+            access_token,
             refresh_token: request
                 .refresh_token
                 .map(|token| data.token(token))
                 .transpose()?
                 .unwrap_or_default(),
-            id_token: request
-                .id_token
-                .map(|token| data.token(token))
-                .transpose()?,
+            id_token,
             expires_at: formatted,
-            account_id: request.account_id.clone(),
+            account_id: account_id.clone(),
         };
         data.credential = Some((credential_handle, credential));
         Ok(Packet::new(p::OAuthCredentialReceipt {
             credential_handle,
             expires_at_millis: Some(expires_at),
-            account_id: request.account_id,
+            account_id,
         }))
     }
 }
@@ -496,6 +539,9 @@ impl ProviderAuthFlow for Flow {
                 .refresh_token
                 .clone_from(&credential.refresh_token);
         }
+        if refreshed.account_id.is_none() {
+            refreshed.account_id.clone_from(&credential.account_id);
+        }
         Ok(refreshed)
     }
 }
@@ -563,5 +609,68 @@ async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthErr
                 .cloned()
                 .ok_or_else(|| protocol_error("OAuth callback did not grant authorization"));
         }
+    }
+}
+
+fn decode_jwt_payload(token: &str) -> Option<Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn extract_jwt_account_id(claims: &Value) -> Option<String> {
+    let nested = claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let top = claims
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    nested.or(top).map(str::to_owned)
+}
+
+fn extract_jwt_exp_secs(claims: &Value) -> Option<i64> {
+    claims.get("exp").and_then(Value::as_i64).filter(|&v| v > 0)
+}
+
+fn jwt_account_id(token: Option<&str>) -> Option<String> {
+    decode_jwt_payload(token?).and_then(|claims| extract_jwt_account_id(&claims))
+}
+
+fn jwt_exp_millis(token: Option<&str>) -> Option<i64> {
+    decode_jwt_payload(token?)
+        .and_then(|claims| extract_jwt_exp_secs(&claims))
+        .and_then(|secs| secs.checked_mul(1_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn make_jwt(claims: &Value) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn jwt_helpers_extract_chatgpt_account_id_and_exp() {
+        let token = make_jwt(&serde_json::json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct_123" },
+            "exp": 1_900_000_000
+        }));
+        assert_eq!(jwt_account_id(Some(&token)).as_deref(), Some("acct_123"));
+        assert_eq!(jwt_exp_millis(Some(&token)), Some(1_900_000_000_000));
+        assert_eq!(jwt_account_id(Some("opaque-token")), None);
+        assert_eq!(jwt_exp_millis(Some("opaque-token")), None);
     }
 }
