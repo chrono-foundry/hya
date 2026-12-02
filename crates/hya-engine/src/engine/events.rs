@@ -205,6 +205,10 @@ impl SessionEngine {
     pub(super) async fn emit_committed(&self, envelopes: Vec<Envelope>) {
         let mut deliveries = Vec::new();
         for envelope in envelopes {
+            if let Event::SessionPermissionModeSet { session, mode } = &envelope.event {
+                self.session_permissions
+                    .record_mode(*session, envelope.seq.0, Some(mode.as_str()));
+            }
             let chains = self.observer_chains(&envelope, false);
             if chains.is_empty() {
                 self.bus.publish(envelope);
@@ -321,6 +325,10 @@ impl SessionEngine {
     }
 
     pub(crate) fn publish_envelope(&self, envelope: Envelope) {
+        if let Event::SessionPermissionModeSet { session, mode } = &envelope.event {
+            self.session_permissions
+                .record_mode(*session, envelope.seq.0, Some(mode.as_str()));
+        }
         #[cfg(test)]
         let check = read_in_code_tests::start(read_in_code_tests::Phase::Check);
         let live = envelope.seq == EventSeq(0);

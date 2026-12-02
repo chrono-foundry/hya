@@ -708,6 +708,37 @@ pub struct ScopedGrant {
 }
 ```
 
+#### HT-5.2 host integration
+
+The engine reads the session lineage and its recorded modes when it first
+binds the session's permissions. Committed mode events then update an
+in-memory mode table in sequence order. The tool gate shares the current
+compiled policy for the session's binding, roots and attached directories.
+Policy replacement and remembered-grant changes are picked up through the
+live permission plane. Rebinding updates the cell shared by existing handles
+and their permission hooks. A generation change before the first poll of tool
+execution makes the gate authorize again. Standalone saved grants participate
+in that fence through the legacy grant tables. Resource checks made inside
+a running standalone tool also use the live mode.
+
+The ABI v2 adapter maps the snapshot decision to `Mode::Allow`,
+`Mode::Deny` or `Mode::Ask`. It resolves the invocation after
+`tool.execute.before` and uses the same policy for resource assertions made
+inside tools. File tools continue to assert the canonical
+`ExternalDirectory` resource when their path crosses the Project boundary.
+Resolution uses the native workspace watch revision for reusable paths.
+Paths whose symlink dependencies may lie outside the watch are resolved
+again on the next check. The live view also resolves configured
+`ExternalDir` selectors and attached directories before matching, so a
+retargeted link publishes a fresh evaluator. A native tool's earlier resource
+approval can satisfy a late assertion only in the generation that issued it.
+
+For example, run `/permissions dont_ask` while a tool call is pending. A call
+that still requires approval under the new generation fails without
+dispatch, while a read covered by the effective policy can proceed. The
+permission mode and rule interfaces are described in
+[Projects, permissions, and trust](../guide/projects-and-permissions.md).
+
 ### 3.2 Effect classes
 
 | Class | Default source | Mode fallback input | Default approval scope | Scheduler rule |

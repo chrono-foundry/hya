@@ -294,6 +294,14 @@ impl ProjectScopeRefresh {
         let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
         let trust = runtime_roots_trust(&snapshot, all_roots);
         if trust.has_blocked {
+            if let Some(permissions) = &self.permissions
+                && let Some(active) = &state.policy
+            {
+                let preset = active.preset.clone();
+                permissions
+                    .update_scope(&mut state.policy, snapshot, all_roots, preset)
+                    .map_err(invalid_permissions)?;
+            }
             runtime.drop_scope(&key);
             *state = ProjectSources::default();
             return Err(CoreError::Invalid(

@@ -1,7 +1,7 @@
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
 use hya_provider::router::ResolvedRoute;
 use hya_provider::{Capabilities, CompletionRequest, EventStream, ProviderError, ProviderRouter};
-use hya_tool::{Action, AgentDef, Mode, PermissionPlane, ResolvedTool, Rule};
+use hya_tool::{AgentDef, ResolvedTool};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1258,53 +1258,4 @@ impl SessionEngine {
         ]);
         tools
     }
-
-    /// Permission plane for one tool call of `agent`, before authorization.
-    ///
-    /// Reads the tree's permission mode at every call, so a switch applies to
-    /// the next check even mid-turn.
-    pub(super) async fn tool_call_permission(
-        &self,
-        binding: &TurnBinding,
-        session: SessionId,
-        agent: &AgentName,
-        external_dirs: &[PathBuf],
-        grant_scope: &hya_tool::GrantScope,
-        activation_hooks: Option<&Arc<HookChain>>,
-    ) -> Result<PermissionPlane, CoreError> {
-        let mode_plane = self
-            .mode_permission_plane(binding, session, Some(agent))
-            .await?;
-        let mut permission = permission_for_session(&mode_plane, session, external_dirs)
-            .with_grant_scope(grant_scope.clone());
-        if let Some(hooks) = activation_hooks {
-            permission = permission.prepend_interceptor(Arc::new(
-                crate::bundle_hooks::BundlePermissionInterceptor::new(Arc::clone(hooks)),
-            ));
-        }
-        Ok(permission)
-    }
-}
-
-fn permission_for_session(
-    permission: &PermissionPlane,
-    session: SessionId,
-    external_dirs: &[PathBuf],
-) -> PermissionPlane {
-    let permission = permission.for_session(session);
-    // `ExternalDirectory` asks name canonical directories (ADR-0026), so the
-    // attached directories are canonicalized to meet them. These are
-    // configured-style glob rules: they cover the attached tree.
-    let rules = external_dirs
-        .iter()
-        .map(|dir| {
-            let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            Rule::new(
-                Action::ExternalDirectory,
-                dir.join("*").to_string_lossy().replace('\\', "/"),
-                Mode::Allow,
-            )
-        })
-        .collect();
-    permission.with_snapshot_rules(rules)
 }

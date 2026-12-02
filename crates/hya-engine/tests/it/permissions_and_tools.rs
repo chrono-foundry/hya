@@ -360,6 +360,71 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
 }
 
 #[tokio::test]
+async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch() {
+    let dir = support::TestDir::new("permission-snapshot-race");
+    let (permission, mut asks) = PermissionPlane::new(PermissionRules::default());
+    let permission = permission.with_policy(
+        hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec::default()).unwrap(),
+    );
+    let [tool, done] = bash_turn("printf approved");
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(
+            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
+                tool.clone(),
+                tool,
+                done.clone(),
+                done,
+            ]))),
+        ),
+        support::builtin_test_runtime(),
+        permission,
+        EventBus::default(),
+    ));
+    let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let child = engine
+        .create(CreateSession {
+            parent: Some(root),
+            agent: AgentName::new("hya-main"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let root_turn = spawn_mode_turn(&engine, root, dir.path());
+    let root_ask = next_ask(&mut asks).await;
+    assert_eq!(root_ask.session, Some(root));
+    let child_turn = spawn_mode_turn(&engine, child, dir.path());
+    let child_ask = next_ask(&mut asks).await;
+    assert_eq!(child_ask.session, Some(child));
+
+    assert_eq!(
+        engine.set_permission_mode(child, "dont_ask").await.unwrap(),
+        root
+    );
+    root_ask.reply.send(Decision::AllowOnce).unwrap();
+    child_ask.reply.send(Decision::AllowOnce).unwrap();
+    assert_eq!(join_turn(root_turn).await, FinishReason::Stop);
+    assert_eq!(join_turn(child_turn).await, FinishReason::Stop);
+    assert!(asks.try_recv().is_err());
+    for session in [root, child] {
+        let events = engine.replay(session).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.event, Event::ToolError { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event, Event::ToolResult { .. }))
+        );
+    }
+}
+
+#[tokio::test]
 async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     let dir = support::TestDir::new("perm-approver");
     let seen = Arc::new(Mutex::new(Vec::new()));

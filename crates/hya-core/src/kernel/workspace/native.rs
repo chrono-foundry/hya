@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ pub(super) struct Monitor {
     marker: fs::File,
     marker_watch: i32,
     root_id: (u64, u64),
+    watch_id: u64,
     initial_files: Option<Vec<FileStamp>>,
     journal: Arc<Mutex<Journal>>,
 }
@@ -195,6 +197,7 @@ impl Monitor {
         // A private inode provides a checkpoint in the same event queue.
         let marker = tempfile::tempfile()?;
         let marker_watch = watch(&inotify, &fd_path(&marker), libc::IN_MODIFY)?;
+        static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
         let mut monitor = Self {
             inotify,
             root,
@@ -203,6 +206,7 @@ impl Monitor {
             marker,
             marker_watch,
             root_id: (meta.dev(), meta.ino()),
+            watch_id: NEXT_WATCH.fetch_add(1, Ordering::Relaxed),
             initial_files: None,
             journal: Arc::new(Mutex::new(Journal::default())),
         };
@@ -399,6 +403,27 @@ impl Monitor {
         Ok(topology)
     }
 
+    pub(super) fn path_revision(
+        &mut self,
+        root: &Path,
+        filter: &Arc<Filter>,
+        path: &Path,
+    ) -> io::Result<Option<(u64, u64)>> {
+        let meta = fs::symlink_metadata(root)?;
+        if self.root_id != (meta.dev(), meta.ino()) {
+            return Ok(None);
+        }
+        let mut journal = lock(&self.journal);
+        let topology = self.read_changes(filter, &mut journal)?;
+        let revision = journal.rev;
+        drop(journal);
+        self.update_directories(topology, filter)?;
+        let watched = path
+            .parent()
+            .is_some_and(|parent| self.directories.contains_key(parent));
+        Ok(watched.then_some((self.watch_id, revision)))
+    }
+
     pub fn snapshot(
         &mut self,
         root: &Path,
@@ -452,6 +477,25 @@ impl Monitor {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn path_revision_changes_when_a_file_becomes_a_symlink() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::write(&source, "old")?;
+        let filter = Arc::new(Filter::new(root.clone(), None));
+        let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+        let first = monitor.path_revision(&root, &filter, &source)?;
+        assert!(first.is_some());
+        assert_eq!(monitor.path_revision(&root, &filter, &source)?, first);
+        fs::remove_file(&source)?;
+        symlink("../outside", &source)?;
+        let changed = monitor.path_revision(&root, &filter, &source)?;
+        assert!(changed.is_some());
+        assert_ne!(changed, first);
+        Ok(())
+    }
 
     #[test]
     fn initial_inventory_is_valid_only_at_an_unchanged_checkpoint() -> io::Result<()> {

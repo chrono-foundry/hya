@@ -73,7 +73,8 @@ impl PermissionsControl for PermissionsManager {
         self.engine.invalidate_catalog_inputs();
         self.refresh
             .catalogs
-            .permissions_snapshot()
+            .refresh_permission_slots()
+            .await
             .map_err(diagnostic)?;
         let runtime = self.engine.runtime_registry();
         for key in runtime.scope_keys() {

@@ -87,6 +87,18 @@ impl SessionEngine {
                 .unwrap_or(0),
             None => 0,
         };
+        // Bind the policy before the first tool check, where lineage folds
+        // would otherwise be charged to authorization on a cold session.
+        self.tool_call_permission(
+            &binding,
+            session,
+            &agent.name,
+            external_dirs,
+            &workspace,
+            activation_hook_for(session).as_ref(),
+        )
+        .await?
+        .generation();
         if let Some(user_call) = user_call {
             drop(projection);
             let part = PartId::new();
@@ -563,6 +575,7 @@ impl EngineHarness<'_> {
         if let Some(sidecar_hooks) = &inputs.sidecar_hooks {
             hooks.extend(sidecar_hooks.entries().iter().cloned());
         }
+        let hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
         self.agents = engine
             .annotate_agent_efforts_with(
                 roster,
@@ -570,10 +583,20 @@ impl EngineHarness<'_> {
                 Some((session, &mut self.effort_fallback)),
             )
             .await?;
+        engine
+            .tool_call_permission(
+                &fresh,
+                session,
+                &materialized.name,
+                self.external_dirs,
+                &self.workspace,
+                hooks.as_ref(),
+            )
+            .await?
+            .generation();
         self.binding = fresh;
         self.live_agent = materialized;
         self.resources = compiled;
-        let hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
         replace_activation_hooks(session, hooks);
         Ok(true)
     }

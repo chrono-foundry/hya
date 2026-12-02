@@ -177,22 +177,22 @@ impl TurnToolGate<'_> {
                             session,
                             &live_agent.name,
                             external_dirs,
-                            &workspace.grant_scope,
+                            workspace,
                             activation_hooks.as_ref(),
                         )
                         .await?;
-                    let permission = if own_call {
-                        permission.approving_own_call()
-                    } else {
-                        permission
-                    };
-                    let authorized = {
-                        authorize_tool_call(&resolved, &tc.input, permission, message, tc.call)
-                            .await
-                    };
+                    let authorized = authorize_tool_call(
+                        &resolved,
+                        &tc.input,
+                        &permission,
+                        message,
+                        tc.call,
+                        own_call,
+                    )
+                    .await;
                     hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
                     let result = match authorized {
-                        Ok(permission) => {
+                        Ok((authorized, mut generation)) => {
                             let mut extensions =
                                 hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
@@ -208,7 +208,7 @@ impl TurnToolGate<'_> {
                                 session: Some(session),
                                 operation: hya_tool::ToolOperation::from_tool_call(tc.call)
                                     .with_actor_claim(actor_claim.copied()),
-                                permission,
+                                permission: authorized,
                                 interaction: engine.interaction.for_session(session),
                                 skills: resources.skill_plane(),
                                 artifacts: engine.artifacts,
@@ -240,7 +240,7 @@ impl TurnToolGate<'_> {
                                 message,
                                 actor_claim: actor_claim.copied(),
                                 external_dirs: external_dirs.into(),
-                                grant_scope: workspace.grant_scope.clone(),
+                                workspace: workspace.clone(),
                                 activation_hooks: activation_hooks.clone(),
                                 caller: resolved.tool.name().to_string(),
                                 stamps: Arc::clone(&nested_stamps),
@@ -263,13 +263,45 @@ impl TurnToolGate<'_> {
                                 hya_proto::bench::phase::FILE_CAPTURE,
                                 cap_t,
                             );
-                            engine.validate_actor_claim(actor_claim).await?;
-                            let exec_t = hya_proto::bench::phase::start();
-                            let result = resolved
-                                .tool
-                                .execute(&ctx, std::mem::take(&mut tc.input))
-                                .await;
-                            hya_proto::bench::phase::end(hya_proto::bench::phase::EXECUTE, exec_t);
+                            let result = loop {
+                                engine.validate_actor_claim(actor_claim).await?;
+                                let result = permission
+                                    .dispatch(generation, async {
+                                        let exec_t = hya_proto::bench::phase::start();
+                                        let result = resolved
+                                            .tool
+                                            .execute(&ctx, std::mem::take(&mut tc.input))
+                                            .await;
+                                        hya_proto::bench::phase::end(
+                                            hya_proto::bench::phase::EXECUTE,
+                                            exec_t,
+                                        );
+                                        result
+                                    })
+                                    .await;
+                                if let Some(result) = result {
+                                    break result;
+                                }
+                                match authorize_tool_call(
+                                    &resolved,
+                                    &tc.input,
+                                    &permission,
+                                    message,
+                                    tc.call,
+                                    own_call,
+                                )
+                                .await
+                                {
+                                    Ok((authorized, current)) => {
+                                        ctx.permission = authorized;
+                                        generation = current;
+                                    }
+                                    Err(error) => {
+                                        file_capture = FileCapture::default();
+                                        break Err(error);
+                                    }
+                                }
+                            };
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
                             if let Ok(output) = &result {
                                 notices = resolved.tool.notices(output);

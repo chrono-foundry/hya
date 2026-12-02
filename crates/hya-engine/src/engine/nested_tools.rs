@@ -18,8 +18,8 @@ use hya_proto::{
 };
 use hya_provider::ReasoningEffort;
 use hya_tool::{
-    Action, GrantScope, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource,
-    ToolCtx, ToolError, ToolPermission,
+    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource, ToolCtx,
+    ToolError, ToolPermission,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -40,7 +40,7 @@ pub(super) struct TurnNestedTools {
     pub(super) message: MessageId,
     pub(super) actor_claim: Option<ActorClaim>,
     pub(super) external_dirs: Arc<[PathBuf]>,
-    pub(super) grant_scope: GrantScope,
+    pub(super) workspace: super::roots::SessionWorkspace,
     pub(super) activation_hooks: Option<Arc<HookChain>>,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
@@ -97,31 +97,42 @@ impl NestedTools for TurnNestedTools {
                 self.session,
                 &self.agent,
                 &self.external_dirs,
-                &self.grant_scope,
+                &self.workspace,
                 self.activation_hooks.as_ref(),
             )
             .await
             .map_err(core_error)?;
-        let permission =
-            authorize_tool_call(&resolved, &input, permission, self.message, call).await?;
-        let ctx = ToolCtx {
-            permission,
+        let (authorized, mut generation) =
+            authorize_tool_call(&resolved, &input, &permission, self.message, call, false).await?;
+        let mut ctx = ToolCtx {
+            permission: authorized,
             ..self.base.clone()
         };
-        self.engine
-            .validate_actor_claim(self.actor_claim.as_ref())
-            .await
-            .map_err(core_error)?;
         let capture = Box::pin(file_snapshot::FileCapture::full(
             resolved.tool.name(),
             &input,
             self.binding.workdir(),
         ))
         .await;
-        let result = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-            result = resolved.tool.execute(&ctx, input) => result,
+        let mut input = input;
+        let result = loop {
+            self.engine
+                .validate_actor_claim(self.actor_claim.as_ref())
+                .await
+                .map_err(core_error)?;
+            let result = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
+                result = permission.dispatch(generation, async {
+                    resolved.tool.execute(&ctx, std::mem::take(&mut input)).await
+                }) => result,
+            };
+            if let Some(result) = result {
+                break result;
+            }
+            (ctx.permission, generation) =
+                authorize_tool_call(&resolved, &input, &permission, self.message, call, false)
+                    .await?;
         };
         let (changed, stamps) = Box::pin(capture.finish(
             &self.engine.store,
@@ -193,12 +204,13 @@ impl NestedTools for TurnNestedTools {
                 self.session,
                 &self.agent,
                 &self.external_dirs,
-                &self.grant_scope,
+                &self.workspace,
                 self.activation_hooks.as_ref(),
             )
             .await
             .map_err(core_error)?;
         permission
+            .plane()
             .assert(Action::Task, Resource::Agent(stable_id.clone()))
             .await?;
 
@@ -451,7 +463,10 @@ mod tests {
             message: MessageId::new(),
             actor_claim: None,
             external_dirs: Arc::from([]),
-            grant_scope: GrantScope::Session(session),
+            workspace: super::super::roots::SessionWorkspace {
+                roots: vec![dir.clone()],
+                grant_scope: hya_tool::GrantScope::Session(session),
+            },
             activation_hooks: None,
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),

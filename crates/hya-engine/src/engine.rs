@@ -65,16 +65,26 @@ pub use turn::{
 async fn authorize_tool_call(
     resolved: &ResolvedTool,
     input: &Value,
-    permission: PermissionPlane,
+    permission: &permissions::ToolPermission,
     message: MessageId,
     call: ToolCallId,
-) -> Result<PermissionPlane, ToolError> {
+    own_call: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
     let invocation = resolved.invocation(input)?;
-    permission
-        .for_tool_call(message, call)
-        .authorize(&invocation)
-        .await
-        .map_err(ToolError::from)
+    loop {
+        let (generation, plane) = permission.view();
+        let mut plane = plane.for_tool_call(message, call);
+        if own_call {
+            plane = plane.approving_own_call();
+        }
+        let authorized = plane.authorize(&invocation).await?;
+        if permission.generation() == generation {
+            return Ok((
+                permission.follow_approval(authorized, generation),
+                generation,
+            ));
+        }
+    }
 }
 
 pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
@@ -114,6 +124,7 @@ pub struct SessionEngine {
     /// every clone of this engine.
     scope_cache: Arc<scope_binding::ScopeCache>,
     permission: PermissionPlane,
+    session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::NativeService>>>>,
     /// Every ABI v2 reducer registered so far; the store adapters are rebuilt
@@ -165,6 +176,7 @@ impl Clone for SessionEngine {
             catalog_refresh: self.catalog_refresh.clone(),
             scope_cache: Arc::clone(&self.scope_cache),
             permission: self.permission.clone(),
+            session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
             native_services: Arc::clone(&self.native_services),
             native_reducers: Arc::clone(&self.native_reducers),
@@ -223,6 +235,7 @@ impl SessionEngine {
             catalog_refresh: None,
             scope_cache: Arc::new(scope_binding::ScopeCache::new()),
             permission,
+            session_permissions: Arc::default(),
             interaction,
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),

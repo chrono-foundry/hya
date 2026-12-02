@@ -4,20 +4,21 @@ use std::sync::Arc;
 // allow: SIZE_OK - pending permission state, HTTP views, and SSE payloads share one owner.
 use hya_proto::{Envelope, Event, MessageId, PartProjection, SessionId, ToolCallId, ToolPartState};
 use hya_store::{SessionStore, StoreError};
-use hya_tool::{Action, AskRequest, Decision, RememberScope, Resource};
+use hya_tool::{Action, AskRequest, Decision, PermissionPlane, RememberScope, Resource};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use crate::state::ServerHandlers;
 
 use super::PendingEvent;
-use super::saved_permission::{SavedPermissions, action_name, install, saved_row, uninstall};
+use super::saved_permission::{SavedPermissions, action_name, install, saved_row};
 use crate::v2::V2Error;
 
 #[derive(Clone)]
 pub(crate) struct PermissionRequests {
     inner: Arc<Mutex<BTreeMap<String, PendingPermission>>>,
     saved: SavedPermissions,
+    plane: Option<PermissionPlane>,
     events: broadcast::Sender<PendingEvent>,
     store: SessionStore,
     #[cfg(test)]
@@ -69,6 +70,7 @@ impl PermissionRequests {
         Self {
             inner: Arc::default(),
             saved: SavedPermissions::new(store.clone()),
+            plane: None,
             events,
             store,
             #[cfg(test)]
@@ -83,7 +85,10 @@ impl PermissionRequests {
         engine: Option<Arc<hya_engine::SessionEngine>>,
         handlers: &ServerHandlers,
     ) -> Self {
-        let requests = Self::new(store.clone());
+        let mut requests = Self::new(store.clone());
+        requests.plane = engine
+            .as_ref()
+            .map(|engine| engine.permission_plane().clone());
         let inner = requests.inner.clone();
         let events = requests.events.clone();
         #[cfg(test)]
@@ -253,7 +258,21 @@ impl PermissionRequests {
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let applied = if control.is_some() && matches!(reply, PermissionReply::Always) {
+        if control.is_none() && matches!(reply, PermissionReply::Always) {
+            self.saved
+                .remember(
+                    id,
+                    entry.action.clone(),
+                    &entry.remember,
+                    self.plane.as_ref(),
+                )
+                .await?;
+        }
+        // A server with a plane installs the grant itself, before waking
+        // any waiter. Legacy responders without a plane still apply it.
+        let applied = if (control.is_some() || self.plane.is_some())
+            && matches!(reply, PermissionReply::Always)
+        {
             PermissionReply::Once
         } else {
             reply
@@ -262,11 +281,6 @@ impl PermissionRequests {
             return Ok(false);
         }
         self.publish_resolved(Some(session), id);
-        if control.is_none() && matches!(reply, PermissionReply::Always) {
-            self.saved
-                .remember(id, entry.action.clone(), &entry.remember)
-                .await?;
-        }
         let mut pending = self.inner.lock().await;
         let related =
             take_related_for_reply(&mut pending, session, reply, &entry.remember, entry.action);
@@ -315,10 +329,7 @@ impl PermissionRequests {
         id: &str,
         plane: &hya_tool::PermissionPlane,
     ) -> Result<(), StoreError> {
-        if let Some(row) = self.saved.remove(id).await? {
-            uninstall(plane, &row).await;
-        }
-        Ok(())
+        self.saved.remove(id, plane).await
     }
 
     /// Install every saved grant on `plane`; returns how many were restored.

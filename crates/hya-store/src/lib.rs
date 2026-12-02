@@ -81,6 +81,22 @@ pub struct SessionStore {
     _memory_keeper: Option<Arc<Mutex<sqlx::SqliteConnection>>>,
 }
 
+tokio::task_local! {
+    static PROJECTION_READS: std::cell::Cell<usize>;
+}
+
+/// Count projection reads in the supplied task scope, independently of other
+/// store users, including callers sharing the same projection cache.
+#[doc(hidden)]
+pub async fn count_projection_reads<T>(check: impl std::future::Future<Output = T>) -> (T, usize) {
+    PROJECTION_READS
+        .scope(std::cell::Cell::new(0), async {
+            let result = check.await;
+            (result, PROJECTION_READS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 /// One session row from `list_sessions`: id, time bounds, and event count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -756,6 +772,7 @@ impl SessionStore {
     /// snapshot) plus the events after it; persist a durable snapshot once
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        let _ = PROJECTION_READS.try_with(|reads| reads.set(reads.get() + 1));
         let read_t = hya_proto::bench::phase::start();
         let projection = self.cached_projection_inner(session).await;
         hya_proto::bench::phase::end(hya_proto::bench::phase::READ_PROJECTION, read_t);
