@@ -102,6 +102,7 @@ export default defineConfig({
           { label: 'Providers, Tool Plane & Scoping', slug: 'architecture/providers-and-tools' },
           { label: 'Server, Relay & Frontend', slug: 'architecture/server-relay-and-tui' },
           { label: 'Domain Glossary', slug: 'architecture/glossary' },
+          { label: 'Native ABI v3 (ADR)', slug: 'architecture/native-abi-v3' },
         ],
       },
       {
