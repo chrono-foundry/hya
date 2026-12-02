@@ -427,6 +427,7 @@ pub(crate) struct ServerState {
     pub(crate) engine: Arc<SessionEngine>,
     pub(crate) agent: Arc<AgentSpec>,
     pub(crate) runs: runs::RunRegistry,
+    interactive: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     pub(crate) turn_spawn_barrier: Option<(hya_proto::SessionId, Arc<tokio::sync::Barrier>)>,
     pub(crate) permission_requests: pending::PermissionRequests,
@@ -452,6 +453,17 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    /// Reserved for interactive handlers shared by HTTP and gRPC.
+    pub(crate) async fn interactive<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, crate::v2::V2Error>>,
+    ) -> Result<T, crate::v2::V2Error> {
+        let _permit = self.interactive.try_acquire().map_err(|_| {
+            crate::v2::V2Error::unavailable("interactive request capacity exhausted")
+        })?;
+        self.engine.store().with_interactive_reads(operation).await
+    }
+
     pub(crate) fn new(app: AppState) -> Self {
         Self {
             #[cfg(test)]
@@ -468,6 +480,7 @@ impl ServerState {
             engine: app.engine,
             agent: app.agent,
             runs: app.runs,
+            interactive: Arc::new(tokio::sync::Semaphore::new(32)),
             #[cfg(test)]
             turn_spawn_barrier: app.turn_spawn_barrier,
             permission_requests: app.permission_requests,

@@ -1191,6 +1191,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_post_write_normalizers(std::mem::take(
             &mut native.registrations.post_write_normalizers,
         ));
+    engine.configure_stream_governor(settings.admission())?;
     let engine_builder = engine
         .with_pure_context(options.pure)
         .with_hook_list(std::mem::take(&mut native.registrations.hooks))

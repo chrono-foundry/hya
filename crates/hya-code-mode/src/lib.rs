@@ -134,6 +134,7 @@ impl CodeModeTool {
             Err(error) => (Some(error), RunLog::default()),
         };
         report.failure = failure.as_deref();
+        let overloaded = log.overloaded;
         let output = report.write(&trace_path(&directory, &ctx), log);
         if let Some(name) = stored.as_deref().or(save_as.as_deref()) {
             let _lock = self.lock_scripts()?;
@@ -147,6 +148,8 @@ impl CodeModeTool {
         let output = output?;
         if cancel.is_cancelled() {
             Err(ToolError::Cancelled)
+        } else if failure.is_some() && overloaded {
+            Err(ToolError::Overloaded(output))
         } else if failure.is_some() {
             Err(ToolError::Other(output))
         } else {

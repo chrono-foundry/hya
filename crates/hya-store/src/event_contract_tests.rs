@@ -533,6 +533,24 @@ async fn writer_and_read_pools_are_strictly_separated() {
         "read_pool must reject writes: {ro_write_err}"
     );
 
+    let mut bulk_reads = Vec::new();
+    for _ in 0..store.read_pool.options().get_max_connections() {
+        bulk_reads.push(store.read_pool.acquire().await.unwrap());
+    }
+    assert!(store.read_pool.try_acquire().is_none());
+    tokio::time::timeout(
+        deadline,
+        store.with_interactive_reads(async {
+            assert!(store.session_exists(session).await.unwrap());
+            assert_eq!(store.read_projection(session).await.unwrap().last_seq, 1);
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(store.interactive_reads.size() >= 1);
+    drop(bulk_reads);
+    store.interactive_reads.close().await;
+
     tx.rollback().await.unwrap();
     store.writer_pool.close().await;
     store.read_pool.close().await;

@@ -80,52 +80,55 @@ async fn respond_interaction(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<pb::RespondInteractionRequest>,
 ) -> Result<Json<pb::RespondInteractionResponse>, V2Error> {
-    match request.response {
-        Some(Response::Permission(permission)) => {
-            let session = st
-                .permission_requests
-                .session_for(&id)
-                .await
-                .ok_or_else(|| interaction_not_found(&id))?;
-            let reply = if permission.allowed {
-                if permission.persist {
-                    crate::pending::PermissionReply::Always
-                } else {
-                    crate::pending::PermissionReply::Once
-                }
-            } else {
-                crate::pending::PermissionReply::Reject
-            };
-            let applied = st
-                .permission_requests
-                .reply(session, &id, reply, None, st.permissions_control.as_deref())
-                .await?;
-            if applied
-                && permission.allowed
-                && permission.persist
-                && st.permissions_control.is_some()
-            {
-                st.notify_catalog_updated();
-            }
-            Ok(Json(pb::RespondInteractionResponse { applied }))
-        }
-        Some(Response::Question(question)) => {
-            let session = st
-                .question_requests
-                .session_for(&id)
-                .await
-                .ok_or_else(|| interaction_not_found(&id))?;
-            let applied = if question.rejected {
-                st.question_requests.reject(session, &id).await
-            } else {
-                st.question_requests
-                    .reply(session, &id, vec![vec![question.answer]])
+    st.interactive(async {
+        match request.response {
+            Some(Response::Permission(permission)) => {
+                let session = st
+                    .permission_requests
+                    .session_for(&id)
                     .await
-            };
-            Ok(Json(pb::RespondInteractionResponse { applied }))
+                    .ok_or_else(|| interaction_not_found(&id))?;
+                let reply = if permission.allowed {
+                    if permission.persist {
+                        crate::pending::PermissionReply::Always
+                    } else {
+                        crate::pending::PermissionReply::Once
+                    }
+                } else {
+                    crate::pending::PermissionReply::Reject
+                };
+                let applied = st
+                    .permission_requests
+                    .reply(session, &id, reply, None, st.permissions_control.as_deref())
+                    .await?;
+                if applied
+                    && permission.allowed
+                    && permission.persist
+                    && st.permissions_control.is_some()
+                {
+                    st.notify_catalog_updated();
+                }
+                Ok(Json(pb::RespondInteractionResponse { applied }))
+            }
+            Some(Response::Question(question)) => {
+                let session = st
+                    .question_requests
+                    .session_for(&id)
+                    .await
+                    .ok_or_else(|| interaction_not_found(&id))?;
+                let applied = if question.rejected {
+                    st.question_requests.reject(session, &id).await
+                } else {
+                    st.question_requests
+                        .reply(session, &id, vec![vec![question.answer]])
+                        .await
+                };
+                Ok(Json(pb::RespondInteractionResponse { applied }))
+            }
+            None => Err(V2Error::invalid_argument("missing interaction response")),
         }
-        None => Err(V2Error::invalid_argument("missing interaction response")),
-    }
+    })
+    .await
 }
 
 fn interaction_not_found(id: &str) -> V2Error {

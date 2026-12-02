@@ -240,6 +240,11 @@ impl From<hya_engine::CoreError> for V2Error {
             hya_engine::CoreError::Invalid(_) => Code::InvalidArgument,
             // A draining engine refuses new work.
             hya_engine::CoreError::Cancelled => Code::Unavailable,
+            hya_engine::CoreError::Tool(error)
+                if matches!(&**error, hya_tool::ToolError::Overloaded(_)) =>
+            {
+                Code::Unavailable
+            }
             _ => Code::Internal,
         };
         Self::new(code, error.to_string())

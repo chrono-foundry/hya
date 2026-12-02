@@ -265,7 +265,45 @@ impl hya_tool::PermissionInterceptor for LiveModeApprover {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ModeRevisions(Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<u64>>>>>);
+
+impl ModeRevisions {
+    fn for_root(&self, root: SessionId) -> Arc<tokio::sync::Mutex<u64>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(root)
+            .or_default()
+            .clone()
+    }
+}
+
 impl SessionEngine {
+    /// Read the root mode revision, or return `None` while a mode write is pending.
+    pub fn permission_mode_revision(&self, root: SessionId) -> Option<u64> {
+        self.permission_mode_revisions
+            .for_root(root)
+            .try_lock()
+            .ok()
+            .map(|guard| *guard)
+    }
+
+    /// Apply a decision synchronously if the mode revision still matches.
+    pub fn with_permission_mode_revision(
+        &self,
+        root: SessionId,
+        revision: u64,
+        apply: impl FnOnce(),
+    ) {
+        let state = self.permission_mode_revisions.for_root(root);
+        if let Ok(current) = state.try_lock()
+            && *current == revision
+        {
+            apply();
+        }
+    }
+
     /// The mode inherited from the process-wide permission plane.
     #[must_use]
     pub fn default_permission_mode(&self) -> crate::permission_mode::SessionPermissionMode {
@@ -472,16 +510,25 @@ impl SessionEngine {
                 "session root not found: {root}"
             )));
         }
-        let envelopes = self
-            .store
-            .append_interactive_event(
-                root,
-                Event::SessionPermissionModeSet {
-                    session: root,
-                    mode: parsed.as_wire(),
-                },
-            )
-            .await?;
+        let state = self.permission_mode_revisions.for_root(root);
+        let store = self.store.clone();
+        // The write queue can commit after its caller is dropped. Keep the
+        // revision guarded in the task that observes the write acknowledge.
+        let envelopes = tokio::spawn(async move {
+            let mut revision = state.lock().await;
+            *revision += 1;
+            store
+                .append_interactive_event(
+                    root,
+                    Event::SessionPermissionModeSet {
+                        session: root,
+                        mode: parsed.as_wire(),
+                    },
+                )
+                .await
+        })
+        .await
+        .map_err(CoreError::runtime_refresh)??;
         self.emit_committed(envelopes).await;
         Ok(root)
     }

@@ -340,7 +340,8 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
             root: session,
             depth: 1,
         })
-        .await;
+        .await
+        .unwrap();
     assert_eq!(permits.len(), 2);
     drop(permits);
     assert_eq!(

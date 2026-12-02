@@ -67,6 +67,7 @@ pub use write_queue::{
 pub struct SessionStore {
     writer_pool: sqlx::SqlitePool,
     read_pool: sqlx::SqlitePool,
+    interactive_reads: sqlx::SqlitePool,
     write_queue: Option<write_queue::WriteQueue>,
     read_timeout: Duration,
     runtime_owner: Arc<RuntimeOwnerState>,
@@ -109,7 +110,29 @@ pub struct SessionInfo {
     /// Number of rows in `event_log` for this session.
     pub events: u64,
 }
+tokio::task_local! {
+    static INTERACTIVE_READ: ();
+}
+
 impl SessionStore {
+    /// Run reads on the reserved pool for an interactive request.
+    pub async fn with_interactive_reads<T>(
+        &self,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        INTERACTIVE_READ.scope((), future).await
+    }
+
+    /// Read the immutable parent link from an already folded session.
+    pub fn cached_parent(&self, session: SessionId) -> Option<Option<SessionId>> {
+        self.projections.get(session).and_then(|base| {
+            base.projection
+                .session
+                .id
+                .map(|_| base.projection.session.parent)
+        })
+    }
+
     /// Set how many newly folded events make a projection read persist a
     /// durable snapshot (default 1024; `0` is treated as `1`, a snapshot on
     /// every read that folded new events). Applies to every clone of this store.
@@ -733,7 +756,11 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
         }
-        Ok(&self.read_pool)
+        Ok(if INTERACTIVE_READ.try_with(|()| ()).is_ok() {
+            &self.interactive_reads
+        } else {
+            &self.read_pool
+        })
     }
 
     pub(crate) async fn run_read_bounded<F, T>(
@@ -856,6 +883,7 @@ impl SessionStore {
         };
         let last_seq = projection.last_seq;
         if allow_snapshot
+            && INTERACTIVE_READ.try_with(|()| ()).is_err()
             && !self.read_only
             && last_seq > persisted_seq
             && unpersisted >= self.projections.snapshot_interval()

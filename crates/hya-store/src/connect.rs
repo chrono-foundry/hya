@@ -254,6 +254,10 @@ impl SessionStore {
             read_pool_options = read_pool_options
                 .after_connect(|connection, _| Box::pin(bench::install(connection)));
         }
+        let interactive_reads = read_pool_options
+            .clone()
+            .max_connections(2)
+            .connect_lazy_with(read_opts.clone());
         let read_pool = read_pool_options.connect_lazy_with(read_opts);
 
         let projections = Arc::new(ProjectionCache::new());
@@ -273,6 +277,7 @@ impl SessionStore {
         Ok(Self {
             writer_pool,
             read_pool,
+            interactive_reads,
             write_queue: Some(write_queue),
             read_timeout,
             runtime_owner: Arc::new(runtime_owner),
@@ -516,6 +521,7 @@ impl SessionStore {
         Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
             writer_pool: pool.clone(),
+            interactive_reads: pool.clone(),
             read_pool: pool,
             write_queue: None,
             read_timeout: READ_TIMEOUT,
@@ -536,11 +542,15 @@ impl SessionStore {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
         let keeper = sqlx::ConnectOptions::connect(&opts).await?;
-        let pool = Self::writer_pool_options().connect_with(opts).await?;
+        let pool = Self::writer_pool_options()
+            .connect_with(opts.clone())
+            .await?;
         Self::migrate(&pool, "<memory>").await?;
+        let interactive_reads = Self::writer_pool_options().connect_lazy_with(opts);
         Ok(Self {
             writer_pool: pool.clone(),
             read_pool: pool,
+            interactive_reads,
             write_queue: None,
             read_timeout: READ_TIMEOUT,
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),

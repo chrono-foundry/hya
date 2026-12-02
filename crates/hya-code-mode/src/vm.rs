@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use hya_proto::ToolSchema;
-use hya_tool::NestedToolPlane;
+use hya_tool::{NestedToolPlane, ToolError};
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Error, FromJs, Function, Promise, Runtime,
     Value as JsValue, context::EvalOptions,
@@ -77,7 +77,7 @@ struct Request {
 enum Update {
     Before(usize, Option<String>),
     After(usize, Option<String>),
-    Done(Request, Value, Result<Value, String>),
+    Done(Request, Value, Result<Value, ToolError>),
 }
 
 struct Vm<'a> {
@@ -252,11 +252,21 @@ impl Vm<'_> {
             .catch(&ctx)
             .map_err(located)?;
 
+        let mut overloads = Vec::new();
         loop {
             match execution.finish::<JsValue>() {
                 Err(Error::WouldBlock) => {}
                 done => {
-                    let value = done.catch(&ctx).map_err(located)?;
+                    let value = done.catch(&ctx).map_err(|error| {
+                        let rejected = match &error {
+                            CaughtError::Exception(error) => Some(error.as_value()),
+                            CaughtError::Value(value) => Some(value),
+                            CaughtError::Error(_) => None,
+                        };
+                        self.log.borrow_mut().overloaded =
+                            rejected.is_some_and(|value| overloads.contains(value));
+                        located(error)
+                    })?;
                     if !value.is_undefined() {
                         let output = display(&ctx, value).catch(&ctx).map_err(located)?;
                         self.log.borrow_mut().items.push(output);
@@ -270,7 +280,7 @@ impl Vm<'_> {
                 failure = self.deadline.wait() => return Err(failure),
                 update = updates.recv() => update.ok_or("Code Mode host disconnected")?,
             };
-            let Some((index, result)) = self.apply(update) else {
+            let Some((index, result, overloaded)) = self.apply(update) else {
                 continue;
             };
             let (ok, value) = match result {
@@ -288,14 +298,17 @@ impl Vm<'_> {
                         .into_value(),
                 ),
             };
-            settle
-                .call::<_, ()>((index + 1, ok, value))
+            let rejection = settle
+                .call::<_, JsValue>((index + 1, ok, value))
                 .catch(&ctx)
                 .map_err(located)?;
+            if overloaded {
+                overloads.push(rejection);
+            }
         }
     }
 
-    fn apply(&self, update: Update) -> Option<(usize, Result<Value, String>)> {
+    fn apply(&self, update: Update) -> Option<(usize, Result<Value, String>, bool)> {
         let mut log = self.log.borrow_mut();
         match update {
             Update::Before(index, before) => {
@@ -311,8 +324,10 @@ impl Vm<'_> {
                 None
             }
             Update::Done(request, input, result) => {
+                let overloaded = matches!(&result, Err(ToolError::Overloaded(_)));
+                let result = result.map_err(|error| error.to_string());
                 log.entries[request.index].complete(&input, &result);
-                Some((request.index, result))
+                Some((request.index, result, overloaded))
             }
         }
     }
@@ -359,48 +374,32 @@ impl Host {
                 let result = self.dispatch(&request, &input).await;
                 (input, result)
             }
-            Err(error) => (Value::Null, Err(error.to_string())),
+            Err(error) => (Value::Null, Err(error.into())),
         };
         self.send(Update::Done(request, input, result));
     }
 
-    async fn dispatch(&self, request: &Request, input: &Value) -> Result<Value, String> {
+    async fn dispatch(&self, request: &Request, input: &Value) -> Result<Value, ToolError> {
         match request.kind {
-            Kind::Tool if !input.is_object() => {
-                Err(format!("tools.{} expects an argument object", request.name))
-            }
-            Kind::Tool => self
-                .nested
-                .call(&request.name, input.clone())
-                .await
-                .map_err(|error| error.to_string()),
-            Kind::Classify => {
-                judge::classify(
-                    &self.tool.config.judge,
-                    self.tool.transport.as_ref(),
-                    input,
-                    &self.deadline.cancel,
-                )
-                .await
-            }
+            Kind::Tool if !input.is_object() => Err(ToolError::Other(format!(
+                "tools.{} expects an argument object",
+                request.name
+            ))),
+            Kind::Tool => self.nested.call(&request.name, input.clone()).await,
+            Kind::Classify => judge::classify(
+                &self.tool.config.judge,
+                self.tool.transport.as_ref(),
+                input,
+                &self.deadline.cancel,
+            )
+            .await
+            .map_err(ToolError::Other),
             Kind::Agent => {
-                let before = self
-                    .nested
-                    .workspace_state()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let before = self.nested.workspace_state().await?;
                 self.send(Update::Before(request.index, before));
-                let params = agent::prepare(input)?;
-                let outcome = self
-                    .nested
-                    .run_agent(params)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let after = self
-                    .nested
-                    .workspace_state()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let params = agent::prepare(input).map_err(ToolError::Other)?;
+                let outcome = self.nested.run_agent(params).await?;
+                let after = self.nested.workspace_state().await?;
                 self.send(Update::After(request.index, after));
                 Ok(agent::output(outcome, input))
             }

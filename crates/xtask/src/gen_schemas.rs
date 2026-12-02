@@ -116,11 +116,26 @@ mod tests {
                 }
             }
         }
-        if let Some(items) = value.as_array()
-            && let Some(item_schema) = schema.get("items")
-            && !items.iter().all(|item| accepts(root, item_schema, item))
-        {
-            return false;
+        if let Some(items) = value.as_array() {
+            let len = items.len() as u64;
+            if schema["minItems"].as_u64().is_some_and(|min| len < min)
+                || schema["maxItems"].as_u64().is_some_and(|max| len > max)
+            {
+                return false;
+            }
+            if let Some(prefix) = schema["prefixItems"].as_array()
+                && !items
+                    .iter()
+                    .zip(prefix)
+                    .all(|(item, prefix)| accepts(root, prefix, item))
+            {
+                return false;
+            }
+            if let Some(item_schema) = schema.get("items")
+                && !items.iter().all(|item| accepts(root, item_schema, item))
+            {
+                return false;
+            }
         }
         if let Some(number) = value.as_f64()
             && (schema["minimum"].as_f64().is_some_and(|min| number < min)
@@ -155,6 +170,9 @@ kind = "rust"
 config = { filters = [ "rs" ] }
 [bundles."hya/network"]
 webfetch.enabled = false
+[admission]
+streams = [1000, 200, 100]
+queue_capacity = 0
 [tools.code]
 mode = "only"
 [tools.code.judge]
@@ -163,6 +181,13 @@ timeout_ms = 20000
 "#,
                 &[
                     "schema_version = 1",
+                    "schema_version = 3\n[admission]\nstreams = [0, 1, 1]",
+                    "schema_version = 3\n[admission]\nsteps = [1, 1]",
+                    "schema_version = 3\n[admission]\ntools = [1, 1, 1, 1]",
+                    "schema_version = 3\n[admission]\nwait_timeout_ms = 0",
+                    "schema_version = 3\n[admission]\ntools = [1, 1, 4294967296]",
+                    "schema_version = 3\n[admission]\nqueue_capacity = 4294967296",
+                    "schema_version = 3\n[admission]\nunknown = 3",
                     "schema_version = 3\n[providers.openai]",
                     "schema_version = 3\n[permission]\nmodel = 'default'",
                     "schema_version = 3\n[tools.code]\nmode = 'typo'",

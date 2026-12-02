@@ -152,6 +152,12 @@ group falls outside that cleanup.
 
 ## 3. Built-in Kernel Safeguards
 
+Before a model round, the engine reserves a step slot at the session's
+recursion depth. The model stream has its own permit, released when collection
+ends or the round retries. The step slot covers its tool batch. Leaf tool
+execution uses a separate pool, leaving orchestration and nested waits free
+to make progress at the next depth. See the [Config v3 admission policy](../reference/configuration.md#admission).
+
 Because both bare mode and full mode share `hya-core::kernel`, every agent gets three tricky edge-case protections automatically:
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.

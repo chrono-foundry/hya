@@ -52,6 +52,11 @@ impl SessionEngine {
             reasoning: None,
             headers: Default::default(),
         };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _permit = self
+            .admit_unbound_stream(&cancel)
+            .await
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
         let mut stream = self
             .provider_router()
             .stream(request, SessionId::new(), MessageId::new())

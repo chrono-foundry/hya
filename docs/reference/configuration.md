@@ -47,6 +47,7 @@ profile = "bare"
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
 | `catalog_scopes` | `{max: usize, idle_ttl_secs: u64}` | `{max: 32, idle_ttl_secs: 1800}` | Cache size and idle timeout for per-Project bundle/plugin overlays. |
+| `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
 | `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
 
 ---
@@ -162,6 +163,69 @@ The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
 and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
 Per-provider retry fields override it field by field, and the
 [retry environment variables](env-and-paths.md) take precedence.
+
+### `admission`
+
+The host reserves separate capacity for root sessions, direct children, and
+grandchildren. Busy children cannot consume root slots, and a parent can wait
+for a child while holding its own depth's step slot. Each session runs one turn
+at a time, so it can hold at most one turn step and one model stream at a time.
+Model calls outside a turn use the depth-1 stream pool. A side call with
+active child context uses that child's depth. The root pool is reserved for root turns.
+
+Set `[admission]` in `config.toml` or in the selected profile, then restart
+the backend. For example, a benchmark with 1,000 simultaneous root turns and
+additional room for child turns can use the following `config.toml` settings.
+
+```toml
+schema_version = 3
+
+[admission]
+streams = [1000, 128, 64]
+steps = [1000, 128, 64]
+tools = [256, 64, 32]
+session_tools = 8
+queue_capacity = 128
+wait_timeout_ms = 10000
+```
+
+All fields are optional. Each array has exactly three entries in depth order
+(0, 1, 2). The process limit for a resource is the sum of its entries. Each
+entry is reserved for that depth. Turn admission at a greater depth returns
+overload. Integers fit an unsigned 32-bit value.
+
+| Field | Type | Default | Contract |
+| --- | --- | --- | --- |
+| `streams` | Three positive integers | `[28, 50, 50]` | Concurrent model streams, from provider open through collection. To reach a stream limit with turns, set the corresponding step limit at least as high. |
+| `steps` | Three positive integers | `[56, 100, 100]` | Concurrent steps, including request preparation and the tool batch. User-issued shell steps also consume a slot. |
+| `tools` | Three positive integers | `[28, 50, 50]` | Concurrent leaf tool executions. Task-class tools, `wait`, `workflow`, and `code-mode__run` are orchestrators. A tool using the nested tool plane releases its own slot before delegation. Delegated leaf calls consume slots. |
+| `session_tools` | Positive integer | `8` | Concurrent leaf tool executions in a single session, also subject to its depth limit. |
+| `queue_capacity` | Nonnegative integer | `1024` | Maximum waiting entries per depth in each of the step and stream queues. Zero rejects immediately when a pool is full. |
+| `wait_timeout_ms` | Positive integer | `30000` | Maximum admission wait for a step or stream, including any legacy stream-permit hook, in milliseconds. |
+
+The event pipeline sheds droppable telemetry, conflates live deltas, and
+backpressures lossless work. Saturated step and stream pools queue requests in
+arrival order. A full queue or expired wait produces an overload error.
+Saturated leaf pools reject before requesting user approval and recheck
+capacity after approval. Rejections use a structured `overloaded` result,
+including when an uncaught nested overload exits a Code Mode script. A turn waits 50 ms and seeks admission for one model round to recover
+from a rejected tool. Consecutive rounds with rejected tools end the turn.
+
+Turn cancellation, interaction replies, and permission-mode-only updates
+use reserved request capacity shared by HTTP and gRPC. File-backed reads for
+these requests use a reserved SQLite pool, and permission mode updates use
+the reserved write queue. Deferred cancellation targets the descendant turns
+captured when the request arrived. Pending approvals are resolved only while
+the sweep and the mode revision it evaluated are current.
+
+The Rust host exposes `SessionEngine::configure_stream_governor(StreamGovernorPolicy)`
+and `stream_governor_metrics()`. Policy replacement affects new admissions
+and preserves running permits. A stream waiting on a legacy hook appears in the queue until both permits
+are ready. The snapshot reports admitted, queued, rejected,
+and timed-out counts, active permits and queue depth, and cumulative and
+maximum completed wait time in microseconds, per resource and depth. Native ABI
+v2 `model.stream.permit` hooks still apply when configured. A hook that enforces
+a lower limit can constrain the effective stream count in the example.
 
 ### `mcp.<server>`
 

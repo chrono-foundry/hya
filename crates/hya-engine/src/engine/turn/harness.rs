@@ -14,6 +14,7 @@ use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
 
 use super::super::roots::SessionWorkspace;
+use super::super::stream_governor::{Permit, Resource};
 use super::super::stream_round::TurnEmit;
 use super::super::{
     AgentSpec, SessionEngine, agent_roster, effective_agent_for_binding_with_sidecar_tools,
@@ -27,8 +28,8 @@ use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::TurnBinding;
 use crate::error::CoreError;
 use crate::hooks::{
-    HookChain, HookPoint, NativeChatParamsInput, activation_hook_for, apply_chat_params,
-    chat_params_value, replace_activation_hooks,
+    HookChain, HookPoint, NativeChatParamsInput, NativeStreamPermit, NativeStreamPermitInput,
+    activation_hook_for, apply_chat_params, chat_params_value, replace_activation_hooks,
 };
 use crate::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
@@ -80,11 +81,7 @@ impl SessionEngine {
         let projection = self.store.read_projection_shared(session).await?;
         let parent_session = projection.session.parent;
         let depth = match parent_session {
-            Some(parent) => self
-                .session_lineage(parent)
-                .await
-                .map(|(_, depth)| depth + 1)
-                .unwrap_or(0),
+            Some(parent) => self.session_lineage(parent).await?.1 + 1,
             None => 0,
         };
         // Bind the policy before the first tool check, where lineage folds
@@ -101,6 +98,15 @@ impl SessionEngine {
         .generation();
         if let Some(user_call) = user_call {
             drop(projection);
+            let _step = match self
+                .stream_governor
+                .admit_turn_resource(Resource::Step, depth, cancel)
+                .await
+            {
+                Ok(permit) => permit,
+                Err(CoreError::Cancelled) => return Ok(FinishReason::Cancelled),
+                Err(error) => return Err(error),
+            };
             let part = PartId::new();
             self.emit_batch_for_actor(
                 actor_claim,
@@ -298,7 +304,7 @@ impl SessionEngine {
             rebind,
             apply_default_overlays,
             explicit_model,
-            entries: turn_hooks::entries(self, session, actor_claim, explicit_route, cancel, depth),
+            entries: turn_hooks::entries(self, actor_claim, explicit_route, cancel),
             ran_known_tool,
             guidance,
             external_dirs,
@@ -314,6 +320,10 @@ impl SessionEngine {
             nested_engine: None,
             root_session_cache: None,
             rounds: 0,
+            step_permit: None,
+            stream_permit: None,
+            legacy_permits: Vec::new(),
+            recovering_overload: false,
             routes: TurnRoutes::new(router),
             stable_id: initial_stable_id,
             projected_model,
@@ -387,6 +397,10 @@ struct EngineHarness<'a> {
     root_session_cache: Option<SessionId>,
     /// Rounds collected so far.
     rounds: u32,
+    step_permit: Option<Permit>,
+    stream_permit: Option<Permit>,
+    legacy_permits: Vec<NativeStreamPermit>,
+    recovering_overload: bool,
     // Retained from round preparation through retries and served-route accounting.
     routes: TurnRoutes,
     // Last session selection key for the retained router and binding.
@@ -634,6 +648,28 @@ impl ToolGate for EngineHarness<'_> {
 impl Harness for EngineHarness<'_> {
     /// Prepare the runtime and reduce context before the next model call.
     async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError> {
+        self.step_permit = None;
+        let overloaded = std::mem::take(&mut self.tool_state.overloaded);
+        if overloaded && self.recovering_overload {
+            return Err(hya_tool::ToolError::Overloaded(
+                "leaf tool capacity remains exhausted".into(),
+            )
+            .into());
+        }
+        self.recovering_overload = overloaded;
+        if overloaded {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        self.step_permit = Some(
+            self.engine
+                .stream_governor
+                .admit_turn_resource(Resource::Step, self.depth, self.cancel)
+                .await?,
+        );
         self.tool_state.defer_notices = false;
         let engine = self.engine;
         for entry in &mut self.entries {
@@ -811,10 +847,54 @@ impl Harness for EngineHarness<'_> {
     ) -> Result<Option<(EventStream, ModelRef)>, CoreError> {
         let engine = self.engine;
         let (session, message) = (self.session, self.message);
-        for entry in &mut self.entries {
-            entry.before_open().await?;
-        }
         let cancel = self.cancel;
+        if self.step_permit.is_none() {
+            self.step_permit = Some(
+                engine
+                    .stream_governor
+                    .admit_turn_resource(Resource::Step, self.depth, cancel)
+                    .await?,
+            );
+        }
+        self.stream_permit = Some(
+            if let Some(hooks) = engine
+                .active_hook_dispatcher(session)
+                .filter(|hooks| hooks.handles(HookPoint::ModelStreamPermit))
+            {
+                let depth = self.depth;
+                let (permit, legacy) = engine
+                    .stream_governor
+                    .admit_stream_with(depth, cancel, async {
+                        let (root, _) = engine.session_lineage(session).await?;
+                        hooks
+                            .model_stream_permit(NativeStreamPermitInput {
+                                session,
+                                root,
+                                depth,
+                            })
+                            .await
+                            .map_err(|error| match error {
+                                hya_runtime_abi::HostError::Cancelled => CoreError::Cancelled,
+                                other => hya_tool::ToolError::from(other).into(),
+                            })
+                    })
+                    .await?;
+                self.legacy_permits = legacy;
+                permit
+            } else {
+                engine
+                    .stream_governor
+                    .admit_turn_resource(Resource::Stream, self.depth, cancel)
+                    .await?
+            },
+        );
+        for entry in &mut self.entries {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                result = entry.before_open() => result?,
+            }
+        }
         let mut input = OpenRequest {
             routes: &mut self.routes,
             request,
@@ -864,6 +944,9 @@ impl Harness for EngineHarness<'_> {
     }
 
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError> {
+        self.legacy_permits.clear();
+        self.stream_permit = None;
+        self.step_permit = None;
         if self.cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -938,6 +1021,8 @@ impl Harness for EngineHarness<'_> {
     }
 
     async fn collected(&mut self, round: &Round) -> Result<(), CoreError> {
+        self.legacy_permits.clear();
+        self.stream_permit = None;
         if let Some(ran) = self.ran_known_tool.as_deref_mut()
             && !*ran
         {

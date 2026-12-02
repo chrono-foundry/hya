@@ -17,6 +17,7 @@ use crate::v2::V2Error;
 #[derive(Clone)]
 pub(crate) struct PermissionRequests {
     inner: Arc<Mutex<BTreeMap<String, PendingPermission>>>,
+    sweeps: Arc<std::sync::Mutex<BTreeMap<SessionId, u64>>>,
     saved: SavedPermissions,
     plane: Option<PermissionPlane>,
     events: broadcast::Sender<PendingEvent>,
@@ -69,6 +70,7 @@ impl PermissionRequests {
         let (events, _) = broadcast::channel(256);
         Self {
             inner: Arc::default(),
+            sweeps: Arc::default(),
             saved: SavedPermissions::new(store.clone()),
             plane: None,
             events,
@@ -117,7 +119,16 @@ impl PermissionRequests {
                 bridge_waiting.notify_one();
                 let mut pending = inner.lock().await;
                 if let Some(engine) = &engine
-                    && let Some(decision) = reevaluate(engine, &entry).await
+                    && let Some(session) = entry.session
+                    && let Some(decision) = store
+                        .with_interactive_reads(reevaluate(
+                            engine,
+                            session,
+                            entry.action.clone(),
+                            &entry.resource,
+                            entry.tool.as_ref().map(|tool| tool.name.as_str()),
+                        ))
+                        .await
                 {
                     drop(pending);
                     let _sent = entry.reply.send(decision);
@@ -296,22 +307,68 @@ impl PermissionRequests {
         engine: &hya_engine::SessionEngine,
         root: SessionId,
     ) {
-        let mut pending = self.inner.lock().await;
+        self.reevaluate_tree_before_apply(engine, root, std::future::ready(()))
+            .await;
+    }
+
+    async fn reevaluate_tree_before_apply(
+        &self,
+        engine: &hya_engine::SessionEngine,
+        root: SessionId,
+        before_apply: impl Future<Output = ()>,
+    ) {
+        let pending = self.inner.lock().await;
+        let generation = {
+            let mut sweeps = self
+                .sweeps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = sweeps.entry(root).or_default();
+            *generation += 1;
+            *generation
+        };
+        let Some(revision) = engine.permission_mode_revision(root) else {
+            return;
+        };
+        let entries: Vec<_> = pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((
+                    id.clone(),
+                    entry.session?,
+                    entry.action.clone(),
+                    entry.resource.clone(),
+                    entry.tool.as_ref().map(|tool| tool.name.clone()),
+                ))
+            })
+            .collect();
+        drop(pending);
         let mut decided = Vec::new();
-        for (id, entry) in pending.iter() {
-            if let Some(session) = entry.session
-                && lineage_root(&self.store, session).await == Some(root)
-                && let Some(decision) = reevaluate(engine, entry).await
+        for (id, session, action, resource, tool) in entries {
+            if lineage_root(&self.store, session).await == Some(root)
+                && let Some(decision) =
+                    reevaluate(engine, session, action, &resource, tool.as_deref()).await
             {
-                decided.push((id.clone(), decision));
+                decided.push((id, decision));
             }
         }
+        before_apply.await;
+        let mut pending = self.inner.lock().await;
+        let sweeps = self
+            .sweeps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sweeps.get(&root) != Some(&generation) {
+            return;
+        }
         for (id, decision) in decided {
-            if let Some(entry) = pending.remove(&id)
-                && entry.reply.send(decision).is_ok()
-            {
-                self.publish_resolved(entry.session, &id);
-            }
+            engine.with_permission_mode_revision(root, revision, || {
+                if let Some(entry) = pending.remove(&id)
+                    && entry.reply.send(decision).is_ok()
+                {
+                    self.publish_resolved(entry.session, &id);
+                }
+            });
         }
     }
 
@@ -354,10 +411,15 @@ impl PermissionRequests {
 async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<SessionId> {
     let mut current = session;
     for _ in 0..1024 {
-        match store
-            .with_projection(current, |projection| projection.session.parent)
-            .await
-        {
+        let parent = match store.cached_parent(current) {
+            Some(parent) => Ok(parent),
+            None => {
+                store
+                    .with_projection(current, |projection| projection.session.parent)
+                    .await
+            }
+        };
+        match parent {
             Ok(Some(parent)) => current = parent,
             Ok(None) => return Some(current),
             Err(_) => return None,
@@ -368,16 +430,13 @@ async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<Sessio
 
 async fn reevaluate(
     engine: &hya_engine::SessionEngine,
-    entry: &PendingPermission,
+    session: SessionId,
+    action: Action,
+    resource: &Resource,
+    tool: Option<&str>,
 ) -> Option<Decision> {
-    let session = entry.session?;
     match engine
-        .reevaluate_permission_ask(
-            session,
-            entry.action.clone(),
-            &entry.resource,
-            entry.tool.as_ref().map(|tool| tool.name.as_str()),
-        )
+        .reevaluate_permission_ask(session, action, resource, tool)
         .await
     {
         Ok(decision) => decision,
@@ -609,6 +668,81 @@ mod tests {
     use super::*;
     use hya_proto::PermissionRequestId;
     use hya_tool::{ExactSubject, PermissionTarget, RememberScope};
+
+    #[tokio::test]
+    async fn switching_to_manual_discards_a_delayed_yolo_sweep()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use hya_engine::{AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine};
+        use hya_proto::{AgentName, ModelRef, SessionKind};
+        use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
+
+        let store = SessionStore::connect_memory().await?;
+        let catalog = Arc::new(AgentCatalog::new(Arc::new(
+            hya_bundle::BundleCatalog::from_prepared(&[])?,
+        ))?);
+        let engine = SessionEngine::new(
+            store.clone(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            Arc::new(RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                catalog,
+            )),
+            PermissionPlane::new(PermissionRules::default()).0,
+            EventBus::default(),
+        );
+        let root = engine
+            .create(CreateSession {
+                parent: None,
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: ModelRef::new("hya/offline"),
+                workdir: ".".into(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await?;
+        let requests = PermissionRequests::new(store);
+        for start_new_sweep in [false, true] {
+            engine.set_permission_mode(root, "yolo").await?;
+            let resource = Resource::Command("pwd".into());
+            assert!(matches!(
+                engine
+                    .reevaluate_permission_ask(root, Action::Bash, &resource, None)
+                    .await?,
+                Some(Decision::AllowOnce)
+            ));
+            let id = PermissionRequestId::new().to_string();
+            let (reply, mut response) = oneshot::channel();
+            requests.inner.lock().await.insert(
+                id.clone(),
+                PendingPermission {
+                    session: Some(root),
+                    message_id: None,
+                    call_id: None,
+                    tool: None,
+                    action: Action::Bash,
+                    resource,
+                    remember: RememberScope::LegacyAction,
+                    reply,
+                },
+            );
+
+            requests
+                .reevaluate_tree_before_apply(&engine, root, async {
+                    assert!(engine.set_permission_mode(root, "manual").await.is_ok());
+                    if start_new_sweep {
+                        requests.reevaluate_tree(&engine, root).await;
+                    }
+                })
+                .await;
+            assert_eq!(engine.permission_mode(root).await?, "manual");
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(requests.inner.lock().await.remove(&id).is_some());
+        }
+        Ok(())
+    }
 
     #[test]
     fn permission_view_includes_tool_correlation_when_available() {

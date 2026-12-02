@@ -158,14 +158,49 @@ impl TurnGate {
         self.state().active.keys().copied().collect()
     }
 
+    pub(crate) fn active_leases(&self) -> Vec<(SessionId, u64)> {
+        self.state()
+            .active
+            .iter()
+            .map(|(&session, turn)| (session, turn.id))
+            .collect()
+    }
+
+    pub(crate) fn cancel_lease(&self, session: SessionId, id: u64, cause: FinishCause) -> bool {
+        self.cancel_where(session, cause, |turn| turn.id == id)
+    }
+
     /// Cancel `session`'s active turn, recording `cause` unless one is
     /// already recorded. `false` when the session has no active turn.
     pub(crate) fn cancel(&self, session: SessionId, cause: FinishCause) -> bool {
+        self.cancel_matching(session, cause, None)
+    }
+
+    pub(crate) fn cancel_matching(
+        &self,
+        session: SessionId,
+        cause: FinishCause,
+        message: Option<MessageId>,
+    ) -> bool {
+        self.cancel_where(session, cause, |turn| {
+            message.is_none() || turn.message == message
+        })
+    }
+
+    fn cancel_where(
+        &self,
+        session: SessionId,
+        cause: FinishCause,
+        matches: impl FnOnce(&ActiveTurn) -> bool,
+    ) -> bool {
         let token = {
             let mut state = self.state();
             let Some(turn) = state.active.get_mut(&session) else {
                 return false;
             };
+            if !matches(turn) {
+                return false;
+            }
             turn.cause.get_or_insert(cause);
             turn.cancel.clone()
         };
@@ -416,6 +451,13 @@ pub(crate) async fn scope_held_turn<F: std::future::Future>(
     let mut held = HELD_TURNS.try_with(Clone::clone).unwrap_or_default();
     held.push(session);
     HELD_TURNS.scope(held, future).await
+}
+
+pub(super) fn held_session() -> Option<SessionId> {
+    HELD_TURNS
+        .try_with(|held| held.last().copied())
+        .ok()
+        .flatten()
 }
 
 impl SessionEngine {

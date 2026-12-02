@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{CategoryEntry, CategoryRegistry, TokenAccountingMode};
+use hya_engine::{CategoryEntry, CategoryRegistry, StreamGovernorPolicy, TokenAccountingMode};
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::ReasoningEffort;
@@ -91,6 +93,72 @@ pub(crate) struct FileConfig {
     /// Context-window settings (`context:` block).
     #[serde(default)]
     context: Option<ContextFile>,
+    /// Process-wide stream, step, and leaf tool admission.
+    #[serde(default)]
+    #[schemars(!default)]
+    admission: AdmissionFile,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AdmissionFile {
+    /// Concurrent model streams at depths 0, 1, and 2.
+    #[serde(default, deserialize_with = "parse_depth_limits")]
+    #[schemars(!default, inner(range(max = 4294967295_u32)))]
+    streams: Option<[NonZeroU32; 3]>,
+    /// Concurrent steps at depths 0, 1, and 2.
+    #[serde(default, deserialize_with = "parse_depth_limits")]
+    #[schemars(!default, inner(range(max = 4294967295_u32)))]
+    steps: Option<[NonZeroU32; 3]>,
+    /// Concurrent leaf calls at depths 0, 1, and 2.
+    #[serde(default, deserialize_with = "parse_depth_limits")]
+    #[schemars(!default, inner(range(max = 4294967295_u32)))]
+    tools: Option<[NonZeroU32; 3]>,
+    /// Concurrent leaf calls per session.
+    #[schemars(range(max = 4294967295_u32))]
+    session_tools: Option<NonZeroU32>,
+    /// Waiting slots per depth, separately for streams and steps.
+    #[schemars(range(max = 4294967295_u32))]
+    queue_capacity: Option<u32>,
+    /// Maximum wait for a step or stream slot in milliseconds.
+    #[schemars(range(max = 4294967295_u32))]
+    wait_timeout_ms: Option<NonZeroU32>,
+}
+
+fn parse_depth_limits<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[NonZeroU32; 3]>, D::Error> {
+    let values = Vec::<NonZeroU32>::deserialize(deserializer)?;
+    values.try_into().map(Some).map_err(|values: Vec<_>| {
+        serde::de::Error::invalid_length(values.len(), &"exactly three depth limits")
+    })
+}
+
+impl AdmissionFile {
+    fn policy(&self) -> StreamGovernorPolicy {
+        let mut policy = StreamGovernorPolicy::default();
+        for (index, depth) in policy.depths.iter_mut().enumerate() {
+            if let Some(limits) = self.streams {
+                depth.streams = limits[index].get();
+            }
+            if let Some(limits) = self.steps {
+                depth.steps = limits[index].get();
+            }
+            if let Some(limits) = self.tools {
+                depth.tools = limits[index].get();
+            }
+        }
+        if let Some(limit) = self.session_tools {
+            policy.session_tools = limit.get();
+        }
+        if let Some(limit) = self.queue_capacity {
+            policy.queue_capacity = limit;
+        }
+        if let Some(duration) = self.wait_timeout_ms {
+            policy.wait_timeout = Duration::from_millis(u64::from(duration.get()));
+        }
+        policy
+    }
 }
 
 /// Immutable on-disk startup settings shared with the engine builder.
@@ -103,6 +171,10 @@ pub struct EngineSettings {
 }
 
 impl EngineSettings {
+    pub(crate) fn admission(&self) -> StreamGovernorPolicy {
+        self.file.admission.policy()
+    }
+
     pub(crate) fn load_at(path: &Path) -> anyhow::Result<Self> {
         Ok(super::load_layers(path, &[])?.settings)
     }
@@ -704,3 +776,36 @@ fn resolve_token_accounting(context: Option<&ContextFile>) -> TokenAccountingMod
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn config_v3_validates_admission_and_resolves_defaults() -> anyhow::Result<()> {
+        let file = parse_config(
+            "schema_version = 3\n[admission]\nstreams = [1000, 200, 100]\nqueue_capacity = 0",
+        )?;
+        let policy = file.admission.policy();
+        assert_eq!(policy.depths.map(|tier| tier.streams), [1000, 200, 100]);
+        assert_eq!(policy.depths.map(|tier| tier.steps), [56, 100, 100]);
+        assert_eq!(policy.queue_capacity, 0);
+        assert_eq!(policy.wait_timeout, Duration::from_secs(30));
+        for invalid in [
+            "streams = [0, 1, 1]",
+            "streams = [1, 1]",
+            "steps = [1, 1, 1, 1]",
+            "tools = [1, 1, 4294967296]",
+            "queue_capacity = -1",
+            "session_tools = 0",
+            "wait_timeout_ms = 0",
+            "unknown = 3",
+        ] {
+            assert!(
+                parse_config(&format!("schema_version = 3\n[admission]\n{invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+}

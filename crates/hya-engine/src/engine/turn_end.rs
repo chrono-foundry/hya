@@ -10,6 +10,7 @@
 //! stop drains every in-flight turn in every session; a crash is repaired by
 //! the next runtime owner (`SessionStore::recover_interrupted_turns`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hya_proto::{
@@ -51,6 +52,9 @@ pub(crate) fn error_code(error: &CoreError) -> &'static str {
             "provider_auth"
         }
         CoreError::Provider(_) => "provider_error",
+        CoreError::Tool(error) if matches!(&**error, hya_tool::ToolError::Overloaded(_)) => {
+            "overloaded"
+        }
         CoreError::Tool(_) => "tool_error",
         CoreError::Store(_) => "store_error",
         CoreError::Bundle(_) => "bundle_error",
@@ -150,11 +154,37 @@ impl SessionEngine {
         self.cancel_turn(session, FinishCause::UserCancel)
     }
 
-    /// The user stops `session`: the `turn.stop` hooks run first, so a hook
-    /// sees the turns still live, then `session`'s turn and every active turn
-    /// of a session below it are cancelled with `cause: user_cancel`. `false`
-    /// when no turn was active and no hook held back work of its own.
+    /// Signal an active turn only if its current assistant message matches.
+    pub fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
+        self.turn_gate
+            .cancel_matching(session, FinishCause::UserCancel, Some(message))
+    }
+
+    /// Stop the session and its active descendants, running stop hooks before cancellation.
     pub async fn stop_user_turn(&self, session: SessionId) -> bool {
+        self.stop_user_turn_inner(session, true, self.turn_gate.active_leases())
+            .await
+    }
+
+    /// Capture active leases now and return the deferred stop work for those leases.
+    /// The caller signals the root separately before polling the returned future.
+    pub fn finish_user_stop(
+        self: &Arc<Self>,
+        session: SessionId,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let leases = self.turn_gate.active_leases();
+        let engine = self.clone();
+        async move {
+            engine.stop_user_turn_inner(session, false, leases).await;
+        }
+    }
+
+    async fn stop_user_turn_inner(
+        &self,
+        session: SessionId,
+        signal_root: bool,
+        leases: Vec<(SessionId, u64)>,
+    ) -> bool {
         let mut cancelled = match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
@@ -166,10 +196,14 @@ impl SessionEngine {
             }
             None => false,
         };
-        cancelled |= self.cancel_user_turn(session);
-        for active in self.turn_gate.active_sessions() {
+        if signal_root {
+            cancelled |= self.cancel_user_turn(session);
+        }
+        for (active, id) in leases {
             if active != session && self.descends_from(active, session).await {
-                cancelled |= self.cancel_turn(active, FinishCause::UserCancel);
+                cancelled |= self
+                    .turn_gate
+                    .cancel_lease(active, id, FinishCause::UserCancel);
             }
         }
         cancelled
@@ -180,11 +214,15 @@ impl SessionEngine {
         let mut current = session;
         // Bounded like `session_lineage`: a corrupt parent cycle ends here.
         for _ in 0..1024 {
-            match self
-                .store
-                .with_projection(current, |projection| projection.session.parent)
-                .await
-            {
+            let parent = match self.store.cached_parent(current) {
+                Some(parent) => Ok(parent),
+                None => {
+                    self.store
+                        .with_projection(current, |projection| projection.session.parent)
+                        .await
+                }
+            };
+            match parent {
                 Ok(Some(parent)) if parent == ancestor => return true,
                 Ok(Some(parent)) => current = parent,
                 Ok(None) => return false,

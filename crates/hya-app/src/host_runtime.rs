@@ -551,6 +551,9 @@ fn map_core_error(error: CoreError) -> HostError {
         CoreError::Invalid(msg) => HostError::InvalidInput(msg),
         CoreError::Store(err) => HostError::Storage(err.to_string()),
         CoreError::TurnAlreadyActive { .. } => HostError::Unavailable(error.to_string()),
+        CoreError::Tool(error) if matches!(&*error, hya_tool::ToolError::Overloaded(_)) => {
+            HostError::Unavailable(error.to_string())
+        }
         other => HostError::Internal(other.to_string()),
     }
 }
@@ -669,7 +672,22 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
     }
 }
 
-pub(crate) async fn complete_with_router(
+async fn reserve_model_call(
+    engine: Option<&SessionEngine>,
+    cancel: &CancellationToken,
+) -> Result<Option<impl Drop + Send + use<>>, HostError> {
+    match engine {
+        Some(engine) => engine
+            .admit_unbound_stream(cancel)
+            .await
+            .map(Some)
+            .map_err(HostError::from),
+        None => Ok(None),
+    }
+}
+
+async fn complete_with_router(
+    engine: Option<&SessionEngine>,
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
@@ -678,6 +696,7 @@ pub(crate) async fn complete_with_router(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled);
     }
+    let _permit = reserve_model_call(engine, &cancel).await?;
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model: model.clone(),
@@ -743,7 +762,8 @@ pub(crate) async fn complete_with_router(
     })
 }
 
-pub(crate) async fn stream_with_router(
+async fn stream_with_router(
+    engine: Option<&SessionEngine>,
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
@@ -752,6 +772,7 @@ pub(crate) async fn stream_with_router(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled);
     }
+    let permit = reserve_model_call(engine, &cancel).await?;
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model,
@@ -775,73 +796,75 @@ pub(crate) async fn stream_with_router(
     };
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    let _ = tx.send(Err(HostError::Cancelled)).await;
-                    break;
-                }
-                item = stream.next() => item,
-            };
-            let Some(item) = next else {
-                break;
-            };
-            match item {
-                Ok(Event::TextDelta { delta, .. }) => {
-                    if tx
-                        .send(Ok(ModelStreamChunk::TextDelta(delta)))
-                        .await
-                        .is_err()
-                    {
+        let pump = async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(Event::TextDelta { delta, .. }) => {
+                        if tx
+                            .send(Ok(ModelStreamChunk::TextDelta(delta)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Event::ReasoningDelta { delta, .. }) => {
+                        if tx
+                            .send(Ok(ModelStreamChunk::ReasoningDelta(delta)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Event::ToolCallRequested {
+                        call, name, input, ..
+                    }) => {
+                        if tx
+                            .send(Ok(ModelStreamChunk::ToolCall(ModelToolCall {
+                                id: call,
+                                name,
+                                arguments: input,
+                            })))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Event::UsageRecorded { tokens, .. }) => {
+                        if tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::MessageFinished { finish, tokens, .. }) => {
+                        if let Some(tokens) = tokens
+                            && tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err()
+                        {
+                            break;
+                        }
+                        let _ = tx.send(Ok(ModelStreamChunk::Finished(finish))).await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = tx
+                            .send(Err(HostError::Unavailable(error.to_string())))
+                            .await;
                         break;
                     }
-                }
-                Ok(Event::ReasoningDelta { delta, .. }) => {
-                    if tx
-                        .send(Ok(ModelStreamChunk::ReasoningDelta(delta)))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Event::ToolCallRequested {
-                    call, name, input, ..
-                }) => {
-                    if tx
-                        .send(Ok(ModelStreamChunk::ToolCall(ModelToolCall {
-                            id: call,
-                            name,
-                            arguments: input,
-                        })))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Event::UsageRecorded { tokens, .. }) => {
-                    if tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Event::MessageFinished { finish, tokens, .. }) => {
-                    if let Some(tokens) = tokens
-                        && tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err()
-                    {
-                        break;
-                    }
-                    let _ = tx.send(Ok(ModelStreamChunk::Finished(finish))).await;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let _ = tx
-                        .send(Err(HostError::Unavailable(error.to_string())))
-                        .await;
-                    break;
                 }
             }
+        };
+        let cancelled = tokio::select! {
+            biased;
+            () = tx.closed() => false,
+            () = cancel.cancelled() => true,
+            () = pump => false,
+        };
+        drop(stream);
+        drop(permit);
+        if cancelled {
+            let _ = tx.send(Err(HostError::Cancelled)).await;
         }
     });
     Ok(rx)
@@ -1354,11 +1377,19 @@ impl HostModelCaller for AppHostRuntime {
         cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
         self.on_host(async move {
-            let router = self
-                .engine()
+            let engine = self.engine().ok();
+            let router = engine
+                .as_ref()
                 .map(|engine| engine.provider_snapshot().router().clone())
-                .unwrap_or_else(|_| (*self.router).clone());
-            complete_with_router(&router, &self.default_agent.model, request, cancel).await
+                .unwrap_or_else(|| (*self.router).clone());
+            complete_with_router(
+                engine.as_deref(),
+                &router,
+                &self.default_agent.model,
+                request,
+                cancel,
+            )
+            .await
         })
         .await
     }
@@ -1369,11 +1400,19 @@ impl HostModelCaller for AppHostRuntime {
         cancel: CancellationToken,
     ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
         self.on_host(async move {
-            let router = self
-                .engine()
+            let engine = self.engine().ok();
+            let router = engine
+                .as_ref()
                 .map(|engine| engine.provider_snapshot().router().clone())
-                .unwrap_or_else(|_| (*self.router).clone());
-            stream_with_router(&router, &self.default_agent.model, request, cancel).await
+                .unwrap_or_else(|| (*self.router).clone());
+            stream_with_router(
+                engine.as_deref(),
+                &router,
+                &self.default_agent.model,
+                request,
+                cancel,
+            )
+            .await
         })
         .await
     }
@@ -2037,5 +2076,70 @@ mod tests {
         assert_eq!(suppressed, Value::Null);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+    #[tokio::test]
+    async fn detached_model_handoffs_use_background_stream_capacity() {
+        use hya_provider_test_support::{FakeProvider, FakeStep};
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(
+            ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![FakeStep::Text(
+                "handoff".into(),
+            )]))),
+        );
+        let agent = AgentSpec {
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
+            model: ModelRef::new("fake"),
+            workdir: ".".into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            PathBuf::new(),
+            router.clone(),
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        );
+        let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
+        let engine = Arc::new(SessionEngine::new(
+            store,
+            router,
+            Arc::new(RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
+            )),
+            PermissionPlane::new(PermissionRules::default()).0,
+            EventBus::default(),
+        ));
+        host.attach_engine(&engine);
+        let request = ModelCallRequest {
+            model: None,
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            json_schema: None,
+            purpose: None,
+        };
+        let response = host
+            .model_caller()
+            .complete(request.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(response.text, "handoff");
+        let mut stream = host
+            .model_caller()
+            .stream(request, CancellationToken::new())
+            .await
+            .unwrap();
+        while let Some(chunk) = stream.recv().await {
+            chunk.unwrap();
+        }
+        let metrics = engine.stream_governor_metrics();
+        assert_eq!(metrics.map(|tier| tier.streams.admitted), [0, 2, 0]);
     }
 }

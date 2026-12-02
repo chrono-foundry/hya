@@ -455,16 +455,14 @@ impl HookChain {
     pub async fn model_stream_permit(
         &self,
         input: NativeStreamPermitInput,
-    ) -> Vec<NativeStreamPermit> {
+    ) -> Result<Vec<NativeStreamPermit>, HostError> {
         let mut permits = Vec::new();
         for hook in self.matching(HookPoint::ModelStreamPermit) {
-            match hook.model_stream_permit(input.clone()).await {
-                Ok(Some(permit)) => permits.push(permit),
-                Ok(None) => {}
-                Err(error) => warn(hook.as_ref(), "model.stream.permit", &error),
+            if let Some(permit) = hook.model_stream_permit(input.clone()).await? {
+                permits.push(permit);
             }
         }
-        permits
+        Ok(permits)
     }
 
     /// `turn.stop` observers, awaited in order; `true` when one held back

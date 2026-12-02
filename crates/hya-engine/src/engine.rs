@@ -34,6 +34,7 @@ mod session_hooks;
 mod session_state;
 mod shell;
 mod side_call;
+mod stream_governor;
 mod stream_round;
 mod summary;
 mod text_complete;
@@ -91,6 +92,9 @@ pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SE
 pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
 pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig};
+pub use stream_governor::{
+    AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StreamGovernorPolicy,
+};
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
 pub use turn_gate::{AdmittedTurn, TurnLease};
@@ -155,6 +159,8 @@ pub struct SessionEngine {
     runtime_owner: hya_proto::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
+    stream_governor: Arc<stream_governor::StreamGovernor>,
+    permission_mode_revisions: permissions::ModeRevisions,
     /// Per-retry backoff schedule for transient/interrupted provider rounds.
     round_retry_waits: &'static [Duration],
     /// Off-thread FIFO dispatcher for `HookPoint::EventObserve` hooks.
@@ -193,6 +199,8 @@ impl Clone for SessionEngine {
             sidecar_environment: self.sidecar_environment.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
+            stream_governor: Arc::clone(&self.stream_governor),
+            permission_mode_revisions: self.permission_mode_revisions.clone(),
             round_retry_waits: self.round_retry_waits,
             event_observers: Arc::clone(&self.event_observers),
         }
@@ -252,6 +260,8 @@ impl SessionEngine {
             sidecar_environment: None,
             runtime_owner,
             turn_gate,
+            stream_governor: Arc::default(),
+            permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::default(),
         }

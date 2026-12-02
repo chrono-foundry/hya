@@ -1148,6 +1148,9 @@ fn map_core_err(error: crate::CoreError) -> HostError {
     match error {
         crate::CoreError::Store(store) => map_store_err(store),
         crate::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
+        crate::CoreError::Tool(error) if matches!(&*error, hya_tool::ToolError::Overloaded(_)) => {
+            HostError::Unavailable(error.to_string())
+        }
         other => HostError::Internal(other.to_string()),
     }
 }
