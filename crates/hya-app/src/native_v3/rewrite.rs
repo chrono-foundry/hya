@@ -210,14 +210,11 @@ impl NativeRewriter {
                 Some(reverse) = requests.recv() => {
                     let call = reverse.incoming;
                     let options = call.options;
+                    // Measure lists every part and ReadTranscript's smallest page is
+                    // one whole message, so these replies grow with the transcript
+                    // and are exempt from the control-message cap.
                     let result = rewrite_host::dispatch(&state, &call, rewrite_host::REVISION,
-                        options.method_id, options.encoding, reverse.request).await.and_then(|reply| {
-                            if reply.message.len() > HOST_MESSAGE_BYTES {
-                                Err(STATUS_RESOURCE_EXHAUSTED.into())
-                            } else {
-                                Ok(reply)
-                            }
-                        });
+                        options.method_id, options.encoding, reverse.request).await;
                     let _ = reverse.reply.send(Reply::from(result));
                 }
             }

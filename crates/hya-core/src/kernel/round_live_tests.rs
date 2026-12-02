@@ -339,7 +339,7 @@ async fn replacement_follows_all_live_text() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffered_tool_input_precedes_request() {
+async fn tool_request_supersedes_buffered_input() {
     let ids = TextPart::new();
     let TextPart {
         session,
@@ -390,10 +390,93 @@ async fn buffered_tool_input_precedes_request() {
     assert!(matches!(trace.as_slice(), [
         (_, false, Event::ToolInputStart { .. }),
         (_, false, Event::ToolInputDelta { delta: first, .. }),
-        (_, false, Event::ToolInputDelta { delta: tail, .. }),
         (_, true, Event::ToolInputStart { .. }),
         (_, true, Event::ToolCallRequested { input: requested, .. }),
-    ] if first == "{" && tail == "\"path\":\"café\"}" && *requested == input));
+    ] if first == "{" && *requested == input));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_fan_out_keeps_live_appends_paced_and_requests_every_call() {
+    // One read per call, 2,560 calls within about half a second.
+    const CALLS: u32 = 2560;
+    let TextPart {
+        session, message, ..
+    } = TextPart::new();
+    let start = Instant::now();
+    let reads = stream::iter(0..CALLS).then(move |index| async move {
+        tokio::time::sleep_until(start + Duration::from_micros(u64::from(index) * 200)).await;
+        let (part, call, name) = (PartId::new(), ToolCallId::new(), ToolName::new("read"));
+        let delta = |delta: &str| Event::ToolInputDelta {
+            session,
+            message,
+            part,
+            call,
+            name: name.clone(),
+            delta: delta.into(),
+        };
+        Ok(vec![
+            Event::ToolInputStart {
+                session,
+                message,
+                part,
+                call,
+                name: name.clone(),
+            },
+            delta("{\"path\":"),
+            delta(&format!("\"{index}\"}}")),
+            Event::ToolCallRequested {
+                session,
+                message,
+                part,
+                call,
+                name: name.clone(),
+                input: serde_json::json!({ "path": index.to_string() }),
+                provider_data: None,
+            },
+        ])
+    });
+    let trace = Trace::default();
+    let mut drained = CompleteBuilder::default();
+    drain(
+        &trace,
+        None,
+        session,
+        message,
+        reads.boxed(),
+        &mut drained,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let appends: Vec<_> = trace
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, durable, event)| !durable && matches!(event, Event::ToolInputDelta { .. }))
+        .map(|(at, ..)| *at)
+        .collect();
+    assert!(!appends.is_empty());
+    assert!(
+        appends
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= LIVE_DELTA_INTERVAL),
+        "{} live input appends were not paced",
+        appends.len()
+    );
+    let requested = trace
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, durable, event)| *durable && matches!(event, Event::ToolCallRequested { .. }))
+        .count();
+    assert_eq!(requested, CALLS as usize);
+    assert_eq!(drained.tool_calls.len(), CALLS as usize);
+    assert!(drained.tool_calls.iter().enumerate().all(|(index, call)| {
+        call.raw_input.as_deref() == Some(format!("{{\"path\":\"{index}\"}}").as_str())
+    }));
 }
 
 #[tokio::test(start_paused = true)]

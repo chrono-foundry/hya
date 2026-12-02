@@ -83,9 +83,14 @@ Rapid provider deltas are batched to reduce live frame traffic. A quiet model
 stream publishes its first delta immediately. Under sustained load, timed
 flushes send at most one concatenated fragment across the stream every 17 ms.
 Buffered parts take turns in the order their pending fragments arrived.
-Ending a part flushes its own pending fragment immediately, before replacement
-or a tool entering the running state. Pending fragments also flush before
-durable starts and when the stream exits.
+Ending a text or reasoning part flushes its own pending fragment immediately,
+before replacement. Pending text and reasoning fragments also flush before
+durable starts and when the stream exits. A tool call's pending input fragment
+is dropped at its tool request and at those points instead: the request's
+`toolStateChanged` carries the complete `inputJson`, so a burst of tool calls
+stays within the 17 ms pacing. A stream interrupted before a call's request
+emits no `toolStateChanged` with `inputJson` for that call, and its live input
+may end at an earlier fragment.
 
 Subscribe with `StreamSessionEvents` over SSE or gRPC and append each live
 `PartAppended.text_delta` string to the part identified by `PartAppended.part`.
@@ -108,7 +113,7 @@ curl -sS -X POST http://127.0.0.1:8080/v2/sessions/hysec_.../turns \
   -d '{"prompt": {"text": "Run the unit tests and summarize any failures"}}'
 ```
 
-`CreateTurn` returns immediately while the turn streams on SSE until `messageFinished` (`FINISH_REASON_STOP`, `FINISH_REASON_CANCELLED`, etc.). If a turn is already running on that session, a second `CreateTurn` returns `409 session_busy`—queue follow-up user messages client-side.
+`CreateTurn` returns immediately while the turn streams on SSE until `messageFinished` (`FINISH_REASON_STOP`, `FINISH_REASON_CANCELLED`, etc.). If a turn is already running on that session, a second `CreateTurn` returns `409 session_busy`—queue follow-up user messages client-side. For `prompt` and `command` turns, when the server's step capacity and admission queue for that session's depth are full, `CreateTurn` returns `429 overloaded` (gRPC `RESOURCE_EXHAUSTED`) and admits nothing. A `shell` turn takes no slot before admission; it waits for its step after admission. A turn that waits in the queue past the admission timeout still ends with error code `overloaded`.
 
 Synchronous clients can wait for a turn's final result with the session and turn IDs from `CreateTurn`.
 
@@ -314,6 +319,7 @@ Errors always return a consistent JSON envelope (`{ "error": { "code": "...", "m
 | `session_busy` | `409` | `FailedPrecondition` | Turn or Workflow already running on that session (gRPC clients check `x-hya-error-code: session_busy` to retry/retain queued prompts). |
 | `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource busy (e.g. deleting a Project with active sessions) or stale revision (distinct from `session_busy` via `x-hya-error-code`). |
 | `bundle_api_bad_request` / `not_found` / `method_not_allowed` / `failed` | `400`/`404`/`405`/`502` | `InvalidArgument`/`NotFound`/`Unimplemented`/`Unavailable` | Custom Bundle HTTP API (`BundleApi`) routing or handler errors. |
+| `overloaded` | `429` | `ResourceExhausted` | Admission capacity and its queue are full. For `prompt` and `command` turns, `CreateTurn` reserves the session depth's step slot (or a queue slot) before admitting the prompt, so an excess turn is refused here and nothing is admitted; retry later. |
 | `unavailable` | `503` | `Unavailable` | Server shutting down, remote relay offline, or unconfigured capability. |
 | `internal` | `500` | `Internal` | Unexpected server failure. |
 

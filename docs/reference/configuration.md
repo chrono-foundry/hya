@@ -317,7 +317,10 @@ overload. Integers fit an unsigned 32-bit value.
 
 The event pipeline sheds droppable telemetry, conflates live deltas, and
 backpressures lossless work. Saturated step and stream pools queue requests in
-arrival order. A full queue or expired wait produces an overload error.
+arrival order. A full queue or expired wait produces an overload error. A
+client prompt or command `CreateTurn` takes its first step's slot, or a place
+in the step queue, before it admits the prompt; a shell turn does not. When both are full, HTTP returns `429 overloaded`
+and gRPC returns `RESOURCE_EXHAUSTED`, and the session records nothing.
 Saturated leaf pools reject before requesting user approval and recheck
 capacity after approval. Rejections use a structured `overloaded` result,
 including when an uncaught nested overload exits a Code Mode script. A turn waits 50 ms and seeks admission for one model round to recover

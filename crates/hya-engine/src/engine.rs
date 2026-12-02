@@ -108,7 +108,7 @@ pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
 pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig, SessionScopeWorkLease};
 pub use stream_governor::{
-    AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StreamGovernorPolicy,
+    AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StepReservation, StreamGovernorPolicy,
 };
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};

@@ -85,9 +85,11 @@ deltas by part. For example, a read containing `TextStart`, several
 `TextDelta` events, and `TextEnd` produces live deltas with identical
 concatenated text and persists the full text in a `TextReplace` snapshot.
 The live timer starts only when a delta has to wait for the 17 ms pacing
-interval. A part's pending deltas flush synchronously before replacement,
-text or reasoning completion, or a tool request for that part. Any remaining
-deltas flush before partial-part persistence on round exit. If a text
+interval. A part's pending deltas flush synchronously before replacement or
+text or reasoning completion. Any remaining text and reasoning deltas flush
+before partial-part persistence on round exit. Pending tool-input deltas are
+dropped at a tool request or another flush, since the request carries the
+complete input; a 2,560-call step therefore stays within the pacing interval. If a text
 completion hook yields past the pacing deadline, the due delta publishes
 before the next event in the same read. The store timestamps durable events.
 

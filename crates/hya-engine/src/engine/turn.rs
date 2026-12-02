@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+use super::stream_governor::StepReservation;
 use super::turn_end::unstarted_answer;
 use super::turn_gate::{AdmittedTurn, TurnLease, scope_held_turn};
 use super::{
@@ -108,6 +109,8 @@ struct TurnExecution<'a> {
     effort_fallback: super::TurnEffortFallback,
     /// The user's own call, which this turn's one round carries.
     user_call: Option<UserCall>,
+    /// The first step's permit or queue slot, reserved before admission.
+    step: Option<StepReservation>,
 }
 
 /// What a Root activation retains so a round-boundary rebind can recompile.
@@ -141,6 +144,8 @@ pub(crate) struct TurnRequestContext<'a> {
     /// The user's own call, run as the turn's one round instead of a model
     /// round.
     user_call: Option<UserCall>,
+    /// The first step's permit or queue slot, reserved before admission.
+    step: Option<StepReservation>,
 }
 
 impl<'a> TurnRequestContext<'a> {
@@ -163,6 +168,7 @@ impl<'a> TurnRequestContext<'a> {
             lease: None,
             admitted_prompt: None,
             user_call: None,
+            step: None,
         }
     }
 
@@ -520,8 +526,14 @@ impl SessionEngine {
     ) -> Result<FinishReason, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         let mut request = TurnRequestContext::new(cancel, &[], None, None, None);
-        if let Some(AdmittedTurn { lease, prompt }) = admitted {
+        if let Some(AdmittedTurn {
+            lease,
+            prompt,
+            step,
+        }) = admitted
+        {
             request = request.with_admitted_prompt(Some(prompt)).with_lease(lease);
+            request.step = step;
         }
         request.ran_known_tool = Some(ran_known_tool);
         self.run_turn_with_external_dirs_and_claim(session, agent, TurnActivation::Root, request)
@@ -582,7 +594,11 @@ impl SessionEngine {
         guidance: Option<Arc<str>>,
         explicit_model: Option<ModelRef>,
     ) -> Result<FinishReason, CoreError> {
-        let AdmittedTurn { lease, prompt } = turn;
+        let AdmittedTurn {
+            lease,
+            prompt,
+            step,
+        } = turn;
         let session = lease.session();
         if let Err(error) = self.ensure_external_turn_allowed(session).await {
             let message = MessageId::new();
@@ -597,6 +613,7 @@ impl SessionEngine {
             .with_admitted_prompt(Some(prompt))
             .with_lease(lease);
         request.explicit_model = explicit_model;
+        request.step = step;
         self.run_turn_with_external_dirs_and_claim(session, agent, TurnActivation::Root, request)
             .await
     }
@@ -810,6 +827,7 @@ impl SessionEngine {
             lease: _,
             admitted_prompt: _,
             user_call,
+            step,
         } = request;
         self.validate_actor_claim(actor_claim).await?;
         let router = self.provider_router();
@@ -1034,6 +1052,7 @@ impl SessionEngine {
                 }),
                 effort_fallback,
                 user_call,
+                step,
             };
             let mut rounds = Box::pin(self.run_turn_rounds(session, message, &agent, execution));
             if let Some(loss_token) = sidecar_loss {

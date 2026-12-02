@@ -16,7 +16,7 @@ use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
 
 use super::super::roots::SessionWorkspace;
-use super::super::stream_governor::{Permit, Resource};
+use super::super::stream_governor::{Permit, Resource, StepReservation};
 use super::super::stream_round::TurnEmit;
 use super::super::{
     AgentSpec, SessionEngine, agent_roster, effective_agent_for_binding_with_sidecar_tools,
@@ -40,6 +40,24 @@ use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_co
 use crate::runtime_registry::CompiledResourceView;
 
 impl SessionEngine {
+    /// Admit a step, redeeming the reservation a client turn took before
+    /// admitting its prompt.
+    async fn admit_step(
+        &self,
+        reserved: Option<StepReservation>,
+        depth: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Permit, CoreError> {
+        match reserved {
+            Some(step) => self.stream_governor.redeem_step(step, cancel).await,
+            None => {
+                self.stream_governor
+                    .admit_turn_resource(Resource::Step, depth, cancel)
+                    .await
+            }
+        }
+    }
+
     /// Drive the streaming rounds of one turn activation on the kernel loop,
     /// then finish the assistant message, unless the turn was cancelled (the
     /// turn end closes it then).
@@ -81,6 +99,7 @@ impl SessionEngine {
             rebind,
             effort_fallback,
             user_call,
+            step,
         } = execution;
         let projection = self.store.read_projection_shared(session).await?;
         let parent_session = projection.session.parent;
@@ -102,11 +121,7 @@ impl SessionEngine {
         .generation();
         if let Some(user_call) = user_call {
             drop(projection);
-            let _step = match self
-                .stream_governor
-                .admit_turn_resource(Resource::Step, depth, cancel)
-                .await
-            {
+            let _step = match self.admit_step(step, depth, cancel).await {
                 Ok(permit) => permit,
                 Err(CoreError::Cancelled) => return Ok(FinishReason::Cancelled),
                 Err(error) => return Err(error),
@@ -334,6 +349,7 @@ impl SessionEngine {
             nested_engine: None,
             root_session_cache: None,
             rounds: 0,
+            reserved_step: step,
             step_permit: None,
             stream_permit: None,
             legacy_permits: Vec::new(),
@@ -415,6 +431,7 @@ struct EngineHarness<'a> {
     root_session_cache: Option<SessionId>,
     /// Rounds collected so far.
     rounds: u32,
+    reserved_step: Option<StepReservation>,
     step_permit: Option<Permit>,
     stream_permit: Option<Permit>,
     legacy_permits: Vec<NativeStreamPermit>,
@@ -736,8 +753,7 @@ impl Harness for EngineHarness<'_> {
         }
         self.step_permit = Some(
             self.engine
-                .stream_governor
-                .admit_turn_resource(Resource::Step, self.depth, self.cancel)
+                .admit_step(self.reserved_step.take(), self.depth, self.cancel)
                 .await?,
         );
         self.tool_state.defer_notices = false;
@@ -950,8 +966,7 @@ impl Harness for EngineHarness<'_> {
         if self.step_permit.is_none() {
             self.step_permit = Some(
                 engine
-                    .stream_governor
-                    .admit_turn_resource(Resource::Step, self.depth, cancel)
+                    .admit_step(self.reserved_step.take(), self.depth, cancel)
                     .await?,
             );
         }

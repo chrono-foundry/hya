@@ -75,9 +75,9 @@ pub use engine::{
     ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, ForkAt, ForkError,
     MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT,
     ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
-    RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions, StoreHostAdapter,
-    StreamGovernorPolicy, TurnDrainReport, TurnLease, TurnOutcome, TurnOutcomeWatch,
-    advertise_tool, fork_cut,
+    RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions, StepReservation,
+    StoreHostAdapter, StreamGovernorPolicy, TurnDrainReport, TurnLease, TurnOutcome,
+    TurnOutcomeWatch, advertise_tool, fork_cut,
 };
 pub use error::CoreError;
 pub use hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook};
