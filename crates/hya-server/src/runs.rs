@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use hya_proto::SessionId;
-use tokio::sync::{Notify, broadcast};
+use hya_api::v2::TurnInfo;
+use hya_proto::{MessageId, SessionId};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Process-local registry of server-started runs, one per session. Every
@@ -39,6 +40,27 @@ impl Default for RunRegistryInner {
 struct RegistryState {
     runs: HashMap<SessionId, ActiveRun>,
     deleting: HashSet<SessionId>,
+    completions: HashMap<SessionId, PendingCompletion>,
+}
+
+#[derive(Clone)]
+pub(crate) enum CompletionResult {
+    Finished(TurnInfo),
+    Deleted,
+}
+
+struct PendingCompletion {
+    turn: MessageId,
+    result: watch::Sender<Option<CompletionResult>>,
+    deleted: CancellationToken,
+    deferred: Option<TurnInfo>,
+}
+
+/// Remains registered across a released run slot while continuation work settles.
+pub(crate) struct TurnCompletion {
+    registry: RunRegistry,
+    session: Option<SessionId>,
+    deleted: CancellationToken,
 }
 
 pub(crate) struct DeleteGuard {
@@ -78,6 +100,7 @@ impl RunRegistry {
         if self.inner.draining.load(Ordering::Acquire)
             || state.deleting.contains(&session)
             || state.runs.contains_key(&session)
+            || state.completions.contains_key(&session)
         {
             return None;
         }
@@ -165,6 +188,18 @@ impl RunRegistry {
             .and_then(|run| run.turn)
     }
 
+    pub(crate) fn subscribe_completion(
+        &self,
+        session: SessionId,
+        turn: MessageId,
+    ) -> Option<watch::Receiver<Option<CompletionResult>>> {
+        self.lock_state()
+            .completions
+            .get(&session)
+            .filter(|entry| entry.turn == turn)
+            .map(|entry| entry.result.subscribe())
+    }
+
     /// Fence admission while existing writers settle and their rows are deleted.
     pub(crate) fn begin_delete(&self, sessions: Vec<SessionId>) -> Option<DeleteGuard> {
         let mut state = self.lock_state();
@@ -237,9 +272,25 @@ impl RunRegistry {
 }
 
 impl RunGuard {
-    pub(crate) fn admitted(&self, turn: hya_proto::MessageId) {
-        if let Some(run) = self.registry.lock_state().runs.get_mut(&self.session) {
+    pub(crate) fn admitted(&self, turn: MessageId) -> TurnCompletion {
+        let mut state = self.registry.lock_state();
+        if let Some(run) = state.runs.get_mut(&self.session) {
             run.turn = Some(turn);
+        }
+        let deleted = CancellationToken::new();
+        state.completions.insert(
+            self.session,
+            PendingCompletion {
+                turn,
+                result: watch::channel(None).0,
+                deleted: deleted.clone(),
+                deferred: None,
+            },
+        );
+        TurnCompletion {
+            registry: self.registry.clone(),
+            session: Some(self.session),
+            deleted,
         }
     }
 
@@ -251,6 +302,49 @@ impl RunGuard {
 
     pub(crate) fn token(&self) -> CancellationToken {
         self.token.clone()
+    }
+}
+
+impl TurnCompletion {
+    pub(crate) fn publish(mut self, info: TurnInfo) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let mut state = self.registry.lock_state();
+        if state.deleting.contains(&session) {
+            if let Some(pending) = state.completions.get_mut(&session) {
+                pending.deferred = Some(info);
+            }
+        } else if let Some(pending) = state.completions.remove(&session) {
+            pending
+                .result
+                .send_replace(Some(CompletionResult::Finished(info)));
+        }
+    }
+
+    pub(crate) async fn deleted(&self) {
+        self.deleted.cancelled().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.session
+            .and_then(|session| {
+                self.registry
+                    .lock_state()
+                    .completions
+                    .get(&session)
+                    .map(|pending| pending.result.receiver_count())
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for TurnCompletion {
+    fn drop(&mut self) {
+        if let Some(session) = self.session {
+            self.registry.lock_state().completions.remove(&session);
+        }
     }
 }
 
@@ -273,11 +367,35 @@ impl Drop for RunGuard {
     }
 }
 
+impl DeleteGuard {
+    pub(crate) fn deleted(&self) {
+        let mut state = self.registry.lock_state();
+        for session in &self.sessions {
+            if let Some(pending) = state.completions.remove(session) {
+                pending.result.send_replace(Some(CompletionResult::Deleted));
+                pending.deleted.cancel();
+            }
+        }
+    }
+}
+
 impl Drop for DeleteGuard {
     fn drop(&mut self) {
         let mut state = self.registry.lock_state();
         for session in &self.sessions {
             state.deleting.remove(session);
+            // A deletion error releases the fence and delivers any result
+            // that finished while we were settling the writers.
+            if let Some(info) = state
+                .completions
+                .get_mut(session)
+                .and_then(|pending| pending.deferred.take())
+                && let Some(pending) = state.completions.remove(session)
+            {
+                pending
+                    .result
+                    .send_replace(Some(CompletionResult::Finished(info)));
+            }
         }
     }
 }
@@ -286,6 +404,33 @@ impl Drop for DeleteGuard {
 mod acp_tests {
     use super::*;
     use hya_proto::MessageId;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn deletion_fence_defers_completion_until_the_store_result() {
+        let runs = RunRegistry::default();
+        let session = SessionId::new();
+        for deleted in [false, true] {
+            let run = runs.start(session).unwrap();
+            let turn = MessageId::new();
+            let completion = run.admitted(turn);
+            let waiter = runs.subscribe_completion(session, turn).unwrap();
+            let deleting = runs.begin_delete(vec![session]).unwrap();
+            drop(run);
+            completion.publish(TurnInfo::default());
+            assert!(waiter.borrow().is_none());
+            if deleted {
+                deleting.deleted();
+            }
+            drop(deleting);
+            assert!(runs.subscribe_completion(session, turn).is_none());
+            assert!(matches!(
+                (&*waiter.borrow(), deleted),
+                (Some(CompletionResult::Finished(_)), false)
+                    | (Some(CompletionResult::Deleted), true)
+            ));
+        }
+    }
 
     #[test]
     #[allow(clippy::expect_used)]

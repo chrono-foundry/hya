@@ -18,11 +18,11 @@ use axum::routing::{get, post};
 use super::Json;
 
 use crate::ServerState;
-use crate::runs::RunGuard;
+use crate::runs::{CompletionResult, RunGuard, TurnCompletion};
 use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
 use hya_engine::attachments::PromptAttachment;
-use hya_proto::{MessageId, ModelRef, SessionId};
+use hya_proto::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_runtime_abi::TurnStart;
 
 use super::V2Error;
@@ -173,7 +173,9 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        run.admitted(admitted_turn.prompt());
+        let prompt = admitted_turn.prompt();
+        let completion = run.admitted(prompt);
+        let outcomes = st.engine.watch_turn_outcomes(session);
         let _ = admitted.send(Ok(true));
         let result = st
             .engine
@@ -186,14 +188,56 @@ async fn spawn_turn_run(
                 turn.explicit_model,
             )
             .await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::error!(%session, %error, "server turn failed");
         }
-        drop(run);
+        complete_prompt_turn(&st, session, prompt, run, completion, outcomes, result).await;
     });
     admission_result
         .await
         .map_err(|_| V2Error::internal("the turn task ended before admitting its prompt"))?
+}
+
+async fn complete_prompt_turn(
+    st: &ServerState,
+    session: SessionId,
+    prompt: MessageId,
+    run: RunGuard,
+    completion: TurnCompletion,
+    outcomes: hya_engine::TurnOutcomeWatch,
+    result: Result<FinishReason, hya_engine::CoreError>,
+) {
+    drop(run);
+    let settle = async {
+        loop {
+            if st.engine.has_active_service_work(session) {
+                st.engine.wait_service_work_idle(session).await?;
+                tokio::task::consume_budget().await;
+            }
+            let (epoch, outcome) = outcomes.wait_settled(&result).await;
+            // A service can acquire an engine lease before clearing its busy flag.
+            if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
+                return Ok(outcome);
+            }
+        }
+    };
+    let outcome: Result<_, hya_engine::CoreError> = tokio::select! {
+        biased;
+        () = completion.deleted() => return,
+        result = settle => result,
+    };
+    let turn = prompt.to_string();
+    let info = match outcome {
+        Ok(outcome) => finished_turn(
+            session,
+            &turn,
+            outcome.finish,
+            outcome.error_code,
+            outcome.error_message,
+        ),
+        Err(error) => failed_turn(session, &turn, &V2Error::from(error)),
+    };
+    completion.publish(info);
 }
 
 impl crate::AppState {
@@ -254,6 +298,7 @@ async fn ensure_session(st: &ServerState, session: SessionId) -> Result<(), V2Er
 }
 
 /// Terminal-state predicate for a wire turn state.
+#[cfg(test)]
 fn is_terminal(state: i32) -> bool {
     state == pb::TurnState::Finished as i32
         || state == pb::TurnState::Failed as i32
@@ -263,77 +308,98 @@ fn is_terminal(state: i32) -> bool {
 /// Current [`pb::TurnInfo`] derived from the run registry and projection.
 ///
 /// The engine admits the user message immediately (finished on admission)
-/// and drives the assistant message on the spawned run; v1 therefore
-/// derives turn state from the session's busy flag and the last finished
-/// assistant message, not from the admitted message alone.
+/// and drives the assistant message on the spawned run. Historical results
+/// use the requested prompt's own span of the durable transcript.
 pub(crate) fn turn_info(
     st: &ServerState,
     session: SessionId,
     turn: &str,
     projection: &hya_proto::Projection,
 ) -> pb::TurnInfo {
+    projected_turn_info(st, session, turn, projection, st.is_busy(session))
+}
+
+fn projected_turn_info(
+    st: &ServerState,
+    session: SessionId,
+    turn: &str,
+    projection: &hya_proto::Projection,
+    busy: bool,
+) -> pb::TurnInfo {
+    use hya_proto::Role;
+    let turn_id = turn.parse::<MessageId>().ok();
     let messages = &projection.session.messages;
-    let start = turn
-        .parse::<MessageId>()
-        .ok()
-        .and_then(|id| messages.iter().rposition(|m| m.id == id));
-    let slice = start.map_or(messages.as_slice(), |i| &messages[i..]);
-    // A later client may already have admitted another prompt while the first
-    // client is still draining its stream. Only the run's admitted prompt marks
-    // that boundary: resident wakes append user messages inside the same run.
-    let end = start.and_then(|_| {
-        let later = st.runs.admitted_turn(session)?;
-        slice
-            .iter()
-            .skip(1)
-            .position(|m| m.id == later)
-            .map(|i| i + 1)
-    });
-    if end.is_none() && st.is_busy(session) {
-        return pb::TurnInfo {
-            id: turn.to_owned(),
-            session: session.to_string(),
-            state: pb::TurnState::Running as i32,
-            finish: 0,
-            error_code: String::new(),
-            error_message: String::new(),
-        };
+    let start = turn_id.and_then(|id| messages.iter().position(|message| message.id == id));
+    let (assistant, admitted, has_later_prompt) = match start {
+        Some(index) if messages[index].role == Role::User => {
+            let following = &messages[index + 1..];
+            let end = following
+                .iter()
+                .position(|message| message.role == Role::User);
+            let mut assistants = following[..end.unwrap_or(following.len())]
+                .iter()
+                .rev()
+                .filter(|message| message.role == Role::Assistant);
+            let answer = assistants
+                .clone()
+                .find(|message| message.finish.is_some())
+                .or_else(|| assistants.next());
+            (answer, messages[index].finish, end.is_some())
+        }
+        Some(index) if messages[index].role == Role::Assistant => {
+            (Some(&messages[index]), None, index + 1 < messages.len())
+        }
+        _ => (None, None, false),
+    };
+    if busy && (st.runs.admitted_turn(session) == turn_id || !has_later_prompt) {
+        return running_turn_info(session, turn);
     }
-    let last_assistant = slice[..end.unwrap_or(slice.len())]
-        .iter()
-        .rev()
-        .find(|message| message.role == hya_proto::Role::Assistant && message.finish.is_some());
-    let admitted = start.and_then(|i| messages[i].finish);
     // A failed turn reports the error the engine recorded on the failed
     // assistant message (`Event::Error { failed_message }`).
-    let (error_code, error_message) = last_assistant
+    let (error_code, error_message) = assistant
         .filter(|message| message.finish == Some(hya_proto::FinishReason::Error))
         .and_then(|message| message.error.as_ref())
         .map(|error| (error.code.clone(), error.message.clone()))
         .unwrap_or_default();
-    let (state, finish) = match last_assistant
-        .and_then(|message| message.finish)
-        .or(admitted)
-    {
-        Some(reason) => {
-            let finish = super::convert::finish_reason(reason);
-            let state = match reason {
-                hya_proto::FinishReason::Error => pb::TurnState::Failed as i32,
-                hya_proto::FinishReason::Cancelled => pb::TurnState::Cancelled as i32,
-                _ => pb::TurnState::Finished as i32,
-            };
-            (state, finish)
-        }
-        None => (pb::TurnState::Admitted as i32, 0),
+    match assistant.map_or(admitted, |message| message.finish) {
+        Some(reason) => finished_turn(session, turn, reason, error_code, error_message),
+        None => pb::TurnInfo {
+            state: pb::TurnState::Admitted as i32,
+            ..running_turn_info(session, turn)
+        },
+    }
+}
+
+fn finished_turn(
+    session: SessionId,
+    turn: &str,
+    reason: FinishReason,
+    error_code: String,
+    error_message: String,
+) -> pb::TurnInfo {
+    let state = match reason {
+        FinishReason::Error => pb::TurnState::Failed,
+        FinishReason::Cancelled => pb::TurnState::Cancelled,
+        _ => pb::TurnState::Finished,
     };
     pb::TurnInfo {
         id: turn.to_owned(),
         session: session.to_string(),
-        state,
-        finish,
+        state: state as i32,
+        finish: super::convert::finish_reason(reason),
         error_code,
         error_message,
     }
+}
+
+fn failed_turn(session: SessionId, turn: &str, error: &V2Error) -> pb::TurnInfo {
+    finished_turn(
+        session,
+        turn,
+        FinishReason::Error,
+        error.code.as_str().to_owned(),
+        error.message.clone(),
+    )
 }
 
 async fn create_turn(
@@ -418,57 +484,60 @@ async fn create_turn(
             };
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             let message = MessageId::new();
-            run.admitted(message);
+            let completion = run.admitted(message);
             // The task owns the shell turn from its lease acquisition to its
             // closing pair; the handler waits for the exact outcome returned
             // directly from the engine (no post-lease projection read race).
             let task = st.clone();
-            let outcome = tokio::spawn(async move {
-                refuse_if_stopping(&task)?;
-                let lease = task.engine.try_begin_turn(session)?;
-                crate::support::session_turn::keep_shell_model(&task, session, &shell).await?;
-                // A new turn brings an archived session back.
-                super::session::unarchive_for_turn(&task, session).await?;
-                let cancel = run.token();
-                let outcome = task
-                    .engine
-                    .run_claimed_shell(
-                        session,
-                        message,
-                        &agent,
-                        agent_override,
-                        claimed,
-                        cancel,
-                        Some(lease),
+            let info = tokio::spawn(async move {
+                let outcome = async {
+                    refuse_if_stopping(&task)?;
+                    let lease = task.engine.try_begin_turn(session)?;
+                    crate::support::session_turn::keep_shell_model(&task, session, &shell).await?;
+                    super::session::unarchive_for_turn(&task, session).await?;
+                    Ok::<_, V2Error>(
+                        task.engine
+                            .run_claimed_shell(
+                                session,
+                                message,
+                                &agent,
+                                agent_override,
+                                claimed,
+                                run.token(),
+                                Some(lease),
+                            )
+                            .await?,
                     )
-                    .await;
+                }
+                .await;
+                let turn = message.to_string();
                 drop(run);
-                Ok::<_, V2Error>(outcome?)
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        completion.publish(failed_turn(session, &turn, &error));
+                        return Err(error);
+                    }
+                };
+                let (error_code, error_message) = match outcome.error {
+                    Some(msg) if outcome.finish == FinishReason::Error => {
+                        ("shell_error".to_owned(), msg)
+                    }
+                    _ => (String::new(), String::new()),
+                };
+                let info = finished_turn(
+                    session,
+                    &outcome.message.to_string(),
+                    outcome.finish,
+                    error_code,
+                    error_message,
+                );
+                completion.publish(info.clone());
+                Ok(info)
             })
             .await
             .map_err(|error| V2Error::internal(format!("shell turn task failed: {error}")))??;
-            let finish = super::convert::finish_reason(outcome.finish);
-            let state = match outcome.finish {
-                hya_proto::FinishReason::Error => pb::TurnState::Failed as i32,
-                hya_proto::FinishReason::Cancelled => pb::TurnState::Cancelled as i32,
-                _ => pb::TurnState::Finished as i32,
-            };
-            let (error_code, error_message) = match outcome.error {
-                Some(msg) if outcome.finish == hya_proto::FinishReason::Error => {
-                    ("shell_error".to_owned(), msg)
-                }
-                _ => (String::new(), String::new()),
-            };
-            Ok(Json(pb::CreateTurnResponse {
-                turn: Some(pb::TurnInfo {
-                    id: outcome.message.to_string(),
-                    session: session.to_string(),
-                    state,
-                    finish,
-                    error_code,
-                    error_message,
-                }),
-            }))
+            Ok(Json(pb::CreateTurnResponse { turn: Some(info) }))
         }
         None => Err(V2Error::invalid_argument("missing turn kind")),
     }
@@ -515,14 +584,16 @@ async fn ensure_image_input(
 
 fn running_turn(session: SessionId, message: &str) -> pb::CreateTurnResponse {
     pb::CreateTurnResponse {
-        turn: Some(pb::TurnInfo {
-            id: message.to_owned(),
-            session: session.to_string(),
-            state: pb::TurnState::Running as i32,
-            finish: 0,
-            error_code: String::new(),
-            error_message: String::new(),
-        }),
+        turn: Some(running_turn_info(session, message)),
+    }
+}
+
+fn running_turn_info(session: SessionId, turn: &str) -> pb::TurnInfo {
+    pb::TurnInfo {
+        id: turn.to_owned(),
+        session: session.to_string(),
+        state: pb::TurnState::Running as i32,
+        ..Default::default()
     }
 }
 
@@ -543,39 +614,54 @@ async fn wait_turn(
 ) -> Result<Json<pb::TurnInfo>, V2Error> {
     let request: pb::WaitTurnRequest =
         super::query_request(&[("session", id.as_str()), ("turn", turn.as_str())], &query)?;
+    Ok(Json(wait_turn_info(&st, request).await?))
+}
+
+pub(super) async fn wait_turn_info(
+    st: &ServerState,
+    request: pb::WaitTurnRequest,
+) -> Result<pb::TurnInfo, V2Error> {
     let session = parse_session(&request.session)?;
-    ensure_session(&st, session).await?;
-    let deadline = if request.timeout_ms == 0 {
-        None
-    } else {
-        Some(tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms.min(600_000)))
-    };
-    // The resident substrate may release and re-acquire the admission slot
-    // across one logical turn (parent continuation after a non-blocking
-    // spawn): a single idle sample is not completion. Return on a terminal
-    // turn state, or on idle sustained across consecutive samples.
-    let mut idle_samples = 0u8;
-    loop {
+    // Subscribe before any await. A racing completion is either retained by
+    // this receiver or already available from the historical projection.
+    let Some(mut completion) = request
+        .turn
+        .parse()
+        .ok()
+        .and_then(|turn| st.runs.subscribe_completion(session, turn))
+    else {
+        ensure_session(st, session).await?;
         let projection = st.engine.read_projection_shared(session).await?;
-        let info = turn_info(&st, session, &request.turn, &projection);
-        drop(projection);
-        if is_terminal(info.state) {
-            return Ok(Json(info));
+        return Ok(projected_turn_info(
+            st,
+            session,
+            &request.turn,
+            &projection,
+            false,
+        ));
+    };
+    let done = async {
+        completion
+            .wait_for(Option::is_some)
+            .await
+            .map(|info| info.clone())
+    };
+    let result = if request.timeout_ms == 0 {
+        done.await
+    } else {
+        let timeout = Duration::from_millis(request.timeout_ms.min(600_000));
+        match tokio::time::timeout(timeout, done).await {
+            Ok(result) => result,
+            Err(_) => Ok(completion.borrow().clone()),
         }
-        idle_samples = if st.is_busy(session) {
-            0
-        } else {
-            idle_samples.saturating_add(1)
-        };
-        if idle_samples >= 3 {
-            return Ok(Json(info));
-        }
-        if let Some(deadline) = deadline
-            && tokio::time::Instant::now() >= deadline
-        {
-            return Ok(Json(info));
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    match result {
+        Ok(Some(CompletionResult::Finished(info))) => Ok(info),
+        Ok(Some(CompletionResult::Deleted)) => Err(V2Error::session_not_found(&request.session)),
+        Ok(None) => Ok(running_turn_info(session, &request.turn)),
+        Err(_) => Err(V2Error::internal(
+            "the turn task ended without publishing its result",
+        )),
     }
 }
 
@@ -1100,6 +1186,9 @@ mod admission_tests {
             },
         ]
     }
+
+    #[path = "wait_tests.rs"]
+    mod wait_tests;
 
     #[tokio::test]
     async fn resident_wake_keeps_the_turn_running_until_a_later_admission() {

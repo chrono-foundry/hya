@@ -112,7 +112,7 @@ pub use stream_governor::{
 };
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
-pub use turn_gate::{AdmittedTurn, TurnLease};
+pub use turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch};
 
 /// Central session runtime: persistence, providers, tools, and turn execution.
 ///

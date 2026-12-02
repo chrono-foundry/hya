@@ -599,7 +599,15 @@ impl SessionEngine {
     ) -> Result<FinishReason, CoreError> {
         let AdmittedTurn { lease, prompt } = turn;
         let session = lease.session();
-        self.ensure_external_turn_allowed(session).await?;
+        if let Err(error) = self.ensure_external_turn_allowed(session).await {
+            let message = MessageId::new();
+            lease.set_message(message, true);
+            self.fail_turn_message(None, session, message, &error)
+                .await?;
+            let result = Err(error);
+            lease.record_outcome(&result);
+            return result;
+        }
         let mut request = TurnRequestContext::new(cancel, external_dirs, guidance, None, None)
             .with_admitted_prompt(Some(prompt))
             .with_lease(lease);
@@ -717,37 +725,42 @@ impl SessionEngine {
         {
             outcome = Ok(FinishReason::Cancelled);
         }
-        match &outcome {
-            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled) => {
-                self.close_turn_message(
-                    actor_claim,
-                    session,
-                    message,
-                    FinishReason::Cancelled,
-                    cause,
-                )
-                .await?;
+        let outcome = async {
+            match &outcome {
+                Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled) => {
+                    self.close_turn_message(
+                        actor_claim,
+                        session,
+                        message,
+                        FinishReason::Cancelled,
+                        cause,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    self.fail_turn_message(actor_claim, session, message, error)
+                        .await?
+                }
+                Ok(_) => {}
             }
-            Err(error) => {
-                self.fail_turn_message(actor_claim, session, message, error)
-                    .await?
+            if let Some(route) = explicit_route.as_ref() {
+                let failure = match &outcome {
+                    Ok(FinishReason::Cancelled) => Some(if cancel.is_cancelled() {
+                        hya_runtime_abi::TurnRouteFailureClass::Cancelled
+                    } else {
+                        hya_runtime_abi::TurnRouteFailureClass::Aborted
+                    }),
+                    Err(error) => Some(core_route_failure_class(error, &cancel)),
+                    Ok(_) => None,
+                };
+                if let Some(failure) = failure {
+                    route.finalize(Some(failure))?;
+                }
             }
-            Ok(_) => {}
+            outcome
         }
-        if let Some(route) = explicit_route.as_ref() {
-            let failure = match &outcome {
-                Ok(FinishReason::Cancelled) => Some(if cancel.is_cancelled() {
-                    hya_runtime_abi::TurnRouteFailureClass::Cancelled
-                } else {
-                    hya_runtime_abi::TurnRouteFailureClass::Aborted
-                }),
-                Err(error) => Some(core_route_failure_class(error, &cancel)),
-                Ok(_) => None,
-            };
-            if let Some(failure) = failure {
-                route.finalize(Some(failure))?;
-            }
-        }
+        .await;
+        lease.record_outcome(&outcome);
         drop(lease);
         outcome
     }

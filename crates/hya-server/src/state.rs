@@ -617,7 +617,7 @@ impl ServerState {
             );
             next += 1;
         }
-        let _deleting = self
+        let deleting = self
             .runs
             .begin_delete(sessions.clone())
             .ok_or_else(crate::ApiError::session_busy)?;
@@ -654,6 +654,7 @@ impl ServerState {
         })??;
         let deleted = self.engine.delete_session(session).await?;
         if deleted {
+            deleting.deleted();
             self.frames.forget_sessions(&sessions);
         }
         Ok(deleted)

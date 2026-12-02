@@ -29,10 +29,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hya_proto::{FinishCause, MessageId, SessionId};
+use hya_proto::{FinishCause, FinishReason, MessageId, SessionId};
 use hya_runtime_abi::TurnStart;
 use hya_store::{ProjectionPinGuard, SessionStore};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
@@ -67,8 +67,102 @@ struct ActiveTurn {
 #[derive(Default)]
 struct GateState {
     active: HashMap<SessionId, ActiveTurn>,
+    outcomes: HashMap<SessionId, ObservedOutcomes>,
     /// Set once a drain began: every new claim is refused.
     draining: Option<FinishCause>,
+}
+
+struct ObservedOutcomes {
+    epoch: u64,
+    sender: watch::Sender<Option<TurnOutcome>>,
+}
+
+/// Terminal engine outcome and the diagnostic recorded for a failed turn.
+#[derive(Clone)]
+pub struct TurnOutcome {
+    /// The turn's terminal reason.
+    pub finish: FinishReason,
+    /// Stable diagnostic code for a failed turn.
+    pub error_code: String,
+    /// Diagnostic text for a failed turn.
+    pub error_message: String,
+}
+
+impl TurnOutcome {
+    /// Convert a run result using the same diagnostics as the durable turn log.
+    pub fn from_result(result: &Result<FinishReason, CoreError>) -> Self {
+        let (finish, error_code, error_message) = match result {
+            Ok(finish) => (*finish, String::new(), String::new()),
+            Err(CoreError::Cancelled) => (FinishReason::Cancelled, String::new(), String::new()),
+            Err(error) => (
+                FinishReason::Error,
+                super::turn_end::error_code(error).to_owned(),
+                super::turn_end::error_text(error),
+            ),
+        };
+        Self {
+            finish,
+            error_code,
+            error_message,
+        }
+    }
+}
+
+/// Scoped observation of completed engine turns for a single session.
+pub struct TurnOutcomeWatch {
+    gate: Arc<TurnGate>,
+    session: SessionId,
+    outcomes: Option<watch::Receiver<Option<TurnOutcome>>>,
+}
+
+impl TurnOutcomeWatch {
+    /// Wait for engine leases to settle and return the last observed outcome.
+    /// The epoch identifies this idle observation. If no lease reported an
+    /// outcome, use the supplied run result.
+    pub async fn wait_settled(
+        &self,
+        result: &Result<FinishReason, CoreError>,
+    ) -> (u64, TurnOutcome) {
+        loop {
+            let released = self.gate.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            {
+                let state = self.gate.state();
+                if !state.active.contains_key(&self.session) {
+                    let latest = self.outcomes.as_ref().and_then(|outcomes| {
+                        outcomes.has_changed().ok().filter(|changed| *changed)?;
+                        outcomes.borrow().clone()
+                    });
+                    return (
+                        state.outcomes[&self.session].epoch,
+                        latest.unwrap_or_else(|| TurnOutcome::from_result(result)),
+                    );
+                }
+            }
+            released.await;
+        }
+    }
+
+    /// Verify that the session is still idle at the observed epoch.
+    pub fn still_settled(&self, epoch: u64) -> bool {
+        let state = self.gate.state();
+        !state.active.contains_key(&self.session) && state.outcomes[&self.session].epoch == epoch
+    }
+}
+
+impl Drop for TurnOutcomeWatch {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        drop(self.outcomes.take());
+        if state
+            .outcomes
+            .get(&self.session)
+            .is_some_and(|outcomes| outcomes.sender.receiver_count() == 0)
+        {
+            state.outcomes.remove(&self.session);
+        }
+    }
 }
 
 /// Per-engine registry of the one active turn per session.
@@ -120,6 +214,10 @@ impl TurnGate {
         }
         let projection_pin = self.store.pin_projection(session);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // A release cannot follow an idle snapshot without a new acquisition.
+        if let Some(outcomes) = state.outcomes.get_mut(&session) {
+            outcomes.epoch = outcomes.epoch.wrapping_add(1);
+        }
         state.active.insert(
             session,
             ActiveTurn {
@@ -441,6 +539,14 @@ pub struct TurnLease {
 }
 
 impl TurnLease {
+    pub(crate) fn record_outcome(&self, result: &Result<FinishReason, CoreError>) {
+        if let Some(outcomes) = self.gate.state().outcomes.get(&self.session) {
+            outcomes
+                .sender
+                .send_replace(Some(TurnOutcome::from_result(result)));
+        }
+    }
+
     /// Register the message before fallible preparation, so a drain can close
     /// this turn even if preparation or sidecar cleanup misses its deadline.
     /// `answers_prompt`: the turn admitted the prompt `message` answers.
@@ -533,6 +639,26 @@ pub(super) fn held_session() -> Option<SessionId> {
 }
 
 impl SessionEngine {
+    /// Observe engine outcomes from leases on this session until the handle is dropped.
+    pub fn watch_turn_outcomes(&self, session: SessionId) -> TurnOutcomeWatch {
+        let outcomes = self
+            .turn_gate
+            .state()
+            .outcomes
+            .entry(session)
+            .or_insert_with(|| ObservedOutcomes {
+                epoch: 0,
+                sender: watch::channel(None).0,
+            })
+            .sender
+            .subscribe();
+        TurnOutcomeWatch {
+            gate: self.turn_gate.clone(),
+            session,
+            outcomes: Some(outcomes),
+        }
+    }
+
     /// Claim `session`'s single active turn without waiting.
     ///
     /// A session runs at most one turn at a time; every turn path holds this

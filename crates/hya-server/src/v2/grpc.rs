@@ -1,7 +1,6 @@
-//! The gRPC binding for `hya.v2`: every unary rpc dispatches through the
-//! same axum `/v2` router the HTTP transport serves (protojson in/out), so
-//! dual-transport parity holds by construction. Streaming rpcs share the
-//! engine-bus producers with the SSE handlers.
+//! The gRPC binding for `hya.v2`. Generated unary RPCs dispatch through the
+//! HTTP router. Specialized RPCs share the underlying operations with HTTP,
+//! and streaming RPCs share the engine-bus producers with SSE.
 
 // tonic fixes `Status` as the error type of every rpc.
 #![allow(clippy::result_large_err)]
@@ -490,17 +489,11 @@ impl V2Grpc {
         request: GrpcRequest<pb::WaitTurnRequest>,
     ) -> Result<GrpcResponse<pb::TurnInfo>, Status> {
         let (ctx, inner) = split(request);
-        let session = field(&inner, "session");
-        let turn = field(&inner, "turn");
-        let timeout = field(&inner, "timeoutMs");
-        into_response(
-            self.post(
-                &ctx,
-                &format!("/v2/sessions/{session}/turns/{turn}/wait?timeoutMs={timeout}"),
-                &pb::WaitTurnRequest::default(),
-            )
-            .await?,
-        )
+        self.admit_call(&ctx)?;
+        super::turn::wait_turn_info(&self.state, inner)
+            .await
+            .map(GrpcResponse::new)
+            .map_err(|error| error.grpc_status())
     }
 }
 
