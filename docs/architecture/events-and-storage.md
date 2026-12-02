@@ -68,4 +68,55 @@ For a new database path, the writer applies its `synchronous=NORMAL` setting bef
 
 Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock contention) should not panic an active turn:
 - One-shot headless commands (`exec`, `-p`, direct `workflow run`) fall back to an in-memory store with a clear `stderr` warning if opening the DB fails or exceeds `OPEN_TIMEOUT` (5s); servers and existing-session commands fail closed instead.
+- File-backed stores admit up to 256 bulk batches and charge up to 8 MiB of
+  serialized event JSON and blob content by default. An oversized batch takes
+  the entire byte budget for its lane. Limits include the active batch.
+  When a lane is full, callers wait for capacity before receiving event sequence
+  numbers. Dropping an admitted request leaves its write queued.
+- Healthy appends acknowledge after SQLite commit. The 2s `WRITE_TIMEOUT`
+  monitors the active write. A healthy backlog can take longer to drain.
+  While recovering from a storage fault, admitted events are acknowledged
+  from memory under the same limits. A successful commit restores post-commit
+  acknowledgments for new appends. Health becomes healthy once the previously
+  acknowledged batches are durable, even with new work in the queue.
+  Fenced writes wait for the queue to drain and return a storage error if
+  it degrades or if acquiring the SQLite writer lock exceeds the write timeout.
+- Session permission-mode changes use a reserve of four batches and 64 KiB.
+  They pass waiting bulk batches, with a bulk batch selected after at most
+  four consecutive interactive batches while bulk work is ready. Event
+  sequences follow writer order. An active write and events already
+  acknowledged during degradation keep their order. The reserve stays open
+  while raw transactions are waiting. Interactive writes can run between
+  raw transactions, with a bounded burst before a waiting raw transaction.
+- A permanent writer halt closes both admission lanes. Calls waiting for
+  capacity and new submissions receive a storage error. The queue preserves
+  its acknowledged writes for reads and shutdown reporting.
 - At shutdown, every store owner runs a bounded exit drain (`EXIT_DRAIN_TIMEOUT` = 30s) to flush queued event batches and prints an explicit `stderr` durability report if any events remained unpersisted.
+
+Rust embeddings can customize the bulk limits with
+`SessionStore::connect_with_write_queue_config(path: &str, config: WriteQueueConfig)`.
+Use the following configuration to allow 64 queued batches and 2 MiB of bulk payloads.
+
+```rust
+use std::num::{NonZeroU16, NonZeroU32};
+use hya_store::{SessionStore, WriteQueueConfig};
+
+let store = SessionStore::connect_with_write_queue_config(
+    "sessions.db",
+    WriteQueueConfig {
+        max_queue_ops: NonZeroU16::new(64).unwrap(),
+        max_queue_bytes: NonZeroU32::new(2 * 1024 * 1024).unwrap(),
+    },
+).await?;
+let metrics = store.write_queue_metrics().unwrap();
+```
+
+`write_queue_metrics() -> Option<WriteQueueMetrics>` returns `None` for
+in-memory and read-only stores. The snapshot reports `depth: usize`,
+`queued_bytes: usize` (actual payload bytes), `charged_bytes: usize`
+(bytes charged against the budgets), `last_wait: Duration` (submission
+through sequence assignment for the last selected batch), and `degraded: bool`.
+The queue includes both lanes and the active batch. An oversized payload can
+make actual bytes exceed charged bytes.
+`append_interactive_event(session: SessionId, event: Event) -> Result<Vec<Envelope>, StoreError>`
+uses the reserved lane when the store has a file-backed writer.

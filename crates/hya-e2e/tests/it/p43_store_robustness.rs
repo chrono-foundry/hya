@@ -671,7 +671,7 @@ async fn p43_open_stall_exceeding_open_timeout_falls_back_to_memory() {
 
 #[tokio::test]
 #[ignore = "nightly OS fault/soak"]
-async fn p43_replaced_db_file_halts_writer_and_completes_bare_and_full() {
+async fn p43_replaced_db_file_halts_writer_and_fails_turn_bare_and_full() {
     for (bare, json) in [(true, false), (true, true), (false, false), (false, true)] {
         let mode = format!("replace,bare={bare},json={json}");
         let sync_dir = IsolatedRunEnv::new("replace-sync", None);
@@ -702,14 +702,11 @@ async fn p43_replaced_db_file_halts_writer_and_completes_bare_and_full() {
             .expect("wait_with_output");
         drop(fake);
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if json {
-            assert!(output.status.success(), "{mode} failed: stderr={stderr}");
-            assert_pure_jsonl_with_answer(&stdout, "REPLACED_SURVIVED_OK");
-        } else {
-            assert_plain_output(&output, "REPLACED_SURVIVED_OK", &mode);
-        }
+        assert!(
+            !output.status.success() && stderr.contains("store is degraded"),
+            "{mode}: expected the turn to fail with a storage error: {stderr}"
+        );
         assert!(
             stderr.contains("unpersisted")
                 && stderr.contains(&db.display().to_string())
@@ -876,7 +873,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         assert_strict_open_rejects(&env, &ro_db, "ro-dir-db").await;
     }
 
-    // 1b. File-backed foreground server across DB replacement queues active turn events and reports exit durability on SIGTERM.
+    // 1b. A foreground server reports the writer halt on SIGTERM after DB replacement.
     {
         let sync_dir = IsolatedRunEnv::new("serve-replace-sync", None);
         let ready = sync_dir.root.join("step1.ready");
@@ -969,7 +966,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Replace the server's active DB file mid-turn, then release the tool so the turn queues events in memory.
+        // Replace the server's active DB file mid-turn before releasing the tool.
         fs::rename(&healthy_db, &orig_db).expect("rename active server db");
         fs::write(&healthy_db, b"SENTINEL_SERVE_REPLACE")
             .expect("write server replacement sentinel");
@@ -977,9 +974,9 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
 
         let turn_info = tokio::time::timeout(Duration::from_secs(30), prompt_task)
             .await
-            .expect("server turn finished within 30s")
+            .expect("prompt admission answered within 30s")
             .expect("join prompt task")
-            .expect("server turn across DB replacement must succeed");
+            .expect("prompt was admitted before DB replacement");
         assert!(!turn_info.id.is_empty(), "expected non-empty turn id");
 
         let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -997,7 +994,6 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         );
         assert!(
             stderr_text.contains("unpersisted")
-                && !stderr_text.contains("0 event")
                 && stderr_text.contains("replaced")
                 && stderr_text.contains(&healthy_db.display().to_string()),
             "hya serve stderr missing replaced/unpersisted durability report: {stderr_text}"
@@ -1127,18 +1123,21 @@ async fn p43_signal_exit_paths_drain_store() {
     }
 
     // Full-mode startup window (MCP handshake before turn starts) also catches SIGTERM and drains store.
-    let mcp_env = IsolatedRunEnv::new("sig-startup", None);
+    let fake = FakeLlm::start(vec![text_step("unreachable")])
+        .await
+        .expect("start fake llm for full-mode startup");
+    let mcp_env = IsolatedRunEnv::new("sig-startup", Some(&fake.base_url()));
     let mcp_ready = mcp_env.root.join("mcp.started");
     let mcp_cmd = serde_json::to_string(&format!("touch '{}' && sleep 30", mcp_ready.display()))
         .expect("serialize mcp command");
     let cfg = format!(
-        "schema_version = 3\ndefault_model = \"hya/offline\"\n\n[mcp.slow]\ncommand = [\"sh\", \"-c\", {mcp_cmd}]\n"
+        "schema_version = 3\ndefault_model = \"fake/model\"\n\n[mcp.slow]\ncommand = [\"sh\", \"-c\", {mcp_cmd}]\n"
     );
     fs::write(mcp_env.xdg_config_home.join("hya/config.toml"), cfg).expect("write mcp config");
     let db = mcp_env.root.join("db-as-directory");
     fs::create_dir(&db).expect("create directory db blocker");
     let mut cmd = mcp_env.command(&db);
-    cmd.args(["--yolo", "--model", "hya/offline", "exec", "unreachable"]);
+    cmd.args(["--yolo", "--model", "fake/model", "exec", "unreachable"]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn full-mode startup window");
     wait_for_sync_file(&mcp_ready, &mut child, "full startup window").await;

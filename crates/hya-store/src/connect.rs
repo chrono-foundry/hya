@@ -13,8 +13,8 @@ use crate::runtime_owner::{
 };
 use crate::{
     DatabasePaths, ExitDrainReport, OPEN_TIMEOUT, ProjectionCache, READ_TIMEOUT, SessionStore,
-    StoreError, StoreHealth, WRITE_TIMEOUT, database_paths, error, validate_database_arg,
-    write_queue,
+    StoreError, StoreHealth, WRITE_TIMEOUT, WriteQueueConfig, WriteQueueMetrics, database_paths,
+    error, validate_database_arg, write_queue,
 };
 
 // A busy disk can delay both pool acquisition and release of SQLite locks.
@@ -76,6 +76,23 @@ impl SessionStore {
     /// baseline return [`StoreError::UnsupportedDatabase`].
     pub async fn connect(path: &str) -> Result<Self, StoreError> {
         Self::connect_with_timeouts(path, WRITE_TIMEOUT, READ_TIMEOUT).await
+    }
+
+    /// Open a store with custom bulk append limits. In-memory stores have no append queue.
+    /// Runtime-owned stores use the default limits.
+    pub async fn connect_with_write_queue_config(
+        path: &str,
+        config: WriteQueueConfig,
+    ) -> Result<Self, StoreError> {
+        Self::connect_configured(path, WRITE_TIMEOUT, READ_TIMEOUT, config).await
+    }
+
+    /// Metrics for the append queue, when this store has a file-backed writer.
+    #[must_use]
+    pub fn write_queue_metrics(&self) -> Option<WriteQueueMetrics> {
+        self.write_queue
+            .as_ref()
+            .map(write_queue::WriteQueue::metrics)
     }
 
     fn writer_pool_options() -> SqlitePoolOptions {
@@ -143,11 +160,26 @@ impl SessionStore {
         write_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<Self, StoreError> {
+        Self::connect_configured(
+            path,
+            write_timeout,
+            read_timeout,
+            WriteQueueConfig::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_configured(
+        path: &str,
+        write_timeout: Duration,
+        read_timeout: Duration,
+        config: WriteQueueConfig,
+    ) -> Result<Self, StoreError> {
         let paths = database_paths(path)
             .map_err(|source| runtime_owner_lock_error(Some(Path::new(path)), source))?;
         match paths {
             Some(paths) => {
-                Self::connect_file(paths, None, false, write_timeout, read_timeout).await
+                Self::connect_file(paths, None, false, write_timeout, read_timeout, config).await
             }
             None => Self::connect_memory().await,
         }
@@ -168,6 +200,7 @@ impl SessionStore {
         fresh: bool,
         write_timeout: Duration,
         read_timeout: Duration,
+        config: WriteQueueConfig,
     ) -> Result<Self, StoreError> {
         let writer_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
@@ -189,9 +222,22 @@ impl SessionStore {
             writer_pool_options = writer_pool_options
                 .after_connect(|connection, _| Box::pin(bench::install(connection)));
         }
-        let writer_pool = writer_pool_options.connect_with(writer_opts).await?;
+        let writer_pool = writer_pool_options
+            .connect_with(writer_opts.clone())
+            .await?;
         let db_display = paths.database.display().to_string();
         Self::migrate(&writer_pool, &db_display).await?;
+
+        // Opening has its own timeout. Once open, bound SQLite worker lock
+        // waits even if an async BEGIN is cancelled.
+        let busy_timeout = write_timeout.min(FILE_POOL_WAIT_TIMEOUT);
+        writer_pool.set_connect_options(writer_opts.busy_timeout(busy_timeout));
+        sqlx::query(&format!(
+            "PRAGMA busy_timeout = {}",
+            busy_timeout.as_millis()
+        ))
+        .execute(&writer_pool)
+        .await?;
 
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
@@ -216,6 +262,7 @@ impl SessionStore {
             writer_pool.clone(),
             Arc::clone(&projections),
             write_timeout,
+            config,
         )
         .await?;
         let runtime_owner = RuntimeOwnerState::file(paths);
@@ -294,7 +341,15 @@ impl SessionStore {
                 Ok((paths, lock, fresh))
             })
             .await?;
-            Self::connect_file(paths, Some(lock), fresh, write_timeout, read_timeout).await
+            Self::connect_file(
+                paths,
+                Some(lock),
+                fresh,
+                write_timeout,
+                read_timeout,
+                WriteQueueConfig::default(),
+            )
+            .await
         })
         .await;
         let report_path = resolved_slot

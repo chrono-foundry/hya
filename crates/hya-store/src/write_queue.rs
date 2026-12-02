@@ -1,19 +1,20 @@
 //! Ordered append queue and single writer task for bounded synchronous commits.
 //!
 //! File-backed read-write stores route appends through one writer task running
-//! one `BEGIN IMMEDIATE` SQLite transaction per operation in submission order,
-//! with event sequence numbers assigned in process.
+//! one `BEGIN IMMEDIATE` SQLite transaction per operation, with event sequence
+//! numbers assigned in writer order.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hya_proto::{Envelope, Event, EventSeq, SessionId, now_millis};
 use sqlx::SqlitePool;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::StoreError;
 use crate::projection_cache::{Folded, PreparedFold, ProjectionCache};
@@ -21,7 +22,7 @@ use crate::projection_cache::{Folded, PreparedFold, ProjectionCache};
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum synchronous wait for a healthy write commit before degrading.
+/// Maximum time with an active write and no SQLite commit progress before degrading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum wait for fallback-guarded store reads regardless of write health.
@@ -115,17 +116,44 @@ impl ExitDrainReport {
 pub enum StoreHealth {
     /// Reads and appends commit synchronously to the backing database.
     Healthy,
-    /// Appends return from memory while the writer task retries disk persistence.
+    /// Storage is stalled, or writes acknowledged from memory are still uncommitted.
     Degraded {
         /// First fault or timeout reason that triggered degradation.
         reason: String,
     },
 }
 
-enum WaitOutcome {
-    Committed,
-    Degraded,
-    LogicalError(StoreError),
+/// Admission limits for ordinary file-backed appends. The interactive reserve is separate.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteQueueConfig {
+    /// Maximum admitted bulk batches, including the active write.
+    pub max_queue_ops: NonZeroU16,
+    /// Byte budget for bulk event JSON and blobs. An oversized batch consumes the entire budget.
+    pub max_queue_bytes: NonZeroU32,
+}
+
+impl Default for WriteQueueConfig {
+    fn default() -> Self {
+        Self {
+            max_queue_ops: const { NonZeroU16::new(256).unwrap() },
+            max_queue_bytes: const { NonZeroU32::new(8 * 1024 * 1024).unwrap() },
+        }
+    }
+}
+
+/// Point-in-time queue metrics for a file-backed read-write store.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WriteQueueMetrics {
+    /// Batches enqueued or executing, across both lanes.
+    pub depth: usize,
+    /// Actual event JSON and blob bytes, including any oversized batch.
+    pub queued_bytes: usize,
+    /// Bytes charged to the two admission budgets.
+    pub charged_bytes: usize,
+    /// Time from submission to writer selection for the last numbered batch.
+    pub last_wait: Duration,
+    /// Whether the queue reports degraded durability.
+    pub degraded: bool,
 }
 
 pub(super) struct QueuedOp {
@@ -133,11 +161,65 @@ pub(super) struct QueuedOp {
     pub(super) events: Vec<(SessionId, Envelope, String)>,
 }
 
+type Ack = oneshot::Sender<Result<Vec<Envelope>, StoreError>>;
+
 struct QueueEntry {
-    id: u64,
     op: Arc<QueuedOp>,
     cache_applied: bool,
-    waiter: Option<oneshot::Sender<WaitOutcome>>,
+    waiter: Option<Ack>,
+    submitted_at: Instant,
+    bytes: usize,
+    _op_budget: OwnedSemaphorePermit,
+    byte_budget: OwnedSemaphorePermit,
+}
+
+impl QueueEntry {
+    fn acknowledge(&mut self) {
+        if let Some(tx) = self.waiter.take().filter(|tx| !tx.is_closed()) {
+            let envelopes = self
+                .op
+                .events
+                .iter()
+                .map(|(_, env, _)| env.clone())
+                .collect();
+            let _ = tx.send(Ok(envelopes));
+        }
+    }
+}
+
+const INTERACTIVE_OPS: usize = 4;
+const INTERACTIVE_BYTES: u32 = 64 * 1024;
+const INTERACTIVE_BURST: usize = INTERACTIVE_OPS;
+
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct LaneBudget {
+    ops: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    max_bytes: u32,
+}
+
+impl LaneBudget {
+    fn new(ops: usize, bytes: u32) -> Self {
+        // Tokio caps the number of permits below u32::MAX on 32-bit hosts.
+        let max_bytes = bytes.min(Semaphore::MAX_PERMITS as u32);
+        Self {
+            ops: Arc::new(Semaphore::new(ops)),
+            bytes: Arc::new(Semaphore::new(max_bytes as usize)),
+            max_bytes,
+        }
+    }
 }
 
 const MAX_TRACKED_SESSIONS: usize = 4096;
@@ -202,15 +284,73 @@ impl FileIdentity {
 #[derive(Default)]
 struct QueueState {
     next_seq: u64,
-    next_op_id: u64,
-    last_completed_op_id: u64,
-    raw_tx_pending_or_open: usize,
+    raw_tx_waiters: usize,
+    raw_tx_active: bool,
     committed_seqs: SessionSeqMap,
     degraded: Option<String>,
+    acknowledge_in_ram: bool,
     ever_degraded: Option<String>,
     flush_halted: Option<String>,
     identity_halted: Option<String>,
+    // Numbered prefix: the executing head and any acknowledged degraded tail.
     queue: VecDeque<QueueEntry>,
+    bulk: VecDeque<QueueEntry>,
+    interactive: VecDeque<QueueEntry>,
+    interactive_streak: usize,
+    last_wait: Duration,
+}
+
+impl QueueState {
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.bulk.is_empty() && self.interactive.is_empty()
+    }
+
+    fn raw_can_start(&self) -> bool {
+        !self.raw_tx_active
+            && self.queue.is_empty()
+            && self.bulk.is_empty()
+            && (self.interactive.is_empty() || self.interactive_streak == INTERACTIVE_BURST)
+    }
+
+    fn halt_error(&self) -> Option<StoreError> {
+        self.flush_halted
+            .as_ref()
+            .map(|reason| StoreError::StoreDegraded {
+                reason: reason.clone(),
+            })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &QueueEntry> {
+        self.queue.iter().chain(&self.bulk).chain(&self.interactive)
+    }
+
+    fn number_next(&mut self) -> bool {
+        let entry = if self.bulk.is_empty() || self.interactive_streak < INTERACTIVE_BURST {
+            self.interactive.pop_front()
+        } else {
+            None
+        };
+        let mut entry = if let Some(entry) = entry {
+            self.interactive_streak = (self.interactive_streak + 1).min(INTERACTIVE_BURST);
+            entry
+        } else if let Some(entry) = self.bulk.pop_front() {
+            self.interactive_streak = 0;
+            entry
+        } else {
+            return false;
+        };
+        self.last_wait = entry.submitted_at.elapsed();
+        let Some(op) = Arc::get_mut(&mut entry.op) else {
+            unreachable!("unnumbered queue entries own their payload");
+        };
+        for (_, env, _) in &mut op.events {
+            self.next_seq += 1;
+            env.seq = EventSeq(self.next_seq);
+            env.ts_millis = now_millis();
+        }
+        self.queue.push_back(entry);
+        true
+    }
 }
 
 struct Inner {
@@ -219,11 +359,12 @@ struct Inner {
     writer_pool: SqlitePool,
     projections: Arc<ProjectionCache>,
     write_timeout: Duration,
-    stopped: AtomicBool,
+    bulk_budget: LaneBudget,
+    interactive_budget: LaneBudget,
+    shutdown: Notify,
     state: Mutex<QueueState>,
     wake: Notify,
     queue_progress: Notify,
-    raw_tx_done: Notify,
 }
 
 impl Inner {
@@ -237,6 +378,7 @@ struct DropStop(Arc<Inner>);
 /// Active raw-transaction barrier held by [`crate::StoreTransaction`].
 pub(crate) struct RawTxGuard {
     inner: Arc<Inner>,
+    active: bool,
     max_seq: u64,
     recorded_sessions: HashMap<SessionId, u64>,
     confirmed_commit: bool,
@@ -275,10 +417,14 @@ impl Drop for RawTxGuard {
                 .projections
                 .remove_all(self.recorded_sessions.keys().copied());
         }
-        st.raw_tx_pending_or_open = st.raw_tx_pending_or_open.saturating_sub(1);
-        if st.raw_tx_pending_or_open == 0 {
-            self.inner.raw_tx_done.notify_waiters();
+        if self.active {
+            st.raw_tx_active = false;
+            st.interactive_streak = 0;
+        } else {
+            st.raw_tx_waiters -= 1;
         }
+        self.inner.queue_progress.notify_waiters();
+        self.inner.wake.notify_one();
     }
 }
 
@@ -306,10 +452,7 @@ pub(crate) enum FoldOutcome {
 
 impl Drop for DropStop {
     fn drop(&mut self) {
-        self.0.stopped.store(true, Ordering::Release);
-        self.0.wake.notify_waiters();
-        self.0.queue_progress.notify_waiters();
-        self.0.raw_tx_done.notify_waiters();
+        self.0.shutdown.notify_one();
     }
 }
 
@@ -324,6 +467,7 @@ impl WriteQueue {
         writer_pool: SqlitePool,
         projections: Arc<ProjectionCache>,
         write_timeout: Duration,
+        config: WriteQueueConfig,
     ) -> Result<Self, StoreError> {
         let id_path = db_path.clone();
         let db_identity =
@@ -335,16 +479,27 @@ impl WriteQueue {
             writer_pool,
             projections,
             write_timeout,
-            stopped: AtomicBool::new(false),
+            bulk_budget: LaneBudget::new(
+                config.max_queue_ops.get().into(),
+                config.max_queue_bytes.get(),
+            ),
+            interactive_budget: LaneBudget::new(INTERACTIVE_OPS, INTERACTIVE_BYTES),
+            shutdown: Notify::new(),
             state: Mutex::new(QueueState {
                 next_seq,
                 ..Default::default()
             }),
             wake: Notify::new(),
             queue_progress: Notify::new(),
-            raw_tx_done: Notify::new(),
         });
-        tokio::spawn(run_writer_task(Arc::downgrade(&inner)));
+        let writer = Arc::clone(&inner);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = writer.shutdown.notified() => {}
+                _ = run_writer_task(&writer) => {}
+            }
+        });
         Ok(Self(Arc::new(DropStop(inner))))
     }
 
@@ -359,6 +514,21 @@ impl WriteQueue {
             },
             None => StoreHealth::Healthy,
         }
+    }
+
+    pub(crate) fn metrics(&self) -> WriteQueueMetrics {
+        let st = self.0.0.state();
+        let mut metrics = WriteQueueMetrics {
+            last_wait: st.last_wait,
+            degraded: st.degraded.is_some(),
+            ..Default::default()
+        };
+        for entry in st.entries() {
+            metrics.depth += 1;
+            metrics.queued_bytes += entry.bytes;
+            metrics.charged_bytes += entry.byte_budget.num_permits();
+        }
+        metrics
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -382,16 +552,8 @@ impl WriteQueue {
         if let Err(fault) = verify_file_identity(&inner.db_path, inner.db_identity) {
             match fault {
                 IdentityFault::Halted(reason) => {
-                    let (reason, waiters) = {
-                        let mut st = inner.state();
-                        let waiters = halt_identity_locked(inner, &mut st, &reason);
-                        let reason = st
-                            .identity_halted
-                            .clone()
-                            .unwrap_or_else(|| sanitize_reason(&reason));
-                        (reason, waiters)
-                    };
-                    release_degraded_waiters(waiters);
+                    let mut st = inner.state();
+                    let reason = halt_identity_locked(inner, &mut st, &reason).to_owned();
                     return Err(StoreError::StoreDegraded { reason });
                 }
                 // Transient metadata errors (e.g. EACCES, EIO) do not permanently halt disk reads.
@@ -414,7 +576,7 @@ impl WriteQueue {
             notified.as_mut().enable();
             let empty_ever_degraded = {
                 let st = inner.state();
-                if st.queue.is_empty() && st.flush_halted.is_none() {
+                if st.is_empty() && st.flush_halted.is_none() {
                     Some(st.ever_degraded.clone())
                 } else if let Some(reason) = st.flush_halted.clone() {
                     let (events, bytes) = queued_unpersisted_totals(&st);
@@ -435,7 +597,7 @@ impl WriteQueue {
             if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
                 let empty_ever_degraded = {
                     let st = inner.state();
-                    if st.queue.is_empty() && st.flush_halted.is_none() {
+                    if st.is_empty() && st.flush_halted.is_none() {
                         Some(st.ever_degraded.clone())
                     } else {
                         let (events, bytes) = queued_unpersisted_totals(&st);
@@ -465,62 +627,48 @@ impl WriteQueue {
         &self,
     ) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, RawTxGuard), StoreError> {
         let inner = &self.0.0;
-        let deadline = Instant::now() + inner.write_timeout;
-        let (guard, barrier_op_id) = {
-            let mut st = inner.state();
-            st.raw_tx_pending_or_open = st.raw_tx_pending_or_open.saturating_add(1);
-            let barrier_op_id = st
-                .queue
-                .back()
-                .map_or(st.last_completed_op_id, |entry| entry.id);
-            (
-                RawTxGuard {
-                    inner: Arc::clone(inner),
-                    max_seq: 0,
-                    recorded_sessions: HashMap::new(),
-                    confirmed_commit: false,
-                },
-                barrier_op_id,
-            )
+        #[cfg(test)]
+        let started = Instant::now();
+        let mut guard = {
+            inner.state().raw_tx_waiters += 1;
+            RawTxGuard {
+                inner: Arc::clone(inner),
+                active: false,
+                max_seq: 0,
+                recorded_sessions: HashMap::new(),
+                confirmed_commit: false,
+            }
         };
         loop {
             let notified = inner.queue_progress.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let ready = {
-                let st = inner.state();
+                let mut st = inner.state();
                 if let Some(reason) = st.flush_halted.as_ref().or(st.degraded.as_ref()) {
                     return Err(StoreError::StoreDegraded {
                         reason: reason.clone(),
                     });
                 }
-                st.last_completed_op_id >= barrier_op_id
+                if st.raw_can_start() {
+                    st.raw_tx_waiters -= 1;
+                    st.raw_tx_active = true;
+                    guard.active = true;
+                }
+                guard.active
             };
             if ready {
                 break;
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
-                return Err(StoreError::StorageTimeout {
-                    operation: "begin_transaction",
-                    timeout: inner.write_timeout,
-                });
-            }
+            // The writer monitors its active head. A healthy backlog may take
+            // arbitrarily long to drain as long as the head keeps committing.
+            notified.await;
         }
         if let Err(fault) = verify_file_identity(&inner.db_path, inner.db_identity) {
             let reason = match fault {
                 IdentityFault::Halted(reason) => {
-                    let (reason, waiters) = {
-                        let mut st = inner.state();
-                        let waiters = halt_identity_locked(inner, &mut st, &reason);
-                        let reason = st
-                            .identity_halted
-                            .clone()
-                            .unwrap_or_else(|| sanitize_reason(&reason));
-                        (reason, waiters)
-                    };
-                    release_degraded_waiters(waiters);
-                    reason
+                    let mut st = inner.state();
+                    halt_identity_locked(inner, &mut st, &reason).to_owned()
                 }
                 // Keep queue state clean: the barrier drained the queue, so no
                 // writer task run will wake up to clear `degraded` before later raw txs.
@@ -528,9 +676,19 @@ impl WriteQueue {
             };
             return Err(StoreError::StoreDegraded { reason });
         }
-        let tx = inner.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
+        let tx = run_with_timeout("begin_transaction", inner.write_timeout, async {
+            inner
+                .writer_pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(StoreError::from)
+        })
+        .await?;
+        if let Some(error) = inner.state().halt_error() {
+            return Err(error);
+        }
         #[cfg(test)]
-        read_in_code_tests::record_raw_acquired(deadline - inner.write_timeout);
+        read_in_code_tests::record_raw_acquired(started);
         Ok((tx, guard))
     }
 
@@ -658,118 +816,118 @@ impl WriteQueue {
         }
     }
 
-    /// Submit one blob+event append batch strictly in submission order.
+    /// Submit one bulk blob+event append batch.
     pub(crate) async fn submit(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
-        if blobs.is_empty() && events.is_empty() {
-            return Ok(Vec::new());
-        }
         let submit_t = hya_proto::bench::phase::start();
-        let result = self.submit_inner(blobs, events).await;
+        let result = self.submit_inner(blobs, events, false).await;
         hya_proto::bench::phase::end(hya_proto::bench::phase::SUBMIT, submit_t);
         result
+    }
+
+    /// Submit one event using the reserved interactive lane.
+    pub(crate) async fn submit_interactive(
+        &self,
+        session: SessionId,
+        event: Event,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        self.submit_inner(Vec::new(), vec![(session, event)], true)
+            .await
     }
 
     async fn submit_inner(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
+        interactive: bool,
     ) -> Result<Vec<Envelope>, StoreError> {
+        if blobs.is_empty() && events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let submitted_at = Instant::now();
+        let inner = &self.0.0;
+        let budget = if interactive {
+            &inner.interactive_budget
+        } else {
+            &inner.bulk_budget
+        };
+        let op_budget = Arc::clone(&budget.ops).acquire_owned().await.map_err(|_| {
+            inner
+                .state()
+                .halt_error()
+                .unwrap_or_else(|| sqlx::Error::WorkerCrashed.into())
+        })?;
+        // Measure before allocating serialized payloads so byte waiters keep
+        // only their input events and blobs.
+        let mut count = ByteCount(blobs.iter().map(|(_, _, content)| content.len()).sum());
+        for (_, event) in &events {
+            crate::validate_event_for_append(event)?;
+            serde_json::to_writer(&mut count, event)?;
+        }
+        let bytes = count.0;
+        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
+        let byte_budget = Arc::clone(&budget.bytes)
+            .acquire_many_owned(charge)
+            .await
+            .map_err(|_| {
+                inner
+                    .state()
+                    .halt_error()
+                    .unwrap_or_else(|| sqlx::Error::WorkerCrashed.into())
+            })?;
         let mut serialized = Vec::with_capacity(events.len());
         for (session, event) in events {
-            crate::validate_event_for_append(&event)?;
             let payload = serde_json::to_string(&event)?;
-            serialized.push((session, event, payload));
+            let env = Envelope {
+                seq: EventSeq(0),
+                ts_millis: 0,
+                event,
+            };
+            serialized.push((session, env, payload));
         }
-        let inner = &self.0.0;
-        let (id, envelopes, rx) = loop {
-            let notified = inner.raw_tx_done.notified();
+
+        let (tx, rx) = oneshot::channel();
+        let entry = QueueEntry {
+            op: Arc::new(QueuedOp {
+                blobs,
+                events: serialized,
+            }),
+            waiter: Some(tx),
+            cache_applied: false,
+            submitted_at,
+            bytes,
+            _op_budget: op_budget,
+            byte_budget,
+        };
+        loop {
+            let notified = inner.queue_progress.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut st = inner.state();
-                if st.raw_tx_pending_or_open == 0 {
-                    st.next_op_id = st.next_op_id.saturating_add(1);
-                    let id = st.next_op_id;
-                    let mut prepared = Vec::with_capacity(serialized.len());
-                    let mut envelopes = Vec::with_capacity(serialized.len());
-                    for (session, event, payload) in serialized {
-                        st.next_seq = st.next_seq.saturating_add(1);
-                        let envelope = Envelope {
-                            seq: EventSeq(st.next_seq),
-                            ts_millis: now_millis(),
-                            event,
-                        };
-                        envelopes.push(envelope.clone());
-                        prepared.push((session, envelope, payload));
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
+                    if interactive {
+                        st.interactive.push_back(entry);
+                    } else {
+                        st.bulk.push_back(entry);
                     }
-                    let degraded = st.degraded.is_some();
-                    let (tx, rx) = (!degraded).then(oneshot::channel).unzip();
-                    let op = Arc::new(QueuedOp {
-                        blobs,
-                        events: prepared,
-                    });
-                    if degraded {
-                        apply_cache(&inner.projections, &op, true);
+                    if st.acknowledge_in_ram {
+                        acknowledge_degraded(inner, &mut st);
                     }
-                    st.queue.push_back(QueueEntry {
-                        id,
-                        op,
-                        cache_applied: degraded,
-                        waiter: tx,
-                    });
-                    break (id, envelopes, rx);
+                    break;
                 }
             }
             notified.await;
-        };
+        }
         inner.wake.notify_one();
-        let Some(mut receiver) = rx else {
-            return Ok(envelopes);
-        };
-        if let Ok(res) = tokio::time::timeout(inner.write_timeout, &mut receiver).await {
-            return resolve_outcome(res, envelopes);
-        }
-        let (won, waiters) = {
-            let mut st = inner.state();
-            let took = st
-                .queue
-                .iter_mut()
-                .find(|entry| entry.id == id)
-                .and_then(|entry| entry.waiter.take())
-                .is_some();
-            if took {
-                let msg = format!(
-                    "write exceeded {:?} synchronous commit limit",
-                    inner.write_timeout
-                );
-                (true, degrade_locked(inner, &mut st, &msg))
-            } else {
-                (false, Vec::new())
-            }
-        };
-        waiters
-            .into_iter()
-            .for_each(|tx| drop(tx.send(WaitOutcome::Degraded)));
-        if won {
-            Ok(envelopes)
-        } else {
-            resolve_outcome(receiver.await, envelopes)
-        }
-    }
-}
-
-fn resolve_outcome<T>(
-    res: Result<WaitOutcome, oneshot::error::RecvError>,
-    value: T,
-) -> Result<T, StoreError> {
-    match res {
-        Ok(WaitOutcome::Committed | WaitOutcome::Degraded) => Ok(value),
-        Ok(WaitOutcome::LogicalError(error)) => Err(error),
-        Err(_) => Err(StoreError::from(sqlx::Error::WorkerCrashed)),
+        rx.await
+            .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))?
     }
 }
 
@@ -777,52 +935,55 @@ fn sanitize_reason(reason: &str) -> String {
     reason.replace(['\n', '\r'], " ").trim().to_string()
 }
 
-fn degrade_locked(
-    inner: &Inner,
-    st: &mut QueueState,
-    reason: &str,
-) -> Vec<oneshot::Sender<WaitOutcome>> {
+fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
+    while st.number_next() {}
+    for entry in &mut st.queue {
+        if !entry.cache_applied {
+            entry.cache_applied = true;
+            apply_cache(&inner.projections, &entry.op, true);
+            entry.acknowledge();
+        }
+    }
+}
+
+fn degrade_locked(inner: &Inner, st: &mut QueueState, reason: &str) {
     let msg = sanitize_reason(reason);
     st.degraded.get_or_insert_with(|| msg.clone());
     st.ever_degraded.get_or_insert(msg);
-    inner.queue_progress.notify_waiters();
-    let mut waiters = Vec::new();
-    for queued in &mut st.queue {
-        if !queued.cache_applied {
-            queued.cache_applied = true;
-            apply_cache(&inner.projections, &queued.op, true);
-        }
-        waiters.extend(queued.waiter.take());
+    if !st.raw_tx_active {
+        st.acknowledge_in_ram = true;
+        acknowledge_degraded(inner, st);
     }
-    waiters
-}
-
-fn halt_flusher_locked(
-    inner: &Inner,
-    st: &mut QueueState,
-    reason: &str,
-) -> Vec<oneshot::Sender<WaitOutcome>> {
-    let msg = sanitize_reason(reason);
-    let waiters = degrade_locked(inner, st, &msg);
-    st.flush_halted.get_or_insert(msg);
     inner.queue_progress.notify_waiters();
-    waiters
 }
 
-fn halt_identity_locked(
-    inner: &Inner,
-    st: &mut QueueState,
-    reason: &str,
-) -> Vec<oneshot::Sender<WaitOutcome>> {
-    let msg = sanitize_reason(reason);
-    st.identity_halted.get_or_insert_with(|| msg.clone());
-    halt_flusher_locked(inner, st, &msg)
+fn halt_flusher_locked(inner: &Inner, st: &mut QueueState, reason: &str) {
+    let reason = st
+        .flush_halted
+        .get_or_insert_with(|| sanitize_reason(reason))
+        .clone();
+    degrade_locked(inner, st, &reason);
+    // An active raw transaction owns sequence assignment. Its waiting interactive
+    // writes cannot be numbered or acknowledged after the halt.
+    if st.raw_tx_active {
+        for entry in st.interactive.drain(..) {
+            if let Some(tx) = entry.waiter {
+                let _ = tx.send(Err(StoreError::StoreDegraded {
+                    reason: reason.clone(),
+                }));
+            }
+        }
+    }
+    for budget in [&inner.bulk_budget, &inner.interactive_budget] {
+        budget.ops.close();
+        budget.bytes.close();
+    }
 }
 
-fn release_degraded_waiters(waiters: Vec<oneshot::Sender<WaitOutcome>>) {
-    waiters
-        .into_iter()
-        .for_each(|tx| drop(tx.send(WaitOutcome::Degraded)));
+fn halt_identity_locked<'a>(inner: &Inner, st: &'a mut QueueState, reason: &str) -> &'a str {
+    halt_flusher_locked(inner, st, reason);
+    st.identity_halted
+        .get_or_insert_with(|| sanitize_reason(reason))
 }
 
 fn empty_drain_ok_report(inner: &Inner, ever_degraded: Option<String>) -> ExitDrainReport {
@@ -839,17 +1000,13 @@ fn check_empty_drain_identity(inner: &Inner, ever_degraded: Option<String>) -> E
     match verify_file_identity(&inner.db_path, inner.db_identity) {
         Ok(()) | Err(IdentityFault::Transient(_)) => empty_drain_ok_report(inner, ever_degraded),
         Err(IdentityFault::Halted(reason)) => {
-            let (events, bytes, reason, waiters) = {
-                let mut st = inner.state();
-                let waiters = halt_identity_locked(inner, &mut st, &reason);
-                let (events, bytes) = queued_unpersisted_totals(&st);
-                let reason = st
-                    .flush_halted
-                    .clone()
-                    .unwrap_or_else(|| sanitize_reason(&reason));
-                (events, bytes, reason, waiters)
-            };
-            release_degraded_waiters(waiters);
+            let mut st = inner.state();
+            let (events, bytes) = queued_unpersisted_totals(&st);
+            halt_identity_locked(inner, &mut st, &reason);
+            let reason = st
+                .flush_halted
+                .clone()
+                .unwrap_or_else(|| sanitize_reason(&reason));
             ExitDrainReport::Unpersisted {
                 path: inner.db_path.clone(),
                 events,
@@ -924,14 +1081,9 @@ fn collect_queued(st: &QueueState, session: SessionId, after: u64) -> Vec<Envelo
 fn queued_unpersisted_totals(st: &QueueState) -> (u64, u64) {
     let mut events: u64 = 0;
     let mut bytes: u64 = 0;
-    for entry in &st.queue {
-        events = events.saturating_add(u64::try_from(entry.op.events.len()).unwrap_or(u64::MAX));
-        for (_, _, payload) in &entry.op.events {
-            bytes = bytes.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
-        }
-        for (_, _, content) in &entry.op.blobs {
-            bytes = bytes.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
-        }
+    for entry in st.entries() {
+        events = events.saturating_add(entry.op.events.len() as u64);
+        bytes = bytes.saturating_add(entry.bytes as u64);
     }
     (events, bytes)
 }
@@ -939,126 +1091,114 @@ fn queued_unpersisted_totals(st: &QueueState) -> (u64, u64) {
 enum OpOutcome {
     Committed,
     Halted(String),
+    IdentityHalted(String),
+    Retry(String),
 }
 
-async fn degrade_and_backoff(inner: Arc<Inner>, reason: &str, backoff: &mut Duration) -> bool {
-    let waiters = degrade_locked(&inner, &mut inner.state(), reason);
-    release_degraded_waiters(waiters);
-    if inner.stopped.load(Ordering::Acquire) {
-        return false;
-    }
-    drop(inner);
-    tokio::time::sleep(*backoff).await;
-    *backoff = (*backoff * 2).min(RETRY_MAX);
-    true
-}
-
-async fn run_writer_task(weak: Weak<Inner>) {
+async fn run_writer_task(inner: &Inner) {
     let mut backoff = RETRY_BASE;
-    while let Some(inner) = weak.upgrade() {
-        if inner.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        let (op_id, op) = {
+    loop {
+        let op = {
             let notified = inner.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let front = {
-                let st = inner.state();
-                st.flush_halted
-                    .is_none()
-                    .then(|| st.queue.front().map(|e| (e.id, Arc::clone(&e.op))))
-                    .flatten()
+            let head = {
+                let mut st = inner.state();
+                if st.flush_halted.is_some()
+                    || st.raw_tx_active
+                    || (st.raw_tx_waiters != 0 && st.raw_can_start())
+                {
+                    None
+                } else {
+                    if st.queue.is_empty() {
+                        st.number_next();
+                    }
+                    st.queue.front().map(|entry| Arc::clone(&entry.op))
+                }
             };
-            let Some(item) = front else {
+            let Some(op) = head else {
                 notified.await;
                 continue;
             };
-            item
+            op
         };
-        if let Err(fault) = verify_file_identity(&inner.db_path, inner.db_identity) {
-            match fault {
-                IdentityFault::Halted(reason) => {
-                    let waiters = halt_identity_locked(&inner, &mut inner.state(), &reason);
-                    release_degraded_waiters(waiters);
+        let tx_t = hya_proto::bench::phase::start();
+        let executed = {
+            let execute = async {
+                match verify_file_identity(&inner.db_path, inner.db_identity) {
+                    Ok(()) => execute_op_on_disk(&inner.writer_pool, &op).await,
+                    Err(IdentityFault::Halted(reason)) => Ok(OpOutcome::IdentityHalted(reason)),
+                    Err(IdentityFault::Transient(reason)) => Ok(OpOutcome::Retry(reason)),
                 }
-                IdentityFault::Transient(reason) => {
-                    if !degrade_and_backoff(inner, &reason, &mut backoff).await {
-                        return;
-                    }
+            };
+            tokio::pin!(execute);
+            tokio::select! {
+                biased;
+                result = &mut execute => result,
+                _ = tokio::time::sleep(inner.write_timeout) => {
+                    let reason = format!("write exceeded {:?} synchronous commit limit", inner.write_timeout);
+                    degrade_locked(inner, &mut inner.state(), &reason);
+                    // A commit can still finish after the deadline. Keep polling
+                    // the same transaction so its outcome is never ambiguous.
+                    execute.await
                 }
             }
-            continue;
-        }
-        let tx_t = hya_proto::bench::phase::start();
-        let executed = execute_op_on_disk(&inner.writer_pool, &op).await;
+        };
         hya_proto::bench::phase::end(hya_proto::bench::phase::SQLITE_TX, tx_t);
-        match executed {
+        drop(op);
+
+        let reason = match executed {
             Ok(OpOutcome::Committed) => {
                 backoff = RETRY_BASE;
-                let waiter = {
-                    let mut st = inner.state();
-                    for (session, env, _) in &op.events {
-                        st.committed_seqs.record(*session, env.seq.0);
-                    }
-                    st.last_completed_op_id = st.last_completed_op_id.max(op_id);
-                    inner.queue_progress.notify_waiters();
-                    let waiter = if st.queue.front().is_some_and(|h| h.id == op_id)
-                        && let Some(mut entry) = st.queue.pop_front()
-                    {
-                        if !entry.cache_applied {
-                            let apply_t = hya_proto::bench::phase::start();
-                            apply_cache(&inner.projections, &entry.op, false);
-                            hya_proto::bench::phase::end(
-                                hya_proto::bench::phase::CACHE_APPLY,
-                                apply_t,
-                            );
-                        }
-                        entry.waiter.take()
-                    } else {
-                        None
-                    };
-                    if st.queue.is_empty() && st.flush_halted.is_none() {
-                        st.degraded = None;
-                    }
-                    waiter
+                let mut st = inner.state();
+                let Some(mut entry) = st.queue.pop_front() else {
+                    unreachable!("only the writer removes its active head");
                 };
-                if let Some(tx) = waiter {
-                    let _ = tx.send(WaitOutcome::Committed);
+                for (session, env, _) in &entry.op.events {
+                    st.committed_seqs.record(*session, env.seq.0);
                 }
+                if !entry.cache_applied {
+                    let apply_t = hya_proto::bench::phase::start();
+                    apply_cache(&inner.projections, &entry.op, false);
+                    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
+                }
+                // Resume commit acknowledgments on the first successful disk write.
+                // Health clears once the already acknowledged prefix is durable.
+                st.acknowledge_in_ram = false;
+                if st.queue.is_empty() && st.flush_halted.is_none() {
+                    st.degraded = None;
+                }
+                if st.is_empty() {
+                    st.interactive_streak = 0;
+                }
+                entry.acknowledge();
+                inner.queue_progress.notify_waiters();
+                continue;
             }
             Ok(OpOutcome::Halted(reason)) => {
-                let waiters = halt_flusher_locked(&inner, &mut inner.state(), &reason);
-                release_degraded_waiters(waiters);
+                halt_flusher_locked(inner, &mut inner.state(), &reason);
+                continue;
             }
-            Err(error) if !error.is_storage_fault() => {
-                let waiter = {
-                    let mut st = inner.state();
-                    match st.queue.front_mut().filter(|h| h.id == op_id) {
-                        Some(front) if front.waiter.is_some() => {
-                            let tx = front.waiter.take();
-                            let _ = st.queue.pop_front();
-                            st.last_completed_op_id = st.last_completed_op_id.max(op_id);
-                            inner.queue_progress.notify_waiters();
-                            tx
-                        }
-                        _ => {
-                            let msg = sanitize_reason(&error.to_string());
-                            let _ = halt_flusher_locked(&inner, &mut st, &msg);
-                            None
-                        }
-                    }
-                };
-                if let Some(tx) = waiter {
-                    let _ = tx.send(WaitOutcome::LogicalError(error));
-                }
+            Ok(OpOutcome::IdentityHalted(reason)) => {
+                halt_identity_locked(inner, &mut inner.state(), &reason);
+                continue;
             }
+            Ok(OpOutcome::Retry(reason)) => reason,
+            Err(error) if error.is_storage_fault() => error.to_string(),
             Err(error) => {
-                if !degrade_and_backoff(inner, &error.to_string(), &mut backoff).await {
-                    return;
+                let mut st = inner.state();
+                if st.queue.front().is_some_and(|entry| entry.cache_applied) {
+                    halt_flusher_locked(inner, &mut st, &error.to_string());
+                } else {
+                    if let Some(tx) = st.queue.pop_front().and_then(|entry| entry.waiter) {
+                        let _ = tx.send(Err(error));
+                    }
+                    inner.queue_progress.notify_waiters();
                 }
+                continue;
             }
-        }
+        };
+        degrade_locked(inner, &mut inner.state(), &reason);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(RETRY_MAX);
     }
 }
 
@@ -1178,3 +1318,8 @@ where
 #[cfg(test)]
 #[path = "read_in_code_tests.rs"]
 mod read_in_code_tests;
+
+#[cfg(test)]
+#[path = "write_queue_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

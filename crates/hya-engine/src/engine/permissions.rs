@@ -213,14 +213,17 @@ impl SessionEngine {
                 "session root not found: {root}"
             )));
         }
-        self.emit(
-            root,
-            Event::SessionPermissionModeSet {
-                session: root,
-                mode: parsed.as_wire(),
-            },
-        )
-        .await?;
+        let envelopes = self
+            .store
+            .append_interactive_event(
+                root,
+                Event::SessionPermissionModeSet {
+                    session: root,
+                    mode: parsed.as_wire(),
+                },
+            )
+            .await?;
+        self.publish_envelopes(envelopes);
         Ok(root)
     }
 

@@ -54,6 +54,7 @@ pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_termin
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,
+    WriteQueueConfig, WriteQueueMetrics,
 };
 
 /// SQLite-backed session event log, bundle storage/claims, and related tables.
@@ -161,7 +162,20 @@ impl SessionStore {
         Ok((envelope.seq, envelope.ts_millis))
     }
 
-    /// Append an owned batch in order, returning envelopes only after commit.
+    /// Append one interactive event with reserved admission and priority over waiting bulk writes.
+    /// Like ordinary appends, this can acknowledge from memory during a storage stall.
+    pub async fn append_interactive_event(
+        &self,
+        session: SessionId,
+        event: Event,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(queue) = &self.write_queue {
+            return queue.submit_interactive(session, event).await;
+        }
+        self.append_events(session, vec![event]).await
+    }
+
+    /// Append an owned batch in order. A storage stall can acknowledge the batch before commit.
     pub async fn append_events(
         &self,
         session: SessionId,
@@ -180,7 +194,7 @@ impl SessionStore {
         Ok(envelopes)
     }
 
-    /// Append an owned cross-session batch in order, returning envelopes only after commit.
+    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
     pub async fn append_events_batch(
         &self,
         batch: Vec<(SessionId, Event)>,
