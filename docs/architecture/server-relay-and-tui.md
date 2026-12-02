@@ -14,6 +14,19 @@ This page explains how `hya-server` serves HTTP and gRPC from one port, how `hya
 - **Ephemeral session reaper (`ephemeral.rs`):** Speculatively created unused sessions (`ephemeral: true`) are automatically reaped ~5 seconds after their last `StreamSessionEvents` watcher disconnects (or 30 seconds on startup recovery) if no message, title, archive, or fork ever touched them.
 - **Attachment and terminal services:** `Process` stays in the serving surface because the launcher and reconnect paths use `Health` and `GetBootstrap` before opening a session. `Pty` stays there because its bidirectional `StreamPty` and WebSocket frame contract require a streaming transport. `BundleApi` exposes unary invocations.
 
+### Live event routing
+
+The event hub routes live frames by scope before converting them. SSE and gRPC share the converted frame, including a cached encoding for SSE. Session-keyed workers preserve publication order within each session and can dispatch different sessions concurrently. Global subscribers receive engine frames in publication order. Each stream snapshots its source positions when it subscribes and applies its optional unsigned `sinceSeq` (`since_seq` in gRPC) to durable engine events. Live events have `seq = 0`. Slow streams receive a `resync` frame with their requested watermark when a buffer overruns. Engine frames and notices occupy separate buffers, so a burst of deltas cannot evict a catalog update or interaction notice.
+
+The hub caches session parents from creation events and projection reads. A missing parent entry delays only lineage-dependent delivery. Global and owning-session subscribers receive interactions before ancestor resolution, and session engine frames are delivered before a sidebar root lookup. Each engine worker has an independent pending-work limit. If it drops work, only streams that could have received the dropped frames get a resync. A gap in the permission, question, or session-list source emits a resync. A gap in the catalog or Project source triggers a refresh of that list. When a notice queue signals resync, it discards its previously buffered notices so an older ask cannot override the client's refreshed pending interactions.
+
+| Stream | Routing |
+| --- | --- |
+| `GET /v2/sessions/:id/events/stream` or gRPC `StreamSessionEvents` | The session's engine frames and interactions, plus process-wide notices. Set `includeDescendants=true` (`include_descendants` in gRPC) to include descendant interactions up to 32 parent links. |
+| `GET /v2/events/stream` or gRPC `StreamGlobalEvents` | Engine frames from all sessions, interactions, and global notices. Set `interactionsOnly=true` (`interactions_only` in gRPC) for interactions, notices, and durable root-session list changes. Live engine deltas do not wake this stream. |
+
+For example, `curl -N 'http://127.0.0.1:8080/v2/events/stream?interactionsOnly=true'` follows the updates used by the TUI sidebar. Both methods stream the existing `hya.v2.StreamFrame` payload, encoded as protojson for SSE.
+
 ---
 
 ## 2. Blind Zero-Trust Relay (`crates/hya-relay`)
@@ -45,6 +58,7 @@ sequenceDiagram
 
 - **Pure `hya.v2` transport:** Both `HyaClient` (HTTP/JSON+SSE under `/v2/*`) and `GrpcHyaClient` (`src/proto/hya/v2/*.proto`) speak exclusively `hya.v2`. Domain-specific endpoints (multi-agent roster/steer/archive, workflow listing/state/commands, channel inboxes) are never hardcoded in `packages/hya-tui`; bundles invoke their own endpoints through confined `BundleApi` calls.
 - **Server projection is authoritative:** The TUI never builds a competing state model from raw SSE tokens. Live `seq = 0` deltas animate the active streaming block in `src/state/store.ts`, while durable boundaries (`messageFinished`, `sessionReverted`, `catalogUpdated`, `extensionEvent`, `resync`) reconcile directly against `/v2` server projections (`SessionInfo`, `SessionInfo.extensions`, messages).
+
 - **Minimal core panes + dynamic bundle pane dispatch:** `src/state/panes.ts` and `src/components/paneRegistry.tsx` render only the five core panes (`conversation`, `composer`, `activity`, `status`, `layout`), delegate workspace slots (`projects`, `sessions`, `todos`, `context`, `jobs`) to `hya/basic-tui-components`, and dispatch all domain panes (`hya/multi-agent#subagents`, `hya/multi-agent#subagent-viewer`, `hya/workflow#workflows`, or third-party `<bundleId>#<paneId>`) generically via the `extension` pane kind.
 - **v2-only layout persistence:** Saved `tui-state.json` `paneLayout` trees strictly require schema `version: 4` (n-ary containers with core/bundled/extension leaf kinds). Legacy v1→v2 `tui.json`/`tui.toml` migration lives exclusively in `crates/hya-migration`, never in `packages/hya-tui`.
 - **Hot supervisor reload:** Bare `hya` launches `packages/hya-tui` under a tiny wrapper (`src/supervisor.ts`). After `hya serve restart` (or `/reload-tui`), the TUI restarts its own JS bundle in place while keeping your open session ID and unsent composer draft intact.

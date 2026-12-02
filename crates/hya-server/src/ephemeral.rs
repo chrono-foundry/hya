@@ -422,6 +422,7 @@ async fn drop_unused(state: &ServerState, check: Check) {
         Ok(true) => {
             reaping.complete();
             tracing::info!(%session, "dropped an unused ephemeral session");
+            state.frames.forget_sessions(&[session]);
             dropped(state, session, &projection);
         }
         // Written since the read: check again (a use clears the mark).

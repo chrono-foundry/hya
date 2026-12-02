@@ -548,7 +548,6 @@ impl V2Grpc {
                 self.state.clone(),
                 super::events::StreamScope::session(session, inner.include_descendants),
                 inner.since_seq,
-                false,
                 Some(watching),
             )
             .map(|frame| Ok(frame.frame.clone())),
@@ -566,9 +565,10 @@ impl V2Grpc {
         Ok(GrpcResponse::new(Box::pin(
             super::events::frame_stream(
                 self.state.clone(),
-                super::events::StreamScope::Global,
+                super::events::StreamScope::Global {
+                    interactions_only: inner.interactions_only,
+                },
                 inner.since_seq,
-                inner.interactions_only,
                 None,
             )
             .map(|frame| Ok(frame.frame.clone())),

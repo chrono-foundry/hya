@@ -649,7 +649,11 @@ impl ServerState {
         tokio::time::timeout(hya_engine::DRAIN_DEADLINE, settle).await.map_err(|_| {
             crate::ApiError::unavailable("session deletion timed out waiting for active writers; no sessions were deleted")
         })??;
-        Ok(self.engine.delete_session(session).await?)
+        let deleted = self.engine.delete_session(session).await?;
+        if deleted {
+            self.frames.forget_sessions(&sessions);
+        }
+        Ok(deleted)
     }
 
     /// Cancel every execution surface for a Session: the engine turn first
