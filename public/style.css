@@ -682,7 +682,7 @@
     position: relative;
     grid-column: 1 / -1;
     inline-size: 100%;
-    max-inline-size: 58rem;
+    max-inline-size: 64rem;
     min-block-size: calc(100svh - 4.4rem);
     margin-inline: auto;
     padding: 1.5rem 0 4rem;
@@ -748,7 +748,7 @@
   .hero-subtitle {
     max-inline-size: 100%;
     font-family: var(--display);
-    font-size: clamp(1.22rem, 0.76rem + 2.2vw, 2.35rem);
+    font-size: clamp(1.18rem, 0.62rem + 1.65vw, 2.08rem);
     font-weight: 700;
     line-height: 1.24;
     letter-spacing: -0.025em;
@@ -758,7 +758,7 @@
     display: block;
     white-space: nowrap;
 
-    @media (max-width: 38rem) {
+    @media (max-width: 58rem) {
       white-space: normal;
       text-wrap: balance;
     }

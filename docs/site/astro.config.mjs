@@ -14,7 +14,7 @@ export default defineConfig({
   markdown: { processor: unified({ remarkPlugins: [[remarkDocs, { base }]] }) },
   integrations: [starlight({
     title: 'Hya',
-    description: 'Agents built for the long horizon — verified at every step, modular by design.',
+    description: 'Agent built for the long horizon — verified at every step, modular by design, work in swarm.',
     logo: {
       light: '../assets/hya-logo-light.svg',
       dark: '../assets/hya-logo-dark.svg',

@@ -1,6 +1,6 @@
 # Hya Documentation
 
-*Agents built for the long horizon — verified at every step, modular by design.*
+*Agent built for the long horizon — verified at every step, modular by design, work in swarm.*
 
 Hya is an open-source multi-agent coding runtime that runs locally in your terminal, browser, and editor, connects to any model provider you choose, and keeps your code and conversation history on your own machine.
 
