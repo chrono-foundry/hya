@@ -8,7 +8,7 @@ use hya_proto::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, Message, MessageId, ModelRef,
     PartId, PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
-use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass};
+use hya_provider::{CompletionRequest, ProviderRetryClass, router::BatchEventStream};
 use hya_tool::AgentDef;
 use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
@@ -844,7 +844,7 @@ impl Harness for EngineHarness<'_> {
     async fn open(
         &mut self,
         request: &CompletionRequest,
-    ) -> Result<Option<(EventStream, ModelRef)>, CoreError> {
+    ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError> {
         let engine = self.engine;
         let (session, message) = (self.session, self.message);
         let cancel = self.cancel;

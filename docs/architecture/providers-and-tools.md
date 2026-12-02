@@ -16,22 +16,38 @@ Models vary wildly on the wire—OpenAI Chat Completions, OpenAI Responses (`/re
 - **Reasoning effort & model overrides:** `HttpProvider::with_model_reasoning_defaults` installs per-model defaults from `models.toml` overrides. `Provider::reasoning_default` and `Provider::supports_reasoning_effort` resolve metadata from the **first match** in the router. Non-Workflow model refs accept `#variant` suffixes (stripped before upstream dispatch), while `Workflow` stage routes validate explicit `reasoning:` fields per candidate during admission.
 - **Tool-result images:** Images read by tools (`png`, `jpeg`, `gif`, `webp`) are attached only on the round immediately following the `read` call (up to 2 MiB per round) and replaced by a compact text note on subsequent rounds so history size doesn't explode.
 
-### HTTP stream backpressure
+### HTTP event batches and backpressure
 
-Each established `HttpProvider` SSE response has a 1 MiB queue budget for
-decoded events. The queue charges serialized event bytes plus per-entry
-overhead and releases that charge when the consumer polls the item from
-`EventStream`. One oversized event can take the whole budget by itself.
-The pump can hold the decoded output from one SSE frame while it waits for
-space. The HTTP transport and SSE parser can also buffer incoming bytes.
+The HTTP transport frames SSE on raw bytes so UTF-8 characters and CRLF
+separators can straddle reads. It emits one nonempty batch for each body read
+that produces events and immediately combines consecutive deltas of the same
+kind and part within that batch. Starts, ends, and deltas for other parts keep
+their original order. The round consumes those batches directly and controls
+cross-read live update timing.
 
-The round loop awaits durable writes before pulling more provider events. For
-example, when a full SQLite write queue blocks the append of a tool-input start,
-the round stops draining events. The provider pump fills its byte budget and
-then stops polling the HTTP body. The idle timeout runs only while the pump
-is waiting for an SSE frame. `HttpProvider::with_idle_timeout(Duration)` sets
-that wait and defaults to five minutes. Dropping the event stream cancels
-both a body read and a wait for queue space.
+Host code registers HTTP routes with `ProviderRouter::with_http` and opens
+them with `HttpProvider::stream_batches(request, session, message)` or
+`ProviderRouter::stream_batches(request, session, message)`. Both yield
+`Result<Vec<hya_proto::Event>, ProviderError>` items. For example, a read
+carrying two text deltas for the same part, `"he"` and `"llo"`, yields one
+`TextDelta` with `"hello"`. The router wraps providers registered with `with`
+into singleton batches. The ABI's `Provider::stream` exposes individual events
+by flattening HTTP batches in order. A terminal error follows any events
+already decoded from its read. At a clean EOF, the decoder's final events are
+delivered as a separate batch.
+
+Each established HTTP response has a 1 MiB queue budget, charged for serialized
+event bytes, vector storage, and queue overhead. An oversized batch takes the
+whole budget. The pump can hold one read's decoded output while waiting for
+capacity. The framer drops heartbeat comments as they arrive and caps retained
+partial frame bytes at 1 MiB. The consumer releases the charge when it takes
+the batch from the queue.
+
+When a durable append blocks the round, the queue can fill and pause polling of
+the HTTP body. The idle timeout applies to each body read once queue capacity
+is available. Configure it with `HttpProvider::with_idle_timeout(Duration)`,
+which defaults to five minutes. Dropping the stream interrupts both an idle
+body read and a wait for queue capacity.
 
 ---
 

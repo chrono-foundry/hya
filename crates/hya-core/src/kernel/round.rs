@@ -10,7 +10,7 @@ use hya_proto::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
 };
-use hya_provider::{EventStream, ProviderError};
+use hya_provider::{EventStream, ProviderError, router::BatchEventStream};
 use hya_tool::deadline::{RunDeadline, Stage};
 use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
@@ -169,6 +169,31 @@ pub async fn collect(
     stream: EventStream,
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
+    collect_batches(
+        emit,
+        complete,
+        session,
+        message,
+        step,
+        model,
+        Box::pin(stream.map(|item| item.map(|event| vec![event]))),
+        cancel,
+    )
+    .await
+}
+
+/// Collect canonical events directly from the provider's read batches.
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_batches(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: BatchEventStream,
+    cancel: &CancellationToken,
+) -> Result<Round, Failure> {
     let mut drained = Drained::default();
     let mut result = drain(
         emit,
@@ -319,7 +344,7 @@ async fn drain(
     complete: Option<&dyn CompleteText>,
     session: SessionId,
     message: MessageId,
-    mut stream: EventStream,
+    mut stream: BatchEventStream,
     drained: &mut Drained,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
@@ -328,6 +353,7 @@ async fn drain(
     let mut checkpoint: Option<ReasoningTimer> = None;
     let mut expired = None;
     let mut live = LiveDeltas::default();
+    let mut batch = Vec::new().into_iter();
     loop {
         if drained.saw_text_part || drained.saw_tool_start || drained.finish.is_some() {
             checkpoint = None;
@@ -358,14 +384,25 @@ async fn drain(
                 continue;
             }
             ready = async {
+                let next = async {
+                    loop {
+                        if let Some(event) = batch.next() {
+                            return Some(Ok(event));
+                        }
+                        match stream.next().await? {
+                            Ok(events) => batch = events.into_iter(),
+                            Err(error) => return Some(Err(error)),
+                        }
+                    }
+                };
                 if let Some((_, polls_left)) = &mut expired {
                     if *polls_left == 0 {
                         return None;
                     }
                     *polls_left -= 1;
-                    stream.next().now_or_never()
+                    next.now_or_never()
                 } else {
-                    Some(stream.next().await)
+                    Some(next.await)
                 }
             } => match ready {
                 Some(Some(item)) => item,

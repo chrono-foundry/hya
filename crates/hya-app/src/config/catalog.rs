@@ -730,7 +730,7 @@ pub async fn resolve(
     let mut states = Vec::new();
     for plan in plans {
         for route in plan.routes {
-            router = router.with(Arc::new(route));
+            router = router.with_http(Arc::new(route));
         }
         live_models.extend(plan.models);
         states.push(plan.state);
@@ -834,16 +834,13 @@ fn splice_catalog(
         .models()
         .iter()
         .all(|model| model.source == ModelCatalogSource::Offline);
-    let mut router = ProviderRouter::new();
-    for provider in current_router.providers() {
-        if replaced.contains(provider.id()) || (offline_route_present && provider.id() == "hya") {
-            continue;
-        }
-        router = router.with(Arc::clone(provider));
-    }
+    let mut router = current_router.clone();
+    router.retain(|provider| {
+        !(replaced.contains(provider.id()) || (offline_route_present && provider.id() == "hya"))
+    });
     for plan in plans {
         for route in plan.routes {
-            router = router.with(Arc::new(route));
+            router = router.with_http(Arc::new(route));
         }
     }
     if offline {

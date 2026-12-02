@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_proto::{ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName};
-use hya_provider::{CompletionRequest, EventStream};
+use hya_provider::{CompletionRequest, router::BatchEventStream};
 use tokio_util::sync::CancellationToken;
 
 use super::route::{ExplicitTurnRoute, core_route_failure_class, provider_route_failure_class};
@@ -19,7 +19,7 @@ pub(super) struct OpenRequest<'a> {
     pub(super) message: MessageId,
 }
 
-pub(super) type Opened = (EventStream, ModelRef);
+pub(super) type Opened = (BatchEventStream, ModelRef);
 
 #[async_trait]
 pub(super) trait TurnHook: Send {

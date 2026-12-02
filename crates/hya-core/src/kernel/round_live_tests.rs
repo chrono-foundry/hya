@@ -88,7 +88,7 @@ impl TextPart {
             complete,
             self.session,
             self.message,
-            events,
+            events.map(|item| item.map(|event| vec![event])).boxed(),
             &mut drained,
             cancel,
         )

@@ -3,17 +3,35 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use hya_proto::{Message, MessageId, ModelRef, SessionId};
+use futures::{StreamExt as _, stream::BoxStream};
+use hya_proto::{Event, Message, MessageId, ModelRef, SessionId};
 
 use crate::{
     CompactedWindow, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot,
     ProviderError, ProviderModel,
 };
 
+#[cfg(feature = "http-client")]
+use crate::HttpProvider;
+
+/// Canonical events produced together by one upstream read.
+pub type BatchEventStream = BoxStream<'static, Result<Vec<Event>, ProviderError>>;
+
+#[cfg(feature = "http-client")]
+pub(crate) fn flatten_batches(stream: BatchEventStream) -> EventStream {
+    use futures::{future::Either, stream::iter};
+    Box::pin(stream.flat_map(|item| match item {
+        Ok(events) => Either::Left(iter(events.into_iter().map(Ok))),
+        Err(error) => Either::Right(iter(std::iter::once(Err(error)))),
+    }))
+}
+
 /// Multiplexes providers; the first matching route is selected in registration order.
 #[derive(Default, Clone)]
 pub struct ProviderRouter {
     providers: Vec<Arc<dyn Provider>>,
+    #[cfg(feature = "http-client")]
+    http: HashMap<usize, Arc<HttpProvider>>,
     catalog_snapshot: Option<Arc<ProviderCatalogSnapshot>>,
     routes: Arc<OnceLock<RouteIndex>>,
     discovered: Arc<RwLock<RouteIndex>>,
@@ -24,6 +42,8 @@ type RouteIndex = HashMap<String, Option<Arc<ResolvedRoute>>>;
 /// A model route resolved against one provider publication.
 pub struct ResolvedRoute {
     provider: Arc<dyn Provider>,
+    #[cfg(feature = "http-client")]
+    http: Option<Arc<HttpProvider>>,
     caps: crate::Capabilities,
     tool_images: bool,
     replay: crate::ReasoningReplayPolicy,
@@ -58,6 +78,33 @@ impl ProviderRouter {
         self
     }
 
+    /// Append an HTTP route with its host-side batch entry point.
+    #[cfg(feature = "http-client")]
+    #[must_use]
+    pub fn with_http(mut self, provider: Arc<HttpProvider>) -> Self {
+        self.http
+            .insert(self.providers.len(), Arc::clone(&provider));
+        self.with(provider)
+    }
+
+    /// Remove routes that no longer belong to the catalog, keeping batch dispatch.
+    pub fn retain(&mut self, mut keep: impl FnMut(&dyn Provider) -> bool) {
+        #[cfg(feature = "http-client")]
+        let mut http = std::mem::take(&mut self.http);
+        for (_index, provider) in std::mem::take(&mut self.providers).into_iter().enumerate() {
+            if keep(provider.as_ref()) {
+                #[cfg(feature = "http-client")]
+                if let Some(route) = http.remove(&_index) {
+                    self.http.insert(self.providers.len(), route);
+                }
+                self.providers.push(provider);
+            }
+        }
+        self.catalog_snapshot = None;
+        self.routes = Arc::default();
+        self.discovered = Arc::default();
+    }
+
     /// Attach the finalized startup snapshot used by engine and API consumers.
     #[must_use]
     pub fn with_catalog_snapshot(mut self, snapshot: Arc<ProviderCatalogSnapshot>) -> Self {
@@ -78,16 +125,21 @@ impl ProviderRouter {
     }
 
     fn find_route(&self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
-        self.providers.iter().find_map(|provider| {
-            let caps = provider.capabilities(model)?;
-            Some(Arc::new(ResolvedRoute {
-                tool_images: provider.sends_tool_images(&caps),
-                replay: provider.reasoning_replay_policy(),
-                reasoning_default: provider.reasoning_default(model),
-                provider: Arc::clone(provider),
-                caps,
-            }))
-        })
+        self.providers
+            .iter()
+            .enumerate()
+            .find_map(|(_index, provider)| {
+                let caps = provider.capabilities(model)?;
+                Some(Arc::new(ResolvedRoute {
+                    tool_images: provider.sends_tool_images(&caps),
+                    replay: provider.reasoning_replay_policy(),
+                    reasoning_default: provider.reasoning_default(model),
+                    provider: Arc::clone(provider),
+                    #[cfg(feature = "http-client")]
+                    http: self.http.get(&_index).cloned(),
+                    caps,
+                }))
+            })
     }
 
     fn route_index(&self) -> &RouteIndex {
@@ -209,6 +261,19 @@ impl ProviderRouter {
         route.stream(req, session, message).await
     }
 
+    /// Resolve the first matching model route and stream canonical event batches.
+    pub async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let route = self
+            .route(&req.model)
+            .ok_or_else(|| ProviderError::UnknownModel(req.model.to_string()))?;
+        route.stream_batches(req, session, message).await
+    }
+
     /// Compact via the resolved provider's `/responses/compact` when available.
     ///
     /// Returns `Ok(None)` when the route has no compact support (caller falls back).
@@ -246,15 +311,36 @@ impl ResolvedRoute {
     /// Preflight and stream a request for the model that resolved this route.
     pub async fn stream(
         &self,
-        mut request: CompletionRequest,
+        request: CompletionRequest,
         session: SessionId,
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
+        let request = self.prepare(request)?;
+        self.provider.stream(request, session, message).await
+    }
+
+    /// Preflight and stream per-read batches for HTTP or singleton batches for other providers.
+    pub async fn stream_batches(
+        &self,
+        request: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let request = self.prepare(request)?;
+        #[cfg(feature = "http-client")]
+        if let Some(http) = &self.http {
+            return http.stream_batches(request, session, message).await;
+        }
+        let events = self.provider.stream(request, session, message).await?;
+        Ok(Box::pin(events.map(|item| item.map(|event| vec![event]))))
+    }
+
+    fn prepare(&self, mut request: CompletionRequest) -> Result<CompletionRequest, ProviderError> {
         crate::preflight(&self.caps, &request)?;
         if !self.caps.reasoning_request {
             request.reasoning = None;
         }
-        self.provider.stream(request, session, message).await
+        Ok(request)
     }
 
     /// Compact using the already resolved provider.

@@ -18,7 +18,7 @@ use hya_proto::{
 };
 use hya_provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
-    Provider as _, ProviderError, ReasoningEffort, RetryConfig, discover_models,
+    Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
 use hya_provider_test_support::{
     captured_request, catalog_headers, credential, fast_retry, json_ok, request as req, sse_ok,
@@ -197,7 +197,7 @@ async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
     };
     assert_eq!(
         err.to_string(),
-        "http: stalled stream: no SSE frame within 50ms"
+        "http: stalled stream: no network read within 50ms"
     );
     assert!(!err.is_retryable_before_stream() && err.retry_after().is_none());
 
@@ -270,6 +270,32 @@ async fn http_stream_interruption_idle_stall_body_truncation_and_drop_abort() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn router_preserves_http_batch_dispatch_after_catalog_filtering() {
+    let response = sse_ok(&[
+        r#"data: {"choices":[{"delta":{"content":"part"}}]}"#,
+        "data: [DONE]",
+    ]);
+    let (url, _, _) = start_scripted_server(vec![response]).await;
+    let http = route("p", "openai", &url, None, ["gpt-5".into()]).unwrap();
+    let mut router = ProviderRouter::new()
+        .with(Arc::new(hya_provider::DevProvider::new()))
+        .with_http(Arc::new(http));
+    router.retain(|provider| provider.id() == "p");
+
+    let session = SessionId::new();
+    let message = MessageId::new();
+    let mut batches = router
+        .stream_batches(req("gpt-5"), session, message)
+        .await
+        .unwrap();
+    let first = batches.next().await.unwrap().unwrap();
+    assert!(matches!(&first[..2], [
+        Event::TextStart { session: s, message: m, part },
+        Event::TextDelta { session: ds, message: dm, part: dp, delta },
+    ] if *s == session && *ds == session && *m == message && *dm == message && part == dp && delta == "part"));
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
-use hya_provider::router::ResolvedRoute;
-use hya_provider::{Capabilities, CompletionRequest, EventStream, ProviderError, ProviderRouter};
+use hya_provider::router::{BatchEventStream, ResolvedRoute};
+use hya_provider::{Capabilities, CompletionRequest, ProviderError, ProviderRouter};
 use hya_tool::{AgentDef, ResolvedTool};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -298,7 +298,7 @@ impl SessionEngine {
         session: SessionId,
         message: MessageId,
         lineage: RequestLineage<'_>,
-    ) -> Result<(EventStream, ModelRef), ProviderError> {
+    ) -> Result<(BatchEventStream, ModelRef), ProviderError> {
         // Candidate order for this turn. An unconfigured plane yields exactly
         // one candidate — the preferred model — reproducing today's direct
         // router call; each configured chain starts with its own key.
@@ -431,7 +431,7 @@ impl SessionEngine {
         model: &ModelRef,
         session: SessionId,
         message: MessageId,
-    ) -> Result<EventStream, ProviderError> {
+    ) -> Result<BatchEventStream, ProviderError> {
         let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
         let mut attempt = request.clone();
         attempt.model = model.clone();
@@ -440,7 +440,7 @@ impl SessionEngine {
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
         self.check_request_context(&route, &attempt)?;
-        route.stream(attempt, session, message).await
+        route.stream_batches(attempt, session, message).await
     }
 
     /// Open one explicitly routed stream, starting at admission's candidate.
@@ -456,7 +456,7 @@ impl SessionEngine {
         message: MessageId,
         route: &ExplicitTurnRoute,
         pinned: Option<usize>,
-    ) -> Result<(EventStream, usize), ProviderError> {
+    ) -> Result<(BatchEventStream, usize), ProviderError> {
         let candidates = &route.route().candidates;
         let mut pending_failure = None;
         for index in pinned.unwrap_or(route.route().selected_index)..candidates.len() {
@@ -468,7 +468,7 @@ impl SessionEngine {
             let result = match routes.resolve(&attempt.model) {
                 Some(resolved) => {
                     self.check_request_context(&resolved, &attempt)?;
-                    resolved.stream(attempt, session, message).await
+                    resolved.stream_batches(attempt, session, message).await
                 }
                 None => Err(ProviderError::UnknownModel(attempt.model.to_string())),
             };

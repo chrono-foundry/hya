@@ -27,7 +27,9 @@ use hya_proto::{
     Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
     TokenUsage,
 };
-use hya_provider::{CompletionRequest, EventStream, ProviderRouter, invalid_tool_arguments};
+use hya_provider::{
+    CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
+};
 use hya_store::SessionStore;
 use hya_tool::ToolError;
 use hya_tool::rewrite::SessionLog;
@@ -243,7 +245,7 @@ pub trait Harness: ToolGate {
     async fn open(
         &mut self,
         request: &CompletionRequest,
-    ) -> Result<Option<(EventStream, ModelRef)>, CoreError>;
+    ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError>;
     /// A round attempt completed.
@@ -483,7 +485,7 @@ pub async fn drive(
                         }],
                     )
                     .await?;
-                    match round::collect(
+                    match round::collect_batches(
                         emit, complete, session, message, step, &served, stream, cancel,
                     )
                     .await

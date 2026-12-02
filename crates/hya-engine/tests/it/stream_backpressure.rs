@@ -13,7 +13,7 @@ use hya_core::{
 use hya_proto::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     CompletionRequest, Decoder, HttpProvider, OpenAiChatDecoder, OpenAiChatProtocol, Protocol,
-    Provider, ProviderError, ReasoningEffort,
+    ProviderError, ReasoningEffort,
 };
 use hya_store::SessionStore;
 use serde_json::{Value, json};
@@ -99,9 +99,9 @@ async fn http_stream_backpressures_through_round_and_write_queue() {
             .await
             .unwrap();
 
-    // Use the production 1 MiB budget. In the first round one oversized event
+    // Use the production 1 MiB budget. In the first round one oversized decoded batch
     // claims all of it, with the peer silent until released. In the second
-    // round only one normal event fits, with one additional frame of lookahead.
+    // round only one normal batch fits, with one additional batch of lookahead.
     for oversized in [true, false] {
         timeout(
             Duration::from_secs(15),
@@ -120,7 +120,13 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         .map(|index| {
             let head = if index == 0 { "{\"text\":\"" } else { "" };
             let tail = if index == 7 { "\"}" } else { "" };
-            let bytes = if oversized && index == 0 { 1100 } else { 600 } * 1024;
+            // Keep the wire frame under the limit while the decoded batch,
+            // including its event storage, claims the full queue budget.
+            let bytes = if oversized && index == 0 {
+                1024 * 1024 - 256
+            } else {
+                600 * 1024
+            };
             format!("{head}{index}{}{tail}", "x".repeat(bytes))
         })
         .collect();
@@ -200,7 +206,7 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         .await
         .unwrap();
     let stream = provider
-        .stream(
+        .stream_batches(
             CompletionRequest {
                 model: model.clone(),
                 system: None,
@@ -222,7 +228,7 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         live_input: live_input.clone(),
     };
     let collecting = tokio::spawn(async move {
-        round::collect(
+        round::collect_batches(
             &emitter,
             None,
             session,
