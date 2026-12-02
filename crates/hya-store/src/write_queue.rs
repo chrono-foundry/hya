@@ -20,6 +20,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::StoreError;
 use crate::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
 use crate::projection_cache::{Folded, PreparedFold, ProjectionCache};
+use crate::session_placement::PlacementFeed;
 use crate::wal::{self, WalCheckpointer};
 
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
@@ -485,6 +486,7 @@ struct Inner {
     writer_pool: SqlitePool,
     wal: Arc<WalCheckpointer>,
     projections: Arc<ProjectionCache>,
+    placements: Arc<PlacementFeed>,
     write_timeout: Duration,
     bulk_budget: LaneBudget,
     interactive_budget: LaneBudget,
@@ -573,7 +575,11 @@ impl RawTxGuard {
         }
     }
 
-    pub(crate) fn finish_commit(mut self, committed: &[(SessionId, Envelope)]) {
+    pub(crate) fn finish_commit(
+        mut self,
+        committed: &[(SessionId, Envelope)],
+        deleted: &[SessionId],
+    ) {
         if !committed.is_empty() {
             {
                 let mut st = self.inner.state();
@@ -596,7 +602,11 @@ impl RawTxGuard {
             st.schedule_snapshots(due, self.inner.bulk_budget.max_ops);
             st.publishing_events = false;
             self.inner.fence_projections();
+            for (_, envelope) in committed {
+                self.inner.placements.event(envelope);
+            }
         }
+        self.inner.placements.deleted(deleted);
         self.touched.clear();
         if !self.inner.wal.needs_truncate() {
             self.inner
@@ -610,6 +620,7 @@ impl RawTxGuard {
     pub(crate) async fn resolve_commit(
         self,
         committed: &[(SessionId, Envelope)],
+        deleted: &[SessionId],
     ) -> Result<bool, StoreError> {
         let Some((session, last)) = committed.last() else {
             return Ok(false);
@@ -637,7 +648,7 @@ impl RawTxGuard {
         .await;
         match result {
             Ok(true) => {
-                self.finish_commit(committed);
+                self.finish_commit(committed, deleted);
                 Ok(true)
             }
             Ok(false) => Ok(false),
@@ -718,6 +729,7 @@ impl WriteQueue {
         db_path: PathBuf,
         writer_pool: SqlitePool,
         projections: Arc<ProjectionCache>,
+        placements: Arc<PlacementFeed>,
         write_timeout: Duration,
         config: WriteQueueConfig,
         wal: Arc<WalCheckpointer>,
@@ -744,6 +756,7 @@ impl WriteQueue {
             writer_pool,
             wal,
             projections,
+            placements,
             write_timeout,
             bulk_budget: LaneBudget::new(
                 config.max_queue_ops.get().into(),
@@ -1420,9 +1433,12 @@ fn acknowledge_degraded(inner: &Inner) {
         st = inner.state();
         let mut entries = st.queue.iter_mut();
         for (op, result) in acks {
-            let entry = entries
-                .find(|entry| Arc::ptr_eq(&op, &entry.op))
-                .unwrap_or_else(|| unreachable!("RAM publication owns the numbered queue prefix"));
+            let Some(entry) = entries.find(|entry| Arc::ptr_eq(&op, &entry.op)) else {
+                unreachable!("RAM publication owns the numbered queue prefix");
+            };
+            for (_, envelope, _) in &op.events {
+                inner.placements.event(envelope);
+            }
             entry.cache_applied = true;
             entry.acknowledge(false, result);
         }
@@ -2085,6 +2101,11 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
         );
         match result {
             Ok(result) => {
+                if !entry.cache_applied {
+                    for (_, envelope) in committed_envelopes(&entry.op, &result) {
+                        inner.placements.event(envelope);
+                    }
+                }
                 removed_acknowledged |= entry.cache_applied;
                 entry.acknowledge(true, result);
             }

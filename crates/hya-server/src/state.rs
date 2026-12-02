@@ -15,7 +15,7 @@ use crate::host::HostPolicy;
 use crate::mcp_control::{EmptyMcpControl, McpControl};
 use crate::provider_control::{EmptyProviderControl, ProviderControl};
 use crate::relay_host::RelayHost;
-use crate::session_list::SessionListHub;
+use crate::session_list::{BusyUpdate, SessionListHub};
 use crate::streams::StreamShutdown;
 use crate::support;
 use crate::{pending, runs};
@@ -25,9 +25,8 @@ mod restart_tests;
 
 /// Holds the session engine, process agent base, permission/question queues,
 /// MCP control handles, and workspace adapters.
-/// The router wraps this into internal `ServerState`. The run registry and the
-/// session-list hub live here, so each router and gRPC binding built from one
-/// `AppState` shares them.
+/// Every router and gRPC binding built from one `AppState` shares its
+/// internal `ServerState` and live indexes.
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) handlers: Arc<ServerHandlers>,
@@ -52,7 +51,6 @@ pub struct AppState {
     runs: runs::RunRegistry,
     #[cfg(test)]
     turn_spawn_barrier: Option<(hya_proto::SessionId, Arc<tokio::sync::Barrier>)>,
-    session_list: SessionListHub,
     relay: RelayHost,
     hosts: Arc<HostPolicy>,
     ephemeral_grace: crate::EphemeralGrace,
@@ -167,7 +165,6 @@ impl AppState {
             runs: runs::RunRegistry::default(),
             #[cfg(test)]
             turn_spawn_barrier: None,
-            session_list: SessionListHub::default(),
             relay: RelayHost::default(),
             hosts: Arc::new(HostPolicy::loopback()),
             ephemeral_grace: crate::EphemeralGrace::default(),
@@ -188,8 +185,8 @@ impl AppState {
                 #[cfg(test)]
                 self.server_builds
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let state = ServerState::new(self.clone());
-                crate::spawn_background_drivers(&state);
+                let (state, updates) = ServerState::new(self.clone());
+                crate::spawn_background_drivers(&state, updates);
                 state
             })
             .clone()
@@ -204,7 +201,7 @@ impl AppState {
     }
 
     /// How many server states — each with its own background drivers
-    /// (reclaim driver, Project busy watcher, session-list tracker,
+    /// (reclaim driver, session and Project busy tracker,
     /// ephemeral reaper) — were built from this state and its clones. A
     /// server that serves HTTP and gRPC from one state reports 1.
     #[must_use]
@@ -418,10 +415,6 @@ impl AppState {
 pub(crate) struct ServerState {
     #[cfg(test)]
     pub(crate) admission_reply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    pub(crate) fail_busy_read: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
-    #[cfg(test)]
-    pub(crate) fail_busy_scan: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     #[cfg(test)]
@@ -450,6 +443,7 @@ pub(crate) struct ServerState {
     pub(crate) pure_guidance: bool,
     pub(crate) bundle_commands: Arc<[crate::BundleCommandTemplate]>,
     pub(crate) session_list: SessionListHub,
+    pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
     pub(crate) relay: RelayHost,
     pub(crate) ephemeral_grace: crate::EphemeralGrace,
     pub(crate) watchers: crate::ephemeral::SessionWatchers,
@@ -467,14 +461,11 @@ impl ServerState {
         self.engine.store().with_interactive_reads(operation).await
     }
 
-    pub(crate) fn new(app: AppState) -> Self {
-        Self {
+    pub(crate) fn new(app: AppState) -> (Self, mpsc::UnboundedReceiver<BusyUpdate>) {
+        let (busy_updates, updates) = mpsc::unbounded_channel();
+        let state = Self {
             #[cfg(test)]
             admission_reply_hook: None,
-            #[cfg(test)]
-            fail_busy_read: None,
-            #[cfg(test)]
-            fail_busy_scan: None,
             tasks: app.handlers.tasks.clone(),
             stop: app.handlers.stop.clone(),
             #[cfg(test)]
@@ -502,11 +493,13 @@ impl ServerState {
             streams: app.streams,
             pure_guidance: app.pure_guidance,
             bundle_commands: app.bundle_commands.unwrap_or_default(),
-            session_list: app.session_list,
+            session_list: SessionListHub::default(),
+            busy_updates,
             relay: app.relay,
             ephemeral_grace: app.ephemeral_grace,
             watchers: app.watchers,
-        }
+        };
+        (state, updates)
     }
 
     pub(crate) fn spawn_background(
@@ -554,46 +547,6 @@ impl ServerState {
         self.runs.is_busy(session)
             || self.engine.has_active_service_work(session)
             || self.engine.turn_active(session)
-    }
-
-    pub(crate) async fn busy_projection(
-        &self,
-        session: hya_proto::SessionId,
-    ) -> Result<Arc<hya_proto::Projection>, hya_engine::CoreError> {
-        #[cfg(test)]
-        if let Some((enabled, failed)) = self.fail_busy_read.as_deref()
-            && enabled.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            failed.notify_one();
-            return Err(hya_store::StoreError::StoreDegraded {
-                reason: "test metadata read".into(),
-            }
-            .into());
-        }
-        self.engine.read_projection_shared(session).await
-    }
-
-    /// Return the unarchived Project of a session, if it has one.
-    pub(crate) async fn busy_project(
-        &self,
-        session: hya_proto::SessionId,
-    ) -> Result<Option<hya_proto::ProjectId>, hya_engine::CoreError> {
-        let view = self.busy_projection(session).await?;
-        Ok(view.session.project.filter(|_| !view.session.is_archived()))
-    }
-
-    /// Rebuild the set of potentially busy sessions after a missed signal.
-    pub(crate) async fn active_sessions(&self) -> (Vec<hya_proto::SessionId>, bool) {
-        #[cfg(test)]
-        if let Some((enabled, failed)) = self.fail_busy_scan.as_deref()
-            && enabled.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            failed.notify_one();
-            return (self.runs.active_sessions(), false);
-        }
-        let (mut sessions, complete) = self.engine.active_sessions().await;
-        sessions.extend(self.runs.active_sessions());
-        (sessions, complete)
     }
 
     /// Public deletion owns the writer -> resident -> store ordering for both

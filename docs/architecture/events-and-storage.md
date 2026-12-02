@@ -23,6 +23,57 @@ pub struct Envelope {
 
 The first live subscriber allocates the `EventBus` ring. A subscription receives subsequent envelopes, and clients can replay durable envelopes from SQLite.
 
+### Live session and Project busy state
+
+The server tracks busy sessions to update session lists and Project indicators
+as work starts and finishes. The shared HTTP and gRPC server state starts one
+tracker automatically. A server run and an engine turn each hold a separate
+busy reference for their lifetime. The tracker releases each reference after
+its owner removes the corresponding active entry. Quiet reservations for
+ephemeral cleanup do not produce live busy notices.
+
+Subscribe to `GET /v2/events/stream?interactionsOnly=true` or
+`hya.v2.Events.StreamGlobalEvents` with `interactions_only` set. For example,
+when the only active session in a Project is a root session, patch it with
+`{"archived":true}` at `/v2/sessions/{session}`. The session remains busy while
+its turn finishes, but the `projectsUpdated` notice prompts a
+`GET /v2/projects` refresh that shows the Project idle. Patching
+`{"archived":false}` during that same turn restores the Project's busy flag.
+If a client receives `resync`, refresh its session and Project lists.
+
+The store's process-local `SessionPlacementChange` feed carries
+`Created(session, parent, project)`, `Archived(session, seq, bool)`, and
+`Deleted(session)`. The writer enqueues changes when the rows commit or
+become visible through a RAM acknowledgement, before replying to the
+caller. This keeps the tracker current if a requester cancels while a write
+is pending. The tracker subscribes before its startup snapshot.
+`SessionStore::session_placements` reads root and Project placement from
+`session`, looks up archive state using `event_log_session_archive`, and
+merges acknowledged RAM writes. Archive sequence numbers guard against
+older events overlapping the snapshot.
+
+The engine feeds the same tracker `SessionActivity::Turn(session, bool)`
+and `ServiceProbe(session)`, and the server feeds it run edges. These
+inputs use a FIFO independent of the bounded client event ring. The tracker
+keeps one count per busy Project and updates the affected session and
+Project without folding projections or periodically sweeping sessions.
+
+Startup probes each existing session for Native ABI v2 service work.
+Subsequent turn boundaries, session titles, assistant-start observer
+completion, and extension events probe only their session. The tracker
+parks one cancellable `wait_service_work_idle(session)` future per active
+session. The tracker has no polling timer. A session-scoped notification
+wakes only the completed session's wait. ABI v2 services that broadcast
+through a shared notifier can also wake other sessions' pending predicates.
+Deletion cancels the affected wait and prevents late signals from reopening
+it. ABI v3 push leases can update the same service reference directly.
+
+The wire fields are `SessionInfo.busy` and `ProjectInfo.busy` (booleans) and the
+global live payloads `sessionUpdated { busy }`, `sessionDeleted`, and
+`projectsUpdated` (all `seq = 0`). `ProjectInfo.busy` is true while any of its
+unarchived sessions holds a busy reference. See the
+[API reference](../protocol/api-reference.md#projectinfo).
+
 ### Deterministic `Projection` Reducer & `Event::Extension`
 
 `hya_proto::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
@@ -186,7 +237,7 @@ reducer with unrestricted access to the projection requires a fresh estimate.
 | Table | What it stores |
 | --- | --- |
 | `schema_meta` | Schema metadata including `format_version = '2'`. |
-| `session` | Root and child session metadata (`id`, `parent_id`, `project_id`, `kind`, `created_at`, `archived_at`, `ephemeral`). |
+| `session` | Root and child session metadata (`id`, `parent_id`, `project_id`, `kind`, `created_at`, `last_event_ts`). |
 | `event_log` | Append-only `(seq INTEGER PRIMARY KEY, session_id, ts_millis, payload JSON)` truth (kernel events + `Event::Extension`). |
 | `projection_snapshot` | Versioned cached `Projection` blobs + `last_seq` for fast cold reads on long sessions. |
 | `project` / `project_root` | Client-managed Projects (`prj_...`) and their ordered canonical root paths. |

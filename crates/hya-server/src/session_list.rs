@@ -1,176 +1,377 @@
-//! Live root-session list notices: busy/idle transitions and deletions.
-//!
-//! The session list's durable changes (created, titled, agent/model switch,
-//! permission mode, archived) are engine events on the bus. Two list changes
-//! are not: a session's busy state (`ServerState::is_busy`, process-local)
-//! and its deletion (which removes the log). This hub carries both as live
-//! notices of **root** sessions to every global stream, shared by every
-//! router and gRPC binding built from one `AppState`.
-//!
-//! One tracker task per hub (the first `router` built claims it) turns busy
-//! signals into deduplicated transitions: it re-checks `is_busy` for a
-//! session whenever its server run starts or ends, an engine turn opens or
-//! closes a message, or a bundle appends an event (a bundle service run
-//! starts or ends with one), and sweeps the sessions it believes busy once a
-//! second, so an idle transition whose signal raced the release (an
-//! engine-internal turn, a service run) still arrives. Each turn so yields one `busy: true` and one `busy: false`
-//! notice — never per-token traffic. On lag it also rediscovers active sessions.
+//! Shared live index for root-session notices and Project busy counts.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use hya_proto::SessionId;
-use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
+use futures::future::{AbortHandle, Abortable, BoxFuture};
+use futures::stream::{FuturesUnordered, StreamExt};
+use hya_engine::{SessionActivity, SessionActivityObserver};
+use hya_proto::{ProjectId, SessionId};
+use hya_store::{SessionPlacementChange, SessionPlacementObserver};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::ServerState;
+use crate::{ApiError, ServerState};
 
 /// A live change of the root-session list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionListNotice {
-    /// The root session went busy (`true`) or idle (`false`).
     Busy { session: SessionId, busy: bool },
-    /// The root session was deleted.
     Deleted { session: SessionId },
 }
 
-/// Broadcast hub of [`SessionListNotice`]s.
 #[derive(Clone)]
-pub(crate) struct SessionListHub {
-    inner: Arc<HubInner>,
-}
-
-struct HubInner {
-    notices: broadcast::Sender<SessionListNotice>,
-    tracker: AtomicBool,
-}
+pub(crate) struct SessionListHub(broadcast::Sender<SessionListNotice>);
 
 impl Default for SessionListHub {
     fn default() -> Self {
-        let (notices, _) = broadcast::channel(256);
-        Self {
-            inner: Arc::new(HubInner {
-                notices,
-                tracker: AtomicBool::new(false),
-            }),
-        }
+        Self(broadcast::channel(256).0)
     }
 }
 
 impl SessionListHub {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<SessionListNotice> {
-        self.inner.notices.subscribe()
+        self.0.subscribe()
     }
 
-    pub(crate) fn publish(&self, notice: SessionListNotice) {
-        let _ = self.inner.notices.send(notice);
-    }
-
-    /// `true` exactly once per hub: the caller runs the busy tracker.
-    fn claim_tracker(&self) -> bool {
-        !self.inner.tracker.swap(true, Ordering::AcqRel)
+    fn publish(&self, notice: SessionListNotice) {
+        let _ = self.0.send(notice);
     }
 }
 
-/// Whether `session` is a root session (no parent). A missing session is
-/// not: its notices would name a session no listing has.
-pub(crate) async fn is_root(state: &ServerState, session: SessionId) -> bool {
-    root_status(state, session).await.unwrap_or(false)
+pub(crate) enum BusyUpdate {
+    Engine(SessionActivity),
+    Placement(SessionPlacementChange),
+    Run(SessionId, bool),
+    ProjectBusy(ProjectId, oneshot::Sender<bool>),
+    #[cfg(test)]
+    Finish(oneshot::Sender<usize>),
 }
 
-async fn root_status(
+pub(crate) async fn project_busy(
     state: &ServerState,
-    session: SessionId,
-) -> Result<bool, hya_engine::CoreError> {
-    let projection = state.busy_projection(session).await?;
-    Ok(projection.session.id.is_some() && projection.session.parent.is_none())
+    project: ProjectId,
+) -> Result<bool, ApiError> {
+    let (reply, result) = oneshot::channel();
+    let _ = state
+        .busy_updates
+        .send(BusyUpdate::ProjectBusy(project, reply));
+    result
+        .await
+        .map_err(|_| ApiError::unavailable("session busy tracker unavailable"))
 }
 
-/// Start the busy tracker for `state`'s hub unless one already runs.
-pub(crate) fn spawn_busy_tracker(state: ServerState) {
-    if !state.session_list.claim_tracker() {
-        return;
+#[derive(Default)]
+struct SessionMeta {
+    is_root: bool,
+    project: Option<ProjectId>,
+    archived: bool,
+}
+
+#[derive(Default)]
+struct TrackedSession {
+    meta: SessionMeta,
+    created: bool,
+    archive_seq: u64,
+    // The three independent busy references. Quiet server reservations are
+    // intentionally absent from the live index.
+    run: bool,
+    turn: bool,
+    service: bool,
+}
+
+impl TrackedSession {
+    fn busy(&self) -> bool {
+        self.run || self.turn || self.service
     }
-    let mut runs = state.runs.subscribe_changes();
-    let mut bus = state.engine.bus().subscribe();
-    let spawning = state.clone();
-    spawning.spawn_background(async move {
-        let mut busy = HashSet::new();
-        let mut pending = HashSet::new();
-        let mut rescan = false;
-        let mut sweep = tokio::time::interval(Duration::from_secs(1));
-        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        enum Signal {
-            Session(SessionId),
-            Resync,
-            Sweep,
+
+    fn busy_project(&self) -> Option<ProjectId> {
+        self.meta
+            .project
+            .filter(|_| !self.meta.archived && self.busy())
+    }
+}
+
+#[derive(Default)]
+struct BusyIndex {
+    sessions: HashMap<SessionId, TrackedSession>,
+    projects: HashMap<ProjectId, usize>,
+}
+
+impl BusyIndex {
+    fn transition(
+        &mut self,
+        state: &ServerState,
+        session: SessionId,
+        change: impl FnOnce(&mut TrackedSession),
+    ) {
+        let entry = self.sessions.entry(session).or_default();
+        let was_root_busy = entry.meta.is_root && entry.busy();
+        let old_project = entry.busy_project();
+        change(entry);
+        let root_busy = entry.meta.is_root && entry.busy();
+        let project = entry.busy_project();
+        let forget = !entry.created && !entry.busy() && entry.archive_seq == 0;
+        if project != old_project {
+            let removed = old_project.is_some_and(|id| self.remove_project_ref(id));
+            let added = project.is_some_and(|id| {
+                let count = self.projects.entry(id).or_default();
+                *count += 1;
+                *count == 1
+            });
+            if removed || added {
+                state.notify_projects_updated();
+            }
         }
-        loop {
-            let signal = tokio::select! {
-                changed = runs.recv() => match changed {
-                    Ok(session) => Signal::Session(session),
-                    Err(RecvError::Lagged(_)) => Signal::Resync,
-                    Err(RecvError::Closed) => break,
-                },
-                envelope = bus.recv() => match envelope {
-                    Ok(envelope) => match crate::turn_boundary_session(&envelope.event) {
-                        Some(session) => Signal::Session(session),
-                        None => continue,
-                    },
-                    Err(RecvError::Lagged(_)) => Signal::Resync,
-                    Err(RecvError::Closed) => break,
-                },
-                _ = sweep.tick() => Signal::Sweep,
-            };
-            match signal {
-                Signal::Session(session) => recheck(&state, &mut busy, &mut pending, session).await,
-                Signal::Sweep | Signal::Resync => {
-                    let mut candidates = busy.clone();
-                    candidates.extend(pending.iter().copied());
-                    if rescan || matches!(signal, Signal::Resync) {
-                        let (sessions, complete) = state.active_sessions().await;
-                        candidates.extend(sessions);
-                        rescan = !complete;
-                    }
-                    for session in candidates {
-                        recheck(&state, &mut busy, &mut pending, session).await;
-                    }
-                }
+        if was_root_busy != root_busy {
+            state.session_list.publish(SessionListNotice::Busy {
+                session,
+                busy: root_busy,
+            });
+        }
+        if forget {
+            self.sessions.remove(&session);
+        }
+    }
+
+    fn remove_project_ref(&mut self, project: ProjectId) -> bool {
+        let Some(count) = self.projects.get_mut(&project) else {
+            unreachable!("active session references a missing Project count");
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.projects.remove(&project);
+            return true;
+        }
+        false
+    }
+
+    fn delete(&mut self, state: &ServerState, session: SessionId) {
+        if let Some(entry) = self.sessions.remove(&session) {
+            let became_idle = entry
+                .busy_project()
+                .is_some_and(|project| self.remove_project_ref(project));
+            if became_idle || (entry.meta.is_root && entry.meta.project.is_some()) {
+                // Root deletion also changes ProjectInfo.session_count.
+                state.notify_projects_updated();
+            }
+            if entry.meta.is_root {
+                state
+                    .session_list
+                    .publish(SessionListNotice::Deleted { session });
+            }
+        }
+    }
+}
+
+type IdleResult = Result<(), hya_engine::CoreError>;
+type IdleWait<'a> = Abortable<BoxFuture<'a, (SessionId, IdleResult)>>;
+
+#[derive(Default)]
+struct ServiceWaits<'a> {
+    handles: HashMap<SessionId, AbortHandle>,
+    pending: FuturesUnordered<IdleWait<'a>>,
+}
+
+impl<'a> ServiceWaits<'a> {
+    fn enqueue(&mut self, session: SessionId, engine: &'a hya_engine::SessionEngine) {
+        self.handles.entry(session).or_insert_with(|| {
+            let (handle, registration) = AbortHandle::new_pair();
+            let future: BoxFuture<'a, _> =
+                Box::pin(async move { (session, engine.wait_service_work_idle(session).await) });
+            self.pending.push(Abortable::new(future, registration));
+            handle
+        });
+    }
+
+    fn clear(&mut self, session: SessionId) {
+        if let Some(handle) = self.handles.remove(&session) {
+            handle.abort();
+        }
+    }
+}
+
+pub(crate) fn spawn_busy_tracker(
+    state: &ServerState,
+    updates: mpsc::UnboundedReceiver<BusyUpdate>,
+) {
+    let sender = state.busy_updates.clone();
+    let placement: Arc<SessionPlacementObserver> = Arc::new(move |change| {
+        let _ = sender.send(BusyUpdate::Placement(change));
+    });
+    state.engine.store().observe_session_placements(&placement);
+    let sender = state.busy_updates.clone();
+    let observer: Arc<SessionActivityObserver> = Arc::new(move |activity| {
+        let _ = sender.send(BusyUpdate::Engine(activity));
+    });
+    state.engine.observe_session_activity(&observer);
+    state.runs.observe_busy(state.busy_updates.clone());
+    let tracking = state.clone();
+    state.spawn_background(async move {
+        let _observers = (placement, observer);
+        let placements = match tracking.engine.store().session_placements().await {
+            Ok(placements) => placements,
+            Err(error) => {
+                tracing::error!(%error, "could not initialize session busy tracker");
+                return;
+            }
+        };
+        #[cfg(not(test))]
+        run_tracker(&tracking, updates, placements).await;
+        #[cfg(test)]
+        {
+            let (reply, reads) =
+                hya_store::count_projection_reads(run_tracker(&tracking, updates, placements))
+                    .await;
+            if let Some(reply) = reply {
+                let _ = reply.send(reads);
             }
         }
     });
 }
 
-/// Publish `session`'s busy state when it differs from the last one seen.
-async fn recheck(
+#[cfg(test)]
+type TrackerExit = Option<oneshot::Sender<usize>>;
+#[cfg(not(test))]
+type TrackerExit = ();
+
+async fn run_tracker(
     state: &ServerState,
-    busy: &mut HashSet<SessionId>,
-    pending: &mut HashSet<SessionId>,
-    session: SessionId,
-) {
-    let now = state.is_busy(session);
-    if now == busy.contains(&session) {
-        pending.remove(&session);
-        return;
+    mut updates: mpsc::UnboundedReceiver<BusyUpdate>,
+    placements: HashMap<SessionId, hya_store::SessionPlacement>,
+) -> TrackerExit {
+    let mut index = BusyIndex::default();
+    let mut waits = ServiceWaits::default();
+    // ABI v2 can report work that started before the router subscribed.
+    // Only startup enumerates placements; afterwards every probe names one.
+    for (session, row) in placements {
+        index.sessions.insert(
+            session,
+            TrackedSession {
+                meta: SessionMeta {
+                    is_root: row.is_root,
+                    project: row.project,
+                    archived: row.archived,
+                },
+                created: true,
+                archive_seq: row.archive_seq.0,
+                ..Default::default()
+            },
+        );
+        probe_service(state, &mut index, &mut waits, session);
     }
-    let root = match root_status(state, session).await {
-        Ok(root) => root,
-        Err(_) => {
-            pending.insert(session);
-            return;
+
+    loop {
+        let update = tokio::select! {
+            update = updates.recv() => update,
+            Some(result) = waits.pending.next() => {
+                if let Ok((session, result)) = result {
+                    waits.handles.remove(&session);
+                    match result {
+                        Ok(()) => probe_service(state, &mut index, &mut waits, session),
+                        Err(error) => {
+                            tracing::warn!(%session, %error, "native service idle wait failed");
+                            // A future session event can restart a failed wait.
+                            let busy = state.engine.has_active_service_work(session);
+                            index.transition(state, session, |entry| entry.service = busy);
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        match update {
+            Some(BusyUpdate::Run(session, busy)) => {
+                update_activity(state, &mut index, &mut waits, session, |entry| {
+                    entry.run = busy
+                });
+            }
+            Some(BusyUpdate::Engine(SessionActivity::Turn(session, busy))) => {
+                update_activity(state, &mut index, &mut waits, session, |entry| {
+                    entry.turn = busy
+                });
+            }
+            Some(BusyUpdate::Engine(SessionActivity::ServiceProbe(session))) => {
+                probe_service(state, &mut index, &mut waits, session);
+            }
+            Some(BusyUpdate::Placement(SessionPlacementChange::Created(
+                session,
+                parent,
+                project,
+            ))) => {
+                index.transition(state, session, |entry| {
+                    entry.created = true;
+                    entry.meta.is_root = parent.is_none();
+                    entry.meta.project = project;
+                });
+                probe_service(state, &mut index, &mut waits, session);
+            }
+            Some(BusyUpdate::Placement(SessionPlacementChange::Archived(
+                session,
+                seq,
+                archived,
+            ))) => {
+                index.transition(state, session, |entry| {
+                    if seq.0 > entry.archive_seq {
+                        entry.archive_seq = seq.0;
+                        entry.meta.archived = archived;
+                    }
+                });
+            }
+            Some(BusyUpdate::Placement(SessionPlacementChange::Deleted(session))) => {
+                waits.clear(session);
+                index.delete(state, session);
+            }
+            Some(BusyUpdate::ProjectBusy(project, reply)) => {
+                let _ = reply.send(index.projects.contains_key(&project));
+            }
+            #[cfg(test)]
+            Some(BusyUpdate::Finish(reply)) => return Some(reply),
+            None => break,
         }
-    };
-    pending.remove(&session);
-    if now && root {
-        busy.insert(session);
-    } else {
-        busy.remove(&session);
     }
-    if root {
-        state
-            .session_list
-            .publish(SessionListNotice::Busy { session, busy: now });
+    #[cfg(test)]
+    return None;
+}
+
+fn update_activity<'a>(
+    state: &'a ServerState,
+    index: &mut BusyIndex,
+    waits: &mut ServiceWaits<'a>,
+    session: SessionId,
+    update: impl FnOnce(&mut TrackedSession),
+) {
+    let live = index
+        .sessions
+        .get(&session)
+        .is_some_and(|entry| entry.created);
+    let service = live && state.engine.has_active_service_work(session);
+    index.transition(state, session, |entry| {
+        update(entry);
+        entry.service = service;
+    });
+    if service {
+        waits.enqueue(session, &state.engine);
+    } else {
+        waits.clear(session);
     }
 }
+
+fn probe_service<'a>(
+    state: &'a ServerState,
+    index: &mut BusyIndex,
+    waits: &mut ServiceWaits<'a>,
+    session: SessionId,
+) {
+    if index
+        .sessions
+        .get(&session)
+        .is_some_and(|entry| entry.created)
+    {
+        update_activity(state, index, waits, session, |_| {});
+    }
+}
+
+#[cfg(test)]
+#[path = "session_list_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

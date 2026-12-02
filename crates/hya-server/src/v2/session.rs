@@ -519,10 +519,6 @@ async fn apply_session_update(
         }
         None => {}
     }
-    if request.archived.is_some() {
-        // A Project's `busy` counts only non-archived sessions.
-        st.notify_projects_updated();
-    }
     Ok(Json(projection_info(st, session).await?))
 }
 
@@ -548,26 +544,8 @@ async fn delete_session(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<pb::DeleteSessionResponse>, V2Error> {
     let session = parse_session(&id)?;
-    // Root-ness and Project membership must be read before the log (and so
-    // the parent link) goes.
-    let root = crate::session_list::is_root(&st, session).await;
-    let in_project = st
-        .engine
-        .read_projection_shared(session)
-        .await?
-        .session
-        .project
-        .is_some();
-    let deleted = st.delete_session(session).await?;
-    if !deleted {
+    if !st.delete_session(session).await? {
         return Err(V2Error::session_not_found(&id));
-    }
-    if in_project {
-        st.notify_projects_updated();
-    }
-    if root {
-        st.session_list
-            .publish(crate::session_list::SessionListNotice::Deleted { session });
     }
     Ok(Json(pb::DeleteSessionResponse {}))
 }

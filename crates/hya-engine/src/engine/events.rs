@@ -15,6 +15,7 @@ use super::tool_reservation::ToolReservation;
 use crate::error::CoreError;
 use crate::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results};
+use crate::{EventBus, SessionActivity};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -65,8 +66,8 @@ pub(super) struct EventObserverDispatcher {
     dropped_durable: AtomicU64,
 }
 
-impl Default for EventObserverDispatcher {
-    fn default() -> Self {
+impl EventObserverDispatcher {
+    pub(super) fn new(bus: EventBus) -> Self {
         let (sender, mut receiver) = mpsc::channel(OBSERVER_QUEUE_CAP);
         let runtime_id = Arc::new(OnceLock::new());
         let worker_id = Arc::clone(&runtime_id);
@@ -85,6 +86,16 @@ impl Default for EventObserverDispatcher {
                     while let Some(task) = receiver.recv().await {
                         match task {
                             ObserverTask::Deliver(chains, envelope) => {
+                                // A native observer can start background work after
+                                // the original turn boundary was published.
+                                let probe = match envelope.event {
+                                    Event::MessageStarted {
+                                        session,
+                                        role: hya_proto::Role::Assistant,
+                                        ..
+                                    } => Some(session),
+                                    _ => None,
+                                };
                                 // Keep the runtime driving tasks spawned and awaited by callbacks.
                                 let callback = tokio::task::spawn_blocking(move || {
                                     for chain in chains.chains.into_iter().flatten() {
@@ -93,6 +104,9 @@ impl Default for EventObserverDispatcher {
                                 });
                                 if let Err(error) = callback.await {
                                     tracing::warn!(%error, "event observer callback failed");
+                                }
+                                if let Some(session) = probe {
+                                    bus.publish_activity(SessionActivity::ServiceProbe(session));
                                 }
                             }
                             ObserverTask::Flush(done) => {

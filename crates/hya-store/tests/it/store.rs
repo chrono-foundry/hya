@@ -216,7 +216,12 @@ async fn delete_session_at_guards_root_growth_and_cascades_children() {
     assert!(store.session_exists(root).await.unwrap());
     assert!(store.session_exists(child).await.unwrap());
 
-    assert!(store.delete_session_at(root, grown).await.unwrap());
+    let (deleted, mut removed) = store.delete_session_tree_at(root, grown).await.unwrap();
+    let mut expected = [root, child];
+    expected.sort_unstable();
+    removed.sort_unstable();
+    assert!(deleted);
+    assert_eq!(removed, expected);
     assert!(!store.session_exists(root).await.unwrap());
     assert!(!store.session_exists(child).await.unwrap());
     assert!(!store.delete_session_at(root, grown).await.unwrap());

@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use super::SessionEngine;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
 use crate::error::CoreError;
+use crate::{EventBus, SessionActivity, SessionActivityObserver};
 
 tokio::task_local! {
     /// Sessions whose turn lease the current task already holds, innermost
@@ -170,18 +171,28 @@ pub(crate) struct TurnGate {
     state: Mutex<GateState>,
     store: SessionStore,
     grants: Arc<ScopedGrants>,
+    bus: EventBus,
     next_id: AtomicU64,
     released: Notify,
 }
 
 impl TurnGate {
-    pub(super) fn new(store: SessionStore, grants: Arc<ScopedGrants>) -> Self {
+    pub(crate) fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
         Self {
             state: Mutex::default(),
             store,
             grants,
+            bus,
             next_id: AtomicU64::default(),
             released: Notify::new(),
+        }
+    }
+
+    pub(crate) fn observe_activity(&self, observer: &Arc<SessionActivityObserver>) {
+        let state = self.state();
+        self.bus.observe_activity(observer);
+        for &session in state.active.keys() {
+            observer(SessionActivity::Turn(session, true));
         }
     }
 
@@ -232,6 +243,8 @@ impl TurnGate {
                 binding: None,
             },
         );
+        self.bus
+            .publish_activity(SessionActivity::Turn(session, true));
         Ok(TurnLease {
             gate: Arc::clone(self),
             session,
@@ -511,6 +524,8 @@ impl TurnGate {
                 return;
             }
             state.active.remove(&session);
+            self.bus
+                .publish_activity(SessionActivity::Turn(session, false));
         }
         self.released.notify_waiters();
     }
@@ -748,7 +763,11 @@ mod tests {
             .await
             .expect("store")
             .with_projection_cache_budget(NonZeroUsize::new(4096).expect("budget"));
-        let gate = Arc::new(TurnGate::new(store.clone(), Arc::default()));
+        let gate = Arc::new(TurnGate::new(
+            store.clone(),
+            Arc::default(),
+            EventBus::default(),
+        ));
         let active = SessionId::new();
         let next = SessionId::new();
         let lease = gate.try_acquire(active).expect("first turn");
@@ -785,6 +804,7 @@ mod tests {
         let gate = Arc::new(TurnGate::new(
             SessionStore::connect_memory().await.expect("store"),
             Arc::default(),
+            EventBus::default(),
         ));
         let session = SessionId::new();
         let lease = gate.try_acquire(session).expect("acquire");

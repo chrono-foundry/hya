@@ -61,7 +61,7 @@ pub use bundle_apis::{
     MAX_BUNDLE_API_BODY_BYTES, NativeBundleApiProvider, PublishedBundleApis, SessionUsageReport,
     SourceApi, SourceApis, StoreSessionReads, UsageScope, source_apis_from_native_handlers,
 };
-pub use bus::EventBus;
+pub use bus::{EventBus, SessionActivity, SessionActivityObserver};
 pub use catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
 pub use category::{
     CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,

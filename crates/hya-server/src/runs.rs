@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hya_api::v2::TurnInfo;
 use hya_proto::{MessageId, SessionId};
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+use crate::session_list::BusyUpdate;
 
 /// Process-local registry of server-started runs, one per session. Every
 /// router and gRPC binding built from one `AppState` shares it.
@@ -14,26 +16,12 @@ pub(crate) struct RunRegistry {
     inner: Arc<RunRegistryInner>,
 }
 
+#[derive(Default)]
 struct RunRegistryInner {
     next: AtomicU64,
     state: Mutex<RegistryState>,
     draining: AtomicBool,
     released: Notify,
-    /// The session of every run that started or ended (busy re-check signal).
-    changes: broadcast::Sender<SessionId>,
-}
-
-impl Default for RunRegistryInner {
-    fn default() -> Self {
-        let (changes, _) = broadcast::channel(256);
-        Self {
-            next: AtomicU64::default(),
-            state: Mutex::default(),
-            draining: AtomicBool::default(),
-            released: Notify::default(),
-            changes,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -41,6 +29,7 @@ struct RegistryState {
     runs: HashMap<SessionId, ActiveRun>,
     deleting: HashSet<SessionId>,
     completions: HashMap<SessionId, PendingCompletion>,
+    busy_updates: Vec<mpsc::UnboundedSender<BusyUpdate>>,
 }
 
 #[derive(Clone)]
@@ -117,9 +106,10 @@ impl RunRegistry {
                 quiet,
             },
         );
-        drop(state);
         if !quiet {
-            let _ = self.inner.changes.send(session);
+            state
+                .busy_updates
+                .retain(|updates| updates.send(BusyUpdate::Run(session, true)).is_ok());
         }
         Some(RunGuard {
             registry: self.clone(),
@@ -162,22 +152,18 @@ impl RunRegistry {
         true
     }
 
-    /// Subscribe to the sessions whose run started or ended.
-    pub(crate) fn subscribe_changes(&self) -> broadcast::Receiver<SessionId> {
-        self.inner.changes.subscribe()
+    pub(crate) fn observe_busy(&self, updates: mpsc::UnboundedSender<BusyUpdate>) {
+        let mut state = self.lock_state();
+        for (&session, run) in &state.runs {
+            if !run.quiet {
+                let _ = updates.send(BusyUpdate::Run(session, true));
+            }
+        }
+        state.busy_updates.push(updates);
     }
 
     pub(crate) fn is_busy(&self, session: SessionId) -> bool {
         self.lock_state().runs.contains_key(&session)
-    }
-
-    /// Reservations that participate in busy notifications.
-    pub(crate) fn active_sessions(&self) -> Vec<SessionId> {
-        self.lock_state()
-            .runs
-            .iter()
-            .filter_map(|(&session, run)| (!run.quiet).then_some(session))
-            .collect()
     }
 
     /// The client prompt admitted by the session's current run, if any.
@@ -350,19 +336,17 @@ impl Drop for TurnCompletion {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        let removed = {
-            let mut state = self.registry.lock_state();
-            if matches!(state.runs.get(&self.session), Some(active) if active.id == self.id) {
-                state.runs.remove(&self.session)
-            } else {
-                None
-            }
-        };
-        if let Some(run) = removed {
-            self.registry.inner.released.notify_waiters();
+        let mut state = self.registry.lock_state();
+        if matches!(state.runs.get(&self.session), Some(active) if active.id == self.id)
+            && let Some(run) = state.runs.remove(&self.session)
+        {
             if !run.quiet {
-                let _ = self.registry.inner.changes.send(self.session);
+                state
+                    .busy_updates
+                    .retain(|updates| updates.send(BusyUpdate::Run(self.session, false)).is_ok());
             }
+            drop(state);
+            self.registry.inner.released.notify_waiters();
         }
     }
 }

@@ -109,16 +109,15 @@ pub fn router(state: AppState) -> Router {
         }))
 }
 
-/// Start the process-wide background drivers of a server state: the
-/// Project busy watcher, the
-/// session-list busy tracker, the ephemeral-session reaper, and the
-/// catalog-scope notice relay. Called exactly once per server state
-/// ([`AppState::server_state`]), so HTTP and gRPC share one of each.
-pub(crate) fn spawn_background_drivers(state: &ServerState) {
+/// Start the frame hub, busy tracker, ephemeral reaper, and catalog-scope relay.
+/// HTTP and gRPC share one of each through [`AppState::server_state`].
+pub(crate) fn spawn_background_drivers(
+    state: &ServerState,
+    busy_updates: tokio::sync::mpsc::UnboundedReceiver<session_list::BusyUpdate>,
+) {
     v2::events::spawn_frame_hub(state);
+    session_list::spawn_busy_tracker(state, busy_updates);
     spawn_catalog_scope_notices(state);
-    spawn_project_busy_watcher(state.clone());
-    session_list::spawn_busy_tracker(state.clone());
     ephemeral::spawn_reaper(state.clone());
 }
 
@@ -141,75 +140,6 @@ fn spawn_catalog_scope_notices(state: &ServerState) {
             crate::state::publish_catalog_updated(&notices, project);
         }
     });
-}
-
-/// Publish `projectsUpdated` whenever the set of busy Projects changes.
-///
-/// A session becomes busy only by starting a turn or a bundle service run,
-/// which appends an event on the bus; its run registry entry and turn lease are
-/// released shortly after the closing event. So the watcher tracks every
-/// session a turn-boundary event named, re-checks the tracked ones on each
-/// such event and every 100 ms while any is tracked, and drops a session
-/// once it is idle. Lag triggers a fresh snapshot of all active sessions.
-/// A tracked session counts toward its Project while it is unarchived.
-fn spawn_project_busy_watcher(state: ServerState) {
-    use std::collections::{BTreeSet, HashMap};
-
-    let mut rx = state.engine.bus().subscribe();
-    let spawning = state.clone();
-    spawning.spawn_background(async move {
-        let mut tracked = HashMap::new();
-        let mut rescan = false;
-        let mut busy_projects: BTreeSet<hya_proto::ProjectId> = BTreeSet::new();
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let scan = tokio::select! {
-                received = rx.recv() => match received {
-                    Ok(envelope) => {
-                        let Some(session) = turn_boundary_session(&envelope.event) else {
-                            continue;
-                        };
-                        tracked.entry(session).or_insert(None);
-                        false
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                    Err(_) => break,
-                },
-                _ = tick.tick(), if rescan || !tracked.is_empty() => rescan,
-            };
-            if scan {
-                let (sessions, complete) = state.active_sessions().await;
-                rescan = !complete;
-                for session in sessions {
-                    tracked.entry(session).or_insert(None);
-                }
-            }
-            tracked.retain(|session, _| state.is_busy(*session));
-            let mut now = BTreeSet::new();
-            for (&session, project) in &mut tracked {
-                if let Ok(current) = state.busy_project(session).await {
-                    *project = current;
-                }
-                now.extend(*project);
-            }
-            if now != busy_projects {
-                busy_projects = now;
-                state.notify_projects_updated();
-            }
-        }
-    });
-}
-
-/// The session whose busy state an event may flip: turn boundaries, and
-/// bundle events (a bundle service run starts or ends with one).
-fn turn_boundary_session(event: &hya_proto::Event) -> Option<hya_proto::SessionId> {
-    match event {
-        hya_proto::Event::MessageStarted { session, .. }
-        | hya_proto::Event::MessageFinished { session, .. }
-        | hya_proto::Event::Extension { session, .. } => Some(*session),
-        _ => None,
-    }
 }
 
 fn cors() -> CorsLayer {

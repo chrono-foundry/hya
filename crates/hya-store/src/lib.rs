@@ -27,6 +27,7 @@ mod projection_cache;
 mod projection_size;
 mod recovery;
 mod runtime_owner;
+mod session_placement;
 mod wal;
 mod write_queue;
 
@@ -60,6 +61,7 @@ pub use projection_cache::{DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard};
 pub use projection_size::{ProjectionHeapDelta, measure_projection_reducer};
 pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_terminal_events};
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
+pub use session_placement::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,
     WriteQueueConfig, WriteQueueMetrics,
@@ -80,6 +82,7 @@ pub struct SessionStore {
     read_timeout: Duration,
     runtime_owner: Arc<RuntimeOwnerState>,
     projections: Arc<ProjectionCache>,
+    placements: Arc<session_placement::PlacementFeed>,
     read_only: bool,
     project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
@@ -208,17 +211,26 @@ impl SessionStore {
     /// Begin a writer transaction for composing event appends with auxiliary rows.
     /// Publish appended envelopes only after committing the returned transaction.
     pub async fn begin_transaction(&self) -> Result<StoreTransaction<'_>, StoreError> {
-        let (tx, guard) = if let Some(queue) = &self.write_queue {
+        let (tx, guard, memory_guard) = if let Some(queue) = &self.write_queue {
             let (tx, guard) = queue.acquire_raw_transaction().await?;
-            (tx, Some(guard))
+            (tx, Some(guard), None)
         } else {
-            (self.writer_pool.begin_with("BEGIN IMMEDIATE").await?, None)
+            let guard = Arc::clone(&self.placements.memory_writer)
+                .lock_owned()
+                .await;
+            (
+                self.writer_pool.begin_with("BEGIN IMMEDIATE").await?,
+                None,
+                Some(guard),
+            )
         };
         Ok(StoreTransaction {
             tx,
             committed_events: Vec::new(),
             raw_sql: false,
             guard,
+            memory_guard,
+            placements: Arc::clone(&self.placements),
             _marker: std::marker::PhantomData,
         })
     }
@@ -541,8 +553,18 @@ impl SessionStore {
         session: SessionId,
         last_seq: EventSeq,
     ) -> Result<bool, StoreError> {
-        let (deleted, _) = self.delete_session_where(session, Some(last_seq)).await?;
+        let (deleted, _) = self.delete_session_tree_at(session, last_seq).await?;
         Ok(deleted)
+    }
+
+    /// Conditional tree deletion with the removed session IDs for live indexes.
+    /// Uses the same sequence comparison as [`Self::delete_session_at`].
+    pub async fn delete_session_tree_at(
+        &self,
+        session: SessionId,
+        last_seq: EventSeq,
+    ) -> Result<(bool, Vec<SessionId>), StoreError> {
+        self.delete_session_where(session, Some(last_seq)).await
     }
 
     async fn delete_session_where(
@@ -1384,6 +1406,8 @@ pub struct StoreTransaction<'a> {
     committed_events: Vec<(SessionId, Envelope)>,
     raw_sql: bool,
     guard: Option<write_queue::RawTxGuard>,
+    memory_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    placements: Arc<session_placement::PlacementFeed>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -1462,11 +1486,13 @@ impl<'a> StoreTransaction<'a> {
             mut committed_events,
             raw_sql,
             mut guard,
+            memory_guard,
+            placements,
             ..
         } = self;
         let handle = tokio::spawn(async move {
             let guard = guard.take();
-            if raw_sql && guard.is_some() {
+            if raw_sql && (guard.is_some() || placements.observed()) {
                 // Savepoints can roll back registered appends and reuse their sequences.
                 let mut surviving = Vec::new();
                 for (session, env) in committed_events {
@@ -1493,15 +1519,21 @@ impl<'a> StoreTransaction<'a> {
                 guard.purge_deleted(&deleted);
             }
             match (result, guard) {
-                (Ok(()), Some(guard)) => guard.finish_commit(&committed_events),
-                (Ok(()), None) => {}
+                (Ok(()), Some(guard)) => guard.finish_commit(&committed_events, &deleted),
+                (Ok(()), None) => {
+                    for (_, envelope) in &committed_events {
+                        placements.event(envelope);
+                    }
+                    placements.deleted(&deleted);
+                }
                 (Err(error), Some(guard)) => {
-                    if !guard.resolve_commit(&committed_events).await? {
+                    if !guard.resolve_commit(&committed_events, &deleted).await? {
                         return Err(StoreError::from(error));
                     }
                 }
                 (Err(error), None) => return Err(StoreError::from(error)),
             }
+            drop(memory_guard);
             Ok((deleted, on_commit.await))
         });
         handle.await.map_err(|err| {

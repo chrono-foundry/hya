@@ -398,7 +398,7 @@ mod events_perf;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod fanout_tests {
+pub(crate) mod fanout_tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt as _;
@@ -412,11 +412,11 @@ mod fanout_tests {
     use std::time::Duration;
     use tower::ServiceExt as _;
 
-    pub(super) async fn state() -> crate::AppState {
+    pub(crate) async fn state() -> crate::AppState {
         state_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
     }
 
-    fn state_with_store(store: hya_store::SessionStore) -> crate::AppState {
+    pub(crate) fn state_with_store(store: hya_store::SessionStore) -> crate::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
@@ -820,7 +820,7 @@ mod fanout_tests {
     }
 
     #[tokio::test]
-    async fn busy_trackers_rediscover_turns_after_missing_their_start() {
+    async fn busy_tracker_receives_turn_edges_despite_event_bus_lag() {
         let app = state().await;
         let session = SessionId::new();
         let store = app.engine.store();
@@ -856,8 +856,7 @@ mod fanout_tests {
         let mut projects = st.projects_updates.subscribe();
         let mut sessions = st.session_list.subscribe();
         let lease = app.engine.try_begin_turn(session).unwrap();
-        // Both receivers have subscribed on this thread. Fill their ring
-        // before yielding, so neither can see the only turn-boundary event.
+        // Overflow the client ring before yielding to its receiver.
         app.engine.publish_envelopes(start);
         for _ in 0..app.engine.bus().capacity() {
             app.engine.bus().publish(hya_proto::Envelope {
@@ -895,89 +894,6 @@ mod fanout_tests {
         .await
         .unwrap();
         app.shutdown().await;
-    }
-
-    async fn busy_metadata_recovers(project_watcher: bool) {
-        use std::time::Duration;
-
-        let app = state().await;
-        let session = SessionId::new();
-        app.engine
-            .store()
-            .append_events(
-                session,
-                vec![Event::SessionCreated {
-                    session,
-                    parent: None,
-                    agent: app.agent.name.clone(),
-                    model: app.agent.model.clone(),
-                    workdir: app.agent.workdir.display().to_string(),
-                    project: Some(hya_proto::ProjectId::new()),
-                    kind: hya_proto::SessionKind::Project,
-                }],
-            )
-            .await
-            .unwrap();
-        let mut st = ServerState::new(app.clone());
-        let fault = Arc::new((
-            std::sync::atomic::AtomicBool::new(true),
-            tokio::sync::Notify::new(),
-        ));
-        st.fail_busy_read = Some(fault.clone());
-        let mut projects = st.projects_updates.subscribe();
-        let mut sessions = st.session_list.subscribe();
-        if project_watcher {
-            crate::spawn_project_busy_watcher(st);
-        } else {
-            crate::session_list::spawn_busy_tracker(st);
-        }
-        let lease = app.engine.try_begin_turn(session).unwrap();
-        app.engine.publish_envelopes(vec![hya_proto::Envelope {
-            seq: hya_proto::EventSeq(1),
-            ts_millis: 0,
-            event: Event::MessageStarted {
-                session,
-                message: hya_proto::MessageId::new(),
-                role: hya_proto::Role::Assistant,
-                agent: None,
-                model: None,
-            },
-        }]);
-
-        tokio::time::timeout(Duration::from_secs(5), fault.1.notified())
-            .await
-            .unwrap();
-        assert!(projects.try_recv().is_err());
-        assert!(sessions.try_recv().is_err());
-        fault.0.store(false, Ordering::Relaxed);
-        // Only the periodic sweep can recover the missed notice.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            if project_watcher {
-                projects.recv().await.unwrap();
-            } else {
-                assert_eq!(
-                    sessions.recv().await.unwrap(),
-                    crate::session_list::SessionListNotice::Busy {
-                        session,
-                        busy: true
-                    }
-                );
-            }
-        })
-        .await
-        .unwrap();
-        drop(lease);
-        app.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn project_busy_notice_retries_failed_metadata_read() {
-        busy_metadata_recovers(true).await;
-    }
-
-    #[tokio::test]
-    async fn root_busy_notice_retries_failed_metadata_read() {
-        busy_metadata_recovers(false).await;
     }
 
     fn project_session(
@@ -1063,105 +979,6 @@ mod fanout_tests {
     }
 
     #[tokio::test]
-    async fn busy_trackers_retry_an_incomplete_snapshot_after_lag() {
-        use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
-        use std::time::Duration;
-
-        struct Work(SessionId);
-        #[async_trait::async_trait]
-        impl NativeService for Work {
-            fn id(&self) -> &str {
-                "busy-fixture"
-            }
-            async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-                Ok(())
-            }
-            async fn stop(&self) -> Result<(), HostError> {
-                Ok(())
-            }
-            async fn health(&self) -> ServiceHealth {
-                ServiceHealth::healthy("running")
-            }
-            fn is_session_busy(&self, session: SessionId) -> bool {
-                self.0 == session
-            }
-        }
-
-        let app = state().await;
-        let session = SessionId::new();
-        let store = app.engine.store();
-        store
-            .append_events(
-                session,
-                vec![project_session(&app, session, hya_proto::ProjectId::new())],
-            )
-            .await
-            .unwrap();
-        assert!(!store.in_memory_session_ids().contains(&session));
-        assert!(
-            store
-                .list_sessions()
-                .await
-                .unwrap()
-                .iter()
-                .any(|row| row.session == session)
-        );
-        app.engine
-            .register_native_services(vec![Arc::new(Work(session))]);
-
-        let mut project_state = ServerState::new(app.clone());
-        let mut session_state = project_state.clone();
-        let new_fault = || {
-            Arc::new((
-                std::sync::atomic::AtomicBool::new(true),
-                tokio::sync::Notify::new(),
-            ))
-        };
-        let project_fault = new_fault();
-        let session_fault = new_fault();
-        project_state.fail_busy_scan = Some(project_fault.clone());
-        session_state.fail_busy_scan = Some(session_fault.clone());
-        let mut projects = project_state.projects_updates.subscribe();
-        let mut sessions = session_state.session_list.subscribe();
-        crate::spawn_project_busy_watcher(project_state);
-        crate::session_list::spawn_busy_tracker(session_state);
-
-        for _ in 0..=app.engine.bus().capacity() {
-            app.engine.bus().publish(hya_proto::Envelope {
-                seq: hya_proto::EventSeq(0),
-                ts_millis: 0,
-                event: Event::SessionTitled {
-                    session,
-                    title: "fill the ring".into(),
-                },
-            });
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(project_fault.1.notified(), session_fault.1.notified());
-        })
-        .await
-        .unwrap();
-        assert!(projects.try_recv().is_err());
-        assert!(sessions.try_recv().is_err());
-        project_fault.0.store(false, Ordering::Relaxed);
-        session_fault.0.store(false, Ordering::Relaxed);
-        // No lifecycle signal names the session after the listing recovers.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            projects.recv().await.unwrap();
-            assert_eq!(
-                sessions.recv().await.unwrap(),
-                crate::session_list::SessionListNotice::Busy {
-                    session,
-                    busy: true
-                }
-            );
-        })
-        .await
-        .unwrap();
-        app.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn interaction_only_subscribers_do_not_convert_text_deltas() {
         let app = state().await;
         let st = app.server_state();
@@ -1230,16 +1047,8 @@ mod fanout_tests {
             .with_question_requests(receiver);
         let router = crate::router(app.clone());
         let st = app.server_state();
-        let service_tasks = 9 + hub::ENGINE_WORKERS;
+        let service_tasks = 8 + hub::ENGINE_WORKERS;
         let reaper_children = 3;
-        // Let the startup sweep finish before checking the reaper children.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while st.tasks.len() != service_tasks {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         for _ in 0..reaper_children {
             st.watchers
                 .schedule(SessionId::new(), crate::ephemeral::Wait::Startup);

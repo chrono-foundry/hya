@@ -253,8 +253,10 @@ impl SessionEngine {
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
             store.clone(),
             Arc::clone(&session_permissions.grants),
+            bus.clone(),
         ));
         let artifacts = ArtifactPlane;
+        let event_observers = Arc::new(events::EventObserverDispatcher::new(bus.clone()));
         Self {
             workspace_watches: Default::default(),
             store,
@@ -291,7 +293,7 @@ impl SessionEngine {
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
-            event_observers: Arc::default(),
+            event_observers,
         }
     }
 
@@ -656,6 +658,13 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|service| service.is_session_busy(session))
+    }
+
+    /// Observe activity without the client ring's lag semantics. The caller
+    /// retains the observer and must only enqueue updates in the callback:
+    /// turn updates run under the gate lock to preserve lease order.
+    pub fn observe_session_activity(&self, observer: &Arc<crate::SessionActivityObserver>) {
+        self.turn_gate.observe_activity(observer);
     }
 
     /// Snapshot sessions with an active engine turn or native service run.
