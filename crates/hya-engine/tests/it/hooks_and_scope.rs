@@ -987,7 +987,8 @@ async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
     // Part B: Idle TTL eviction releases captured hooks and respawns on next bind.
     let root_evict = subdir(&dir, "evict");
     let h_evict = scope_hook_harness(Some(CatalogScopeCacheConfig {
-        max_scopes: 32,
+        max_directory_scopes: 32,
+        max_project_scopes: 32,
         idle_ttl: Duration::from_millis(35),
     }))
     .await;

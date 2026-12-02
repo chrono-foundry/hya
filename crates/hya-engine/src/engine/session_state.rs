@@ -395,6 +395,7 @@ impl SessionEngine {
         for &removed in &removed_sessions {
             self.fenced_sidecars.close_session(removed).await;
         }
+        self.forget_deleted_session_scopes(&removed_sessions);
         self.session_permissions.remove(&removed_sessions);
         super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
         super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);

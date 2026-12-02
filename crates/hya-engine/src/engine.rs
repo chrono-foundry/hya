@@ -106,7 +106,7 @@ async fn authorize_invocation(
 pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
 pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
-pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig};
+pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig, SessionScopeWorkLease};
 pub use stream_governor::{
     AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StreamGovernorPolicy,
 };
@@ -139,9 +139,7 @@ pub struct SessionEngine {
     model_categories: Arc<CategoryRegistry>,
     runtime: Arc<RuntimeRegistry>,
     catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
-    /// Scope overlay last-bind times and invalidation fan-out, shared by
-    /// every clone of this engine.
-    scope_cache: Arc<scope_binding::ScopeCache>,
+    scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
@@ -197,7 +195,7 @@ impl Clone for SessionEngine {
             model_categories: self.model_categories.clone(),
             runtime: self.runtime.clone(),
             catalog_refresh: self.catalog_refresh.clone(),
-            scope_cache: Arc::clone(&self.scope_cache),
+            scope_invalidations: Arc::clone(&self.scope_invalidations),
             permission: self.permission.clone(),
             session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
@@ -269,7 +267,7 @@ impl SessionEngine {
             model_categories: Arc::new(CategoryRegistry::default()),
             runtime,
             catalog_refresh: None,
-            scope_cache: Arc::new(scope_binding::ScopeCache::new()),
+            scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
             permission,
             session_permissions,
             interaction,
@@ -650,9 +648,15 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Return `true` if any registered native service owns active background work on `session`.
+    /// Return whether a host lease or registered native service owns background work on `session`.
     #[must_use]
     pub fn has_active_service_work(&self, session: SessionId) -> bool {
+        self.admitted_scope_work(session) || self.has_native_service_work(session)
+    }
+
+    /// Probe activity reported by native services without counting host leases.
+    #[must_use]
+    pub fn has_native_service_work(&self, session: SessionId) -> bool {
         self.native_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -679,7 +683,7 @@ impl SessionEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        let mut active = std::collections::HashSet::new();
+        let mut active = self.admitted_scope_sessions();
         let mut complete = true;
         if has_services {
             let mut candidates = self.store.in_memory_session_ids();
@@ -708,18 +712,19 @@ impl SessionEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut cancelled = false;
+        let mut cancelled = self.cancel_admitted_scope_work(session);
         for service in services {
             cancelled |= service.cancel_session(session);
         }
         cancelled
     }
 
-    /// Wait until all registered native services finish any active work on `session`.
+    /// Wait for host-admitted and registered native service work on `session`.
     ///
     /// # Errors
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
     pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
+        self.wait_admitted_scope_work(session).await;
         let services = self
             .native_services
             .read()
@@ -1022,4 +1027,4 @@ pub(crate) fn side_call_options_from_definition(
 }
 
 #[cfg(test)]
-mod read_in_code_tests;
+pub(crate) mod read_in_code_tests;

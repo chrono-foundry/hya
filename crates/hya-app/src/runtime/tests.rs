@@ -2665,7 +2665,8 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
             EventBus::default(),
         )
         .with_catalog_scope_cache(hya_engine::CatalogScopeCacheConfig {
-            max_scopes: 32,
+            max_directory_scopes: 32,
+            max_project_scopes: 32,
             idle_ttl: Duration::ZERO,
         }),
     );
@@ -3349,7 +3350,7 @@ mod native_v3 {
 }
 
 #[tokio::test]
-async fn silent_service_projection_pin_is_discovered_and_released() {
+async fn silent_service_projection_and_catalog_pins_are_discovered_and_released() {
     use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
 
     struct SilentService {
@@ -3405,13 +3406,30 @@ async fn silent_service_projection_pin_is_discovered_and_released() {
         .unwrap();
     store.read_projection_shared(session).await.unwrap();
 
+    let scope = hya_engine::CatalogScope::Directory(".".into());
+    let runtime = engine.runtime_registry();
+    let binding = engine
+        .bind_scope_runtime(&scope, std::path::Path::new("."))
+        .await
+        .unwrap();
+    runtime
+        .publish_scope(
+            scope.key(),
+            hya_engine::ScopeOverlay::new(runtime.base_catalog()),
+        )
+        .unwrap();
+    engine.set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
+        idle_ttl: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+
     let service = Arc::new(SilentService {
         session,
         busy: AtomicBool::new(true),
     });
     engine.register_native_services(vec![service.clone()]);
     let stop = CancellationToken::new();
-    let watcher = tokio::spawn(track_service_projection_pins(
+    let watcher = tokio::spawn(track_service_session_pins(
         Arc::downgrade(&engine),
         engine.bus().subscribe(),
         stop.clone(),
@@ -3427,8 +3445,13 @@ async fn silent_service_projection_pin_is_discovered_and_released() {
         .unwrap();
     };
     wait_for_pressure(true).await;
+    drop(binding);
+    engine.sweep_catalog_scopes();
+    assert!(runtime.scope_overlay(&scope.key()).is_some());
     service.busy.store(false, Ordering::Release);
     wait_for_pressure(false).await;
+    engine.sweep_catalog_scopes();
+    assert!(runtime.scope_overlay(&scope.key()).is_none());
     service.busy.store(true, Ordering::Release);
     wait_for_pressure(true).await;
     stop.cancel();

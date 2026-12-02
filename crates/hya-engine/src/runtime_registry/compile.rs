@@ -36,6 +36,7 @@ pub(super) struct BindingPlace {
     /// [`RuntimeRegistry::set_known_bundle_tools`]).
     pub(super) known_bundle_tools: Arc<BTreeSet<String>>,
     pub(super) resource_selections: resources::ResourceSelections,
+    pub(super) scope_pin: Option<ScopePin>,
 }
 
 #[cfg(test)]
@@ -52,11 +53,16 @@ impl BindingPlace {
             uri_schemes: Arc::new(BTreeMap::new()),
             known_bundle_tools: Arc::new(BTreeSet::new()),
             resource_selections: Default::default(),
+            scope_pin: None,
         })
     }
 }
 
 impl TurnBinding {
+    pub(crate) fn scope_pin(&self) -> Option<ScopePin> {
+        self.place.scope_pin.clone()
+    }
+
     pub(crate) fn binding_revision(&self) -> u64 {
         self.place.binding_revision
     }

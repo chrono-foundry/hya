@@ -28,7 +28,22 @@ pub fn prepare_driver(
         )
     })?;
     let runtime = ScopedHostRuntime::for_bundle(bundle, built.host_runtime());
-    Ok(async move { driver.run(runtime, request, cancel).await })
+    let engine = built.engine();
+    Ok(async move {
+        let lease = engine
+            .admit_session_scope_work(request.session)
+            .await
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        let run = driver.run(runtime, request, cancel.clone());
+        tokio::pin!(run);
+        tokio::select! {
+            outcome = &mut run => outcome,
+            () = lease.cancellation().cancelled() => {
+                cancel.cancel();
+                run.await
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -38,7 +53,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use async_trait::async_trait;
-    use hya_proto::{AgentName, ModelRef, SessionId};
+    use hya_proto::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
     use hya_runtime_abi::{BundleClaimRequest, HostRuntime};
     use serde_json::json;
@@ -133,11 +148,23 @@ mod tests {
         built
             .app_host_runtime
             .register_drivers("acme/driver", vec![Arc::new(ProbingDriver)]);
+        let session = built
+            .engine()
+            .create(hya_engine::engine::CreateSession {
+                parent: None,
+                agent: AgentName::new("hya-main"),
+                model: ModelRef::new("hya/offline"),
+                workdir: agent.workdir.display().to_string(),
+                project: None,
+                kind: SessionKind::Temporary,
+            })
+            .await
+            .unwrap();
         let report = prepare_driver(
             &built,
             "acme/driver:probe",
             DriverRequest {
-                session: SessionId::new(),
+                session,
                 agent: Some(AgentName::new("hya-main")),
                 model: Some(ModelRef::new("hya/offline")),
                 workdir: agent.workdir.clone(),

@@ -361,7 +361,8 @@ for line in sys.stdin:
         .await?;
     h.engine
         .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
-            max_scopes: 0,
+            max_directory_scopes: 0,
+            max_project_scopes: 0,
             idle_ttl: Duration::ZERO,
         });
     h.engine.sweep_catalog_scopes();

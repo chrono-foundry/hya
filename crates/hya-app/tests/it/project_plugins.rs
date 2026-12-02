@@ -485,7 +485,8 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
     drop(b);
     h.engine
         .set_catalog_scope_cache_config(CatalogScopeCacheConfig {
-            max_scopes: 32,
+            max_directory_scopes: 32,
+            max_project_scopes: 32,
             idle_ttl: Duration::ZERO,
         });
     h.engine.sweep_catalog_scopes();

@@ -169,7 +169,7 @@
           "type": "null"
         }
       ],
-      "description": "Per-Project catalog scope cache limits (`catalog_scopes:` block).\nAbsent → [`hya_engine::CatalogScopeCacheConfig`] defaults."
+      "description": "Directory and Project catalog scope cache limits (`catalog_scopes` block).\nAbsent → [`hya_engine::CatalogScopeCacheConfig`] defaults."
     },
     "context": {
       "anyOf": [
@@ -509,7 +509,27 @@
           ],
           "format": "uint",
           "minimum": 0,
-          "description": "Most cached scopes; the least recently bound beyond it are dropped.",
+          "description": "Legacy capacity for both tiers, overridden by the corresponding tier setting.",
+          "default": null
+        },
+        "directory_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Directory overlay capacity. Defaults to 1024 when neither limit is set.",
+          "default": null
+        },
+        "project_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Project overlay capacity. Defaults to 32 when neither limit is set.",
           "default": null
         },
         "idle_ttl_secs": {
@@ -519,11 +539,11 @@
           ],
           "format": "uint64",
           "minimum": 0,
-          "description": "Seconds a scope may stay unbound before it is dropped.",
+          "description": "Seconds to retain an idle overlay after its last lease ends. Defaults to 1800.",
           "default": null
         }
       },
-      "description": "`catalog_scopes:` block: how many Project/Directory catalog scopes (and\ntheir project plugin and bundle processes) stay cached, and for how long\nan unbound scope is kept."
+      "description": "Catalog overlay capacities by tier and the shared idle timeout."
     },
     "ContextFile": {
       "type": "object",

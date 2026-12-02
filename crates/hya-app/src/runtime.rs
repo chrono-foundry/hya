@@ -1328,7 +1328,7 @@ async fn build_session_engine_with_mcp_defer(
     if !started_services.is_empty() {
         spawn_service(
             "service_projection_pins",
-            lifecycle.tasks.track_future(track_service_projection_pins(
+            lifecycle.tasks.track_future(track_service_session_pins(
                 Arc::downgrade(&engine),
                 engine.bus().subscribe(),
                 lifecycle.stop.clone(),
@@ -1364,7 +1364,7 @@ async fn build_session_engine_with_mcp_defer(
 }
 
 // The task owns the guards, so cancellation, exit and unwind release them.
-async fn track_service_projection_pins(
+async fn track_service_session_pins(
     engine: std::sync::Weak<SessionEngine>,
     mut events: tokio::sync::broadcast::Receiver<hya_proto::Envelope>,
     stop: tokio_util::sync::CancellationToken,
@@ -1393,7 +1393,7 @@ async fn track_service_projection_pins(
         let Some(engine) = engine.upgrade() else {
             break;
         };
-        if rescan {
+        let sessions = if rescan {
             let mut sessions = engine.store().in_memory_session_ids();
             let indexed = tokio::select! {
                 () = stop.cancelled() => break,
@@ -1403,22 +1403,32 @@ async fn track_service_projection_pins(
                 Ok(indexed) => sessions.extend(indexed),
                 Err(error) => tracing::debug!(%error, "could not discover active service sessions"),
             }
-            for session in sessions {
-                if engine.has_active_service_work(session) {
-                    pins.entry(session)
-                        .or_insert_with(|| engine.store().pin_projection(session));
+            sessions
+        } else {
+            Default::default()
+        };
+        for session in event.into_iter().chain(sessions) {
+            if engine.has_native_service_work(session) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = pins.entry(session) {
+                    let scope = tokio::select! {
+                        () = stop.cancelled() => return,
+                        result = engine.acquire_session_catalog(session) => result,
+                    };
+                    let scope = match scope {
+                        Ok(binding) => Some(binding),
+                        Err(error) => {
+                            tracing::debug!(%session, %error, "could not resolve service catalog scope");
+                            None
+                        }
+                    };
+                    entry.insert((engine.store().pin_projection(session), scope));
                 }
-            }
-        }
-        if let Some(session) = event {
-            if engine.has_active_service_work(session) {
-                pins.entry(session)
-                    .or_insert_with(|| engine.store().pin_projection(session));
             } else {
                 pins.remove(&session);
             }
-        } else {
-            pins.retain(|session, _| engine.has_active_service_work(*session));
+        }
+        if event.is_none() {
+            pins.retain(|session, _| engine.has_native_service_work(*session));
         }
     }
 }

@@ -17,12 +17,35 @@ fn permission_catalog_scopes_and_v1_rejection() {
 
     let cache = resolve_catalog_scope_cache(file.catalog_scopes.as_ref());
     assert_eq!(
-        (cache.max_scopes, cache.idle_ttl),
-        (4, std::time::Duration::from_secs(90))
+        (
+            cache.max_directory_scopes,
+            cache.max_project_scopes,
+            cache.idle_ttl
+        ),
+        (4, 4, std::time::Duration::from_secs(90))
     );
     assert_eq!(
         resolve_catalog_scope_cache(None),
         hya_engine::CatalogScopeCacheConfig::default()
+    );
+
+    let file = parse_config(
+        "schema_version = 3\n[catalog_scopes]\nmax = 7\ndirectory_max = 2048\nproject_max = 0\n",
+    )
+    .unwrap();
+    let split = resolve_catalog_scope_cache(file.catalog_scopes.as_ref());
+    assert_eq!(
+        (split.max_directory_scopes, split.max_project_scopes),
+        (2048, 0)
+    );
+    let defaults = resolve_catalog_scope_cache(None);
+    assert_eq!(
+        (
+            defaults.max_directory_scopes,
+            defaults.max_project_scopes,
+            defaults.idle_ttl.as_secs()
+        ),
+        (1024, 32, 1800)
     );
 
     for bad_cfg in ["default_model = 'hya/offline'\n", "schema_version = 2\n"] {

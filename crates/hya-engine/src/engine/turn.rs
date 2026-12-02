@@ -892,6 +892,8 @@ impl SessionEngine {
         // Pin the turn's binding on the active lease so child spawns initiated
         // during this turn inherit the caller's catalog binding across refreshes.
         lease.set_binding(binding.clone());
+        self.note_scope_binding(session, binding.scope().key());
+        let _service_handoff = self.scope_service_handoff(session, &binding);
         // Read fresh per turn so a Project edit applies to the next turn.
         let workspace = Arc::new(
             self.session_workspace(session, &projection, binding.workdir())
@@ -923,8 +925,8 @@ impl SessionEngine {
         {
             bound_hooks.extend(inherited.entries().iter().cloned());
         }
-        let activation_hooks =
-            (!bound_hooks.is_empty()).then(|| Arc::new(HookChain::new(bound_hooks)));
+        let activation_hooks = (!bound_hooks.is_empty())
+            .then(|| Arc::new(HookChain::new(bound_hooks).with_scope_pin(binding.scope_pin())));
         let sidecar_loss = sidecar_handle
             .as_ref()
             .and_then(|handle| handle.loss_token());

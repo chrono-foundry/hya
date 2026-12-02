@@ -46,10 +46,40 @@ profile = "bare"
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
-| `catalog_scopes` | `{max: usize, idle_ttl_secs: u64}` | `{max: 32, idle_ttl_secs: 1800}` | Cache size and idle timeout for per-Project bundle/plugin overlays. |
+| `catalog_scopes` | Table | See [catalog scope caching](#catalog_scopes) | Directory and Project overlay capacities and idle timeout. |
 | `projection_cache_budget_bytes` | Positive integer | `1610612736` | Estimated heap budget for cached session projections. |
 | `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
 | `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
+
+---
+
+### `catalog_scopes`
+
+The daemon caches catalog overlays to reuse them across binds. Directory
+overlays are lightweight and have a larger capacity. Project overlays can own
+plugin and bundle child processes, so their smaller capacity limits idle
+processes. Binds and periodic sweeps evict the oldest idle overlays in each tier
+when its capacity or idle timeout is exceeded. Active scopes can temporarily
+exceed the configured capacity. The idle clock starts when the final lease ends.
+
+Add this table to `config.toml` or to the selected profile. This example keeps
+up to 2,048 Directory overlays and 16 Project overlays, with a 10-minute idle
+timeout. A capacity of zero lets the next bind or sweep reclaim every idle
+overlay in that tier.
+
+```toml
+[catalog_scopes]
+directory_max = 2048
+project_max = 16
+idle_ttl_secs = 600
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `directory_max` | Non-negative integer (`usize`) | `max` if set, otherwise `1024` | Directory overlay capacity. |
+| `project_max` | Non-negative integer (`usize`) | `max` if set, otherwise `32` | Project overlay capacity. Evicting an idle Project releases its sidecars. |
+| `max` | Non-negative integer (`usize`) | Unset | Legacy capacity used for each tier without an explicit tier limit. |
+| `idle_ttl_secs` | Non-negative integer (`u64`) | `1800` | Idle timeout in seconds for both tiers. Zero expires an overlay on the next bind or sweep after it goes idle. |
 
 ---
 

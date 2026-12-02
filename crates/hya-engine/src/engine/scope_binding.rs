@@ -11,93 +11,310 @@
 //! read for a directory binds the registered Project containing it, else
 //! `Directory(dir)`; a read naming no directory binds `Global`.
 //!
-//! **Cache limits.** Every non-global bind and completed Root turn records
-//! the scope's last-use time. On each bind (and on [`SessionEngine::sweep_catalog_scopes`]) the
-//! engine drops overlays idle longer than
-//! [`CatalogScopeCacheConfig::idle_ttl`], then the least recently bound ones
-//! beyond [`CatalogScopeCacheConfig::max_scopes`]. A scope that a live
-//! [`TurnBinding`] still retains (a turn in flight) is never evicted; even if it were
-//! dropped, bindings keep their snapshot and its sources alive, and the next
-//! bind republishes the overlay. Captured session hook chains never pin an
-//! evicted or invalidated scope: they are released with it (see
-//! [`super::session_hooks`]).
+//! **Cache limits.** Non-global scopes are pinned from refresh through
+//! binding and while scoped background work is active. Idle scopes enter
+//! their tier's LRU when the last lease ends. Binds and periodic sweeps
+//! remove expired or over-capacity overlays from the head of each LRU.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use hya_proto::{
     AgentName, Event, ModelRef, ProjectId, Projection, SessionId, SessionKind, ToolSchema,
 };
 use hya_provider::ProviderRouter;
+use std::time::Duration;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
-use crate::catalog_scope::{CatalogScope, ScopeKey};
+pub use crate::catalog_scope::CatalogScopeCacheConfig;
+use crate::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::error::CoreError;
 use crate::runtime_registry::TurnBinding;
 use crate::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 
-/// Limits on cached scope overlays (Project and Directory scopes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CatalogScopeCacheConfig {
-    /// Most scopes kept; the least recently bound beyond it are dropped.
-    pub max_scopes: usize,
-    /// A scope not bound for this long is dropped.
-    pub idle_ttl: Duration,
-}
-
-impl Default for CatalogScopeCacheConfig {
-    fn default() -> Self {
-        Self {
-            max_scopes: 32,
-            idle_ttl: Duration::from_secs(30 * 60),
-        }
-    }
-}
-
-/// Capacity of the scope-invalidation broadcast; a lagging subscriber
-/// misses old invalidations and should treat the lag as "refresh all".
-const INVALIDATION_CAPACITY: usize = 64;
-
-/// Engine-shared scope bookkeeping: last-bind times and invalidation fan-out.
-pub(crate) struct ScopeCache {
-    config: Mutex<CatalogScopeCacheConfig>,
-    last_bound: Mutex<HashMap<ScopeKey, Instant>>,
+/// Engine-shared scope invalidation fan-out.
+pub(crate) struct ScopeInvalidations {
     invalidated: broadcast::Sender<ScopeKey>,
     inputs: AtomicU64,
+    bound: Mutex<ScopeSessions>,
+    service_waiters: Arc<Mutex<HashSet<(SessionId, ScopeKey)>>>,
+    admitted_work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
 }
 
-impl ScopeCache {
+impl ScopeInvalidations {
     pub(crate) fn new() -> Self {
-        let (invalidated, _) = broadcast::channel(INVALIDATION_CAPACITY);
+        let (invalidated, _) = broadcast::channel(64);
         Self {
-            config: Mutex::new(CatalogScopeCacheConfig::default()),
-            last_bound: Mutex::new(HashMap::new()),
             invalidated,
             inputs: AtomicU64::new(0),
+            bound: Mutex::default(),
+            service_waiters: Arc::default(),
+            admitted_work: Arc::default(),
         }
     }
+}
 
-    pub(crate) fn set_config(&self, config: CatalogScopeCacheConfig) {
-        *self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+#[derive(Default)]
+struct ScopeSessions {
+    current: HashMap<SessionId, ScopeKey>,
+    by_scope: HashMap<ScopeKey, HashSet<SessionId>>,
+}
+
+impl ScopeSessions {
+    fn unlink(&mut self, key: ScopeKey, session: SessionId) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.by_scope.entry(key) {
+            entry.get_mut().remove(&session);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+}
+
+struct AdmittedScopeWork {
+    count: usize,
+    cancel: CancellationToken,
+    finished: CancellationToken,
+}
+
+/// A catalog binding and busy lease for host-admitted background work.
+/// Acquire it before publishing work as runnable and retain it until completion.
+#[must_use = "dropping the lease ends the work's scope and busy admission"]
+pub struct SessionScopeWorkLease {
+    binding: TurnBinding,
+    session: SessionId,
+    work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
+    bus: crate::EventBus,
+    cancel: CancellationToken,
+}
+
+impl SessionScopeWorkLease {
+    /// The active catalog binding for the duration of the work.
+    #[must_use]
+    pub fn binding(&self) -> &TurnBinding {
+        &self.binding
     }
 
-    fn config(&self) -> CatalogScopeCacheConfig {
-        *self
-            .config
+    /// Cancellation of admitted background work on this session.
+    #[must_use]
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+
+impl Drop for SessionScopeWorkLease {
+    fn drop(&mut self) {
+        let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = work
+            .get_mut(&self.session)
+            .unwrap_or_else(|| unreachable!("scope work is admitted"));
+        entry.count -= 1;
+        let finished = (entry.count == 0).then(|| entry.finished.clone());
+        if finished.is_some() {
+            work.remove(&self.session);
+        }
+        drop(work);
+        if let Some(finished) = finished {
+            finished.cancel();
+            self.bus
+                .publish_activity(crate::SessionActivity::ServiceProbe(self.session));
+        }
+    }
+}
+
+pub(super) struct ServiceScopeHandoff<'a> {
+    engine: &'a SessionEngine,
+    session: SessionId,
+    pin: Option<ScopePin>,
+}
+
+impl Drop for ServiceScopeHandoff<'_> {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin.take()
+            && self.engine.has_active_service_work(self.session)
+        {
+            self.engine.hold_scope_for_service(self.session, pin);
+        }
+    }
+}
+
+struct ServiceScopeWait {
+    waiters: Arc<Mutex<HashSet<(SessionId, ScopeKey)>>>,
+    key: (SessionId, ScopeKey),
+    _pin: ScopePin,
+}
+
+impl Drop for ServiceScopeWait {
+    fn drop(&mut self) {
+        self.waiters
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
 impl SessionEngine {
+    pub(super) fn note_scope_binding(&self, session: SessionId, key: ScopeKey) {
+        let mut bound = self
+            .scope_invalidations
+            .bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if bound.current.get(&session) == Some(&key) {
+            return;
+        }
+        if let Some(previous) = bound.current.insert(session, key.clone()) {
+            bound.unlink(previous, session);
+        }
+        bound.by_scope.entry(key).or_default().insert(session);
+    }
+
+    /// Forget scope placement for session trees deleted directly by the host.
+    pub fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
+        let mut bound = self
+            .scope_invalidations
+            .bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &session in sessions {
+            if let Some(key) = bound.current.remove(&session) {
+                bound.unlink(key, session);
+            }
+        }
+    }
+
+    pub(super) fn scope_service_handoff(
+        &self,
+        session: SessionId,
+        binding: &TurnBinding,
+    ) -> ServiceScopeHandoff<'_> {
+        ServiceScopeHandoff {
+            engine: self,
+            session,
+            pin: binding.scope_pin(),
+        }
+    }
+
+    fn hold_scope_for_service(&self, session: SessionId, pin: ScopePin) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // A synchronous sweep still skips this victim and rechecks it next time.
+            return;
+        };
+        let key = (session, pin.key().clone());
+        let waiters = &self.scope_invalidations.service_waiters;
+        if !waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone())
+        {
+            return;
+        }
+        let wait = ServiceScopeWait {
+            waiters: Arc::clone(waiters),
+            key,
+            _pin: pin,
+        };
+        let engine = self.clone();
+        runtime.spawn(async move {
+            let _wait = wait;
+            if let Err(error) = engine.wait_service_work_idle(session).await {
+                tracing::warn!(%session, %error, "could not await scoped service work");
+            }
+            // The native ABI also permits services that only implement the busy probe.
+            while engine.has_active_service_work(session) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    /// Admit background work on a session and pin its catalog before making it
+    /// busy. Admission waits for an earlier detachment and refreshes the scope
+    /// before returning. The caller holds the lease until the work ends.
+    ///
+    /// # Errors
+    /// Returns session lookup, catalog refresh or binding errors.
+    pub async fn admit_session_scope_work(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionScopeWorkLease, CoreError> {
+        let binding = self.acquire_session_catalog(session).await?;
+        let work = &self.scope_invalidations.admitted_work;
+        let (first, cancel) = {
+            let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = work.entry(session).or_insert_with(|| AdmittedScopeWork {
+                count: 0,
+                cancel: CancellationToken::new(),
+                finished: CancellationToken::new(),
+            });
+            entry.count += 1;
+            (entry.count == 1, entry.cancel.clone())
+        };
+        if first {
+            self.bus
+                .publish_activity(crate::SessionActivity::ServiceProbe(session));
+        }
+        Ok(SessionScopeWorkLease {
+            binding,
+            session,
+            work: Arc::clone(work),
+            bus: self.bus.clone(),
+            cancel,
+        })
+    }
+
+    pub(super) fn admitted_scope_work(&self, session: SessionId) -> bool {
+        self.scope_invalidations
+            .admitted_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&session)
+    }
+
+    pub(super) fn admitted_scope_sessions(&self) -> HashSet<SessionId> {
+        self.scope_invalidations
+            .admitted_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub(super) fn cancel_admitted_scope_work(&self, session: SessionId) -> bool {
+        let token = self
+            .scope_invalidations
+            .admitted_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .map(|entry| entry.cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) async fn wait_admitted_scope_work(&self, session: SessionId) {
+        loop {
+            let finished = self
+                .scope_invalidations
+                .admitted_work
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&session)
+                .map(|entry| entry.finished.clone());
+            let Some(finished) = finished else { return };
+            finished.cancelled().await;
+        }
+    }
+
     /// The catalog scope `session`'s turns bind, for its recorded workdir.
     ///
     /// # Errors
@@ -207,6 +424,7 @@ impl SessionEngine {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<BundleRefresh, CoreError> {
+        let pin = self.runtime.pin_catalog_scope(scope.key());
         let before = self.runtime.publication_generation();
         let mut errors = Vec::new();
         if let Some(refresh) = &self.catalog_refresh {
@@ -226,7 +444,7 @@ impl SessionEngine {
                 errors.push(error);
             }
         }
-        let binding = self.bind_scope_unrefreshed(scope, workdir)?;
+        let binding = self.bind_scope_unrefreshed(scope, workdir, pin)?;
         self.follow_scope_session_hooks(&binding, None).await;
         Ok(BundleRefresh {
             binding,
@@ -245,6 +463,7 @@ impl SessionEngine {
         workdir: &Path,
         own: Option<SessionId>,
     ) -> Result<TurnBinding, CoreError> {
+        let pin = self.runtime.pin_catalog_scope(scope.key());
         if let Some(refresh) = &self.catalog_refresh {
             self.validate_catalog_trust(scope, workdir)?;
             refresh.watch_scope(self.runtime.as_ref(), scope, workdir);
@@ -259,7 +478,10 @@ impl SessionEngine {
                 tracing::warn!(scope = %scope.key(), %error, "scope refresh failed; retaining published sources");
             }
         }
-        let binding = self.bind_scope_unrefreshed(scope, workdir)?;
+        let binding = self.bind_scope_unrefreshed(scope, workdir, pin)?;
+        if let Some(session) = own {
+            self.note_scope_binding(session, scope.key());
+        }
         self.follow_scope_session_hooks(&binding, own).await;
         Ok(binding)
     }
@@ -275,14 +497,19 @@ impl SessionEngine {
         self.bind_scope_runtime_for(scope, workdir, None).await
     }
 
-    /// The binding of `session`'s own scope for a catalog read in its
-    /// recorded workdir, with lenient refresh.
-    pub(crate) async fn session_scope_binding(
+    /// Acquire the session's catalog binding under the scope admission gate.
+    /// Hold the binding while reading or executing against the catalog.
+    ///
+    /// # Errors
+    /// Returns session lookup or catalog binding errors.
+    pub async fn acquire_session_catalog(
         &self,
         session: SessionId,
     ) -> Result<TurnBinding, CoreError> {
         let (scope, workdir) = self.catalog_place_for_session(session).await?;
-        self.bind_scope_runtime_lenient(&scope, &workdir).await
+        let binding = self.bind_scope_runtime_lenient(&scope, &workdir).await?;
+        self.note_scope_binding(session, scope.key());
+        Ok(binding)
     }
 
     /// The skills `session`'s current agent can load with the `skill` tool
@@ -306,7 +533,7 @@ impl SessionEngine {
         }
         let agent = projection.session.agent.clone();
         drop(projection);
-        let binding = self.session_scope_binding(session).await?;
+        let binding = self.acquire_session_catalog(session).await?;
         let Some(agent) = agent else {
             return Ok(binding.skills().to_vec());
         };
@@ -335,6 +562,7 @@ impl SessionEngine {
         &self,
         scope: &CatalogScope,
         workdir: &Path,
+        pin: Option<ScopePin>,
     ) -> Result<TurnBinding, CoreError> {
         let managed = if let Some(refresh) = &self.catalog_refresh {
             self.validate_catalog_trust(scope, workdir)?;
@@ -344,9 +572,9 @@ impl SessionEngine {
         };
         let binding = self
             .runtime
-            .bind_for_engine(scope, workdir, managed)
+            .bind_for_engine(scope, workdir, managed, pin)
             .map_err(CoreError::runtime_refresh)?;
-        self.touch_catalog_scope(scope.key());
+        self.evict_catalog_scopes();
         Ok(binding)
     }
 
@@ -357,7 +585,10 @@ impl SessionEngine {
             .catalog_refresh
             .as_ref()
             .map_or(Some(0), |refresh| refresh.input_generation())?;
-        Some((self.scope_cache.inputs.load(Ordering::Acquire), files))
+        Some((
+            self.scope_invalidations.inputs.load(Ordering::Acquire),
+            files,
+        ))
     }
 
     /// Reuse a turn binding until its inputs, runtime publication or provider
@@ -403,7 +634,9 @@ impl SessionEngine {
         if let Some(refresh) = &self.catalog_refresh {
             refresh.invalidate_inputs();
         }
-        self.scope_cache.inputs.fetch_add(1, Ordering::Release);
+        self.scope_invalidations
+            .inputs
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Drop Project `project`'s overlay (its roots, manifests, or existence
@@ -417,13 +650,8 @@ impl SessionEngine {
         let key = ScopeKey::Project(project);
         self.runtime.drop_scope(&key);
         self.release_scope_session_hooks(&key);
-        self.scope_cache
-            .last_bound
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key);
         // No subscriber is not an error.
-        let _ = self.scope_cache.invalidated.send(key);
+        let _ = self.scope_invalidations.invalidated.send(key);
     }
 
     /// Receive the key of every scope dropped by
@@ -432,81 +660,70 @@ impl SessionEngine {
     /// catalog does not change, it is only rebuilt on the next bind.
     #[must_use]
     pub fn subscribe_catalog_scope_invalidations(&self) -> broadcast::Receiver<ScopeKey> {
-        self.scope_cache.invalidated.subscribe()
+        self.scope_invalidations.invalidated.subscribe()
     }
 
     /// Replace the scope cache limits; applies from the next bind or sweep.
     pub fn set_catalog_scope_cache_config(&self, config: CatalogScopeCacheConfig) {
-        self.scope_cache.set_config(config);
+        self.runtime.scope_cache.set_config(config);
     }
 
     /// Evict idle and over-capacity scope overlays now (binds do this too;
     /// the app may call it periodically so an idle process releases
     /// Project processes).
     pub fn sweep_catalog_scopes(&self) {
-        self.evict_catalog_scopes(None);
+        self.evict_catalog_scopes();
     }
 
-    pub(super) fn touch_catalog_scope(&self, key: ScopeKey) {
-        if key == ScopeKey::Global {
-            return;
-        }
-        self.scope_cache
-            .last_bound
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone(), Instant::now());
-        self.evict_catalog_scopes(Some(&key));
-    }
-
-    /// Drop scopes idle past the TTL, then the least recently bound beyond
-    /// the cap; `keep` (the scope just bound) and scopes retained by a live
-    /// binding are never dropped.
-    fn evict_catalog_scopes(&self, keep: Option<&ScopeKey>) {
-        let config = self.scope_cache.config();
-        let now = Instant::now();
-        let victims = {
-            let mut last_bound = self
-                .scope_cache
-                .last_bound
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(test)]
-            let bench_hold = scope_read_in_code_tests::measure_hold();
-            let mut candidates = Vec::new();
-            let mut victims = Vec::new();
-            for (key, bound) in last_bound.iter() {
-                if Some(key) == keep || self.runtime.scope_in_use(key) {
-                    continue;
-                }
-                if now.saturating_duration_since(*bound) >= config.idle_ttl {
-                    victims.push(key.clone());
-                } else {
-                    candidates.push((*bound, key.clone()));
-                }
+    fn evict_catalog_scopes(&self) {
+        let retired = self.runtime.scope_cache.evict(|victims, admission| {
+            if victims.is_empty() {
+                return Vec::new();
             }
-            let kept = last_bound.len() - victims.len();
-            if kept > config.max_scopes {
-                candidates.sort();
-                victims.extend(
-                    candidates
-                        .into_iter()
-                        .take(kept - config.max_scopes)
-                        .map(|(_, key)| key),
-                );
-            }
-            for key in &victims {
-                last_bound.remove(key);
-            }
-            #[cfg(test)]
-            scope_read_in_code_tests::record_hold(bench_hold);
+            let has_services = !self
+                .native_services
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty();
             victims
-        };
-        for key in victims {
-            tracing::debug!(scope = %key, "evicting cached catalog scope");
-            self.runtime.drop_scope(&key);
-            self.release_scope_session_hooks(&key);
-        }
+                .into_iter()
+                .filter_map(|key| {
+                    if has_services {
+                        let sessions = self
+                            .scope_invalidations
+                            .bound
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .by_scope
+                            .get(&key)
+                            .map(|sessions| sessions.iter().copied().collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        let mut retained = false;
+                        for session in sessions {
+                            if self.has_native_service_work(session)
+                                && let Some(pin) =
+                                    self.runtime.scope_cache.pin_victim(key.clone(), admission)
+                            {
+                                self.hold_scope_for_service(session, pin);
+                                retained = true;
+                            }
+                        }
+                        if retained {
+                            return None;
+                        }
+                    }
+                    tracing::debug!(scope = %key, "evicting cached catalog scope");
+                    let overlay = self.runtime.detach_scope(&key);
+                    let hooks = self.detach_scope_session_hooks(&key);
+                    let extensions = self
+                        .catalog_refresh
+                        .as_ref()
+                        .and_then(|refresh| refresh.detach_scope(&key));
+                    Some((overlay, hooks, extensions))
+                })
+                .collect::<Vec<_>>()
+        });
+        drop(retired);
     }
 }
 
@@ -703,7 +920,9 @@ impl SessionEngine {
             },
         )
         .await?;
-        self.scope_cache.inputs.fetch_add(1, Ordering::Release);
+        self.scope_invalidations
+            .inputs
+            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -756,7 +975,7 @@ impl SessionEngine {
         session: SessionId,
     ) -> Result<Vec<crate::bundle_apis::PublishedBundleApis>, CoreError> {
         Ok(self
-            .session_scope_binding(session)
+            .acquire_session_catalog(session)
             .await?
             .published_bundle_apis())
     }
@@ -788,21 +1007,26 @@ impl SessionEngine {
         {
             return Err(crate::BundleApiError::SessionNotFound(session));
         }
-        let apis = match call.session {
-            Some(session) => self
-                .session_scope_binding(session)
-                .await?
-                .bundle_apis(&call.bundle),
+        let binding = match call.session {
+            Some(session) => Some(self.acquire_session_catalog(session).await?),
             None => {
                 self.refresh_catalog_for_bundle_api().await;
-                self.runtime.bundle_apis(&call.bundle)
+                None
             }
+        };
+        let apis = match &binding {
+            Some(binding) => binding.bundle_apis(&call.bundle),
+            None => self.runtime.bundle_apis(&call.bundle),
         };
         let apis = apis.ok_or_else(|| crate::BundleApiError::NotFound {
             bundle: call.bundle.clone(),
             scope: call.scope(),
             path: call.path.clone(),
         })?;
+        let _handoff = call
+            .session
+            .zip(binding.as_ref())
+            .map(|(session, binding)| self.scope_service_handoff(session, binding));
         apis.invoke(call).await
     }
 }
@@ -821,6 +1045,13 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     /// Generation of external catalog inputs, or `None` when they must be
     /// checked directly on each bind.
     fn input_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Detach cached scope resources before a fresh bind of that key may
+    /// start. Return the detached owners so the engine drops them after
+    /// releasing its eviction locks. This callback must not bind or pin.
+    fn detach_scope(&self, _key: &ScopeKey) -> Option<Box<dyn Send>> {
         None
     }
 
@@ -889,64 +1120,5 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     async fn diagnostics(&self, scope: &crate::catalog_scope::CatalogScope) -> Vec<String> {
         let _ = scope;
         Vec::new()
-    }
-}
-
-#[cfg(test)]
-mod scope_read_in_code_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use std::cell::Cell;
-
-    thread_local! {
-        static HOLD: Cell<Option<f64>> = const { Cell::new(None) };
-    }
-
-    pub(super) fn measure_hold() -> Option<Instant> {
-        HOLD.get().map(|_| Instant::now())
-    }
-
-    pub(super) fn record_hold(start: Option<Instant>) {
-        if let Some(start) = start {
-            HOLD.set(Some(HOLD.get().unwrap() + start.elapsed().as_secs_f64()));
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "serial release baseline"]
-    async fn read_in_code_scope_eviction() {
-        let engine = super::super::read_in_code_tests::engine().await;
-        for sample in 0..5 {
-            for (count, cap) in [(32, 32), (1000, 32), (1000, 1000)] {
-                engine.set_catalog_scope_cache_config(CatalogScopeCacheConfig {
-                    max_scopes: cap,
-                    idle_ttl: Duration::from_secs(1800),
-                });
-                let now = Instant::now();
-                let scopes: HashMap<_, _> = (0..count)
-                    .map(|i| {
-                        (
-                            ScopeKey::Project(ProjectId::new()),
-                            now - Duration::from_millis(i),
-                        )
-                    })
-                    .collect();
-                HOLD.set(Some(0.));
-                let mut total = 0.;
-                for _ in 0..100 {
-                    *engine.scope_cache.last_bound.lock().unwrap() = scopes.clone();
-                    let start = Instant::now();
-                    engine.evict_catalog_scopes(None);
-                    total += start.elapsed().as_secs_f64();
-                    assert_eq!(engine.scope_cache.last_bound.lock().unwrap().len(), cap);
-                }
-                println!(
-                    "eviction sample={sample} scopes={count} cap={cap} hold_us={:.3} total_us={:.3}",
-                    HOLD.take().unwrap() * 1e4,
-                    total * 1e4
-                );
-            }
-        }
     }
 }

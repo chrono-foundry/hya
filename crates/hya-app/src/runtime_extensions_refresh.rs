@@ -94,6 +94,10 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         self.catalogs.invalidate_inputs();
     }
 
+    fn detach_scope(&self, key: &hya_engine::ScopeKey) -> Option<Box<dyn Send>> {
+        self.catalogs.detach_scope(key)
+    }
+
     fn watch_scope(
         &self,
         runtime: &RuntimeRegistry,

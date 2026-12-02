@@ -180,7 +180,7 @@ pub(crate) struct SourceCache {
 
 #[derive(Default)]
 struct SourceCacheState {
-    entries: HashMap<SourceKey, RuntimeSource>,
+    entries: HashMap<SourceKey, (RuntimeSource, usize)>,
     base: BTreeSet<SourceKey>,
     scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
 }
@@ -194,7 +194,10 @@ impl SourceCache {
 
     /// The cached source for `key`, if any.
     pub(crate) fn get(&self, key: &SourceKey) -> Option<RuntimeSource> {
-        self.lock().entries.get(key).cloned()
+        self.lock()
+            .entries
+            .get(key)
+            .map(|(source, _)| source.clone())
     }
 
     /// Record the sources the base catalog now publishes, then collect.
@@ -205,11 +208,11 @@ impl SourceCache {
     ) {
         let dropped = {
             let mut state = self.lock();
-            state.base = sources.keys().cloned().collect();
-            for (key, source) in sources {
-                state.entries.entry(key).or_insert(source);
-            }
-            state.collect(live)
+            let held = state.retain_sources(sources);
+            let old = std::mem::replace(&mut state.base, held);
+            let mut retired = state.release_sources(old);
+            retired.extend(state.collect(live));
+            retired
         };
         drop(dropped);
     }
@@ -223,15 +226,19 @@ impl SourceCache {
     ) {
         let dropped = {
             let mut state = self.lock();
-            state
-                .scopes
-                .insert(scope, sources.keys().cloned().collect());
-            for (key, source) in sources {
-                state.entries.entry(key).or_insert(source);
-            }
-            state.collect(live)
+            let held = state.retain_sources(sources);
+            let old = state.scopes.insert(scope, held).unwrap_or_default();
+            let mut retired = state.release_sources(old);
+            retired.extend(state.collect(live));
+            retired
         };
         drop(dropped);
+    }
+
+    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<RuntimeSource> {
+        let mut state = self.lock();
+        let old = state.scopes.remove(key).unwrap_or_default();
+        state.release_sources(old)
     }
 
     /// Forget the scopes that are not `live` and drop every source neither
@@ -245,23 +252,47 @@ impl SourceCache {
 }
 
 impl SourceCacheState {
+    // RuntimeRegistry::scope_keys supplies the sorted live keys.
     fn collect(&mut self, live: &[ScopeKey]) -> Vec<RuntimeSource> {
-        self.scopes.retain(|key, _| live.contains(key));
-        let used = self
-            .base
-            .iter()
-            .chain(self.scopes.values().flatten())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let unused = self
-            .entries
+        let stale: Vec<_> = self
+            .scopes
             .keys()
-            .filter(|key| !used.contains(*key))
+            .filter(|key| live.binary_search(key).is_err())
             .cloned()
-            .collect::<Vec<_>>();
-        unused
+            .collect();
+        let mut retired = Vec::new();
+        for key in stale {
+            let old = self.scopes.remove(&key).unwrap_or_default();
+            retired.extend(self.release_sources(old));
+        }
+        retired
+    }
+
+    fn retain_sources(
+        &mut self,
+        sources: BTreeMap<SourceKey, RuntimeSource>,
+    ) -> BTreeSet<SourceKey> {
+        sources
             .into_iter()
-            .filter_map(|key| self.entries.remove(&key))
+            .map(|(key, source)| {
+                self.entries.entry(key.clone()).or_insert((source, 0)).1 += 1;
+                key
+            })
+            .collect()
+    }
+
+    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<RuntimeSource> {
+        sources
+            .into_iter()
+            .filter_map(|key| {
+                let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.entries.entry(key)
+                else {
+                    unreachable!("source is retained");
+                };
+                entry.get_mut().1 -= 1;
+                (entry.get().1 == 0).then(|| entry.remove().0)
+            })
             .collect()
     }
 }
@@ -716,7 +747,7 @@ impl InstalledBundleRefresh {
                         published.push(Arc::clone(old));
                         let cache = self.sources.lock();
                         for key in cache.base.iter().filter(|key| key.0 == *id) {
-                            if let Some(source) = cache.entries.get(key) {
+                            if let Some((source, _)) = cache.entries.get(key) {
                                 sources.insert(key.clone(), source.clone());
                             }
                         }

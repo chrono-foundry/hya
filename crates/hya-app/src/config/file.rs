@@ -86,7 +86,7 @@ pub(crate) struct FileConfig {
     /// over both. Absent → [`hya_provider::RetryConfig`] defaults.
     #[serde(default)]
     pub(super) provider_retry: Option<ProviderRetryFile>,
-    /// Per-Project catalog scope cache limits (`catalog_scopes:` block).
+    /// Directory and Project catalog scope cache limits (`catalog_scopes` block).
     /// Absent → [`hya_engine::CatalogScopeCacheConfig`] defaults.
     #[serde(default)]
     catalog_scopes: Option<CatalogScopesFile>,
@@ -293,16 +293,20 @@ impl EngineSettings {
     }
 }
 
-/// `catalog_scopes:` block: how many Project/Directory catalog scopes (and
-/// their project plugin and bundle processes) stay cached, and for how long
-/// an unbound scope is kept.
+/// Catalog overlay capacities by tier and the shared idle timeout.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CatalogScopesFile {
-    /// Most cached scopes; the least recently bound beyond it are dropped.
+    /// Legacy capacity for both tiers, overridden by the corresponding tier setting.
     #[serde(default)]
     max: Option<usize>,
-    /// Seconds a scope may stay unbound before it is dropped.
+    /// Directory overlay capacity. Defaults to 1024 when neither limit is set.
+    #[serde(default)]
+    directory_max: Option<usize>,
+    /// Project overlay capacity. Defaults to 32 when neither limit is set.
+    #[serde(default)]
+    project_max: Option<usize>,
+    /// Seconds to retain an idle overlay after its last lease ends. Defaults to 1800.
     #[serde(default)]
     idle_ttl_secs: Option<u64>,
 }
@@ -720,13 +724,18 @@ fn expand_role<'a>(
 }
 
 /// Resolve the catalog scope cache limits from an optional file block;
-/// absent fields keep the defaults (32 scopes, 30 minutes idle).
+/// absent fields keep the engine defaults.
 fn resolve_catalog_scope_cache(
     file: Option<&CatalogScopesFile>,
 ) -> hya_engine::CatalogScopeCacheConfig {
     let defaults = hya_engine::CatalogScopeCacheConfig::default();
     hya_engine::CatalogScopeCacheConfig {
-        max_scopes: file.and_then(|f| f.max).unwrap_or(defaults.max_scopes),
+        max_directory_scopes: file
+            .and_then(|f| f.directory_max.or(f.max))
+            .unwrap_or(defaults.max_directory_scopes),
+        max_project_scopes: file
+            .and_then(|f| f.project_max.or(f.max))
+            .unwrap_or(defaults.max_project_scopes),
         idle_ttl: file
             .and_then(|f| f.idle_ttl_secs)
             .map_or(defaults.idle_ttl, std::time::Duration::from_secs),

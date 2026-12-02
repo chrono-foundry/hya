@@ -1063,6 +1063,21 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         self.changes.invalidate();
     }
 
+    fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
+        let retired = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        self.watched_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        let sources = self.installed.source_cache().detach_scope(key);
+        (retired.is_some() || !sources.is_empty())
+            .then(|| Box::new((retired, sources)) as Box<dyn Send>)
+    }
+
     fn watch_scope(&self, runtime: &RuntimeRegistry, scope: &CatalogScope, workdir: &Path) {
         let config = self.installed.config_file();
         let registry = self.installed.registry_path();
@@ -1216,6 +1231,184 @@ mod tests {
                 })
                 .await;
             }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "serial release measurement"]
+    async fn read_in_code_project_scope_detachment() {
+        use hya_engine::{
+            CatalogScopeCacheConfig, EventBus, RuntimeSource, RuntimeSourceId, SessionEngine,
+            engine::CreateSession,
+            hooks::{HookPoint, NativeHook},
+        };
+        use hya_proto::{AgentName, ModelRef, SessionKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct DetachOnly(ProjectScopeRefresh);
+        #[async_trait]
+        impl RuntimeCatalogRefresh for DetachOnly {
+            async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
+                Ok(false)
+            }
+
+            fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
+                self.0.detach_scope(key)
+            }
+        }
+
+        struct FixtureHook(AtomicUsize);
+        #[async_trait]
+        impl NativeHook for FixtureHook {
+            fn id(&self) -> &str {
+                "detachment-fixture"
+            }
+
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::SessionStart]
+            }
+
+            async fn session_start(
+                &self,
+                _: hya_runtime_abi::NativeSessionLifecycleInput,
+            ) -> Result<(), hya_runtime_abi::HostError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        const EVICTIONS: u32 = 400;
+        for count in [32, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let refresh = Arc::new(DetachOnly(ProjectScopeRefresh::new(Arc::new(
+                InstalledBundleRefresh::new(dir.path().join("registry.sqlite3")),
+            ))));
+            let runtime = Arc::new(crate::read_in_code_tests::runtime());
+            let engine = SessionEngine::new(
+                hya_store::SessionStore::connect_memory().await.unwrap(),
+                Arc::new(hya_provider::ProviderRouter::new()),
+                runtime.clone(),
+                PermissionPlane::new(Default::default()).0,
+                EventBus::default(),
+            )
+            .with_catalog_refresh(refresh.clone())
+            .with_catalog_scope_cache(CatalogScopeCacheConfig {
+                max_project_scopes: count - 1,
+                ..Default::default()
+            });
+            let mut overlay = ScopeOverlay::new(runtime.base_catalog());
+            let hook = Arc::new(FixtureHook(AtomicUsize::new(0)));
+            overlay.plugin_sources.push(
+                RuntimeSource::new(
+                    RuntimeSourceId::plugin("detachment"),
+                    [0; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_hooks(hook.clone()),
+            );
+            let source = RuntimeSource::new(
+                RuntimeSourceId::bundle("test/scope-cache"),
+                [0; 32],
+                Arc::new(()),
+                Vec::new(),
+            );
+            let source_cache = refresh.0.installed.source_cache();
+            let mut scopes = Vec::new();
+            for index in 0..count {
+                let workdir = dir.path().join(index.to_string());
+                let project = engine
+                    .store()
+                    .create_project(
+                        &format!("perf-{index}"),
+                        &[workdir.to_string_lossy().into_owned()],
+                    )
+                    .await
+                    .unwrap();
+                let key = ScopeKey::Project(project.id);
+                runtime.publish_scope(key.clone(), overlay.clone()).unwrap();
+                let session = engine
+                    .create(CreateSession {
+                        parent: None,
+                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                        model: ModelRef::new("offline"),
+                        workdir: workdir.to_string_lossy().into_owned(),
+                        project: Some(project.id),
+                        kind: SessionKind::Project,
+                    })
+                    .await
+                    .unwrap();
+                engine.set_session_mcp_sources(
+                    session,
+                    vec![RuntimeSource::new(
+                        RuntimeSourceId::mcp("detachment"),
+                        [0; 32],
+                        Arc::new(()),
+                        Vec::new(),
+                    )],
+                );
+                scopes.push((key, session, workdir));
+            }
+
+            let source_key = |index: usize| {
+                let mut digest = [0; 32];
+                digest[..size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
+                ("test/scope-cache".into(), digest)
+            };
+            let shared_key = ("test/shared".into(), [0; 32]);
+            let publish = |key: &ScopeKey, index: usize| {
+                // Cover a victim-owned source and a source shared across scopes.
+                source_cache.commit_scope(
+                    key.clone(),
+                    BTreeMap::from([
+                        (source_key(index), source.clone()),
+                        (shared_key.clone(), source.clone()),
+                    ]),
+                    &runtime.scope_keys(),
+                );
+                drop(refresh.0.scope_state(key));
+            };
+            let mut resident = Vec::with_capacity(count);
+            let (victim, session, workdir) = scopes.pop().unwrap();
+            for (index, (key, session, workdir)) in scopes.into_iter().enumerate() {
+                // Pin residents as they are published so only the fixture victim can be popped.
+                runtime.publish_scope(key.clone(), overlay.clone()).unwrap();
+                let binding = engine
+                    .bind_session_runtime(session, &workdir)
+                    .await
+                    .unwrap();
+                publish(&key, index);
+                resident.push(binding);
+            }
+            engine.sweep_catalog_scopes();
+            assert_eq!(runtime.scope_keys().len(), count - 1);
+
+            assert_eq!(hook.0.load(Ordering::Relaxed), count);
+            for sample in 0..5 {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..EVICTIONS {
+                    runtime
+                        .publish_scope(victim.clone(), overlay.clone())
+                        .unwrap();
+                    let binding = engine
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .unwrap();
+                    publish(&victim, count - 1);
+                    drop(binding);
+                    let start = Instant::now();
+                    engine.sweep_catalog_scopes();
+                    elapsed += start.elapsed();
+                    assert!(runtime.scope_overlay(&victim).is_none());
+                    assert!(source_cache.get(&source_key(count - 1)).is_none());
+                    assert!(source_cache.get(&shared_key).is_some());
+                }
+                let ns = elapsed.as_secs_f64() * 1e9 / f64::from(EVICTIONS);
+                println!("detach sample={sample} scopes={count} victims=1 elapsed_ns={ns:.2}");
+            }
+            assert_eq!(runtime.scope_keys().len(), count - 1);
+            drop(resident);
         }
     }
 

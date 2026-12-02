@@ -350,9 +350,6 @@ impl SessionEngine {
             harness.tool_state.shell_jobs.close();
             harness.tool_state.shell_jobs.wait().await;
         }
-        if harness.rebind.is_some() {
-            self.touch_catalog_scope(harness.binding.scope().key());
-        }
         let finish = outcome?;
         if finish != FinishReason::Cancelled {
             self.close_turn_message_with_tokens(
