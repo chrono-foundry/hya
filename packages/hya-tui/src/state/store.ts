@@ -7,16 +7,16 @@
  * when a mutation runs; mutations are the only way to change state.
  *
  * Streaming: `fold` (a `TranscriptOverlay`) folds stream frames as they
- * arrive; `flushOverlay()` publishes its snapshot to `state.overlay`. The
+ * arrive; `flushOverlay()` publishes it through `state.mergedTranscript`. The
  * controller flushes at most once per frame, so fast delta streams do not
- * re-render per chunk. `messages` stays the projection; format.ts merges the
- * two for display.
+ * re-render per chunk. `messages` holds the projection and
+ * `mergedTranscript` is the shared display view.
  *
  * The store never holds a secret: the Provider View's key fields keep only a
  * mask length here; the key itself stays in the controller's `SecretEntry`
  * (see completion.ts, state/providers.ts).
  */
-import { batch, createSignal, type Accessor, type Setter } from "solid-js"
+import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { apiOperationNames, operations } from "../api"
 import type { VimMode } from "../composer/vim"
 import type {
@@ -52,7 +52,7 @@ import { toggledProjectsSidebar, toggledSidebar, type SidebarMode } from "./layo
 import { paneNodes, paneLeaves, defaultPaneLayout, normalizePaneFocus, type PaneLayout } from "./panes"
 import { builtinPreset, type TuiStructure } from "../config/presets"
 import type { McpViewState } from "./mcp"
-import { mergeTranscript, TranscriptOverlay, type OverlayEffect } from "./overlay"
+import { TranscriptOverlay, type OverlayEffect } from "./overlay"
 import { mergeInteractions } from "./prompts"
 import { compactionText } from "./format"
 import { defaultMode, modeCycle, modeNotice, type ModeConfirm, type PermissionModeInfo } from "./modes"
@@ -91,8 +91,8 @@ export interface AppState {
   readonly providers: ProviderSummary[]
   readonly backendCommands: CommandSummary[]
   readonly selected: SessionInfo | undefined
-  /** Snapshot of the streaming overlay (see overlay.ts), merged over `messages` for display. */
-  readonly overlay: MessageInfo[]
+  /** Projection and published overlay, merged once for all display consumers. */
+  readonly mergedTranscript: MessageInfo[]
   /** Prompts waiting for the running turn to end, oldest first. */
   readonly queued: QueuedPrompt[]
   /** A turn admitted (or being admitted) by this client is running. */
@@ -321,7 +321,9 @@ export interface Catalog {
 
 export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl+C quit"
 
-function initialState(): { [K in keyof AppState]: AppState[K] } {
+type StateFields = Omit<AppState, "mergedTranscript">
+
+function initialState(): StateFields {
 
   return {
     ready: false,
@@ -334,7 +336,6 @@ function initialState(): { [K in keyof AppState]: AppState[K] } {
     providers: [],
     backendCommands: [],
     selected: undefined,
-    overlay: [],
     queued: [],
     running: false,
     turnId: "",
@@ -413,22 +414,32 @@ function initialState(): { [K in keyof AppState]: AppState[K] } {
   }
 }
 
-type Signals = { [K in keyof AppState]: [Accessor<AppState[K]>, Setter<AppState[K]>] }
+type Signals = { [K in keyof StateFields]: [Accessor<StateFields[K]>, Setter<StateFields[K]>] }
 
 export function createAppStore() {
   const initial = initialState()
   const signals = Object.fromEntries(
     Object.entries(initial).map(([key, value]) => [key, createSignal(value, { equals: false })]),
   ) as unknown as Signals
-  const state = Object.defineProperties({} as AppState, Object.fromEntries(
-    Object.keys(initial).map((key) => [key, { enumerable: true, get: () => key === "projectsFocus"
-      ? paneLeaves(signals.paneLayout[0]().root).some((pane) => pane.id === signals.paneLayout[0]().active && pane.kind === "projects")
-      : signals[key as keyof AppState][0]() }]),
-  ))
-  const set = <K extends keyof AppState>(key: K, value: AppState[K]): void => {
-    (signals[key][1] as (value: AppState[K]) => void)(value)
-  }
   const fold = new TranscriptOverlay()
+  const [overlayRevision, setOverlayRevision] = createSignal(0)
+  const publishOverlay = () => setOverlayRevision((revision) => revision + 1)
+  const mergedTranscript = createMemo(() => {
+    overlayRevision()
+    return fold.messages(signals.messages[0]())
+  })
+  const finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((message) => message.finish).map((message) => message.id)))
+  const state = Object.defineProperties({} as AppState, {
+    ...Object.fromEntries(
+      Object.keys(initial).map((key) => [key, { enumerable: true, get: () => key === "projectsFocus"
+        ? paneLeaves(signals.paneLayout[0]().root).some((pane) => pane.id === signals.paneLayout[0]().active && pane.kind === "projects")
+        : signals[key as keyof StateFields][0]() }]),
+    ),
+    mergedTranscript: { enumerable: true, get: mergedTranscript },
+  })
+  const set = <K extends keyof StateFields>(key: K, value: StateFields[K]): void => {
+    (signals[key][1] as (value: StateFields[K]) => void)(value)
+  }
   let queueIds = 0
   /** Asks as their live frames carried them (the listing omits a question's options), by id. */
   const liveAsks = new Map<string, Interaction>()
@@ -446,7 +457,7 @@ export function createAppStore() {
   let noticeIds = 0
   const addNotice = (text: string, id: string, beforeMessageId?: string): void => {
     if (state.dividers.some((divider) => divider.id === id)) return
-    const afterMessageId = mergeTranscript(state.messages, fold.messages()).at(-1)?.id ?? ""
+    const afterMessageId = fold.lastMessageId(state.messages)
     set("dividers", [...state.dividers, { id, text, afterMessageId, ...(beforeMessageId ? { beforeMessageId } : {}) }])
   }
   /** The open session's tree now runs in `mode`: update the session row and announce a change once. */
@@ -611,7 +622,7 @@ export function createAppStore() {
         set("cursor", fold.lastSeq)
         set("messages", [])
         set("descendantIds", [])
-        set("overlay", [])
+        publishOverlay()
         set("queued", [])
         set("running", false)
         set("turnId", "")
@@ -653,7 +664,7 @@ export function createAppStore() {
         set("cursor", fold.lastSeq)
         set("messages", [])
         set("descendantIds", [])
-        set("overlay", [])
+        publishOverlay()
         set("queued", [])
         set("running", false)
         set("turnId", "")
@@ -677,7 +688,7 @@ export function createAppStore() {
       fold.reset(fold.lastSeq)
       batch(() => {
         set("selected", sessionRow(selected, session))
-        set("overlay", [])
+        publishOverlay()
         if (state.sessions.some((row) => row.id === session.id)) {
           set("sessions", state.sessions.map((row) => row.id === session.id ? sessionRow(row, session) : row))
         }
@@ -728,7 +739,7 @@ export function createAppStore() {
       fold.prune(rows)
       batch(() => {
         set("messages", rows)
-        set("overlay", fold.messages())
+        publishOverlay()
       })
       return true
     },
@@ -743,7 +754,7 @@ export function createAppStore() {
       // A revert or redo (this client's, or another's): the overlay may hold hidden messages; the controller re-reads the rest.
       if (event.sessionReverted && effect.durable) {
         fold.reset(fold.lastSeq)
-        set("overlay", [])
+        publishOverlay()
       }
       // The next message after a revert commits it: `/redo` is no longer possible.
       const selected = state.selected
@@ -796,8 +807,11 @@ export function createAppStore() {
     /** A `sessionDeleted` frame from the global stream. */
     dropSessionRow,
 
+    /** Finished projection rows take precedence over the overlay. */
+    isProjectedFinished(id: string): boolean { return finishedMessages().has(id) },
+
     /** Publish the overlay's current snapshot. */
-    flushOverlay(): void { set("overlay", fold.messages()) },
+    flushOverlay(): void { publishOverlay() },
 
     /** A `resync` dropped frames: see `TranscriptOverlay.markLiveLost`. */
     markLiveLost(): void { fold.markLiveLost() },

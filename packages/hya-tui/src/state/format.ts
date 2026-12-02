@@ -2,7 +2,6 @@
 import type { WebInfo } from "../cli"
 import type { Interaction, ModelSummary, SessionInfo, TodoItem, TokenUsage } from "../client"
 import type { View } from "../instructions"
-import { mergeTranscript } from "./overlay"
 import { promptQueue } from "./prompts"
 import { sessionsInScope } from "./projects"
 import { forkSourceText } from "./revert"
@@ -262,10 +261,10 @@ export interface ContextUsage {
  * a message (`state.liveRound`); otherwise the newest assistant message with
  * `roundUsage`. `undefined` when the model's limit or the usage is unknown.
  */
-export function contextUsage(state: Pick<AppState, "liveRound" | "messages" | "overlay" | "models">): ContextUsage | undefined {
+export function contextUsage(state: Pick<AppState, "liveRound" | "mergedTranscript" | "models">): ContextUsage | undefined {
   let round = state.liveRound
   if (!round) {
-    const message = [...mergeTranscript(state.messages, state.overlay)].reverse()
+    const message = [...state.mergedTranscript].reverse()
       .find((candidate) => candidate.role === "ROLE_ASSISTANT" && candidate.roundUsage)
     if (message) round = { message: message.id, model: message.model ?? "", usage: message.roundUsage! }
   }
@@ -292,7 +291,7 @@ export function mainContent(state: AppState, view: View = state.view): string {
   switch (view) {
     case "chat":
       // The transcript itself is rendered per message (components/Transcript.tsx).
-      return state.messages.length || state.overlay.length || state.queued.length ? "" : "No messages yet. Type a prompt below."
+      return state.mergedTranscript.length || state.queued.length ? "" : "No messages yet. Type a prompt below."
     case "models":
       return state.models.length ? state.models.map((model) => `${model.id}  ${model.displayName ?? ""}  ${model.auth ?? ""}`).join("\n") : "No models returned by server."
     case "interactions":

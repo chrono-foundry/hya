@@ -295,3 +295,32 @@ test("the highlighted prompt option belongs to one ask; the draft flag follows t
   store.setDraft(true)
   expect(store.state.draft).toBe(true)
 })
+
+test("each projection/overlay batch runs one merge for all display readers", () => createRoot((dispose) => {
+  try {
+    const store = createAppStore()
+    store.openSession(session("s"))
+    store.applyEvent({ partStarted: { message: "m", part: "p", kind: "text" } })
+    let merges = 0
+    const projection = {
+      id: "m", role: "ROLE_ASSISTANT",
+      parts: [{ id: "p", text: { text: "" } }],
+      get model() { merges++; return "fake/model" },
+    }
+    const firstReader = createMemo(() => store.state.mergedTranscript)
+    const secondReader = createMemo(() => store.state.mergedTranscript)
+    store.setMessages("s", [projection])
+    expect(merges).toBe(1)
+    expect(firstReader()).toBe(secondReader())
+    expect(secondReader()).toBe(store.state.mergedTranscript)
+    store.applyEvent({ partAppended: { message: "m", part: "p", textDelta: "several tokens" } })
+    expect(merges).toBe(1)
+    store.flushOverlay()
+    expect(merges).toBe(2)
+    expect(firstReader()[0]?.parts?.[0]?.text?.text).toBe("several tokens")
+    expect(firstReader()).toBe(secondReader())
+    expect(merges).toBe(2)
+  } finally {
+    dispose()
+  }
+}))

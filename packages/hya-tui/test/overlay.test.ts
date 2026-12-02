@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { MessageInfo, StreamEvent } from "../src/client"
-import { mergeTranscript, TranscriptOverlay } from "../src/state/overlay"
+import { TranscriptOverlay } from "../src/state/overlay"
 
 const S = "hysec_1"
 const ev = (seq: number, payload: Omit<StreamEvent, "seq" | "session">): StreamEvent =>
@@ -150,7 +150,7 @@ test("merge: the streaming overlay extends the projection without duplicating me
     { id: "m_u", role: "ROLE_USER", finish: "FINISH_REASON_STOP", parts: [{ id: "p_u", text: { text: "hi" } }] },
     { id: "m_a", role: "ROLE_ASSISTANT", parts: [{ id: "p_tool", toolCall: { tool: "read" } }] },
   ]
-  const merged = mergeTranscript(projection, overlay.messages())
+  const merged = overlay.messages(projection)
   expect(merged.map((message) => message.id)).toEqual(["m_u", "m_a"])
   expect(merged[0]).toBe(projection[0]!)
   expect(merged[1]?.parts?.map((part) => part.id)).toEqual(["p_tool", "p_a"])
@@ -160,12 +160,12 @@ test("merge: the streaming overlay extends the projection without duplicating me
 test("merge: overlay-only messages follow the projection; a finished projected message wins", () => {
   const overlay = new TranscriptOverlay("0")
   streamReply(overlay, 5, ["partial"])
-  const before = mergeTranscript([], overlay.messages())
+  const before = overlay.messages([])
   expect(textOf(before, "m_a")).toEqual(["partial"])
   const projection: MessageInfo[] = [{
     id: "m_a", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [{ id: "p_a", text: { text: "partial and final" } }],
   }]
-  expect(mergeTranscript(projection, overlay.messages())).toEqual(projection)
+  expect(overlay.messages(projection)).toEqual(projection)
   overlay.prune(projection)
   expect(overlay.messages()).toEqual([])
 })
@@ -242,12 +242,12 @@ test("live argument fragments remain visible over a pending projection", () => {
   const overlay = new TranscriptOverlay("0")
   overlay.apply(ev(1, toolStarted("m_a", "p_t", "bash", "call_1")))
   overlay.apply(live(appended("m_a", "p_t", prefix)))
-  expect(toolOf(mergeTranscript(pending, overlay.messages()), "m_a")?.inputJson).toBe(prefix)
+  expect(toolOf(overlay.messages(pending), "m_a")?.inputJson).toBe(prefix)
   overlay.apply(live(appended("m_a", "p_t", input.slice(prefix.length))))
-  expect(toolOf(mergeTranscript(pending, overlay.messages()), "m_a")?.inputJson).toBe(input)
+  expect(toolOf(overlay.messages(pending), "m_a")?.inputJson).toBe(input)
   const fullInput = JSON.stringify({ command: "ls" }, null, 2)
   const running: MessageInfo[] = [{ id: "m_a", role: "ROLE_ASSISTANT", parts: [{ id: "p_t", toolCall: { tool: "bash", callId: "call_1", state: "TOOL_EXECUTION_STATE_RUNNING", inputJson: fullInput } }] }]
-  expect(toolOf(mergeTranscript(running, overlay.messages()), "m_a")?.inputJson).toBe(fullInput)
+  expect(toolOf(overlay.messages(running), "m_a")?.inputJson).toBe(fullInput)
 })
 
 test("the more advanced tool state wins the merge; the projection wins a tie", () => {
@@ -255,9 +255,9 @@ test("the more advanced tool state wins the merge; the projection wins a tie", (
   const overlay = new TranscriptOverlay("0")
   overlay.apply(ev(1, toolStarted("m_a", "p_t", "bash", "call_1")))
   // Overlay behind the projection: the projection's part stays.
-  expect(toolOf(mergeTranscript(projected, overlay.messages()), "m_a")?.state).toBe("TOOL_EXECUTION_STATE_RUNNING")
+  expect(toolOf(overlay.messages(projected), "m_a")?.state).toBe("TOOL_EXECUTION_STATE_RUNNING")
   overlay.apply(ev(2, toolState("m_a", "p_t", { callId: "call_1", state: "TOOL_EXECUTION_STATE_OK", outputJson: "\"done\"", durationMs: "5" })))
-  expect(toolOf(mergeTranscript(projected, overlay.messages()), "m_a")).toEqual({
+  expect(toolOf(overlay.messages(projected), "m_a")).toEqual({
     tool: "bash", callId: "call_1", state: "TOOL_EXECUTION_STATE_OK", inputJson: "{\"command\":\"ls\"}", outputJson: "\"done\"", durationMs: "5",
   })
 })
@@ -283,8 +283,65 @@ test("partDeleted hides discarded live and stale projected parts during retry ba
   const projected = overlay.messages()
   overlay.apply(ev(2, { partDeleted: { message: "m_a", part: "p_a" } }))
   expect(textOf(overlay.messages(), "m_a")).toEqual([])
-  expect(textOf(mergeTranscript(projected, overlay.messages()), "m_a")).toEqual([])
+  expect(textOf(overlay.messages(projected), "m_a")).toEqual([])
   overlay.apply(ev(3, partStarted("m_a", "retry")))
   overlay.apply(ev(4, replaced("m_a", "retry", "final")))
-  expect(textOf(mergeTranscript(projected, overlay.messages()), "m_a")).toEqual(["final"])
+  expect(textOf(overlay.messages(projected), "m_a")).toEqual(["final"])
+})
+
+test("flushes only rebuild views of parts changed since the previous snapshot", () => {
+  const overlay = new TranscriptOverlay()
+  overlay.apply({ partStarted: { message: "m", part: "a", kind: "text" } })
+  overlay.apply({ partStarted: { message: "m", part: "b", kind: "tool_call", tool: "read" } })
+  overlay.apply({ partStarted: { message: "m", part: "c", kind: "reasoning" } })
+  const before = [...overlay.messages()[0]!.parts!]
+  overlay.apply({ partAppended: { message: "m", part: "a", textDelta: "one two three" } })
+  const streamed = [...overlay.messages()[0]!.parts!]
+  expect(streamed[0]?.text?.text).toBe("one two three")
+  expect(before[0]?.text?.text).toBe("")
+  expect(streamed[1]).toBe(before[1])
+  expect(streamed[2]).toBe(before[2])
+
+  overlay.apply({ seq: "1", toolStateChanged: { message: "m", part: "b", outputJson: "{}", state: "TOOL_EXECUTION_STATE_OK" } })
+  overlay.apply({ seq: "2", partDeleted: { message: "m", part: "a" } })
+  const final = overlay.messages()[0]!.parts!
+  expect(final.map((part) => part.id)).toEqual(["b", "c"])
+  expect(final[0]?.toolCall?.outputJson).toBe("{}")
+  expect(final[1]).toBe(before[2])
+  expect(streamed[1]?.toolCall?.state).toBe("TOOL_EXECUTION_STATE_PENDING")
+})
+
+
+test("sparse publication reuses the populated projection layout until it changes", () => {
+  const overlay = new TranscriptOverlay()
+  streamReply(overlay, 1, ["first"])
+  const left = { id: "left", text: { text: "left" } }
+  const right = { id: "right", text: { text: "right" } }
+  const projected = { id: "p_a", text: { text: "base" } }
+  const base = [left, projected, right]
+  let projectedPartReads = 0
+  const parts = new Proxy(base, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) projectedPartReads++
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  const projection = [{ id: "m_a", role: "ROLE_ASSISTANT", parts }]
+  const first = overlay.messages(projection)[0]!
+  const firstPart = first.parts![1]!
+  expect(projectedPartReads).toBe(3)
+  overlay.apply(appended("m_a", "p_a", " second"))
+  const updated = overlay.messages(projection)[0]!
+  expect(updated).not.toBe(first)
+  expect(updated.parts).toBe(first.parts)
+  expect(projectedPartReads).toBe(3)
+  expect(updated.parts).toEqual([left, { id: "p_a", text: { text: "first second" } }, right])
+  expect(firstPart.text?.text).toBe("first")
+  expect(base[1]).toBe(projected)
+
+  const revision = [{ ...projection[0]!, parts: [right, projected, left] }]
+  expect(overlay.messages(revision)[0]!.parts?.map((part) => part.id)).toEqual(["right", "p_a", "left"])
+  overlay.apply(ev(2, { partDeleted: { message: "m_a", part: "p_a" } }))
+  overlay.apply(partStarted("m_a", "p_a"))
+  expect(overlay.messages(revision)[0]!.parts?.map((part) => part.id)).toEqual(["right", "left", "p_a"])
 })

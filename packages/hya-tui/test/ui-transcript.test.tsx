@@ -8,10 +8,11 @@
  * `messages`, `streaming`, `tools`, `status`, `revert`, `empty-reasoning`,
  * `startup-resources`, `config`, `reload`, `theme`, `title`, and `notifications`.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { StreamEvent } from "../src/client"
 import { titleFromState } from "../src/title"
 import { customKeybindings } from "../src/keys/custom"
 import { themeSetting, themes } from "../src/theme"
@@ -121,6 +122,129 @@ describe("messages, streaming, reasoning, errors, and scrolling", () => {
     app.backend.emitSession("hysec_msg", { messageFinished: { message: "live_a", finish: "FINISH_REASON_STOP" } })
     await app.waitFor(() => app!.backend.calls.some((c) => c.path.endsWith("/turns") && JSON.stringify(c.body).includes("queued second")), "queued prompt sent")
   })
+
+  test("streams 2,560 tool calls and 5,000 synthetic tokens/s with capped flushes and boundary-only reads", async () => {
+    const session = "hysec_burst"
+    const message = "burst"
+    let replay: StreamEvent | undefined
+    let watchToolReads = false
+    let lastToolSeq: string | undefined
+    let earlyToolReads = 0
+    const rendered = app = await renderApp({
+      seed: {
+        sessions: [{ id: session, agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }],
+        onRequest: (_method, path) => {
+          if (watchToolReads && path.startsWith(`/v2/sessions/${session}/messages`)
+            && (!lastToolSeq || app?.store.state.cursor !== lastToolSeq)) earlyToolReads++
+          if (replay && path.startsWith(`/v2/sessions/${session}/events?`)) {
+            return Response.json({ events: [replay], nextSeq: replay.seq })
+          }
+        },
+      },
+    })
+    const reads = () => rendered.backend.calls.filter(({ path }) => path.startsWith(`/v2/sessions/${session}/messages`)).length
+    const emit = (event: StreamEvent) => rendered.backend.emitSession(session, event)
+    await rendered.waitFor(() => rendered.store.state.connected && rendered.store.state.selected?.id === session, "burst stream subscribed")
+    const opened = reads()
+    rendered.backend.messages.set(session, [{ id: message, role: "ROLE_ASSISTANT", parts: [] }])
+    emit({ messageStarted: { message, role: "ROLE_ASSISTANT" } })
+    await rendered.waitFor(() => reads() === opened + 1, "message start projection read")
+    const midStep = reads()
+    const flush = spyOn(rendered.store, "flushOverlay")
+    const append = (textDelta: string) => emit({ seq: "0", partAppended: { message, part: "reply", textDelta } })
+    emit({ seq: "0", partStarted: { message, part: "reply", kind: "text" } })
+    const textBatches = 24
+    let produced = 0
+    const finished = new Promise<void>((resolve) => {
+      const producer = setInterval(() => {
+        // Two conflated fragments, 85 synthetic tokens in each 17 ms interval.
+        append("x ".repeat(42))
+        append("x ".repeat(42) + `stream-${++produced}\n`)
+        if (produced === textBatches) {
+          clearInterval(producer)
+          resolve()
+        }
+      }, 17)
+    })
+    try {
+      await rendered.waitForText(/stream-\d+/)
+      expect(produced).toBeLessThan(textBatches)
+    } finally {
+      await finished
+    }
+    await rendered.waitForText(`stream-${textBatches}`, 150)
+    const parts = () => rendered.store.state.mergedTranscript.at(-1)?.parts ?? []
+    const text = parts().at(-1)?.text?.text ?? ""
+    expect(text.trim().split(/\s+/)).toHaveLength(textBatches * 85)
+    expect(flush.mock.calls.length).toBeGreaterThan(1)
+    expect(flush.mock.calls.length).toBeLessThanOrEqual(textBatches + 1)
+    expect(reads()).toBe(midStep)
+
+    emit({ messageFinished: { message, finish: "FINISH_REASON_STOP" } })
+    await rendered.waitFor(() => reads() === midStep + 1, "quiet turn boundary read")
+
+    const cursor = rendered.store.fold.lastSeq
+    rendered.backend.nextSeq() // Internal events can consume an EventSeq without a stream frame.
+    replay = {
+      seq: rendered.backend.nextSeq(), session,
+      partReplaced: { message, part: "reply", text: "recovered through ListEvents" },
+    }
+    const replayPath = `/v2/sessions/${session}/events?`
+    rendered.backend.emitSessionFrame(session, { resync: { lastSeq: replay.seq } })
+    await rendered.waitForText("recovered through ListEvents")
+    expect(rendered.backend.calls.some(({ path }) => path.startsWith(replayPath) && new URLSearchParams(path.split("?")[1]).get("sinceSeq") === cursor)).toBe(true)
+    await rendered.waitFor(() => reads() === midStep + 2, "projection read after replay")
+
+    const toolMessage = "tool-burst"
+    rendered.backend.messages.get(session)!.push({ id: toolMessage, role: "ROLE_ASSISTANT", parts: [] })
+    const toolReads = reads()
+    flush.mockClear()
+    watchToolReads = true
+    emit({ messageStarted: { message: toolMessage, role: "ROLE_ASSISTANT" } })
+    emit({ partStarted: { message: toolMessage, part: "lead-text", kind: "text" } })
+    emit({ partAppended: { message: toolMessage, part: "lead-text", textDelta: "running tools" } })
+    emit({ partCompleted: { message: toolMessage, part: "lead-text" } })
+    const toolBatches = 32
+    const runBatches = (send: (index: number) => void, idleTicks = 0) => new Promise<void>((resolve) => {
+      let batch = -idleTicks
+      // Each phase exceeds the previous 400 ms maximum refresh wait.
+      const producer = setInterval(() => {
+        if (batch >= 0) for (let i = 0; i < 80; i++) send(batch * 80 + i)
+        if (++batch === toolBatches) {
+          clearInterval(producer)
+          resolve()
+        }
+      }, 17)
+    })
+    await runBatches((index) => {
+      const part = `tool-${index}`
+      const tool = index === 2559 ? "last-burst-tool" : "read"
+      emit({ partStarted: { message: toolMessage, part, kind: "tool_call", tool, callId: part } })
+      emit({ toolStateChanged: { message: toolMessage, part, state: "TOOL_EXECUTION_STATE_RUNNING", callId: part, inputJson: "{}" } })
+    })
+    expect(reads()).toBe(toolReads)
+
+    // Billing closes model output before the kernel executes the calls.
+    emit({ tokensRecorded: { message: toolMessage, usage: { output: "100" } } })
+    await runBatches((index) => {
+      const part = `tool-${index}`
+      if (index === 2559) lastToolSeq = rendered.backend.nextSeq()
+      emit({ ...(index === 2559 ? { seq: lastToolSeq } : {}), toolStateChanged: {
+        message: toolMessage, part, state: "TOOL_EXECUTION_STATE_OK", callId: part, outputJson: "{}",
+      } })
+      if (index === 1000 || index === 1840) {
+        emit({ todoUpdated: { items: [{ id: `t-${index}`, content: `step ${index}`, status: "TODO_STATUS_IN_PROGRESS" }] } })
+      }
+    }, 9) // The calls run for over 120 ms before their first result.
+    await rendered.waitFor(() => parts().at(-1)?.id === "tool-2559" && parts().at(-1)?.toolCall?.state === "TOOL_EXECUTION_STATE_OK", "last tool result")
+    expect(parts()).toHaveLength(2561)
+    expect(earlyToolReads).toBe(0)
+    expect(flush.mock.calls.length).toBeGreaterThan(1)
+    expect(flush.mock.calls.length).toBeLessThanOrEqual(2 * toolBatches)
+
+    await rendered.waitForText("last-burst-tool")
+    await rendered.waitFor(() => reads() === toolReads + 1, "quiet step boundary read")
+  }, 20_000)
 
   test("PgUp/PgDn/End scroll transcript; new content below scrolled-up view shows hint and stays put on session list refreshes", async () => {
     const longText = Array.from({ length: 80 }, (_, i) => `row ${String(i + 1).padStart(2, "0")} of the long reply`).join("\n\n")

@@ -54,7 +54,9 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     // have pruned the overlay text the older snapshot lacks.
     if (ticket < readApplied) return
     readApplied = ticket
-    store.setMessages(selected.id, rows)
+    if (store.setMessages(selected.id, rows)) {
+      for (const [part, message] of activeTools) if (store.isProjectedFinished(message)) activeTools.delete(part)
+    }
     // A failed turn whose error text was not on the stream: take it from the projection.
     if (store.state.status === "Error · turn failed") {
       const failed = [...store.state.messages].reverse().find((message) => message.error)
@@ -79,13 +81,22 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
 
   let sessionDue = false
-  const refreshLater = createDebounce(() => {
+  let quietRefreshDue = false
+  const activeTools = new Map<string, string>()
+  function readProjection(): void {
+    quietRefreshDue = false
+    quietRefresh.cancel()
     const session = sessionDue
     sessionDue = false
     // Todos arrive as `todoUpdated` frames and asks as live frames, so only the transcript (and, after billing, the session row) is re-read.
     void Promise.all([refreshMessages(), session ? refreshSession() : undefined])
       .catch((error: unknown) => status(`Refresh failed: ${String(error)}`))
-  }, { wait: refreshWaitMs, maxWait: refreshMaxWaitMs })
+  }
+  const refreshLater = createDebounce(readProjection, { wait: refreshWaitMs, maxWait: refreshMaxWaitMs })
+  const quietRefresh = createDebounce(() => {
+    refreshLater.cancel()
+    readProjection()
+  }, { wait: refreshWaitMs })
 
   function scheduleRefresh(): void {
     refreshLater.schedule()
@@ -161,19 +172,47 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       scheduleSessionListRefresh()
     }
     if (effect.changed) scheduleFlush()
-    // Text deltas only feed the overlay. Other durable frames (message and
-    // part boundaries, tool state, errors) and live interaction frames
-    // change the projection or the pending list: re-read them.
-    const delta = event.partAppended || event.partReplaced || (!effect.durable && (event.partStarted || event.partCompleted))
-    // Ask frames change only the pending list, which the store already updated.
-    const ask = event.permissionRequested || event.questionRequested || event.interactionResolved
+    // The projection owns finished messages, including late tool overwrites.
+    const foldedPart = effect.foldedPartMessage
+    const folded = foldedPart !== undefined && !store.isProjectedFinished(foldedPart)
+    const delta = event.partAppended || event.partReplaced || (!effect.durable && (event.partStarted || event.partCompleted)) || folded
+    // Ask and todo frames update store state directly without changing the transcript.
+    const ask = event.permissionRequested || event.questionRequested || event.interactionResolved || event.todoUpdated
     // A fresh ask of the open session's own turn (not a descendant's, which never reaches applyEvent).
     const asked = event.permissionRequested?.interaction ?? event.questionRequested?.interaction
     if (asked) notifyAsk(asked.id, event.permissionRequested ? "permission" : "question", asked.title ?? "")
     if (event.tokensRecorded && effect.durable) sessionDue = true
     // A revert or redo (maybe another client's): re-read the session row (`revert`) with the transcript.
-    if (event.sessionReverted && effect.durable) sessionDue = true
-    if (!delta && !ask && (effect.durable || !event.seq)) scheduleRefresh()
+    if (event.sessionReverted && effect.durable) {
+      sessionDue = true
+      activeTools.clear()
+    }
+    const boundary = (effect.durable || !event.seq) && (event.messageStarted || event.partCompleted || event.tokensRecorded || event.messageFinished)
+    if (!delta && !ask && !boundary && (effect.durable || !event.seq)) scheduleRefresh()
+
+    // Round usage is recorded before tool execution. Hold the trailing read
+    // until the known calls have finished and the stream is quiet.
+    if (folded && effect.changed) {
+      if (event.partStarted?.kind === "tool_call") activeTools.set(event.partStarted.part, foldedPart)
+      if (event.toolStateChanged) {
+        const { part, state } = event.toolStateChanged
+        if (state === "TOOL_EXECUTION_STATE_PENDING" || state === "TOOL_EXECUTION_STATE_RUNNING") {
+          activeTools.set(part, foldedPart)
+        } else if (state) {
+          activeTools.delete(part)
+        }
+      }
+    }
+    if (effect.durable && event.partDeleted) activeTools.delete(event.partDeleted.part)
+    if (effect.finished) {
+      for (const [part, message] of activeTools) if (message === effect.finished.message) activeTools.delete(part)
+    }
+    if (boundary) quietRefreshDue = true
+    if (quietRefreshDue && (boundary || effect.changed)) {
+      if (activeTools.size) quietRefresh.cancel()
+      else quietRefresh.schedule()
+    }
+
     // A turn ended: the working directory's git status may have changed (E22),
     // and the sidebar's session-list row (possibly stale from before this
     // session was opened, or from another client's turn) is no longer busy.
@@ -212,7 +251,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
 
   function startStream(sessionId: string): void {
-    streamAbort?.abort()
+    stopSessionStream()
     const controller = new AbortController()
     streamAbort = controller
     let connections = 0
@@ -238,7 +277,10 @@ export function createSubscriptions({ client, store, backend, turns, status, not
         }
         ready()
         // Ended or failed: the server may be gone (stopped, restarted, crashed).
-        if (!controller.signal.aborted && !closing) backend.serverLost()
+        if (!controller.signal.aborted && !closing) {
+          if (store.state.selected?.id === sessionId) store.markLiveLost()
+          backend.serverLost()
+        }
         if (!controller.signal.aborted) await Bun.sleep(800)
       }
     })()
@@ -391,13 +433,16 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   function stopSessionStream(): void {
     streamAbort?.abort()
     streamAbort = undefined
+    quietRefresh.cancel()
+    quietRefreshDue = false
+    activeTools.clear()
   }
 
   const stopGlobalStream = (): void => globalAbort?.abort()
 
   function dispose(): void {
     closing = true
-    streamAbort?.abort()
+    stopSessionStream()
     globalAbort?.abort()
     refreshLater.cancel()
     projectsRefreshLater.cancel()

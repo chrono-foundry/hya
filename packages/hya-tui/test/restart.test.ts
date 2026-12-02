@@ -198,6 +198,32 @@ function harness() {
   return { store, controller, statuses, calls, sessions, sessionStreams, globalStreams, restart, nextStream, statusWhere }
 }
 
+test("an ordinary reconnect ignores suffixes of interrupted live text until durable replacement", async () => {
+  const h = harness()
+  try {
+    await h.controller.start()
+    const first = await h.nextStream()
+    const message = "interrupted"
+    const part = "reply"
+    const text = () => h.store.state.mergedTranscript.find((row) => row.id === message)?.parts?.[0]?.text?.text
+    await first.push({ event: { session: first.session, seq: "1", messageStarted: { message, role: "ROLE_ASSISTANT" } } })
+    await first.push({ event: { session: first.session, partStarted: { message, part, kind: "text" } } })
+    await first.push({ event: { session: first.session, partAppended: { message, part, textDelta: "abc" } } })
+    h.store.flushOverlay()
+    expect(text()).toBe("abc")
+
+    first.end()
+    const resumed = await h.nextStream()
+    expect(resumed.since).toBe("1")
+    await resumed.push({ event: { session: resumed.session, partAppended: { message, part, textDelta: "ghi" } } })
+    h.store.flushOverlay()
+    expect(text()).toBe("abc")
+    await resumed.push({ event: { session: resumed.session, seq: "2", partReplaced: { message, part, text: "abcdefghi" } } })
+    h.store.flushOverlay()
+    expect(text()).toBe("abcdefghi")
+  } finally { h.controller.close() }
+})
+
 test("a nested parent's extension state refreshes on root extensionEvent frames, resync, and global reconnection without mixing cursors", async () => {
   const h = harness()
   try {

@@ -232,7 +232,7 @@ test("opening another session clears the queue and the turn state", async () => 
   expect(store.state.queued).toEqual([])
   expect(store.state.running).toBe(false)
   expect(store.state.turnId).toBe("")
-  expect(store.state.overlay).toEqual([])
+  expect(store.state.mergedTranscript).toEqual([])
 })
 
 test("a shell turn runs the command with the session's agent and model and ends when CreateTurn returns", async () => {

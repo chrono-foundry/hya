@@ -10,7 +10,6 @@
  */
 import type { MessageInfo, MessagePart } from "../client"
 import { historyCompactionText, modelReference } from "./format"
-import { mergeTranscript } from "./overlay"
 import { revertIndicator, revertIndicatorId } from "./revert"
 import type { AppState, QueuedPrompt } from "./store"
 import { toolCard, type ToolCardView } from "./tools"
@@ -79,6 +78,8 @@ function words(text: string): number {
  */
 export const shellMarker = "The following tool was executed by the user"
 
+const toolBlocks = new WeakMap<MessagePart, Block>()
+
 function block(part: MessagePart, active: boolean, shell: string | undefined, shellTurn: boolean, role?: Role): Block | undefined {
   if (part.text) {
     if (!part.text.text) return undefined
@@ -94,8 +95,13 @@ function block(part: MessagePart, active: boolean, shell: string | undefined, sh
     return { kind: "reasoning", id: part.id, text, words: words(text), active }
   }
   if (part.toolCall) {
+    const cacheable = !shellTurn && shell === undefined
+    const cached = cacheable ? toolBlocks.get(part) : undefined
+    if (cached) return cached
     const card = toolCard(part.toolCall, shell !== undefined ? { command: shell } : {})
-    return { kind: "tool", id: part.id, ...(part.toolCall.callId ? { callId: part.toolCall.callId } : {}), card, ...(shellTurn ? { shell: true } : {}) }
+    const view: Block = { kind: "tool", id: part.id, ...(part.toolCall.callId ? { callId: part.toolCall.callId } : {}), card, ...(shellTurn ? { shell: true } : {}) }
+    if (cacheable) toolBlocks.set(part, view)
+    return view
   }
   if (part.toolResult) {
     // Not emitted by v1 servers (the output is on the tool call); kept for older data.
@@ -295,7 +301,7 @@ export function messageBlockGap(previous: Block | undefined, block: Block): bool
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected
   const fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
-  const messages = mergeTranscript(state.messages, state.overlay).slice(-transcriptLimit)
+  const messages = state.mergedTranscript.slice(-transcriptLimit)
   const commands = new Map(state.shellCommands)
   // The running shell turn: its marker message is the last user message, and the message after it is its reply.
   let pendingUser = -1

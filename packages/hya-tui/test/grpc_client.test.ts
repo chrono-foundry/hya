@@ -164,7 +164,7 @@ test("native gRPC bootstraps and applies a streamed part deletion before message
     await client.streamSession(session, "11", ({ event }) => {
       if (event) {
         overlay.apply(event)
-        snapshots.push(overlay.messages()[0]?.parts)
+        snapshots.push(overlay.messages()[0]?.parts?.slice())
       }
     }, new AbortController().signal, () => { opened = true })
     expect(opened).toBe(true)
