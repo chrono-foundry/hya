@@ -30,7 +30,7 @@ pub struct CompiledPermissionSnapshot {
     pub approver: Option<(String, String)>,
     pub bypass_ignores_deny: bool,
     pub trust: ProjectTrust,
-    policy: Arc<PermissionPolicy>,
+    pub(super) policy: Arc<PermissionPolicy>,
     pub(super) canonicalize: Arc<Canonicalize>,
     pub(super) scope: Arc<ProjectScope>,
     external_dirs: Arc<[PathBuf]>,
@@ -290,6 +290,9 @@ struct Published {
     snapshot: Arc<CompiledPermissionSnapshot>,
 }
 
+type BatchView = Arc<dyn Fn() -> (Arc<dyn BatchSnapshot>, PermissionPlane) + Send + Sync>;
+type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
+
 type Canonicalize = dyn Fn(&Path) -> Result<PathBuf, Unresolved> + Send + Sync;
 
 struct SessionPolicy {
@@ -303,7 +306,7 @@ struct SessionPolicy {
 }
 
 impl SessionPolicy {
-    fn snapshot(&self) -> Arc<CompiledPermissionSnapshot> {
+    fn snapshot(&self, scan: bool) -> Arc<CompiledPermissionSnapshot> {
         let mut state = self
             .state
             .lock()
@@ -315,6 +318,15 @@ impl SessionPolicy {
 
         let current = state.as_ref();
         let saved = read_grants(&self.source, current.map(|current| &current.snapshot.saved));
+        // Stable inputs let a scan reuse its compiled policy without resolving selectors.
+        if scan
+            && let Some(current) = current
+            && Arc::ptr_eq(&current.source, &source)
+            && current.mode_revision == mode_revision
+            && Arc::ptr_eq(&current.snapshot.saved, &saved)
+        {
+            return current.snapshot.clone();
+        }
         let policy = match state
             .as_ref()
             .filter(|current| Arc::ptr_eq(&current.source, &source))
@@ -587,10 +599,77 @@ impl PermissionPolicy {
 }
 
 impl PermissionPlane {
+    /// Capture resource checks once for a non-interactive filesystem scan.
+    /// Engine callers use the compiled session snapshot when available.
+    #[doc(hidden)]
+    pub async fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
+        let plane = self.clone();
+        let policy = self.current_policy();
+        let grants = if policy.is_none() {
+            let global = self.persistent.lock().await.clone();
+            let scoped = match self.grant_scope() {
+                Some(scope) => self.scoped.lock().await.get(&scope).cloned(),
+                None => None,
+            };
+            Some((global, scoped))
+        } else {
+            None
+        };
+        move |resource| {
+            if let Some(policy) = plane.current_policy().as_ref() {
+                let action = Action::Grep;
+                let model = plane.active_model(policy.as_ref());
+                let workdir = plane.permission_workdir.as_deref();
+                let mode = policy.resource_rule(model, &action, resource, workdir);
+                let approved = plane.approved_resource.as_ref().is_some_and(
+                    |(approved, approved_action, approved_resource)| {
+                        std::ptr::addr_eq(Arc::as_ptr(approved), Arc::as_ptr(policy))
+                            && *approved_action == action
+                            && (approved_resource == resource
+                                || match (approved_resource, resource, workdir) {
+                                    (Resource::Path(a), Resource::Path(b), Some(workdir)) => {
+                                        crate::path::resolve_file(workdir, a)
+                                            == crate::path::resolve_file(workdir, b)
+                                    }
+                                    _ => false,
+                                })
+                    },
+                );
+                return match mode {
+                    Some(Mode::Ask) if approved => Mode::Allow,
+                    Some(mode) => mode,
+                    None if approved || plane.snapshot.grants(action.clone(), resource) => {
+                        Mode::Allow
+                    }
+                    None => policy.resource_fallback(model, &action, resource),
+                };
+            }
+            let model = plane.invocation_policy.as_ref().map(|policy| policy.model);
+            if model == Some(PermissionModel::Danger) {
+                return Mode::Allow;
+            }
+            match plane.snapshot.evaluate(Action::Grep, resource) {
+                Mode::Ask
+                    if model == Some(PermissionModel::Allow)
+                        || plane.call_grant
+                        || grants.as_ref().is_some_and(|(global, scoped)| {
+                            global.grants(Action::Grep, resource)
+                                || scoped
+                                    .as_ref()
+                                    .is_some_and(|rules| rules.grants(Action::Grep, resource))
+                        }) =>
+                {
+                    Mode::Allow
+                }
+                mode => mode,
+            }
+        }
+    }
+
     /// Bind the configured policy to one session and its live mode. The returned
     /// generation accessor runs the same publication check as authorization.
     #[must_use]
-    pub fn compile_batch_for_session(
+    pub fn compile_batch_with_scan(
         &self,
         roots: &[PathBuf],
         attachments: &[PathBuf],
@@ -599,7 +678,7 @@ impl PermissionPlane {
         + Sync
         + 'static,
         canonicalize: impl Fn(&Path) -> Result<PathBuf, Unresolved> + Send + Sync + 'static,
-    ) -> Arc<dyn Fn() -> (Arc<dyn BatchSnapshot>, PermissionPlane) + Send + Sync> {
+    ) -> (BatchView, ScanView) {
         let (Some(session), Some(workdir)) = (self.session, self.permission_workdir.as_deref())
         else {
             unreachable!("session permission planes carry a session id and workdir");
@@ -613,8 +692,12 @@ impl PermissionPlane {
             attachments: attachments.to_vec(),
             canonicalize: Arc::new(canonicalize),
         });
-        Arc::new(move || {
-            let snapshot = policy.snapshot();
+        let scan = {
+            let policy = policy.clone();
+            Arc::new(move || -> Arc<dyn BatchSnapshot> { policy.snapshot(true) })
+        };
+        let batch = Arc::new(move || -> (Arc<dyn BatchSnapshot>, PermissionPlane) {
+            let snapshot = policy.snapshot(false);
             debug_assert_eq!(Some(snapshot.session), policy.source.session);
             debug_assert_eq!(
                 snapshot.bypass_ignores_deny,
@@ -626,7 +709,25 @@ impl PermissionPlane {
                 snapshot.clone(),
                 policy.source.with_policy_evaluator(snapshot),
             )
-        })
+        });
+        (batch, scan)
+    }
+
+    /// Bind the configured policy to one session and its live mode. The returned
+    /// generation accessor runs the same publication check as authorization.
+    #[must_use]
+    pub fn compile_batch_for_session(
+        &self,
+        roots: &[PathBuf],
+        attachments: &[PathBuf],
+        mode: impl Fn(PermissionModel) -> (u64, PermissionModel, Option<(String, String)>)
+        + Send
+        + Sync
+        + 'static,
+        canonicalize: impl Fn(&Path) -> Result<PathBuf, Unresolved> + Send + Sync + 'static,
+    ) -> BatchView {
+        self.compile_batch_with_scan(roots, attachments, mode, canonicalize)
+            .0
     }
 
     /// Bind a session policy and return its live generation and permission plane.

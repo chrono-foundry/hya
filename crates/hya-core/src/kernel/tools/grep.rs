@@ -7,27 +7,32 @@
 //! hashline logic and zero external process dependencies.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread;
+use std::sync::Arc;
+use std::task::Poll;
 
 use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
+use crate::{line_window::BUFFER_BYTES, scan_pool};
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};
-use hya_tool::{Action, PermissionPlane, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_tool::permission_batch::BatchSnapshot;
+use hya_tool::{
+    Action, Mode, PermissionPolicy, ProjectScope, Resource, Tool, ToolCtx, ToolError,
+    ToolResultPolicy,
+};
+use memchr::{memchr2, memrchr2};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    MAX_CODING_OUTPUT_BYTES, assert_external_search_target, check_cancel, closed_obj_schema,
-    truncate_utf8, workdir_normalized,
+    MAX_CODING_OUTPUT_BYTES, check_cancel, closed_obj_schema, truncate_utf8, workdir_normalized,
 };
 
 const DEFAULT_LIMIT: usize = 50;
@@ -38,10 +43,9 @@ const MAX_DISPLAY_GROUPS: usize = 100;
 const MAX_WARNING_COUNT: usize = 16;
 const MAX_WARNING_BYTES: usize = 4096;
 const MAX_GLOB_BYTES: usize = 4096;
-const SCAN_BUFFER_BYTES: usize = 64 * 1024;
-const MAX_SCAN_WORKERS: usize = 8;
-const SCAN_AHEAD_PER_WORKER: usize = 4;
+const SCAN_STEPS_PER_TURN: usize = 32;
 const MAX_GREP_LOGICAL_LINE_BYTES: usize = 1024 * 1024;
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 const MAX_IGNORE_LINE_BYTES: usize = 4096;
 const MAX_IGNORE_RULES: usize = 10_000;
 const DISPLAY_TRUNCATION_NOTICE: &str =
@@ -162,15 +166,39 @@ impl Tool for Grep {
             .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
 
         let permission = ctx.permission.with_permission_workdir(workdir.clone());
-        assert_external_search_target(ctx, &root).await?;
+        let target = PermissionPolicy::resolve_subject_path(&root).unwrap_or_else(|| root.clone());
+        let mut scope = ProjectScope::for_ctx(ctx).roots().to_vec();
+        // Authorize the pinned target before probing its type, with the same
+        // kind-blind parent pattern used for all search targets.
+        let external = (!scope.iter().any(|base| target.starts_with(base))).then(|| ExternalScan {
+            approved_directory: target
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .to_path_buf(),
+            project_roots: scope.clone(),
+        });
+        if let Some(external) = &external {
+            ctx.permission
+                .assert(
+                    Action::ExternalDirectory,
+                    Resource::Path(display_path(&external.approved_directory.join("*"))),
+                )
+                .await?;
+        }
         check_cancel(ctx)?;
 
-        let metadata = tokio::fs::metadata(&root).await.map_err(ToolError::Io)?;
+        let metadata_path = target.clone();
+        let metadata = scan_pool::schedule(move || Poll::Ready(fs::metadata(&metadata_path)))
+            .await
+            .map_err(std::io::Error::other)??;
         check_cancel(ctx)?;
         let (search_root, explicit_file) = if metadata.is_dir() {
             permission
                 .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
                 .await?;
+            if external.is_some() {
+                scope.push(target.clone());
+            }
             (root.clone(), None)
         } else if metadata.is_file() {
             permission
@@ -179,7 +207,10 @@ impl Tool for Grep {
             let parent = root
                 .parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-            (parent, Some(root))
+            if let Some(external) = &external {
+                scope.push(external.approved_directory.clone());
+            }
+            (parent, Some((root, target)))
         } else {
             return Err(ToolError::Input(format!(
                 "grep path is not a file or directory: {}",
@@ -192,9 +223,11 @@ impl Tool for Grep {
             search_root.clone()
         };
 
-        let recursive = explicit_file.is_none();
+        let source = GREP_POLICY.try_with(Arc::clone).ok();
+        let permission = ScanPermission::new(source, &permission, &workdir, external).await;
         let mut search = run_native_search(SearchRequest {
             permission: permission.clone(),
+            scope,
             search_root,
             explicit_file,
             ignore_base,
@@ -205,17 +238,25 @@ impl Tool for Grep {
             limit,
             context,
             cancel: ctx.cancel.clone(),
-            runtime: Handle::current(),
         })
         .await?;
         check_cancel(ctx)?;
 
+        let mut permission = permission;
+        permission.refresh();
+        search.filter_results(&permission);
+
+        let mut warnings: Vec<_> = search
+            .warnings
+            .into_iter()
+            .map(|warning| warning.text)
+            .collect();
         if let Some(note) = &context_note {
-            search.warnings.insert(0, note.clone());
+            warnings.insert(0, note.clone());
         }
         if search.total == 0 {
             return Ok(cap_tool_output_with_policy(
-                no_matches(&input.pattern, search.warnings, context_note.as_deref()),
+                no_matches(&input.pattern, warnings, context_note.as_deref()),
                 ToolResultPolicy::Coding,
             ));
         }
@@ -227,21 +268,17 @@ impl Tool for Grep {
         let mut groups = Vec::new();
         let mut rendered_files = 0usize;
         let mut rendered_matches = Vec::new();
-        let warnings = search.warnings;
         let mut display_truncated = false;
 
-        for (path, file) in search.matches {
+        for hit in search.matches {
             check_cancel(ctx)?;
+            let FileHit { path, file, .. } = hit;
+            if file.matches.is_empty() {
+                continue;
+            }
             if groups.len() >= MAX_DISPLAY_GROUPS || total_rows >= MAX_DISPLAY_ROWS {
                 display_truncated = true;
                 break;
-            }
-            if recursive
-                && !permission
-                    .is_resource_allowed(Action::Grep, &file_resource(&path))
-                    .await
-            {
-                continue;
             }
             if file.first_omitted.is_some() {
                 display_truncated = true;
@@ -471,10 +508,154 @@ fn file_resource(path: &Path) -> Resource {
     Resource::Path(path.to_string_lossy().into_owned())
 }
 
+type PolicySource = Arc<dyn Fn() -> Option<Arc<dyn BatchSnapshot>> + Send + Sync>;
+
+tokio::task_local! {
+    static GREP_POLICY: PolicySource;
+}
+
+/// Supply the live compiled policy reader without changing the Native ABI tool context.
+pub async fn with_grep_policy<T>(
+    source: impl Fn() -> Option<Arc<dyn BatchSnapshot>> + Send + Sync + 'static,
+    execute: impl Future<Output = T>,
+) -> T {
+    GREP_POLICY.scope(Arc::new(source), execute).await
+}
+
+#[derive(Clone)]
+struct ExternalScan {
+    approved_directory: PathBuf,
+    project_roots: Vec<PathBuf>,
+}
+
+impl ExternalScan {
+    fn allows(&self, snapshot: &dyn BatchSnapshot, canonical: &Path) -> bool {
+        if self
+            .project_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            return true;
+        }
+        let directory = canonical.parent().unwrap_or_else(|| Path::new("/"));
+        // The initial check can approve a scope once. Keep that approval
+        // for the scan while honoring an explicit deny of it or a descendant.
+        snapshot.external_directory_mode(&self.approved_directory) != Mode::Deny
+            && (directory == self.approved_directory
+                || snapshot.external_directory_mode(directory) != Mode::Deny)
+    }
+}
+
+#[derive(Clone)]
+enum ScanPermission {
+    Compiled {
+        source: PolicySource,
+        snapshot: Option<Arc<dyn BatchSnapshot>>,
+        initial_generation: u64,
+        workdir: PathBuf,
+        canonical_workdir: Option<PathBuf>,
+        external: Option<ExternalScan>,
+    },
+    Direct(Arc<dyn Fn(&Resource) -> Mode + Send + Sync>),
+}
+
+impl ScanPermission {
+    async fn new(
+        source: Option<PolicySource>,
+        plane: &hya_tool::PermissionPlane,
+        workdir: &Path,
+        external: Option<ExternalScan>,
+    ) -> Self {
+        if let Some(source) = source
+            && let Some(snapshot) = source()
+        {
+            return Self::Compiled {
+                source,
+                initial_generation: snapshot.generation(),
+                snapshot: Some(snapshot),
+                workdir: workdir.to_path_buf(),
+                canonical_workdir: PermissionPolicy::resolve_subject_path(workdir),
+                external,
+            };
+        }
+        Self::Direct(Arc::new(plane.grep_resource_check().await))
+    }
+
+    fn refresh(&mut self) -> bool {
+        if let Self::Compiled {
+            source, snapshot, ..
+        } = self
+        {
+            let previous = snapshot.as_ref().map(|snapshot| snapshot.generation());
+            *snapshot = source();
+            return previous != snapshot.as_ref().map(|snapshot| snapshot.generation());
+        }
+        false
+    }
+
+    fn allows_file(&self, path: &Path, canonical: &Path, explicit: bool) -> bool {
+        let (mode, allow_once) = match self {
+            Self::Compiled {
+                snapshot: Some(snapshot),
+                initial_generation,
+                workdir,
+                canonical_workdir,
+                external,
+                ..
+            } => {
+                if external
+                    .as_ref()
+                    .is_some_and(|external| !external.allows(snapshot.as_ref(), canonical))
+                {
+                    return false;
+                }
+                (
+                    snapshot.grep_path_mode(
+                        path,
+                        Some(canonical),
+                        workdir,
+                        canonical_workdir.as_deref(),
+                    ),
+                    explicit && snapshot.generation() == *initial_generation,
+                )
+            }
+            Self::Compiled { snapshot: None, .. } => return false,
+            Self::Direct(check) => {
+                let mode = check(&file_resource(path));
+                // The descriptor is opened at this resolved path. Include that
+                // spelling even if the original path has since been replaced.
+                let canonical_mode = if path == canonical {
+                    mode
+                } else {
+                    check(&file_resource(canonical))
+                };
+                if mode == Mode::Deny || canonical_mode == Mode::Deny {
+                    return false;
+                }
+                (mode, explicit)
+            }
+        };
+        mode == Mode::Allow || (allow_once && mode == Mode::Ask)
+    }
+
+    fn denies_subtree(&self, directory: &Path) -> bool {
+        match self {
+            Self::Compiled {
+                snapshot: Some(snapshot),
+                workdir,
+                ..
+            } => snapshot.denies_grep_subtree(directory, workdir),
+            Self::Compiled { snapshot: None, .. } => true,
+            Self::Direct(_) => false,
+        }
+    }
+}
+
 struct SearchRequest {
-    permission: PermissionPlane,
+    permission: ScanPermission,
+    scope: Vec<PathBuf>,
     search_root: PathBuf,
-    explicit_file: Option<PathBuf>,
+    explicit_file: Option<(PathBuf, PathBuf)>,
     ignore_base: PathBuf,
     glob: Option<String>,
     matcher: Regex,
@@ -483,15 +664,17 @@ struct SearchRequest {
     limit: usize,
     context: usize,
     cancel: CancellationToken,
-    runtime: Handle,
 }
 
 impl SearchRequest {
-    fn allows_file(&self, path: &Path) -> bool {
-        self.runtime.block_on(
-            self.permission
-                .is_resource_allowed(Action::Grep, &file_resource(path)),
-        )
+    fn candidate(&self, path: &Path) -> Option<PathBuf> {
+        let canonical = fs::canonicalize(path.parent()?)
+            .ok()?
+            .join(path.file_name()?);
+        self.scope
+            .iter()
+            .any(|root| canonical.starts_with(root))
+            .then_some(canonical)
     }
 
     fn check_cancel(&self) -> Result<(), SearchError> {
@@ -502,19 +685,46 @@ impl SearchRequest {
     }
 }
 
+struct FileHit {
+    path: PathBuf,
+    canonical: PathBuf,
+    explicit: bool,
+    file: FileMatches,
+    count: usize,
+    truncated: bool,
+}
+
+struct ScanWarning {
+    path: PathBuf,
+    canonical: PathBuf,
+    explicit: bool,
+    text: String,
+}
+
 #[derive(Default)]
 struct SearchResult {
-    matches: Vec<(PathBuf, FileMatches)>,
+    matches: Vec<FileHit>,
     total: usize,
     truncated: bool,
-    warnings: Vec<String>,
+    warnings: Vec<ScanWarning>,
 }
 
 impl SearchResult {
-    fn retain(&mut self, path: PathBuf, mut file: FileMatches, request: &SearchRequest) {
+    fn retain(&mut self, scan: FileScan, request: &SearchRequest) {
+        let FileScan {
+            path,
+            canonical,
+            explicit,
+            scan,
+            ..
+        } = scan;
+        let mut file = scan.file;
         if file.oversized {
-            push_bounded_warning(
+            push_scan_warning(
                 &mut self.warnings,
+                &path,
+                &canonical,
+                explicit,
                 format!(
                     "Skipping oversized logical line in {} (limit {} bytes)",
                     display_path(&path),
@@ -525,17 +735,38 @@ impl SearchResult {
         let remaining = request.limit - self.total;
         self.truncated = file.extra_match || file.matches.len() > remaining;
         file.matches.truncate(remaining);
-        self.total += file.matches.len();
+        let count = file.matches.len();
+        self.total += count;
         file.matches.retain(|line| *line <= file.display_lines);
         if let Some(last) = file.matches.last() {
             let end = last.saturating_add(request.context);
             file.rows.retain(|(line, _)| *line <= end);
             file.first_omitted = file.first_omitted.filter(|line| *line <= end);
-            self.matches.push((path, file));
         }
+        if count != 0 || self.truncated {
+            self.matches.push(FileHit {
+                path,
+                canonical,
+                explicit,
+                file,
+                count,
+                truncated: self.truncated,
+            });
+        }
+    }
+
+    fn filter_results(&mut self, permission: &ScanPermission) {
+        self.matches
+            .retain(|hit| permission.allows_file(&hit.path, &hit.canonical, hit.explicit));
+        self.warnings.retain(|warning| {
+            permission.allows_file(&warning.path, &warning.canonical, warning.explicit)
+        });
+        self.total = self.matches.iter().map(|hit| hit.count).sum();
+        self.truncated = self.matches.iter().any(|hit| hit.truncated);
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum SearchError {
     Cancelled,
     Io,
@@ -545,220 +776,216 @@ enum SearchError {
 async fn run_native_search(mut request: SearchRequest) -> Result<SearchResult, ToolError> {
     let cancel = request.cancel.clone();
     request.cancel = cancel.child_token();
-    let worker = tokio::task::spawn_blocking(move || search_blocking(request));
-    let joined = tokio::select! {
-        result = worker => result.map_err(|error| SearchError::Worker(error.to_string())),
+    let _cancel_on_drop = request.cancel.clone().drop_guard();
+    let mut pending = Some(request);
+    let mut search = None;
+    let receiver = scan_pool::schedule(move || {
+        if let Some(request) = pending.take() {
+            search = Some(Search::new(request)?);
+        }
+        let Some(search) = search.as_mut() else {
+            unreachable!("grep scan was initialized")
+        };
+        search.advance()
+    });
+    let result = tokio::select! {
+        result = receiver => result.map_err(|error| SearchError::Worker(error.to_string())),
         _ = cancel.cancelled() => return Err(ToolError::Cancelled),
     };
-    match joined {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(SearchError::Cancelled)) | Err(SearchError::Cancelled) => Err(ToolError::Cancelled),
-        Ok(Err(SearchError::Io)) | Err(SearchError::Io) => Err(ToolError::Other(
-            "grep worker failed while reading".to_string(),
-        )),
-        Ok(Err(SearchError::Worker(error))) | Err(SearchError::Worker(error)) => {
+    match result.and_then(|result| result) {
+        Ok(result) => Ok(result),
+        Err(SearchError::Cancelled) => Err(ToolError::Cancelled),
+        Err(SearchError::Io) => Err(ToolError::Other("grep worker failed while reading".into())),
+        Err(SearchError::Worker(error)) => {
             Err(ToolError::Other(format!("grep worker failed: {error}")))
         }
     }
 }
 
-fn search_blocking(request: SearchRequest) -> Result<SearchResult, SearchError> {
-    request.check_cancel()?;
-    let mut result = SearchResult::default();
-    let mut rules = IgnoreRules::from_ancestor(
-        &request.ignore_base,
-        &request.search_root,
-        &request,
-        &mut result.warnings,
-    )?;
-    let glob = request
-        .glob
-        .as_deref()
-        .map(|pattern| Glob::new(pattern, &request));
-    if let Some(path) = request.explicit_file.as_ref() {
-        rules.load_directory(&request.search_root, &request, &mut result.warnings)?;
-        if !rules.matches(path, false, &request)?
-            && glob
-                .as_ref()
-                .is_none_or(|glob| glob.allows(path, &request.search_root))
+struct DirectoryScan {
+    path: PathBuf,
+    canonical: PathBuf,
+    entries: Option<fs::ReadDir>,
+    sorted: BTreeMap<OsString, fs::DirEntry>,
+    inherited_rule_count: usize,
+}
+
+struct Search {
+    request: SearchRequest,
+    glob: Option<Glob>,
+    result: SearchResult,
+    rules: IgnoreRules,
+    directories: Vec<DirectoryScan>,
+    file: Option<FileScan>,
+}
+
+impl Search {
+    fn new(mut request: SearchRequest) -> Result<Self, SearchError> {
+        request.check_cancel()?;
+        request.permission.refresh();
+        let mut search = Self {
+            glob: request
+                .glob
+                .as_deref()
+                .map(|pattern| Glob::new(pattern, &request)),
+            request,
+            result: SearchResult::default(),
+            rules: IgnoreRules::default(),
+            directories: Vec::new(),
+            file: None,
+        };
+        let request = &search.request;
+        if request.explicit_file.is_none()
+            && request.permission.denies_subtree(&request.search_root)
         {
-            let file = scan_file(
-                path,
-                &request,
-                &request.matcher,
-                request.block_matcher.as_ref(),
-            )?;
-            result.retain(path.clone(), file, &request);
+            return Ok(search);
         }
-    } else {
-        thread::scope(|scope| {
-            let mut scans = ScanQueue::new(scope, &request);
-            let walked = visit_directory(
+        search.rules = IgnoreRules::from_ancestor(
+            &request.ignore_base,
+            &request.search_root,
+            request,
+            &mut search.result.warnings,
+        )?;
+        if let Some((path, canonical)) = &request.explicit_file {
+            search.rules.load_directory(
                 &request.search_root,
-                &mut rules,
-                glob.as_ref(),
-                &request,
-                &mut result,
-                &mut scans,
-            );
-            let completed = walked.and_then(|()| {
-                while scans.pending > 0 && !result.truncated {
-                    scans.retain_next(&request, &mut result)?;
-                }
-                Ok(())
-            });
-            // Cancel speculative reads before joining the workers. The caller's
-            // token is the parent and stays active for result rendering.
-            drop(scans);
-            request.cancel.cancel();
-            completed
-        })?;
+                request,
+                &mut search.result.warnings,
+            )?;
+            if search.matches_file(path)? {
+                // The concrete path was already authorized by the interactive
+                // assert, which can approve an explicit file once.
+                search.file = FileScan::open(path.clone(), canonical.clone(), true, request);
+            }
+        } else {
+            search.enter_directory(request.search_root.clone())?;
+        }
+        Ok(search)
     }
-    Ok(result)
-}
 
-type ScannedFile = Result<(PathBuf, FileMatches), SearchError>;
+    fn enter_directory(&mut self, path: PathBuf) -> Result<(), SearchError> {
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            return Ok(());
+        };
+        if !self
+            .request
+            .scope
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            return Ok(());
+        }
+        let inherited_rule_count = self.rules.rules.len();
+        self.rules
+            .load_directory(&path, &self.request, &mut self.result.warnings)?;
+        self.directories.push(DirectoryScan {
+            path,
+            entries: fs::read_dir(&canonical).ok(),
+            canonical,
+            sorted: BTreeMap::new(),
+            inherited_rule_count,
+        });
+        Ok(())
+    }
 
-struct ScanWorker {
-    paths: SyncSender<PathBuf>,
-    files: Receiver<ScannedFile>,
-}
+    fn matches_file(&self, path: &Path) -> Result<bool, SearchError> {
+        Ok(!self.rules.matches(path, false, &self.request)?
+            && self
+                .glob
+                .as_ref()
+                .is_none_or(|glob| glob.allows(path, &self.request.search_root)))
+    }
 
-struct ScanQueue {
-    workers: Vec<ScanWorker>,
-    next: usize,
-    pending: usize,
-}
+    fn refresh_policy(&mut self) -> bool {
+        if self.request.permission.refresh() {
+            self.result.filter_results(&self.request.permission);
+            return true;
+        }
+        false
+    }
 
-impl ScanQueue {
-    fn new<'scope, 'env>(
-        scope: &'scope thread::Scope<'scope, 'env>,
-        request: &'scope SearchRequest,
-    ) -> Self {
-        let count = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(MAX_SCAN_WORKERS);
-        let workers = (0..count)
-            .map(|_| {
-                let (paths, jobs) = sync_channel::<PathBuf>(SCAN_AHEAD_PER_WORKER);
-                let (results, files) = sync_channel(SCAN_AHEAD_PER_WORKER);
-                scope.spawn(move || {
-                    // Each regex clone has its own search cache.
-                    let matcher = request.matcher.clone();
-                    let block_matcher = request.block_matcher.clone();
-                    for path in jobs {
-                        if request.cancel.is_cancelled() {
-                            break;
-                        }
-                        let file = if request.allows_file(&path) {
-                            scan_file(&path, request, &matcher, block_matcher.as_ref())
-                        } else {
-                            Ok(FileMatches::default())
-                        };
-                        if results.send(file.map(|file| (path, file))).is_err() {
-                            break;
+    fn advance(&mut self) -> Poll<Result<SearchResult, SearchError>> {
+        self.refresh_policy();
+        if self.file.as_ref().is_some_and(|file| {
+            !self
+                .request
+                .permission
+                .allows_file(&file.path, &file.canonical, file.explicit)
+        }) {
+            self.file = None;
+        }
+        for _ in 0..SCAN_STEPS_PER_TURN {
+            self.request.check_cancel()?;
+            if self.result.truncated {
+                break;
+            }
+            if let Some(file) = &mut self.file {
+                if file.advance(&self.request) {
+                    let Some(mut file) = self.file.take() else {
+                        unreachable!("finished grep file")
+                    };
+                    file.scan.finish_partial(true, &self.request);
+                    // A lookahead match can end the scan. Free any slots
+                    // revoked during this turn before applying the limit.
+                    let can_truncate = file.scan.file.extra_match
+                        || file.scan.file.matches.len() > self.request.limit - self.result.total;
+                    if !can_truncate
+                        || !self.refresh_policy()
+                        || self.request.permission.allows_file(
+                            &file.path,
+                            &file.canonical,
+                            file.explicit,
+                        )
+                    {
+                        self.result.retain(file, &self.request);
+                    }
+                }
+                continue;
+            }
+
+            let Some(directory) = self.directories.last_mut() else {
+                break;
+            };
+            if let Some(entries) = &mut directory.entries {
+                match entries.next() {
+                    Some(Ok(entry)) => {
+                        let name = entry.file_name();
+                        if !name.as_encoded_bytes().starts_with(b".") {
+                            directory.sorted.insert(name, entry);
                         }
                     }
-                });
-                ScanWorker { paths, files }
-            })
-            .collect();
-        Self {
-            workers,
-            next: 0,
-            pending: 0,
-        }
-    }
+                    Some(Err(_)) => {}
+                    None => directory.entries = None,
+                }
+                continue;
+            }
 
-    fn submit(
-        &mut self,
-        path: PathBuf,
-        request: &SearchRequest,
-        result: &mut SearchResult,
-    ) -> Result<(), SearchError> {
-        if self.pending == self.workers.len() * SCAN_AHEAD_PER_WORKER {
-            self.retain_next(request, result)?;
+            let Some((name, entry)) = directory.sorted.pop_first() else {
+                self.rules.rules.truncate(directory.inherited_rule_count);
+                self.directories.pop();
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = directory.path.join(&name);
+            let canonical = directory.canonical.join(name);
+            if file_type.is_dir() {
+                if !self.request.permission.denies_subtree(&path)
+                    && !self.rules.matches(&path, true, &self.request)?
+                {
+                    self.enter_directory(path)?;
+                }
+            } else if file_type.is_file() && self.matches_file(&path)? {
+                self.file = FileScan::open(path, canonical, false, &self.request);
+            }
         }
-        if !result.truncated {
-            let worker = (self.next + self.pending) % self.workers.len();
-            self.workers[worker]
-                .paths
-                .send(path)
-                .map_err(|_| self.disconnected(request))?;
-            self.pending += 1;
-        }
-        Ok(())
-    }
-
-    fn retain_next(
-        &mut self,
-        request: &SearchRequest,
-        result: &mut SearchResult,
-    ) -> Result<(), SearchError> {
-        request.check_cancel()?;
-        let (path, file) = self.workers[self.next]
-            .files
-            .recv()
-            .map_err(|_| self.disconnected(request))??;
-        self.next = (self.next + 1) % self.workers.len();
-        self.pending -= 1;
-        result.retain(path, file, request);
-        Ok(())
-    }
-
-    fn disconnected(&self, request: &SearchRequest) -> SearchError {
-        if request.cancel.is_cancelled() {
-            SearchError::Cancelled
+        if self.result.truncated || (self.file.is_none() && self.directories.is_empty()) {
+            Poll::Ready(Ok(std::mem::take(&mut self.result)))
         } else {
-            SearchError::Worker("scan channel disconnected".into())
+            Poll::Pending
         }
     }
-}
-
-fn visit_directory(
-    directory: &Path,
-    rules: &mut IgnoreRules,
-    glob: Option<&Glob>,
-    request: &SearchRequest,
-    result: &mut SearchResult,
-    scans: &mut ScanQueue,
-) -> Result<(), SearchError> {
-    request.check_cancel()?;
-    let inherited_rule_count = rules.rules.len();
-    rules.load_directory(directory, request, &mut result.warnings)?;
-    let mut sorted = Vec::new();
-    if let Ok(entries) = fs::read_dir(directory) {
-        for entry in entries.flatten() {
-            request.check_cancel()?;
-            let name = entry.file_name();
-            if !name.as_encoded_bytes().starts_with(b".") {
-                sorted.push((name, entry));
-            }
-        }
-    }
-    sorted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    for (_, entry) in sorted {
-        request.check_cancel()?;
-        if result.truncated {
-            break;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            if !rules.matches(&path, true, request)? {
-                visit_directory(&path, rules, glob, request, result, scans)?;
-            }
-        } else if file_type.is_file()
-            && !rules.matches(&path, false, request)?
-            && glob.is_none_or(|glob| glob.allows(&path, &request.search_root))
-        {
-            scans.submit(path, request, result)?;
-        }
-    }
-    rules.rules.truncate(inherited_rule_count);
-    Ok(())
 }
 
 #[derive(Default)]
@@ -787,9 +1014,8 @@ impl FileMatches {
     }
 }
 
-struct LineScan<'a> {
-    request: &'a SearchRequest,
-    matcher: &'a Regex,
+#[derive(Default)]
+struct LineScan {
     file: FileMatches,
     before: VecDeque<(usize, Option<String>)>,
     // The matcher splits at lone CRs. Display retains embedded CRs in an
@@ -799,20 +1025,23 @@ struct LineScan<'a> {
     row_bytes: usize,
 }
 
-impl LineScan<'_> {
-    fn visit(&mut self, bytes: Option<&[u8]>, end: LineEnd) {
+impl LineScan {
+    fn visit(&mut self, bytes: Option<&[u8]>, end: LineEnd, request: &SearchRequest) {
         self.line += 1;
         self.file.oversized |= bytes.is_none();
+        if self.display_complete(request) {
+            return;
+        }
         let text = bytes.map(String::from_utf8_lossy);
         if !self.file.extra_match
             && text
                 .as_deref()
-                .is_some_and(|text| self.matcher.is_match(text))
+                .is_some_and(|text| request.matcher.is_match(text))
         {
-            if self.file.matches.len() < self.request.limit {
+            if self.file.matches.len() < request.limit {
                 self.file.matches.push(self.line);
                 for (line, text) in self.before.drain(..) {
-                    if line + self.request.context >= self.line {
+                    if line + request.context >= self.line {
                         self.file.add_row(line, text, &mut self.row_bytes);
                     }
                 }
@@ -838,29 +1067,32 @@ impl LineScan<'_> {
             if end == LineEnd::Cr {
                 return;
             }
-            self.finish_partial(end == LineEnd::Eof);
+            self.finish_partial(end == LineEnd::Eof, request);
         } else {
-            self.display_line(text);
+            self.display_line(text, request);
         }
     }
 
-    fn finish_partial(&mut self, eof: bool) {
+    fn finish_partial(&mut self, eof: bool, request: &SearchRequest) {
         if let Some(row) = self.partial_row.take() {
-            self.display_line(row.as_deref().map(|row| {
-                let row = if eof {
-                    row.strip_suffix(b"\r").unwrap_or(row)
-                } else {
-                    row
-                };
-                String::from_utf8_lossy(row)
-            }));
+            self.display_line(
+                row.as_deref().map(|row| {
+                    let row = if eof {
+                        row.strip_suffix(b"\r").unwrap_or(row)
+                    } else {
+                        row
+                    };
+                    String::from_utf8_lossy(row)
+                }),
+                request,
+            );
         }
     }
 
-    fn display_line(&mut self, text: Option<Cow<'_, str>>) {
+    fn display_line(&mut self, text: Option<Cow<'_, str>>, request: &SearchRequest) {
         self.file.display_lines += 1;
         let line = self.file.display_lines;
-        let context = self.request.context;
+        let context = request.context;
         let matches = &self.file.matches;
         let include = if line == self.line {
             matches.last().is_some_and(|last| line <= last + context)
@@ -885,115 +1117,143 @@ impl LineScan<'_> {
         }
     }
 
-    fn display_complete(&self) -> bool {
+    fn display_complete(&self, request: &SearchRequest) -> bool {
         self.file.extra_match
             && self
                 .file
                 .matches
                 .last()
-                .is_some_and(|last| self.file.display_lines >= last + self.request.context)
+                .is_some_and(|last| self.file.display_lines >= last + request.context)
     }
 }
 
-fn scan_file(
-    path: &Path,
-    request: &SearchRequest,
-    matcher: &Regex,
-    block_matcher: Option<&regex::bytes::Regex>,
-) -> Result<FileMatches, SearchError> {
-    request.check_cancel()?;
-    let mut scan = LineScan {
-        request,
-        matcher,
-        file: FileMatches::default(),
-        before: VecDeque::new(),
-        partial_row: None,
-        line: 0,
-        row_bytes: 0,
-    };
-    if binary_extension(path) {
-        return Ok(scan.file);
-    }
-    let Ok(file) = File::open(path) else {
-        return Ok(scan.file);
-    };
-    let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, file);
-    let Ok(sample) = reader.fill_buf() else {
-        return Ok(scan.file);
-    };
-    if is_binary(&sample[..sample.len().min(4096)]) {
-        return Ok(scan.file);
+struct FileScan {
+    path: PathBuf,
+    canonical: PathBuf,
+    explicit: bool,
+    reader: BufReader<File>,
+    scan: LineScan,
+    line: Vec<u8>,
+    oversized: bool,
+    trailing_cr: bool,
+}
+
+impl FileScan {
+    fn open(
+        path: PathBuf,
+        canonical: PathBuf,
+        explicit: bool,
+        request: &SearchRequest,
+    ) -> Option<Self> {
+        if binary_extension(&path) || !request.permission.allows_file(&path, &canonical, explicit) {
+            return None;
+        }
+        let mut reader = BufReader::with_capacity(BUFFER_BYTES, open_regular(&canonical)?);
+        let sample = reader.fill_buf().ok()?;
+        if is_binary(&sample[..sample.len().min(4096)]) {
+            return None;
+        }
+        Some(Self {
+            path,
+            canonical,
+            explicit,
+            reader,
+            scan: LineScan::default(),
+            line: Vec::new(),
+            oversized: false,
+            trailing_cr: false,
+        })
     }
 
-    let mut line = Vec::new();
-    loop {
-        request.check_cancel()?;
-        let Ok(buffer) = reader.fill_buf() else {
-            break;
+    /// Process one buffer fill, carrying a partial logical line across turns.
+    fn advance(&mut self, request: &SearchRequest) -> bool {
+        let Ok(mut chunk) = self.reader.fill_buf() else {
+            return true;
         };
-        if buffer.is_empty() {
-            break;
+        let consumed = chunk.len();
+        let scan = &mut self.scan;
+        if self.trailing_cr {
+            let end = if let Some(rest) = chunk.strip_prefix(b"\n") {
+                chunk = rest;
+                LineEnd::Lf
+            } else {
+                LineEnd::Cr
+            };
+            scan.visit((!self.oversized).then_some(&self.line), end, request);
+            self.line.clear();
+            self.oversized = false;
+            self.trailing_cr = false;
         }
-        // A CR at the end of a fill needs lookahead to consume a possible LF.
-        let safe = buffer.strip_suffix(b"\r").unwrap_or(buffer);
-        if let Some(end) = safe.iter().rposition(|byte| matches!(*byte, b'\n' | b'\r')) {
-            let block = &buffer[..=end];
-            if !scan.display_complete() {
-                let fast_negative = scan.line == scan.file.display_lines
-                    && block_matcher.is_some_and(|matcher| {
-                        (request.ascii_literal || std::str::from_utf8(block).is_ok())
-                            && !matcher.is_match(block)
-                    })
-                    && (!block.contains(&b'\r')
-                        || (block.last() != Some(&b'\r')
-                            && !block
-                                .windows(2)
-                                .any(|pair| pair[0] == b'\r' && pair[1] != b'\n')));
-                if fast_negative {
-                    let lines = block.iter().filter(|&&byte| byte == b'\n').count();
-                    scan.line += lines;
-                    scan.file.display_lines += lines;
-                } else {
-                    let mut remaining = block;
-                    while let Some(index) = remaining
-                        .iter()
-                        .position(|byte| matches!(*byte, b'\n' | b'\r'))
-                    {
-                        let crlf = remaining[index..].starts_with(b"\r\n");
-                        let end = if remaining[index] == b'\n' || crlf {
-                            LineEnd::Lf
-                        } else {
-                            LineEnd::Cr
-                        };
-                        scan.visit(Some(&remaining[..index]), end);
-                        remaining = &remaining[index + 1 + usize::from(crlf)..];
-                        if scan.display_complete() {
-                            break;
-                        }
-                    }
-                }
+        if consumed == 0 {
+            if self.oversized || !self.line.is_empty() {
+                scan.visit(
+                    (!self.oversized).then_some(&self.line),
+                    LineEnd::Eof,
+                    request,
+                );
             }
-            reader.consume(end + 1);
+            return true;
+        }
+
+        let (safe, trailing_cr) = match chunk.strip_suffix(b"\r") {
+            Some(safe) => (safe, true),
+            None => (chunk, false),
+        };
+        self.trailing_cr = trailing_cr;
+        let block_end = memrchr2(b'\r', b'\n', safe).map_or(0, |end| end + 1);
+        let (mut block, rest) = safe.split_at(block_end);
+        let fast_negative = !block.is_empty()
+            && self.line.is_empty()
+            && !self.oversized
+            && scan.line == scan.file.display_lines
+            && request.block_matcher.as_ref().is_some_and(|matcher| {
+                (request.ascii_literal || std::str::from_utf8(block).is_ok())
+                    && !matcher.is_match(block)
+            })
+            && (!block.contains(&b'\r')
+                || (block.last() != Some(&b'\r')
+                    && !block
+                        .windows(2)
+                        .any(|pair| pair[0] == b'\r' && pair[1] != b'\n')));
+        if fast_negative {
+            let lines = memchr::memchr_iter(b'\n', block).count();
+            scan.line += lines;
+            scan.file.display_lines += lines;
         } else {
-            match read_bounded_line(
-                &mut reader,
-                &mut line,
-                MAX_GREP_LOGICAL_LINE_BYTES,
-                &request.cancel,
-            ) {
-                Ok(StreamLine::Retained(end)) if !scan.display_complete() => {
-                    scan.visit(Some(&line), end)
+            while let Some(index) = memchr2(b'\r', b'\n', block) {
+                let crlf = block[index..].starts_with(b"\r\n");
+                let end = if block[index] == b'\n' || crlf {
+                    LineEnd::Lf
+                } else {
+                    LineEnd::Cr
+                };
+                let bytes = &block[..index];
+                if self.line.is_empty() && !self.oversized {
+                    scan.visit(Some(bytes), end, request);
+                } else {
+                    append_scan_line(&mut self.line, bytes, &mut self.oversized);
+                    scan.visit((!self.oversized).then_some(&self.line), end, request);
+                    self.line.clear();
+                    self.oversized = false;
                 }
-                Ok(StreamLine::Retained(_)) => {}
-                Ok(StreamLine::Oversized(end)) if !scan.display_complete() => scan.visit(None, end),
-                Ok(StreamLine::Oversized(_)) => scan.file.oversized = true,
-                Ok(StreamLine::Eof) | Err(SearchError::Io) => break,
-                Err(error) => return Err(error),
+                block = &block[index + 1 + usize::from(crlf)..];
             }
+        }
+        append_scan_line(&mut self.line, rest, &mut self.oversized);
+        self.reader.consume(consumed);
+        false
+    }
+}
+
+fn append_scan_line(line: &mut Vec<u8>, bytes: &[u8], oversized: &mut bool) {
+    if !*oversized {
+        if line.len() + bytes.len() <= MAX_GREP_LOGICAL_LINE_BYTES {
+            line.extend_from_slice(bytes);
+        } else {
+            *oversized = true;
+            line.clear();
         }
     }
-    scan.finish_partial(true);
-    Ok(scan.file)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1005,76 +1265,115 @@ enum LineEnd {
 
 enum StreamLine {
     Eof,
-    Retained(LineEnd),
-    Oversized(LineEnd),
+    Retained,
+    Oversized,
 }
 
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
+fn read_ignore_line(
+    reader: &mut impl BufRead,
     retained: &mut Vec<u8>,
-    max_bytes: usize,
     cancel: &CancellationToken,
 ) -> Result<StreamLine, SearchError> {
     retained.clear();
-    let mut saw_bytes = false;
-    let mut oversized = false;
     loop {
         if cancel.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
         let buffer = reader.fill_buf().map_err(|_| SearchError::Io)?;
         if buffer.is_empty() {
-            if !saw_bytes {
-                return Ok(StreamLine::Eof);
-            }
-            return Ok(if oversized {
-                StreamLine::Oversized(LineEnd::Eof)
+            return Ok(if retained.is_empty() {
+                StreamLine::Eof
             } else {
-                StreamLine::Retained(LineEnd::Eof)
+                StreamLine::Retained
             });
         }
-
-        let delimiter = buffer
-            .iter()
-            .position(|byte| matches!(*byte, b'\n' | b'\r'));
+        let delimiter = memchr2(b'\r', b'\n', buffer);
         let content_end = delimiter.unwrap_or(buffer.len());
-        if delimiter.is_some() || content_end > 0 {
-            saw_bytes = true;
+        if retained.len() + content_end > MAX_IGNORE_LINE_BYTES {
+            return Ok(StreamLine::Oversized);
         }
-        if !oversized {
-            if retained.len().saturating_add(content_end) <= max_bytes {
-                retained.extend_from_slice(&buffer[..content_end]);
-            } else {
-                oversized = true;
-                retained.clear();
-            }
-        }
+        retained.extend_from_slice(&buffer[..content_end]);
 
         let Some(delimiter) = delimiter else {
             let consumed = buffer.len();
             reader.consume(consumed);
             continue;
         };
-        let delimiter_is_cr = buffer[delimiter] == b'\r';
+        let cr = buffer[delimiter] == b'\r';
         reader.consume(delimiter + 1);
-        let mut end = LineEnd::Lf;
-        if delimiter_is_cr {
-            if cancel.is_cancelled() {
-                return Err(SearchError::Cancelled);
-            }
-            let next = reader.fill_buf().map_err(|_| SearchError::Io)?;
-            if next.first() == Some(&b'\n') {
-                reader.consume(1);
-            } else {
-                end = LineEnd::Cr;
-            }
+        if cr && reader.fill_buf().map_err(|_| SearchError::Io)?.first() == Some(&b'\n') {
+            reader.consume(1);
         }
-        return Ok(if oversized {
-            StreamLine::Oversized(end)
-        } else {
-            StreamLine::Retained(end)
-        });
+        return Ok(StreamLine::Retained);
     }
+}
+
+fn open_regular(path: &Path) -> Option<File> {
+    #[cfg(unix)]
+    let file = open_without_symlinks(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        File::open(path).ok()?
+    };
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+#[cfg(unix)]
+fn open_without_symlinks(path: &Path) -> Option<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    #[cfg(target_os = "linux")]
+    {
+        let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: open_how is the kernel's integer-only parameter struct.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = FLAGS as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: openat2 receives a live NUL-terminated path and a valid open_how.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                &how,
+                size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: openat2 returns a new, uniquely owned descriptor on success.
+            return Some(unsafe { File::from_raw_fd(fd as libc::c_int) });
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+            return None;
+        }
+    }
+
+    let mut directory = File::open("/").ok()?;
+    let mut components = path.components().skip(1).peekable();
+    while let Some(component) = components.next() {
+        let name = CString::new(component.as_os_str().as_bytes()).ok()?;
+        let flags = FLAGS
+            | if components.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
+        // SAFETY: the NUL-terminated component and borrowed descriptor live through openat.
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: a successful openat returns a new, uniquely owned descriptor.
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    Some(directory)
 }
 
 fn binary_extension(path: &Path) -> bool {
@@ -1198,14 +1497,25 @@ fn bound_warnings(warnings: Vec<String>) -> Vec<String> {
     bounded
 }
 
-fn push_bounded_warning(warnings: &mut Vec<String>, warning: String) {
+fn push_scan_warning(
+    warnings: &mut Vec<ScanWarning>,
+    path: &Path,
+    canonical: &Path,
+    explicit: bool,
+    text: String,
+) {
     if warnings.len() >= MAX_WARNING_COUNT {
         return;
     }
-    let used = warnings.iter().map(String::len).sum::<usize>();
-    let remaining = MAX_WARNING_BYTES.saturating_sub(used);
+    let remaining =
+        MAX_WARNING_BYTES.saturating_sub(warnings.iter().map(|warning| warning.text.len()).sum());
     if remaining > 0 {
-        warnings.push(truncate_utf8(&warning, remaining));
+        warnings.push(ScanWarning {
+            path: path.to_path_buf(),
+            canonical: canonical.to_path_buf(),
+            explicit,
+            text: truncate_utf8(&text, remaining),
+        });
     }
 }
 
@@ -1227,7 +1537,7 @@ impl IgnoreRules {
         ancestor: &Path,
         target: &Path,
         request: &SearchRequest,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<ScanWarning>,
     ) -> Result<Self, SearchError> {
         let mut rules = Self::default();
         if target.starts_with(ancestor) {
@@ -1254,7 +1564,7 @@ impl IgnoreRules {
         &mut self,
         directory: &Path,
         request: &SearchRequest,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<ScanWarning>,
     ) -> Result<(), SearchError> {
         let cancel = &request.cancel;
         let relative = normalized_relative(directory, &request.ignore_base);
@@ -1264,28 +1574,28 @@ impl IgnoreRules {
                 return Err(SearchError::Cancelled);
             }
             let path = directory.join(name);
-            // Probe the entry without following symlinks. Only authorized
-            // ignore sources may be opened or read.
-            if fs::symlink_metadata(&path).is_err() || !request.allows_file(&path) {
+            if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
                 continue;
             }
-            let Ok(file) = File::open(&path) else {
+            let Some(canonical) = request.candidate(&path) else {
                 continue;
             };
-            let mut reader = BufReader::new(file);
+            if !request.permission.allows_file(&path, &canonical, false) {
+                continue;
+            }
+            let Some(file) = open_regular(&canonical) else {
+                continue;
+            };
+            let mut reader = BufReader::new(file.take(MAX_IGNORE_BYTES + 1));
             let mut line_bytes = Vec::new();
             let mut parsed = Vec::new();
             let mut skip_source = false;
+            let mut lines = 0;
             loop {
                 if cancel.is_cancelled() {
                     return Err(SearchError::Cancelled);
                 }
-                let line_kind = match read_bounded_line(
-                    &mut reader,
-                    &mut line_bytes,
-                    MAX_IGNORE_LINE_BYTES,
-                    cancel,
-                ) {
+                let line_kind = match read_ignore_line(&mut reader, &mut line_bytes, cancel) {
                     Ok(line) => line,
                     Err(SearchError::Cancelled) => return Err(SearchError::Cancelled),
                     Err(SearchError::Io) => {
@@ -1296,9 +1606,12 @@ impl IgnoreRules {
                 };
                 match line_kind {
                     StreamLine::Eof => break,
-                    StreamLine::Oversized(_) => {
-                        push_bounded_warning(
+                    StreamLine::Oversized => {
+                        push_scan_warning(
                             warnings,
+                            &path,
+                            &canonical,
+                            false,
                             format!(
                                 "Skipping oversized ignore file {} (limit {} bytes per rule)",
                                 display_path(&path),
@@ -1308,24 +1621,29 @@ impl IgnoreRules {
                         skip_source = true;
                         break;
                     }
-                    StreamLine::Retained(_) => {
+                    StreamLine::Retained => {
                         let Ok(line) = std::str::from_utf8(&line_bytes) else {
                             skip_source = true;
                             break;
                         };
+                        lines += 1;
+                        if lines > MAX_IGNORE_RULES || reader.get_ref().limit() == 0 {
+                            push_scan_warning(
+                                warnings,
+                                &path,
+                                &canonical,
+                                false,
+                                format!(
+                                    "Skipping oversized ignore file {} (limit {} bytes and {} lines)",
+                                    display_path(&path),
+                                    MAX_IGNORE_BYTES,
+                                    MAX_IGNORE_RULES,
+                                ),
+                            );
+                            skip_source = true;
+                            break;
+                        }
                         if let Some(rule) = parse_ignore_rule(line, relative_start) {
-                            if parsed.len() >= MAX_IGNORE_RULES {
-                                push_bounded_warning(
-                                    warnings,
-                                    format!(
-                                        "Skipping oversized ignore file {} (more than {} rules)",
-                                        display_path(&path),
-                                        MAX_IGNORE_RULES
-                                    ),
-                                );
-                                skip_source = true;
-                                break;
-                            }
                             parsed.push(rule);
                         }
                     }
@@ -1333,8 +1651,11 @@ impl IgnoreRules {
             }
             if !skip_source {
                 if self.rules.len().saturating_add(parsed.len()) > MAX_IGNORE_RULES {
-                    push_bounded_warning(
+                    push_scan_warning(
                         warnings,
+                        &path,
+                        &canonical,
+                        false,
                         format!(
                             "Skipping oversized ignore file {} (more than {} inherited rules)",
                             display_path(&path),
@@ -1618,14 +1939,22 @@ fn bracket_class_matches(pattern: &[u8], start: usize, value: u8) -> Option<(boo
 mod read_in_code_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::{hint::black_box, time::Instant};
+    use std::time::Instant;
+
+    async fn benchmark_request(dir: &Path) -> SearchRequest {
+        let plane = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![
+            hya_tool::Rule::new(Action::Grep, "*", Mode::Allow),
+        ]))
+        .0;
+        let mut request = request(dir);
+        request.permission = ScanPermission::Direct(Arc::new(plane.grep_resource_check().await));
+        request
+    }
 
     fn request(dir: &Path) -> SearchRequest {
         SearchRequest {
-            permission: PermissionPlane::new(hya_tool::PermissionRules::new(vec![
-                hya_tool::Rule::new(Action::Grep, "*", hya_tool::Mode::Allow),
-            ]))
-            .0,
+            permission: ScanPermission::Direct(Arc::new(|_| Mode::Allow)),
+            scope: vec![dir.canonicalize().unwrap()],
             search_root: dir.to_path_buf(),
             explicit_file: None,
             ignore_base: dir.to_path_buf(),
@@ -1636,53 +1965,320 @@ mod read_in_code_tests {
             limit: 500,
             context: 0,
             cancel: CancellationToken::new(),
-            runtime: Handle::current(),
+        }
+    }
+
+    async fn live_test_permission(
+        root: &Path,
+        external: Option<ExternalScan>,
+    ) -> (hya_tool::PermissionPlane, ScanPermission) {
+        use hya_tool::{PermissionPlane, PermissionRuleSpec, PermissionRules};
+        let roots = external.as_ref().map_or_else(
+            || vec![root.to_path_buf()],
+            |external| external.project_roots.clone(),
+        );
+        let base = PermissionPlane::new(PermissionRules::default())
+            .0
+            .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap())
+            .with_permission_workdir(root.to_path_buf())
+            .for_session(hya_proto::SessionId::new());
+        let (_, live) = base.compile_batch_with_scan(
+            &roots,
+            &[],
+            |mode| (0, mode, None),
+            hya_tool::project_scope::resolve_path,
+        );
+        let permission =
+            ScanPermission::new(Some(Arc::new(move || Some(live()))), &base, root, external).await;
+        (base, permission)
+    }
+
+    #[tokio::test]
+    async fn revoking_external_scope_blocks_opens_and_removes_hits_and_warnings() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = outside.path().join("search");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("00-hit"), "needle\n").unwrap();
+        std::fs::write(root.join(".ignore"), "#".repeat(MAX_IGNORE_LINE_BYTES + 1)).unwrap();
+        for index in 1..26 {
+            std::fs::write(root.join(format!("{index:02}-filler")), "").unwrap();
+        }
+        let late = root.join("99-hit");
+        std::fs::write(&late, "needle\n").unwrap();
+
+        let approved_directory = outside.path().canonicalize().unwrap();
+        let external = ExternalScan {
+            approved_directory: approved_directory.clone(),
+            project_roots: vec![workspace.path().canonicalize().unwrap()],
+        };
+        let (base, permission) = live_test_permission(workspace.path(), Some(external)).await;
+        let mut request = request(&root);
+        request.permission = permission;
+        let mut search = Search::new(request).unwrap();
+        assert!(search.advance().is_pending());
+        assert_eq!(search.result.total, 1);
+        assert_eq!(search.result.warnings.len(), 1);
+
+        base.replace_policy(
+            PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                deny: vec![format!(
+                    "ExternalDir({})",
+                    display_path(&approved_directory)
+                )],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let mut rendering_policy = search.request.permission.clone();
+        assert!(rendering_policy.refresh());
+        assert!(
+            FileScan::open(
+                late.clone(),
+                late.canonicalize().unwrap(),
+                false,
+                &SearchRequest {
+                    permission: rendering_policy.clone(),
+                    ..self::request(&root)
+                }
+            )
+            .is_none()
+        );
+        let mut retained = std::mem::take(&mut search.result);
+        retained.filter_results(&rendering_policy);
+        assert_eq!(retained.total, 0);
+        assert!(retained.warnings.is_empty());
+
+        let result = loop {
+            if let Poll::Ready(result) = search.advance() {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(result.total, 0);
+        assert!(result.matches.is_empty());
+        assert!(result.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_hit_frees_the_match_limit_for_a_later_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("00-revoked"), "needle\n").unwrap();
+        for index in 1..27 {
+            std::fs::write(root.join(format!("{index:02}-filler")), "").unwrap();
+        }
+        std::fs::write(root.join("99-public"), "needle\n").unwrap();
+        let (base, permission) = live_test_permission(root, None).await;
+        let mut request = request(root);
+        request.permission = permission;
+        request.limit = 1;
+        let mut search = Search::new(request).unwrap();
+        assert!(search.advance().is_pending());
+        assert_eq!(search.result.total, 1);
+        assert!(search.result.matches[0].path.ends_with("00-revoked"));
+
+        base.replace_policy(
+            PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                deny: vec!["Read(00-revoked)".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let result = loop {
+            if let Poll::Ready(result) = search.advance() {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(result.total, 1);
+        assert!(!result.truncated);
+        assert!(result.matches[0].path.ends_with("99-public"));
+    }
+
+    #[tokio::test]
+    async fn scan_refreshes_denies_before_open_and_filters_previous_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("00-revoked.txt"), "needle\n").unwrap();
+        std::fs::write(root.join("01-public.txt"), "needle\n").unwrap();
+        for index in 2..16 {
+            std::fs::write(root.join(format!("{index:02}-filler")), "").unwrap();
+        }
+        std::fs::write(root.join("99-revoked.txt"), "needle\n").unwrap();
+
+        let (base, permission) = live_test_permission(root, None).await;
+        let mut request = request(root);
+        request.permission = permission;
+        let mut search = Search::new(request).unwrap();
+        assert!(search.advance().is_pending());
+        assert_eq!(search.result.total, 2);
+
+        base.replace_policy(
+            PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                deny: vec!["Read(*revoked.txt)".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut result = loop {
+            if let Poll::Ready(result) = search.advance() {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(
+            result.total, 1,
+            "revoked hits and late candidates must be absent"
+        );
+        search.request.permission.refresh();
+        result.filter_results(&search.request.permission);
+        assert_eq!(result.total, 1);
+        assert!(result.matches[0].path.ends_with("01-public.txt"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn candidate_replaced_by_symlink_during_authorization_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate");
+        let secret = outside.path().join("secret");
+        std::fs::write(&candidate, "needle public").unwrap();
+        std::fs::write(&secret, "needle private").unwrap();
+        let mut request = request(dir.path());
+        request.permission = ScanPermission::Direct(Arc::new(move |_| {
+            std::fs::remove_file(&candidate).unwrap();
+            std::os::unix::fs::symlink(&secret, &candidate).unwrap();
+            Mode::Allow
+        }));
+        assert_eq!(run_native_search(request).await.unwrap().total, 0);
+    }
+
+    #[tokio::test]
+    async fn a_thousand_concurrent_greps_reuse_the_bounded_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "needle\n").unwrap();
+        let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let scans = (0..1000).map(|_| {
+            let threads = threads.clone();
+            let mut request = request(dir.path());
+            request.permission = ScanPermission::Direct(Arc::new(move |_| {
+                let current = std::thread::current();
+                assert_eq!(current.name(), Some("hya-scan"));
+                threads.lock().unwrap().insert(current.id());
+                Mode::Allow
+            }));
+            run_native_search(request)
+        });
+        let results = futures::future::join_all(scans).await;
+        assert!(results.into_iter().all(|result| result.unwrap().total == 1));
+        let workers = threads.lock().unwrap().len();
+        assert!(
+            (1..=scan_pool::worker_count()).contains(&workers),
+            "{workers} worker threads"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_grep_finishes_while_large_files_still_have_work() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let large = tempfile::tempdir().unwrap();
+        let small = tempfile::tempdir().unwrap();
+        // A large, sparse, single-line file must yield even before reaching a newline.
+        let large_file = large.path().join("file");
+        let mut file = File::create(&large_file).unwrap();
+        use std::io::Write as _;
+        file.write_all(&vec![b'x'; 4096]).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        std::fs::write(small.path().join("file"), "needle\n").unwrap();
+
+        let workers = scan_pool::worker_count();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        use std::sync::atomic::Ordering;
+        let large_scans: Vec<_> = (0..workers)
+            .map(|_| {
+                let gate = gate.clone();
+                let started = started.clone();
+                let finished = finished.clone();
+                let mut request = request(large.path());
+                request.permission = ScanPermission::Direct(Arc::new(move |_| {
+                    started.send(()).unwrap();
+                    let (open, ready) = &*gate;
+                    let (open, _) = ready
+                        .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| {
+                            !*open
+                        })
+                        .unwrap();
+                    assert!(*open, "test did not release the worker");
+                    Mode::Allow
+                }));
+                let mut search = Search::new(request).unwrap();
+                scan_pool::schedule(move || {
+                    search.advance().map(|result| {
+                        let result = result.unwrap();
+                        finished.fetch_add(1, Ordering::SeqCst);
+                        result
+                    })
+                })
+            })
+            .collect();
+        for _ in 0..workers {
+            tokio::time::timeout(Duration::from_secs(10), starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let mut search = Search::new(request(small.path())).unwrap();
+        let small_scan = scan_pool::schedule(move || {
+            search
+                .advance()
+                .map(|result| (result.unwrap(), finished.load(Ordering::SeqCst)))
+        });
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        let (result, large_finished) = small_scan.await.unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(
+            large_finished, 0,
+            "queued small grep must finish before the large scans"
+        );
+        for result in futures::future::join_all(large_scans).await {
+            assert_eq!(result.unwrap().total, 0);
         }
     }
 
     #[tokio::test]
-    #[ignore = "serial release baseline"]
+    #[ignore = "serial latency benchmark"]
     async fn read_in_code_grep_workers() {
         let empty = tempfile::tempdir().unwrap();
         let small = tempfile::tempdir().unwrap();
         for i in 0..32 {
             std::fs::write(small.path().join(format!("{i}.txt")), "haystack\nneedle\n").unwrap();
         }
-        let workers = thread::available_parallelism()
-            .unwrap()
-            .get()
-            .min(MAX_SCAN_WORKERS);
         for sample in 0..5 {
-            let mut queue = 0.;
-            let mut dispatch = 0.;
             let mut empty_walk = 0.;
             let mut small_walk = 0.;
             for _ in 0..100 {
-                let input = request(empty.path());
-                let t = Instant::now();
-                thread::scope(|scope| drop(black_box(ScanQueue::new(scope, &input))));
-                queue += t.elapsed().as_secs_f64();
-
-                let t = Instant::now();
-                tokio::task::spawn_blocking(|| black_box(())).await.unwrap();
-                dispatch += t.elapsed().as_secs_f64();
-
-                let input = request(empty.path());
+                let input = benchmark_request(empty.path()).await;
                 let t = Instant::now();
                 let result = run_native_search(input).await.unwrap();
                 empty_walk += t.elapsed().as_secs_f64();
                 assert!(result.matches.is_empty());
 
-                let input = request(small.path());
+                let input = benchmark_request(small.path()).await;
                 let t = Instant::now();
                 let result = run_native_search(input).await.unwrap();
                 small_walk += t.elapsed().as_secs_f64();
                 assert_eq!(result.matches.len(), 32);
             }
+            let workers = scan_pool::worker_count();
             println!(
-                "grep sample={sample} workers={workers} queue_us={:.3} dispatch_us={:.3} empty_us={:.3} small_us={:.3}",
-                queue * 1e4,
-                dispatch * 1e4,
+                "grep sample={sample} workers={workers} empty_us={:.3} small_us={:.3}",
                 empty_walk * 1e4,
                 small_walk * 1e4
             );

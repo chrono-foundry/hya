@@ -255,7 +255,13 @@ impl NestedTools for TurnNestedTools {
                 () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
                 result = permission.dispatch(generation, async {
                     let _permit = self.engine.stream_governor.leaf(&resolved, self.session, self.depth)?;
-                    staged_guard.scope(resolved.tool.execute(&ctx, std::mem::take(&mut input))).await
+                    staged_guard
+                        .scope(permission.execute_tool(
+                            resolved.tool.as_ref(),
+                            &ctx,
+                            std::mem::take(&mut input),
+                        ))
+                        .await
                 }) => result,
             };
             if let Some(result) = result {

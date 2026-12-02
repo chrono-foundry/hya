@@ -9,6 +9,8 @@ pub mod error;
 /// Minimal execution kernel.
 pub mod kernel;
 
+pub mod line_window;
 pub mod output_cap;
+pub mod scan_pool;
 
 pub use error::CoreError;

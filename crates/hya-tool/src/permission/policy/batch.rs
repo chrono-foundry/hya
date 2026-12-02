@@ -18,6 +18,72 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
         self.mode
     }
 
+    fn grep_path_mode(
+        &self,
+        path: &Path,
+        canonical: Option<&Path>,
+        workdir: &Path,
+        canonical_workdir: Option<&Path>,
+    ) -> Mode {
+        let resource = Resource::Path(path.to_string_lossy().into_owned());
+        let mut resolve = |candidate: &Path| {
+            let resolved = if candidate == workdir {
+                canonical_workdir
+            } else {
+                canonical
+            };
+            resolved.map(Path::to_path_buf).ok_or(Unresolved::Other)
+        };
+        let subject =
+            ResolvedSubject::resource(&Action::Grep, &resource, Some(workdir), &mut resolve);
+        self.decide(&subject)
+    }
+
+    fn external_directory_mode(&self, directory: &Path) -> Mode {
+        self.decide(&ResolvedSubject::canonical_directory(
+            Resource::Path(directory_pattern(directory)),
+            directory,
+        ))
+    }
+
+    fn denies_grep_subtree(&self, directory: &Path, workdir: &Path) -> bool {
+        if self.mode == PermissionModel::Danger
+            || (self.mode == PermissionModel::Bypass && self.bypass_ignores_deny)
+        {
+            return false;
+        }
+        self.policy
+            .deny
+            .for_action(&Action::Read)
+            .iter()
+            .chain(self.policy.deny.for_action(&Action::Grep))
+            .any(|rule| {
+                let Pattern::Glob(glob) = &rule.pattern else {
+                    return false;
+                };
+                let Some(prefix) = glob.pattern.strip_suffix("/**") else {
+                    return false;
+                };
+                if prefix.is_empty() || prefix.contains('*') {
+                    return false;
+                }
+                // Compare the same textual spellings as the glob matcher.
+                // Path::starts_with would normalize separators in the rule.
+                let target = if glob.absolute {
+                    directory
+                } else if let Ok(relative) = directory.strip_prefix(workdir) {
+                    relative
+                } else {
+                    return false;
+                };
+                let target = target.to_string_lossy();
+                target == prefix
+                    || target
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+    }
+
     fn resolve_step(&self, calls: &[BatchInvocation<'_>], workdir: &Path) -> ResolvedStep {
         let mut paths =
             HashMap::<OsString, Result<PathBuf, Unresolved>>::with_capacity(calls.len());

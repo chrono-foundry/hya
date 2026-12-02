@@ -6,11 +6,13 @@
 //! [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], and coding output
 //! capping with zero hashline or `channel://` coupling.
 
-use std::fs;
-use std::io::Cursor;
+use std::collections::BinaryHeap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Cursor, Read as _};
 use std::path::Path;
 
 use super::media::{max_image_attachment_bytes, sniff_image_mime};
+use crate::line_window::{BUFFER_BYTES, read_line_window};
 use crate::output_cap::{
     cap_tool_output_with_policy, json_char_len, serialized_string_len,
     serialized_string_len_bounded, serialized_string_len_within,
@@ -152,20 +154,28 @@ fn read_path(
     limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
-    if fs::metadata(path)?.is_dir() {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() {
         return read_directory(path, title, offset, limit, cancel);
     }
 
-    let bytes = fs::read(path)?;
+    let mut reader = BufReader::with_capacity(BUFFER_BYTES, File::open(path)?);
+    let sample = reader.fill_buf()?;
+    let sample = &sample[..sample.len().min(8 * 1024)];
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    if let Some(mime) = sniff_image_mime(&bytes)
+    if let Some(mime) = sniff_image_mime(sample)
         && let Some(format) = ImageFormat::from_mime_type(mime)
     {
         let limit = max_image_attachment_bytes(mime);
-        let size = bytes.len();
-        if size > limit {
+        let mut size = metadata.len();
+        let mut bytes = Vec::new();
+        if size <= limit as u64 {
+            reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+            size = bytes.len() as u64;
+        }
+        if size > limit as u64 {
             return Ok(cap_tool_output_with_policy(
                 json!({
                     "title": title,
@@ -217,13 +227,26 @@ fn read_path(
         ));
     }
 
-    let content = std::str::from_utf8(&bytes).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })?;
-    format_text_result(title, &display_path(path), content, offset, limit)
+    let start = offset.unwrap_or(1) - 1;
+    let end = start.saturating_add(limit.unwrap_or(usize::MAX));
+    // The extra bytes leave a valid UTF-8 prefix larger than the output budget
+    // even when the capture ends in the middle of a multibyte character.
+    let window = read_line_window(&mut reader, start..end, MAX_CODING_OUTPUT_BYTES + 4, cancel)
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                ToolError::Cancelled
+            } else {
+                ToolError::Io(error)
+            }
+        })?;
+    format_text_page(
+        title,
+        &display_path(path),
+        &window.text,
+        window.total_lines,
+        offset,
+        limit,
+    )
 }
 
 fn reject_null_fields(input: &Value) -> Result<(), ToolError> {
@@ -245,7 +268,11 @@ fn read_directory(
     limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
-    let mut entries = Vec::new();
+    let start = offset.unwrap_or(1);
+    let page_limit = limit.unwrap_or(DEFAULT_DIRECTORY_LIMIT);
+    let keep = (start - 1).saturating_add(page_limit);
+    let mut entries = BinaryHeap::new();
+    let mut total = 0;
     for (i, entry) in fs::read_dir(dir)?.enumerate() {
         if i % 256 == 0 && cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -258,21 +285,24 @@ fn read_directory(
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             name.push('/');
         }
-        entries.push(name);
+        total += 1;
+        if entries.len() < keep {
+            entries.push(name);
+        } else if let Some(mut largest) = entries.peek_mut()
+            && name < *largest
+        {
+            *largest = name;
+        }
     }
-    entries.sort_unstable();
-    let total = entries.len();
-    let start = offset.unwrap_or(1);
     if total > 0 && start > total {
         return Err(ToolError::Input(format!(
             "offset {start} is out of range for directory ({total} entries)"
         )));
     }
-    let page_limit = limit.unwrap_or(DEFAULT_DIRECTORY_LIMIT);
     let selected: Vec<String> = entries
+        .into_sorted_vec()
         .into_iter()
-        .skip(start.saturating_sub(1))
-        .take(page_limit)
+        .skip(start - 1)
         .collect();
     let shown = selected.len();
     let end = if shown == 0 {
@@ -317,9 +347,31 @@ fn format_text_result(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Value, ToolError> {
-    let mut newlines = memchr_iter(b'\n', content.as_bytes());
-    let total_lines =
-        newlines.clone().count() + usize::from(!content.is_empty() && !content.ends_with('\n'));
+    let total_lines = memchr_iter(b'\n', content.as_bytes()).count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
+    let start_byte = offset.filter(|offset| *offset > 1).map_or(0, |offset| {
+        memchr_iter(b'\n', content.as_bytes())
+            .nth(offset - 2)
+            .map_or(content.len(), |end| end + 1)
+    });
+    format_text_page(
+        title,
+        display_target,
+        &content[start_byte..],
+        total_lines,
+        offset,
+        limit,
+    )
+}
+
+fn format_text_page(
+    title: &str,
+    display_target: &str,
+    content: &str,
+    total_lines: usize,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, ToolError> {
     let line_start = offset.unwrap_or(1);
     if total_lines > 0 && line_start > total_lines {
         return Err(ToolError::Input(format!(
@@ -366,15 +418,7 @@ fn format_text_result(
         ));
     }
 
-    let start_byte = if line_start == 1 {
-        0
-    } else {
-        // The range check above guarantees a separator before this line.
-        newlines
-            .nth(line_start - 2)
-            .map_or(content.len(), |end| end + 1)
-    };
-    let lines = content[start_byte..].split_terminator('\n');
+    let lines = content.split_terminator('\n');
 
     // Reserve room for outer JSON quotes and the worst-case serialized footer so
     // `cap_tool_output_with_policy` preserves the continuation notice intact.
@@ -459,4 +503,103 @@ fn format_text_result(
         }),
         ToolResultPolicy::Coding,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::io::{BufWriter, Write as _};
+
+    use super::*;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    fn allocation_change(allocated: usize, freed: usize) {
+        let _ = ALLOCATIONS.try_with(|state| {
+            if let Some((live, peak)) = state.get() {
+                let live = live.saturating_sub(freed) + allocated;
+                state.set(Some((live, peak.max(live))));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                allocation_change(layout.size(), 0);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            allocation_change(0, layout.size());
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let ptr = unsafe { System.realloc(ptr, layout, size) };
+            if !ptr.is_null() {
+                allocation_change(size, layout.size());
+            }
+            ptr
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    #[test]
+    fn paged_read_of_100_mib_keeps_less_than_512_kib_live() {
+        const FILE_BYTES: usize = 100 * 1024 * 1024;
+        const LINE_BYTES: usize = 128;
+        const TOTAL: usize = FILE_BYTES / LINE_BYTES;
+        const START: usize = TOTAL / 2 + 1;
+        const LIMIT: usize = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        let mut line = [b'x'; LINE_BYTES];
+        line[LINE_BYTES - 1] = b'\n';
+        let mut file = BufWriter::new(File::create(&path).unwrap());
+        let mut expected = String::new();
+        for number in 1..=TOTAL {
+            if (START..START + LIMIT).contains(&number) {
+                line[..8].copy_from_slice(format!("{number:08}").as_bytes());
+                expected.push_str(std::str::from_utf8(&line).unwrap());
+            } else {
+                line[..8].fill(b'x');
+            }
+            file.write_all(&line).unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        let cancel = CancellationToken::new();
+
+        ALLOCATIONS.set(Some((0, 0)));
+        let result = read_path(&path, "large.txt", Some(START), Some(LIMIT), &cancel);
+        let (_, peak) = ALLOCATIONS.replace(None).unwrap();
+        let result = result.unwrap();
+
+        assert!(peak < 512 * 1024, "peak live allocation: {peak} bytes");
+        println!("peak live allocation: {peak} bytes");
+        let end = START + LIMIT - 1;
+        assert_eq!(result["metadata"]["totalLines"], TOTAL);
+        assert_eq!(result["metadata"]["lineStart"], START);
+        assert_eq!(result["metadata"]["lineEnd"], end);
+        assert_eq!(result["metadata"]["nextOffset"], end + 1);
+        assert_eq!(
+            result["output"],
+            format!(
+                "{}\n\n[Showing lines {START}-{end} of {TOTAL}. Use offset={} to continue.]",
+                expected.trim_end_matches('\n'),
+                end + 1
+            )
+        );
+    }
 }

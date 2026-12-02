@@ -22,6 +22,7 @@ use crate::{CoreError, TurnBinding};
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
 type StepView = (u64, PermissionPlane, Option<Arc<dyn BatchSnapshot>>);
+type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
 type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ struct SessionPolicy {
     external_dirs: Vec<PathBuf>,
     grant_scope: GrantScope,
     view: Arc<dyn Fn() -> StepView + Send + Sync>,
+    scan: Option<ScanView>,
     ask_hooks: Option<Arc<HookChain>>,
 }
 
@@ -134,6 +136,31 @@ impl ToolPermission {
                 &self.approver.policy,
             ))));
         (generation, plane, snapshot)
+    }
+
+    pub(super) async fn execute_tool(
+        &self,
+        tool: &dyn hya_tool::Tool,
+        ctx: &hya_tool::ToolCtx,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, hya_tool::ToolError> {
+        if tool.name() == "grep" {
+            let cell = self.approver.policy.clone();
+            hya_core::kernel::tools::with_grep_policy(
+                move || {
+                    let scan = cell
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .scan
+                        .clone();
+                    scan.map(|read| read())
+                },
+                tool.execute(ctx, input),
+            )
+            .await
+        } else {
+            tool.execute(ctx, input).await
+        }
     }
 
     pub(super) fn plane(&self) -> PermissionPlane {
@@ -1095,60 +1122,69 @@ impl SessionEngine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .resolve(path, &watches)
             };
-            let view: Arc<dyn Fn() -> StepView + Send + Sync> = if source.has_policy() {
-                let compiled = source.compile_batch_for_session(
-                    &workspace.roots,
-                    external_dirs,
-                    move |process| {
+            let (view, scan): (Arc<dyn Fn() -> StepView + Send + Sync>, Option<ScanView>) =
+                if source.has_policy() {
+                    let (compiled, scan) = source.compile_batch_with_scan(
+                        &workspace.roots,
+                        external_dirs,
+                        move |process| {
+                            let (revision, mode) = modes
+                                .upgrade()
+                                .map_or((0, None), |modes| modes.mode(session, root));
+                            let model = effective_model(process, mode.as_ref());
+                            let approver = match mode {
+                                Some(SessionPermissionMode::Bundle { bundle, mode }) => {
+                                    Some((bundle, mode))
+                                }
+                                _ => None,
+                            };
+                            (revision, model, approver)
+                        },
+                        resolve,
+                    );
+                    (
+                        Arc::new(move || {
+                            let (snapshot, plane) = compiled();
+                            (snapshot.generation(), plane, Some(snapshot))
+                        }),
+                        Some(scan),
+                    )
+                } else {
+                    let base = source.clone();
+                    let attachments = external_dirs.to_vec();
+                    let legacy = source.track_legacy_grants(move || {
                         let (revision, mode) = modes
                             .upgrade()
                             .map_or((0, None), |modes| modes.mode(session, root));
-                        let model = effective_model(process, mode.as_ref());
-                        let approver = match mode {
-                            Some(SessionPermissionMode::Bundle { bundle, mode }) => {
-                                Some((bundle, mode))
-                            }
-                            _ => None,
-                        };
-                        (revision, model, approver)
-                    },
-                    resolve,
-                );
-                Arc::new(move || {
-                    let (snapshot, plane) = compiled();
-                    (snapshot.generation(), plane, Some(snapshot))
-                })
-            } else {
-                let base = source.clone();
-                let attachments = external_dirs.to_vec();
-                let legacy = source.track_legacy_grants(move || {
-                    let (revision, mode) = modes
-                        .upgrade()
-                        .map_or((0, None), |modes| modes.mode(session, root));
-                    let canonical: Vec<_> = attachments
-                        .iter()
-                        .filter_map(|dir| resolve(dir).ok())
-                        .collect();
-                    let rules = canonical
-                        .iter()
-                        .map(|dir| {
-                            Rule::new(
-                                Action::ExternalDirectory,
-                                dir.join("*").to_string_lossy().replace('\\', "/"),
-                                Mode::Allow,
-                            )
-                        })
-                        .collect();
-                    let plane = base.with_snapshot_rules(rules);
-                    let plane = mode
-                        .map_or_else(|| plane.clone(), |mode| derive_plane(&plane, &mode, None));
-                    (revision, canonical, plane)
-                });
-                Arc::new(move || {
-                    let (generation, plane) = legacy();
-                    (generation, plane, None)
-                })
-            };
+                        let canonical: Vec<_> = attachments
+                            .iter()
+                            .filter_map(|dir| resolve(dir).ok())
+                            .collect();
+                        let rules = canonical
+                            .iter()
+                            .map(|dir| {
+                                Rule::new(
+                                    Action::ExternalDirectory,
+                                    dir.join("*").to_string_lossy().replace('\\', "/"),
+                                    Mode::Allow,
+                                )
+                            })
+                            .collect();
+                        let plane = base.with_snapshot_rules(rules);
+                        let plane = mode.map_or_else(
+                            || plane.clone(),
+                            |mode| derive_plane(&plane, &mode, None),
+                        );
+                        (revision, canonical, plane)
+                    });
+                    (
+                        Arc::new(move || {
+                            let (generation, plane) = legacy();
+                            (generation, plane, None)
+                        }),
+                        None,
+                    )
+                };
             SessionPolicy {
                 root,
                 binding: binding.clone(),
@@ -1158,6 +1194,7 @@ impl SessionEngine {
                 external_dirs: external_dirs.to_vec(),
                 grant_scope: workspace.grant_scope.clone(),
                 view,
+                scan,
                 ask_hooks: activation_hooks.cloned(),
             }
         };

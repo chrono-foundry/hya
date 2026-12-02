@@ -1469,13 +1469,13 @@ impl TurnToolGate<'_> {
                                                             == Exclusivity::Exclusive
                                                 });
                                             let exec_t = hya_proto::bench::phase::start();
-                                            let result =
-                                                staged_guard
-                                                    .scope(resolved.tool.execute(
-                                                        &ctx,
-                                                        std::mem::take(&mut tc.input),
-                                                    ))
-                                                    .await;
+                                            let result = staged_guard
+                                                .scope(permission.execute_tool(
+                                                    resolved.tool.as_ref(),
+                                                    &ctx,
+                                                    std::mem::take(&mut tc.input),
+                                                ))
+                                                .await;
                                             hya_proto::bench::phase::end(
                                                 hya_proto::bench::phase::EXECUTE,
                                                 exec_t,

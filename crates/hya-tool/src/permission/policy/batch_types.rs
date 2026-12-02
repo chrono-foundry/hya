@@ -105,6 +105,18 @@ pub trait BatchSnapshot: Send + Sync {
     fn resolve_step(&self, calls: &[BatchInvocation<'_>], workdir: &Path) -> ResolvedStep;
     /// Classify resolved calls without filesystem access.
     fn batch_decide(&self, step: ResolvedStep) -> BatchDecision;
+    /// Decide a grep path using its lexical and already-resolved spelling.
+    fn grep_path_mode(
+        &self,
+        path: &Path,
+        canonical: Option<&Path>,
+        workdir: &Path,
+        canonical_workdir: Option<&Path>,
+    ) -> Mode;
+    /// Decide access to an already-resolved external directory.
+    fn external_directory_mode(&self, directory: &Path) -> Mode;
+    /// Whether a literal directory-prefix deny covers every descendant.
+    fn denies_grep_subtree(&self, directory: &Path, workdir: &Path) -> bool;
 }
 
 pub(crate) struct Subject {
