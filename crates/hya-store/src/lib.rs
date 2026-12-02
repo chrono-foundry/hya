@@ -81,6 +81,7 @@ pub struct SessionStore {
     runtime_owner: Arc<RuntimeOwnerState>,
     projections: Arc<ProjectionCache>,
     read_only: bool,
+    project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
     exit_reported: Arc<std::sync::atomic::AtomicBool>,
     /// In-memory stores only: an idle connection that keeps the database
@@ -446,18 +447,21 @@ impl SessionStore {
         {
             return Ok(true);
         }
-        let pool = match self.read_pool_checked() {
-            Ok(pool) => pool,
-            Err(StoreError::StoreDegraded { .. }) if cached_exists() => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM event_log WHERE session_id = ? LIMIT 1)",
-        )
-        .bind(session.storage_key())
-        .fetch_one(pool)
-        .await?;
-        Ok(exists != 0)
+        let result = self
+            .run_read_bounded("session_exists", async |conn| {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM event_log WHERE session_id = ? LIMIT 1)",
+                )
+                .bind(session.storage_key())
+                .fetch_one(conn)
+                .await?;
+                Ok(exists != 0)
+            })
+            .await;
+        match result {
+            Err(StoreError::StoreDegraded { .. }) if cached_exists() => Ok(true),
+            result => result,
+        }
     }
 
     /// Return direct child session ids of `parent` in creation order, using the
@@ -601,6 +605,7 @@ impl SessionStore {
                 "pending_resume",
                 "projection_snapshot",
                 "file_blob",
+                "session_file_change",
             ] {
                 sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                     .bind(tree_key.as_slice())
@@ -820,7 +825,10 @@ impl SessionStore {
     ) -> Result<T, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let result = tokio::time::timeout_at(deadline, async {
-            let mut conn = self.read_pool_checked()?.acquire().await?;
+            let pool = self.read_pool_checked()?;
+            let started = bench::start_read_pool_acquire();
+            let mut conn = pool.acquire().await?;
+            bench::record_read_pool_acquire(started);
             if self.write_queue.is_some() || self.read_only {
                 // Cancelling an async wait does not stop SQLite's worker in
                 // the middle of a long step. Interrupt VM work at the same deadline.
@@ -1057,12 +1065,16 @@ impl SessionStore {
 
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+        let rows = self
+            .run_read_bounded("list_sessions", async |conn| {
+                Ok(sqlx::query(
+                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-        )
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+                )
+                .fetch_all(conn)
+                .await?)
+            })
+            .await?;
         session_infos(rows)
     }
 
@@ -1076,15 +1088,19 @@ impl SessionStore {
         let Some(project) = project else {
             return self.list_sessions().await;
         };
-        let rows = sqlx::query(
+        let rows = self
+            .run_read_bounded("list_sessions_in", async |conn| {
+                Ok(sqlx::query(
             "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
              FROM event_log e JOIN session s ON s.id = e.session_id \
              WHERE s.project_id = ? \
              GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
         )
         .bind(project.to_string())
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+        .fetch_all(conn)
+        .await?)
+            })
+            .await?;
         session_infos(rows)
     }
 
@@ -1099,21 +1115,69 @@ impl SessionStore {
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows = sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-             FROM event_log e JOIN session s ON s.id = e.session_id \
-             WHERE s.project_id = ? AND (? IS NULL OR e.session_id != ?) \
-             GROUP BY e.session_id HAVING MAX(e.ts) >= ? \
-             ORDER BY updated DESC, e.session_id DESC LIMIT ?",
-        )
-        .bind(project.to_string())
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(since_millis)
-        .bind(limit)
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+        let rows = self
+            .run_read_bounded("list_sessions_in_since", async |conn| {
+                Ok(sqlx::query(
+                "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
+                 FROM event_log e JOIN session s ON s.id = e.session_id \
+                 WHERE s.project_id = ? AND e.session_id IS NOT ? \
+                 GROUP BY e.session_id HAVING MAX(e.ts) >= ? \
+                 ORDER BY updated DESC, e.session_id DESC LIMIT ?",
+            )
+            .bind(project.to_string())
+            .bind(exclude.map(|s| s.storage_key()))
+            .bind(since_millis)
+            .bind(limit)
+            .fetch_all(conn)
+            .await?)
+            })
+            .await?;
         session_infos(rows)
+    }
+
+    /// Recent Project sessions, ordered by last event timestamp and then session
+    /// key descending. Both the cutoff and the optional exclusion precede the limit.
+    pub async fn project_session_changes(
+        &self,
+        project: ProjectId,
+        since_millis: i64,
+        limit: usize,
+        exclude: Option<SessionId>,
+    ) -> Result<Vec<hya_proto::ProjectSessionChange>, StoreError> {
+        if !self.project_changes_indexed {
+            return Ok(self
+                .list_sessions_in_since(project, since_millis, limit, exclude)
+                .await?
+                .into_iter()
+                .map(|row| hya_proto::ProjectSessionChange {
+                    session: row.session,
+                    updated_ms: row.updated_millis,
+                })
+                .collect());
+        }
+
+        self.run_read_bounded("project_session_changes", async |conn| {
+            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT id, last_event_ts FROM session \
+                 WHERE project_id = ? AND last_event_ts >= ? AND id IS NOT ? \
+                 ORDER BY last_event_ts DESC, id DESC LIMIT ?",
+            )
+            .bind(project.to_string())
+            .bind(since_millis)
+            .bind(exclude.map(|s| s.storage_key()))
+            .bind(limit.clamp(1, 200) as i64)
+            .fetch_all(conn)
+            .await?;
+            rows.into_iter()
+                .map(|(key, updated_ms)| {
+                    Ok(hya_proto::ProjectSessionChange {
+                        session: decode_session_key(&key)?,
+                        updated_ms,
+                    })
+                })
+                .collect()
+        })
+        .await
     }
 
     /// Most recent file changes made by sessions of one Project since
@@ -1122,7 +1186,7 @@ impl SessionStore {
     /// 1..=200). `exclude` leaves one session's changes out before picking the
     /// last writer.
     ///
-    /// One bounded query over `files_changed` rows: no projection replay. The
+    /// One bounded query against the Project activity index. The
     /// change time is the event's append timestamp; `created` is true when the
     /// path did not exist before that change.
     pub async fn project_file_changes(
@@ -1132,45 +1196,48 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<hya_proto::ProjectFileChange>, StoreError> {
-        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows = sqlx::query(
-            "SELECT session_id, ts, path, before_kind FROM ( \
-               SELECT e.session_id AS session_id, e.ts AS ts, \
-                      json_extract(f.value, '$.path') AS path, \
-                      json_extract(f.value, '$.before.kind') AS before_kind, \
+        let query = if self.project_changes_indexed {
+            "SELECT session_id, ts, path, created FROM ( \
+               SELECT f.session_id, f.ts, f.path, f.created, \
+                      ROW_NUMBER() OVER (PARTITION BY f.path ORDER BY f.ts DESC, f.seq DESC) AS rn \
+               FROM session s CROSS JOIN session_file_change f ON f.session_id = s.id \
+               WHERE s.project_id = ?1 AND s.last_event_ts >= ?2 AND f.ts >= ?2 AND s.id IS NOT ?3 \
+             ) WHERE rn = 1 ORDER BY ts DESC, path ASC LIMIT ?4"
+        } else {
+            // Read-only v2 stores may still be on migrations 1–4.
+            "SELECT session_id, ts, path, created FROM ( \
+               SELECT e.session_id, e.ts, f.value ->> '$.path' AS path, \
+                      (f.value ->> '$.before.kind') IS 'absent' AS created, \
                       ROW_NUMBER() OVER ( \
-                        PARTITION BY json_extract(f.value, '$.path') \
-                        ORDER BY e.ts DESC, e.seq DESC \
+                        PARTITION BY f.value ->> '$.path' ORDER BY e.ts DESC, e.seq DESC, f.key \
                       ) AS rn \
-               FROM event_log e \
-               JOIN session s ON s.id = e.session_id, \
+               FROM event_log e JOIN session s ON s.id = e.session_id, \
                     json_each(e.payload, '$.files') f \
-               WHERE s.project_id = ? AND e.ts >= ? \
-                 AND (? IS NULL OR e.session_id != ?) \
-                 AND json_extract(e.payload, '$.type') = 'files_changed' \
-             ) WHERE rn = 1 AND path IS NOT NULL \
-             ORDER BY ts DESC, path ASC LIMIT ?",
-        )
-        .bind(project.to_string())
-        .bind(since_millis)
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(limit)
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key: Vec<u8> = row.try_get("session_id")?;
-            let session = decode_session_key(&key)?;
-            let before_kind: Option<String> = row.try_get("before_kind")?;
-            out.push(hya_proto::ProjectFileChange {
-                path: row.try_get("path")?,
-                session,
-                changed_ms: row.try_get("ts")?,
-                created: before_kind.as_deref() == Some("absent"),
-            });
-        }
-        Ok(out)
+               WHERE s.project_id = ? AND e.ts >= ? AND e.session_id IS NOT ? \
+                 AND e.payload ->> '$.type' = 'files_changed' \
+             ) WHERE rn = 1 AND path IS NOT NULL ORDER BY ts DESC, path ASC LIMIT ?"
+        };
+
+        self.run_read_bounded("project_file_changes", async |conn| {
+            let rows: Vec<(Vec<u8>, i64, String, bool)> = sqlx::query_as(query)
+                .bind(project.to_string())
+                .bind(since_millis)
+                .bind(exclude.map(|s| s.storage_key()))
+                .bind(limit.clamp(1, 200) as i64)
+                .fetch_all(conn)
+                .await?;
+            rows.into_iter()
+                .map(|(key, changed_ms, path, created)| {
+                    Ok(hya_proto::ProjectFileChange {
+                        path,
+                        session: decode_session_key(&key)?,
+                        changed_ms,
+                        created,
+                    })
+                })
+                .collect()
+        })
+        .await
     }
 
     /// One session's [`SessionInfo`] (log bounds and event count), without
@@ -1179,13 +1246,17 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Option<SessionInfo>, StoreError> {
-        let row = sqlx::query(
-            "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+        let row = self
+            .run_read_bounded("session_info", async |conn| {
+                Ok(sqlx::query(
+                    "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log WHERE session_id = ?",
-        )
-        .bind(session.storage_key())
-        .fetch_one(self.read_pool_checked()?)
-        .await?;
+                )
+                .bind(session.storage_key())
+                .fetch_one(conn)
+                .await?)
+            })
+            .await?;
         let n: i64 = row.try_get("n")?;
         if n == 0 {
             return Ok(None);

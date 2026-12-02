@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::SessionStore;
 use hya_proto::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
@@ -96,16 +97,25 @@ pub(super) fn record_commit(writer: Instant, commit: Instant) {
 
 struct Db(std::path::PathBuf);
 impl Db {
-    async fn open() -> (Self, crate::SessionStore) {
+    fn new() -> Self {
         let path = std::env::temp_dir().join(format!("hya-ht04-{}", SessionId::new()));
         std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("bench.db")
+    }
+
+    async fn open() -> (Self, crate::SessionStore) {
+        let db = Self::new();
         let store = crate::SessionStore::connect_with_write_timeout(
-            path.join("bench.db").to_str().unwrap(),
+            db.path().to_str().unwrap(),
             Duration::from_secs(30),
         )
         .await
         .unwrap();
-        (Self(path), store)
+        (db, store)
     }
 }
 impl Drop for Db {
@@ -411,7 +421,8 @@ unsafe extern "C" fn capture_query_work(
     unsafe {
         let sql = std::ffi::CStr::from_ptr(sqlite::sqlite3_sql(statement)).to_bytes();
         if !(sql.starts_with(b"SELECT e.session_id, MIN")
-            || sql.starts_with(b"SELECT session_id, ts, path, before_kind"))
+            || sql.starts_with(b"SELECT id, last_event_ts FROM session")
+            || sql.starts_with(b"SELECT session_id, ts, path, created"))
         {
             return 0;
         }
@@ -439,6 +450,428 @@ unsafe extern "C" fn capture_query_work(
         }
     }
     0
+}
+
+async fn pre_index_db() -> (Db, sqlx::SqliteConnection) {
+    use sqlx::Connection as _;
+    use sqlx::migrate::Migrator;
+
+    let db = Db::new();
+    let mut conn = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(db.path())
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    let migrations = sqlx::migrate!("./migrations");
+    Migrator {
+        migrations: migrations
+            .iter()
+            .filter(|m| m.version < 5)
+            .cloned()
+            .collect(),
+        ..Migrator::DEFAULT
+    }
+    .run(&mut conn)
+    .await
+    .unwrap();
+    (db, conn)
+}
+
+async fn insert_log(conn: &mut sqlx::SqliteConnection, session: SessionId, event: &Event, ts: i64) {
+    sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, ?)")
+        .bind(session.storage_key())
+        .bind(serde_json::to_string(event).unwrap())
+        .bind(ts)
+        .execute(conn)
+        .await
+        .unwrap();
+}
+
+fn changed(session: SessionId, paths: &[(&str, bool)]) -> Event {
+    Event::FilesChanged {
+        session,
+        message: MessageId::new(),
+        call: None,
+        files: paths
+            .iter()
+            .map(|(path, created)| hya_proto::FileChange {
+                path: (*path).into(),
+                before: if *created {
+                    hya_proto::FileState::Absent
+                } else {
+                    hya_proto::FileState::Stored {
+                        hash: "hash".into(),
+                        size: 1,
+                    }
+                },
+                observed: false,
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn project_changes_migrates_v2_and_preserves_read_only_results() {
+    let (db, mut conn) = pre_index_db().await;
+    let path = db.path();
+    let path = path.to_str().unwrap();
+    let project = ProjectId::new();
+    let a = SessionId::new();
+    let b = SessionId::new();
+    let outsider = SessionId::new();
+    let empty = SessionId::new();
+    for (session, project, parent) in [
+        (a, project, None),
+        (b, project, Some(a)),
+        (outsider, ProjectId::new(), None),
+        (empty, project, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO session (id, parent_id, agent, model, workdir, created_at, updated_at, project_id)
+             VALUES (?, ?, 'bench', 'bench', '/', 1, 100, ?)",
+        )
+        .bind(session.storage_key())
+        .bind(parent.as_ref().map(SessionId::storage_key))
+        .bind(project.to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        if session != empty {
+            insert_log(&mut conn, session, &created(session, Some(project)), 1).await;
+        }
+    }
+    for (session, ts, files) in [
+        (a, 30, &[("/shared", true), ("/z", true), ("/a", true)][..]),
+        (b, 30, &[("/shared", false), ("/shared", true)][..]),
+        (a, 20, &[("/shared", false)][..]),
+        (outsider, 80, &[("/shared", true)][..]),
+    ] {
+        insert_log(&mut conn, session, &changed(session, files), ts).await;
+    }
+    drop(conn);
+
+    async fn results(
+        store: &SessionStore,
+        project: ProjectId,
+        exclude: Option<SessionId>,
+    ) -> hya_proto::ProjectChanges {
+        hya_proto::ProjectChanges {
+            sessions: store
+                .project_session_changes(project, 30, 200, exclude)
+                .await
+                .unwrap(),
+            files: store
+                .project_file_changes(project, 30, 200, exclude)
+                .await
+                .unwrap(),
+        }
+    }
+
+    let legacy = SessionStore::connect_read_only(path).await.unwrap();
+    assert!(!legacy.project_changes_indexed);
+    let before = results(&legacy, project, None).await;
+    let excluded = results(&legacy, project, Some(b)).await;
+    assert_eq!(before.sessions.len(), 2);
+    assert!(before.sessions.iter().all(|s| s.updated_ms == 30));
+    assert!(before.sessions[0].session.storage_key() > before.sessions[1].session.storage_key());
+    assert_eq!(
+        before
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.session, f.created))
+            .collect::<Vec<_>>(),
+        [("/a", a, true), ("/shared", b, false), ("/z", a, true)],
+    );
+    assert_eq!(excluded.sessions[0].session, a);
+    assert!(excluded.files.iter().all(|f| f.session == a && f.created));
+    drop(legacy);
+
+    let writer = SessionStore::connect(path).await.unwrap();
+    let reader = SessionStore::connect_read_only(path).await.unwrap();
+    assert!(reader.project_changes_indexed);
+    for store in [&writer, &reader] {
+        assert_eq!(results(store, project, None).await, before);
+        assert_eq!(results(store, project, Some(b)).await, excluded);
+        assert_eq!(
+            store
+                .project_session_changes(project, 30, 0, None)
+                .await
+                .unwrap(),
+            before.sessions[..1]
+        );
+        assert_eq!(
+            store
+                .project_file_changes(project, 31, 200, None)
+                .await
+                .unwrap(),
+            []
+        );
+    }
+
+    let (_, appended_at) = writer
+        .append_event(a, &changed(a, &[("/shared", true)]))
+        .await
+        .unwrap();
+    // A later sequence with an older timestamp must lose to the newest timestamp.
+    let mut tx = writer
+        .writer_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    insert_log(&mut tx, a, &changed(a, &[("/shared", false)]), 29).await;
+    let after_old_append: (i64, i64, bool) = sqlx::query_as(
+        "SELECT s.last_event_ts, f.ts, f.created FROM session s
+         JOIN session_file_change f ON f.session_id = s.id
+         WHERE s.id = ? AND f.path = '/shared'",
+    )
+    .bind(a.storage_key())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(after_old_append, (appended_at, appended_at, true));
+    tx.rollback().await.unwrap(); // Keep sequence ownership with the application writer.
+    let newest = results(&reader, project, None).await;
+    assert_eq!(newest.sessions[0].session, a);
+    assert_eq!(newest.sessions[0].updated_ms, appended_at);
+    assert_eq!(newest.files[0].session, a);
+    assert!(newest.files[0].created);
+
+    writer.delete_session(a).await.unwrap();
+    assert_eq!(
+        results(&reader, project, None).await,
+        hya_proto::ProjectChanges::default()
+    );
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM session_file_change")
+        .fetch_one(&reader.read_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining, 1,
+        "only the unrelated Project's file row remains"
+    );
+}
+
+async fn seed_project(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+    sessions: &[SessionId],
+    events_per_session: i64,
+) {
+    let mut tx = sqlx::Connection::begin(conn).await.unwrap();
+    for (i, &session) in sessions.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO session (id, agent, model, workdir, created_at, updated_at, project_id)
+             VALUES (?, 'bench', 'bench', '/', 1, 1, ?)",
+        )
+        .bind(session.storage_key())
+        .bind(project.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        insert_log(&mut tx, session, &created(session, Some(project)), 1).await;
+        if i < 50 {
+            let path = format!("/bench/{i}");
+            insert_log(&mut tx, session, &changed(session, &[(&path, true)]), 100).await;
+        }
+        let title = Event::SessionTitled {
+            session,
+            title: "bench".into(),
+        };
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
+             INSERT INTO event_log (session_id, payload, ts)
+             SELECT ?, ?, 100 FROM n",
+        )
+        .bind(events_per_session)
+        .bind(session.storage_key())
+        .bind(serde_json::to_string(&title).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn measure_project_queries(store: &SessionStore, project: ProjectId) -> [i32; 2] {
+    let mut readers = Vec::new();
+    for _ in 0..store.read_pool.options().get_max_connections() {
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        {
+            let mut handle = conn.lock_handle().await.unwrap();
+            // Capture the statements executed by the public read methods.
+            unsafe {
+                libsqlite3_sys::sqlite3_trace_v2(
+                    handle.as_raw_handle().as_ptr(),
+                    libsqlite3_sys::SQLITE_TRACE_PROFILE as u32,
+                    Some(capture_query_work),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        readers.push(conn);
+    }
+    for reader in &mut readers {
+        reader.return_to_pool().await;
+    }
+    *QUERY_WORK.lock().unwrap() = Some(Vec::new());
+    let sessions = store
+        .project_session_changes(project, 100, 50, None)
+        .await
+        .unwrap();
+    let files = store
+        .project_file_changes(project, 100, 50, None)
+        .await
+        .unwrap();
+    assert_eq!((sessions.len(), files.len()), (50, 50));
+    let observed = QUERY_WORK.lock().unwrap().take().unwrap();
+    let [sessions, files] = observed.as_slice() else {
+        panic!("expected both Project queries in the trace");
+    };
+    [sessions.vm_steps, files.vm_steps]
+}
+
+#[tokio::test]
+async fn indexed_project_queries_ignore_non_file_event_volume() {
+    let mut measurements = Vec::new();
+    let project = ProjectId::new();
+    let sessions: Vec<_> = (0..1_000).map(|_| SessionId::new()).collect();
+    for events_per_session in [100, 1_000] {
+        let (db, mut conn) = pre_index_db().await;
+        seed_project(&mut conn, project, &sessions, events_per_session).await;
+        drop(conn);
+        let path = db.path();
+        let path = path.to_str().unwrap();
+        let legacy = SessionStore::connect_read_only(path).await.unwrap();
+        let before = measure_project_queries(&legacy, project).await;
+        drop(legacy);
+
+        let writer = SessionStore::connect(path).await.unwrap();
+        let migrated = SessionStore::connect_read_only(path).await.unwrap();
+        let after = measure_project_queries(&migrated, project).await;
+        println!(
+            "non_file_events={} legacy_vm_steps={before:?} indexed_vm_steps={after:?}",
+            1_000 * events_per_session
+        );
+        assert!(before[0] > after[0] * 10 && before[1] > after[1] * 10);
+        measurements.push(after);
+        drop(writer);
+    }
+    assert_eq!(measurements[0], measurements[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "serial wall-clock acceptance benchmark"]
+async fn residual_read_pool_p99_with_wal_truncate() {
+    const CLIENTS: usize = 12;
+    let (db, mut conn) = pre_index_db().await;
+    let project = ProjectId::new();
+    let sessions: Arc<[_]> = (0..1_000).map(|_| SessionId::new()).collect();
+    seed_project(&mut conn, project, &sessions, 1_000).await;
+    drop(conn);
+    let store = SessionStore::connect(db.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let wal_path = db.path().with_extension("db-wal");
+
+    // Start from a warm pool, as in a running daemon. Include cold projection
+    // folds, full session replays, transcript pages and blob reads.
+    let mut readers = Vec::new();
+    for _ in 0..store.read_pool.options().get_max_connections() {
+        readers.push(store.read_pool.acquire().await.unwrap());
+    }
+    for reader in &mut readers {
+        reader.return_to_pool().await;
+    }
+
+    let mut bounds = Vec::new();
+    for sample in 0..SAMPLES {
+        let before = crate::bench::read_pool_acquire_histogram();
+        crate::bench::set_read_pool_timing(true);
+
+        let clients = futures::future::join_all((0..CLIENTS).map(|lane| {
+            let reader = store.clone();
+            let sessions = Arc::clone(&sessions);
+            tokio::spawn(async move {
+                for i in (lane..sessions.len()).step_by(CLIENTS) {
+                    let session = sessions[i];
+                    assert_eq!(reader.replay_page(session, 0, 32).await.unwrap().len(), 32);
+                    assert!(
+                        reader
+                            .file_blob(session, "missing")
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    if i % 20 == 0 {
+                        assert!(reader.replay_tree(session).await.unwrap().len() >= 1_001);
+                        assert_eq!(
+                            reader
+                                .project_file_changes(project, 100, 50, None)
+                                .await
+                                .unwrap()
+                                .len(),
+                            50
+                        );
+                    } else if i % 20 == sample + 1 {
+                        // Each sample folds a fresh subset of the sessions.
+                        reader.read_projection(session).await.unwrap();
+                    }
+                }
+            })
+        }));
+        let checkpoint = async {
+            store
+                .put_file_blob(
+                    sessions[0],
+                    &format!("sample-{sample}"),
+                    &vec![0u8; 256 * 1024],
+                )
+                .await
+                .unwrap();
+            let _writer = store.writer_pool.acquire().await.unwrap();
+            let bytes_before = std::fs::metadata(&wal_path).unwrap().len();
+            assert!(bytes_before > 0);
+            let started = Instant::now();
+            inner.wal.prepare_write(true).await.unwrap();
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+            (bytes_before, started.elapsed())
+        };
+        let (clients, (wal_bytes, checkpoint_time)) = tokio::join!(clients, checkpoint);
+        for client in clients {
+            client.unwrap();
+        }
+        crate::bench::set_read_pool_timing(false);
+
+        let after = crate::bench::read_pool_acquire_histogram();
+        let samples: u64 = after.iter().zip(before).map(|(a, b)| a - b).sum();
+        assert_eq!(
+            samples, 2_150,
+            "expected every residual read to acquire once"
+        );
+        let mut cumulative = 0;
+        let p99_bucket = after
+            .iter()
+            .zip(before)
+            .position(|(a, b)| {
+                cumulative += a - b;
+                cumulative >= (samples * 99).div_ceil(100)
+            })
+            .unwrap();
+        println!(
+            "read_pool sample={sample} connections={} clients={CLIENTS} acquisitions={samples} p99_bucket={p99_bucket} at_least_1ms={} wal_bytes_before={wal_bytes} wal_bytes_after=0 truncate_us={}",
+            store.read_pool.options().get_max_connections(),
+            after[100] - before[100],
+            checkpoint_time.as_micros(),
+        );
+        bounds.push(p99_bucket);
+    }
+    assert!(
+        bounds.iter().all(|&bucket| bucket < 100),
+        "p99 >= 1 ms: {bounds:?}"
+    );
 }
 
 #[tokio::test]
@@ -499,7 +932,7 @@ async fn read_in_code_project_changes() {
             for iteration in 0..21 {
                 let t = Instant::now();
                 let list = store
-                    .list_sessions_in_since(project, 0, 200, None)
+                    .project_session_changes(project, 0, 200, None)
                     .await
                     .unwrap();
                 let list_elapsed = t.elapsed();
@@ -539,7 +972,7 @@ async fn read_in_code_project_changes() {
             drop(readers);
             *QUERY_WORK.lock().unwrap() = Some(Vec::new());
             let list = store
-                .list_sessions_in_since(project, 0, 200, None)
+                .project_session_changes(project, 0, 200, None)
                 .await
                 .unwrap();
             let files = store

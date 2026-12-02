@@ -208,7 +208,8 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
             "projection_snapshot",
             "saved_permission",
             "schema_meta",
-            "session"
+            "session",
+            "session_file_change"
         ]
     );
     let format_version: String =
@@ -221,7 +222,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)

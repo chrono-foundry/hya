@@ -139,12 +139,45 @@ impl SessionStore {
             })
     }
 
+    pub(super) fn read_pool_size() -> u32 {
+        std::thread::available_parallelism().map_or(22, |cpus| cpus.get().clamp(22, 24)) as u32
+    }
+
     fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
+        let trace = bench::is_enabled();
         SqlitePoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
+            // SQLx validates and drains worker commands before releasing to the pool.
+            .test_before_acquire(false)
             .max_lifetime(None)
-            .idle_timeout(None)
+            .idle_timeout(Some(Duration::from_secs(60)))
+            .after_connect(move |conn, _| {
+                Box::pin(async move {
+                    {
+                        let mut handle = conn.lock_handle().await?;
+                        // A retiring read-only connection must not attempt WAL
+                        // checkpointing or take the database's exclusive lock.
+                        let rc = unsafe {
+                            libsqlite3_sys::sqlite3_db_config(
+                                handle.as_raw_handle().as_ptr(),
+                                libsqlite3_sys::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                                1_i32,
+                                std::ptr::null_mut::<i32>(),
+                            )
+                        };
+                        if rc != libsqlite3_sys::SQLITE_OK {
+                            return Err(sqlx::Error::Protocol(format!(
+                                "disable reader checkpoint-on-close: SQLite code {rc}"
+                            )));
+                        }
+                    }
+                    if trace {
+                        bench::install(conn, true, false).await?;
+                    }
+                    Ok(())
+                })
+            })
             .after_release(|conn, _| {
                 Box::pin(async move {
                     conn.lock_handle().await?.remove_progress_handler();
@@ -279,11 +312,7 @@ impl SessionStore {
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT));
-        let mut read_pool_options = Self::read_pool_options(4);
-        if bench::is_enabled() {
-            read_pool_options = read_pool_options
-                .after_connect(|connection, _| Box::pin(bench::install(connection, true, false)));
-        }
+        let read_pool_options = Self::read_pool_options(Self::read_pool_size());
         let interactive_reads = read_pool_options
             .clone()
             .max_connections(2)
@@ -322,6 +351,7 @@ impl SessionStore {
             runtime_owner: Arc::new(runtime_owner),
             projections,
             read_only: false,
+            project_changes_indexed: true,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _memory_keeper: None,
@@ -548,9 +578,11 @@ impl SessionStore {
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(READ_TIMEOUT);
-        let pool = Self::read_pool_options(8).connect_with(opts).await?;
+        let pool = Self::read_pool_options(Self::read_pool_size())
+            .connect_with(opts)
+            .await?;
         let db_display = paths.database.display().to_string();
-        Self::verify_read_only_schema(&pool, &db_display).await?;
+        let project_changes_indexed = Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
             writer_pool: pool.clone(),
             interactive_reads: pool.clone(),
@@ -560,6 +592,7 @@ impl SessionStore {
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
             read_only: true,
+            project_changes_indexed,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _memory_keeper: None,
@@ -588,6 +621,7 @@ impl SessionStore {
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
             read_only: false,
+            project_changes_indexed: true,
             memory_fallback: None,
             exit_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _memory_keeper: Some(Arc::new(Mutex::new(keeper))),
@@ -597,10 +631,15 @@ impl SessionStore {
     async fn verify_read_only_schema(
         pool: &sqlx::SqlitePool,
         db_path: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut conn = pool.acquire().await?;
         let migrator = sqlx::migrate!("./migrations");
-        Self::check_existing_schema(&mut conn, &migrator, db_path).await
+        Self::check_existing_schema(&mut conn, &migrator, db_path).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_file_change')",
+        )
+        .fetch_one(&mut *conn)
+        .await?)
     }
 
     async fn check_existing_schema(

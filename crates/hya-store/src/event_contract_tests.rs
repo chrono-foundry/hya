@@ -336,7 +336,7 @@ async fn invalid_session_keys_fail_listing_instead_of_disappearing() {
 }
 
 #[tokio::test]
-async fn sqlite_pools_disable_lifetime_and_idle_retirement() {
+async fn sqlite_pools_retire_idle_file_readers_but_keep_the_writer() {
     let _guard = file_store_test_lock().await;
     let dir = std::env::temp_dir().join(format!(
         "hya-store-pool-opts-{}-{}",
@@ -351,13 +351,19 @@ async fn sqlite_pools_disable_lifetime_and_idle_retirement() {
     assert_eq!(rw.writer_pool.options().get_max_lifetime(), None);
     assert_eq!(rw.writer_pool.options().get_idle_timeout(), None);
     assert_eq!(rw.read_pool.options().get_max_lifetime(), None);
-    assert_eq!(rw.read_pool.options().get_idle_timeout(), None);
+    assert_eq!(
+        rw.read_pool.options().get_idle_timeout(),
+        Some(Duration::from_secs(60))
+    );
 
     let ro = SessionStore::connect_read_only(db.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(ro.read_pool.options().get_max_lifetime(), None);
-    assert_eq!(ro.read_pool.options().get_idle_timeout(), None);
+    assert_eq!(
+        ro.read_pool.options().get_idle_timeout(),
+        Some(Duration::from_secs(60))
+    );
 
     let mem = SessionStore::connect_memory().await.unwrap();
     assert!(!mem.writer_pool.options().get_test_before_acquire());
@@ -512,7 +518,10 @@ async fn writer_and_read_pools_are_strictly_separated() {
     let db = dir.join("sessions.db");
     let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
     assert_eq!(store.writer_pool.options().get_max_connections(), 1);
-    assert_eq!(store.read_pool.options().get_max_connections(), 4);
+    assert_eq!(
+        store.read_pool.options().get_max_connections(),
+        SessionStore::read_pool_size()
+    );
     assert!(!store.writer_pool.options().get_test_before_acquire());
 
     let session = SessionId::new();

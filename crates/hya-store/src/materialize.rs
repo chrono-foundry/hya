@@ -1,5 +1,7 @@
 //! Write-through session placement and open-assistant-message recovery indexes.
 //! Maintained in the event-append transaction; transcript/team/mail reads fold events.
+//! Migration 0005 adds SQLite insert triggers for Project activity so bulk
+//! inserts derive the same indexes as appends through this module.
 
 use hya_proto::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
@@ -43,8 +45,9 @@ pub(crate) async fn materialize_event_side_tables(
             sqlx::query(
                 "INSERT OR IGNORE INTO session \
                  (id, parent_id, agent, model, workdir, title, permission, created_at, updated_at, \
-                  project_id, kind) \
-                 VALUES (?, ?, ?, ?, ?, NULL, '{}', ?, ?, ?, ?)",
+                  project_id, kind, last_event_ts) \
+                 VALUES (?, ?, ?, ?, ?, NULL, '{}', ?, ?, ?, ?, \
+                         (SELECT MAX(ts) FROM event_log WHERE session_id = ?))",
             )
             .bind(session.storage_key())
             .bind(parent.as_ref().map(SessionId::storage_key))
@@ -55,6 +58,8 @@ pub(crate) async fn materialize_event_side_tables(
             .bind(ts_millis)
             .bind(&project)
             .bind(kind.as_str())
+            // The insert trigger ran before the session placement existed.
+            .bind(session.storage_key())
             .execute(&mut **tx)
             .await?;
         }

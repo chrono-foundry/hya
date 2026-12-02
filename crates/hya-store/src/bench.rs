@@ -1,6 +1,6 @@
 //! Runtime-gated lifecycle benchmark instrumentation (disabled by default).
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -84,6 +84,32 @@ pub fn snapshot() -> Counts {
         projection_clone_bytes,
         mail_clone_bytes,
         ..total
+    }
+}
+
+static READ_POOL_TIMING: AtomicBool = AtomicBool::new(false);
+static READ_POOL_ACQUIRE: [AtomicU64; 101] = [const { AtomicU64::new(0) }; 101];
+
+/// Enable timing of successful pool acquisitions on bounded store reads.
+pub fn set_read_pool_timing(enabled: bool) {
+    READ_POOL_TIMING.store(enabled, Ordering::Relaxed);
+}
+
+/// Cumulative acquire durations grouped in 10 µs buckets. Bucket 0 is
+/// [0, 10) µs and bucket 100 includes all acquisitions of 1 ms or longer.
+#[must_use]
+pub fn read_pool_acquire_histogram() -> [u64; 101] {
+    std::array::from_fn(|i| READ_POOL_ACQUIRE[i].load(Ordering::Relaxed))
+}
+
+pub(crate) fn start_read_pool_acquire() -> Option<Instant> {
+    READ_POOL_TIMING.load(Ordering::Relaxed).then(Instant::now)
+}
+
+pub(crate) fn record_read_pool_acquire(started: Option<Instant>) {
+    if let Some(started) = started {
+        let bucket = (started.elapsed().as_micros() / 10).min(100) as usize;
+        READ_POOL_ACQUIRE[bucket].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -182,16 +208,17 @@ unsafe extern "C" fn trace(
             return 0;
         }
         if kind == ffi::SQLITE_TRACE_STMT as u32 {
+            // SQLite reports trigger subprograms against the parent statement.
+            if CStr::from_ptr(detail.cast()).to_bytes().starts_with(b"--") {
+                return 0;
+            }
             TOTAL
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .statements += 1;
             // Optimistic inserts have no RETURNING rows. Count each top-level
             // attempt once. Any failed or short insert rolls back the group.
-            if sql.starts_with(b"INSERT INTO event_log ")
-                && sql.ends_with(b")")
-                && !CStr::from_ptr(detail.cast()).to_bytes().starts_with(b"--")
-            {
+            if sql.starts_with(b"INSERT INTO event_log ") && sql.ends_with(b")") {
                 count_insert(pending, statement);
             }
         } else if kind == ffi::SQLITE_TRACE_ROW as u32 && sql.starts_with(b"INSERT INTO event_log ")

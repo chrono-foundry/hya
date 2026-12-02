@@ -134,13 +134,59 @@ A submission that cannot fit in an empty WAL fails atomically with
 `StoreError::WalPayloadTooLarge { ceiling: u64 }`. A reader that keeps
 truncation busy can delay durability, using the storage-stall behavior below.
 
-Projection folds, event replays, and the bounded blob and bundle-state reads
-use `SessionStore::read_timeout() -> Duration` even with a healthy writer
-or a read-only store. A missed deadline returns
+File-backed stores size the general read pool from available CPU parallelism,
+with a minimum of 22 and a maximum of 24 connections. A file-backed writer also
+reserves two read connections for interactive requests. File readers retire
+after 60 seconds idle and have no maximum lifetime. Reader retirement skips
+SQLite's close-time checkpoint. The pinned writer and its dedicated
+checkpointer own WAL maintenance.
+
+Projection folds, event replays, session summaries, Project activity, and the
+bounded blob and bundle-state reads use
+`SessionStore::read_timeout() -> Duration` even with a healthy writer or a
+read-only store. This deadline includes connection acquisition. For example,
+`project_file_changes` called through the default file store has up to five
+seconds to acquire a reader and execute its query. A missed deadline returns
 `StoreError::StorageTimeout { operation: &'static str, timeout: Duration }`.
 While the append queue is degraded, these reads also respect the write
 timeout. The checkpoint policy uses internal constants and requires no
 configuration.
+
+To measure successful bounded read acquisitions in a Rust benchmark, call
+`hya_store::bench::set_read_pool_timing(true)` and take the difference between
+two `hya_store::bench::read_pool_acquire_histogram() -> [u64; 101]` snapshots.
+Bucket `i` counts acquisitions in `[10i, 10(i+1))` microseconds, with all
+durations at or above 1 ms in bucket 100. For example, if the 99th percentile
+falls in bucket 4, it lies between 40 µs inclusive and 50 µs exclusive.
+
+### Project activity queries
+
+The Project activity tool shows recent sessions and the latest change to
+each path. Migration 0005 backfills the last event timestamp into
+`session.last_event_ts` and the latest file change per session and path into
+`session_file_change`. A session with no events has a NULL activity timestamp
+and is excluded from recent results. The separate `session.updated_at`
+placement metadata is preserved. SQLite maintains both indexes when the writer
+appends events. Deleting a session tree removes its file-change rows with its
+events. Read-only handles detect migration 0005 when they open. A handle
+opened on migrations 1–4 keeps querying the event log until it is reopened
+after a writer upgrades the database.
+
+Both store methods take `(project: ProjectId, since_millis: i64, limit: usize,
+exclude: Option<SessionId>)` and return a `Result<Vec<_>, StoreError>`.
+
+- `project_session_changes` returns `ProjectSessionChange { session: SessionId,
+  updated_ms: i64 }` rows, ordered by timestamp and session storage key descending.
+- `project_file_changes` returns `ProjectFileChange { path: String, session:
+  SessionId, changed_ms: i64, created: bool }` rows, ordered by timestamp
+  descending and path ascending. The latest timestamp and then the greatest
+  event sequence determine the result for a path.
+
+The cutoff is inclusive and each limit is clamped to 1–200. Exclusion happens
+before ranking and limiting. For example, passing `Some(current_session)`
+and a limit of 20 returns up to 20 recent sessions and 20 changed paths from
+the other sessions. A path changed by both the current session and another
+session is attributed to the most recent eligible writer.
 
 ### Bounded append queue & graceful exit drain
 
