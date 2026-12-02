@@ -172,7 +172,7 @@ fn reducer_fingerprint_pins_the_version() {
     let fingerprint = fnv1a(&encoded);
     assert_eq!(
         (PROJECTION_REDUCER_VERSION, fingerprint),
-        (14, 0x096c_af03_cf9c_1253),
+        (16, 0x096c_af03_cf9c_1253),
         "reducer output changed: bump PROJECTION_REDUCER_VERSION and record \
          the new fingerprint {fingerprint:#018x}"
     );
@@ -205,6 +205,7 @@ fn historical_todo_results_keep_their_list_and_ids_through_snapshot_replay() {
                 call,
                 output,
                 time_ms: 0,
+                authorization: None,
             },
         ]
     };

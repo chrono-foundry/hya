@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::path::{absolutize, normalize};
 use crate::permission_batch::{ShellCommand, Subject, Target};
@@ -170,6 +171,7 @@ impl Glob {
 /// Compiled Claude Code-style rule for a single tool or operation.
 #[derive(Clone, Debug)]
 pub struct ParsedRule {
+    selector: Arc<str>,
     action: Action,
     pattern: Pattern,
 }
@@ -221,6 +223,7 @@ impl ParsedRule {
                     return Err(invalid("use Mcp(pattern) for an MCP selector"));
                 }
                 return Ok(Self {
+                    selector: Arc::from(rule),
                     action: Action::Mcp,
                     pattern: Pattern::Glob(Glob::plain(name)),
                 });
@@ -230,6 +233,7 @@ impl ParsedRule {
                     return Err(invalid("use Tool(pattern) for custom tool names"));
                 }
                 return Ok(Self {
+                    selector: Arc::from(rule),
                     action: Action::Tool,
                     pattern: Pattern::Glob(Glob::plain(name)),
                 });
@@ -265,7 +269,11 @@ impl ParsedRule {
             (Action::Mcp, Some(pattern)) => Pattern::Glob(Glob::plain(&normalize_mcp(pattern))),
             (_, Some(pattern)) => Pattern::Glob(Glob::new(pattern, &action)),
         };
-        Ok(Self { action, pattern })
+        Ok(Self {
+            selector: Arc::from(rule),
+            action,
+            pattern,
+        })
     }
 
     /// Check whether a rule matches a resource or any of its resolved forms.
@@ -277,6 +285,7 @@ impl ParsedRule {
         let subject = Subject::new(action.clone(), resource, workdir);
         if let Pattern::Directory { raw, lexical, .. } = &self.pattern {
             let current = Self {
+                selector: self.selector.clone(),
                 action: self.action.clone(),
                 pattern: Pattern::Directory {
                     raw: raw.clone(),
@@ -1113,7 +1122,11 @@ impl RuleTier {
     }
 
     fn matches(&self, subjects: &[Subject]) -> bool {
-        subjects.iter().any(|subject| {
+        self.matching(subjects).is_some()
+    }
+
+    fn matching(&self, subjects: &[Subject]) -> Option<&ParsedRule> {
+        subjects.iter().find_map(|subject| {
             let aliased = match &subject.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
                 action if action.as_str() == "write" => self.for_action(&Action::Edit),
@@ -1122,7 +1135,7 @@ impl RuleTier {
             self.for_action(&subject.action)
                 .iter()
                 .chain(aliased)
-                .any(|rule| rule.matches_target(&subject.target))
+                .find(|rule| rule.matches_target(&subject.target))
         })
     }
 }
@@ -1186,30 +1199,61 @@ impl PermissionPolicy {
     }
 
     fn decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {
+        self.decision_with_rules(model, subjects, |_, _| {})
+    }
+
+    fn decision_with_rules(
+        &self,
+        model: PermissionModel,
+        subjects: &[Subject],
+        mut matched: impl FnMut(&str, &str),
+    ) -> Option<Mode> {
         if model == PermissionModel::Danger {
             return Some(Mode::Allow);
         }
         // Compare every spelling at each tier before considering mode fallback.
         if !(model == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && self.deny.matches(subjects)
+            && let Some(rule) = self.deny.matching(subjects)
         {
+            matched("deny", &rule.selector);
             return Some(Mode::Deny);
         }
-        if self.ask.matches(subjects) {
+        if let Some(rule) = self.ask.matching(subjects) {
+            matched("ask", &rule.selector);
             return Some(model.resolve_ask());
         }
-        let mut compound_commands = subjects.iter().filter_map(|subject| match &subject.target {
-            Target::Shell(shell) if shell.is_compound() => Some(shell),
-            _ => None,
-        });
-        let allowed = match compound_commands.next() {
-            Some(shell) => {
-                let rules = self.allow.for_action(&Action::Bash);
-                shell.allowed_by(rules) && compound_commands.all(|shell| shell.allowed_by(rules))
-            }
-            None => self.allow.matches(subjects),
+        let compound = || {
+            subjects.iter().filter_map(|subject| match &subject.target {
+                Target::Shell(shell) if shell.is_compound() => Some(shell),
+                _ => None,
+            })
         };
-        allowed.then_some(Mode::Allow)
+        let rules = self.allow.for_action(&Action::Bash);
+        let mut commands = compound().peekable();
+        if commands.peek().is_some() {
+            if !commands.all(|shell| shell.allowed_by(rules)) {
+                return None;
+            }
+            for shell in compound() {
+                if let Some(rule) = rules
+                    .iter()
+                    .find(|rule| rule.explicitly_allows_command(&shell.full))
+                {
+                    matched("allow", &rule.selector);
+                } else {
+                    for unit in &shell.units {
+                        if let Some(rule) = rules.iter().find(|rule| rule.matches_command(unit)) {
+                            matched("allow", &rule.selector);
+                        }
+                    }
+                }
+            }
+            Some(Mode::Allow)
+        } else {
+            let rule = self.allow.matching(subjects)?;
+            matched("allow", &rule.selector);
+            Some(Mode::Allow)
+        }
     }
 
     fn live_decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {

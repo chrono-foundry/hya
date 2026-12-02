@@ -1,6 +1,3 @@
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-
 use hya_api::v2 as pb;
 use hya_engine::SessionEngine;
 use hya_proto::PermissionRequestId;
@@ -61,9 +58,8 @@ pub(super) fn group_info(
     if can_save {
         available_scopes.push(Always as i32);
     }
-    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
     Some(pb::PermissionGroupInfo {
-        group_key: format!("{:016x}", KEYS.hash_one(key)),
+        group_key: key.id(),
         group_pattern: key.pattern.clone(),
         effect_class: effect.into(),
         member_count: (1 + entry.group.followers.len()) as u32,
@@ -175,6 +171,7 @@ impl PermissionRequests {
                                 ScopedGrant::new(key.clone(), scope, response.budget, 0),
                                 None,
                             )
+                            .await?
                             .ok_or_else(|| {
                                 V2Error::new(
                                     hya_api::error::Code::FailedPrecondition,

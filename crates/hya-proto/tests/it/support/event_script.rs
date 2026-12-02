@@ -427,6 +427,7 @@ impl Script {
                     call,
                     output: serde_json::json!({ "ok": true, "text": word }),
                     time_ms: 3,
+                    authorization: None,
                 },
                 _ => Event::ToolError {
                     session,
@@ -435,6 +436,7 @@ impl Script {
                     call,
                     message_text: "boom".to_string(),
                     value: None,
+                    authorization: None,
                 },
             },
         }

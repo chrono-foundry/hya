@@ -191,6 +191,7 @@ async fn restore_reports_noncompleted_tools_and_interrupted_children() {
                 call,
                 output: serde_json::json!({"ok":true}),
                 time_ms: 1,
+                authorization: None,
             });
         } else if name != "running" {
             events.push(Event::ToolError {
@@ -200,6 +201,7 @@ async fn restore_reports_noncompleted_tools_and_interrupted_children() {
                 call,
                 message_text: name.into(),
                 value: None,
+                authorization: None,
             });
         }
     }

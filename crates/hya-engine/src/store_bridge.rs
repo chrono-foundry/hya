@@ -152,6 +152,35 @@ fn tool_result_events(
     Ok((blobs, events))
 }
 
+/// Apply the matching live permission mutation even if the waiting RPC or
+/// tool dispatch is cancelled after the SQLite commit was submitted.
+pub(crate) async fn commit_permission_change<T: Send + 'static>(
+    store: &SessionStore,
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    events: Vec<Event>,
+    on_commit: impl FnOnce(Vec<Envelope>) -> T + Send + 'static,
+) -> Result<T, CoreError> {
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let target = event
+                .session()
+                .unwrap_or_else(|| unreachable!("permission event has a session"));
+            (target, event)
+        })
+        .collect();
+    let (tx, envelopes) = prepare_durable(store, claim, session, Vec::new(), events).await?;
+    let activation = crate::hooks::activation_hook_for(session);
+    Ok(tx
+        .commit_then(crate::hooks::scope_optional_activation_hooks(
+            session,
+            activation,
+            async move { on_commit(envelopes) },
+        ))
+        .await?)
+}
+
 pub(crate) async fn commit_staged_tool_result<F: Future<Output = ()> + Send + 'static>(
     store: &SessionStore,
     claim: Option<&ActorClaim>,

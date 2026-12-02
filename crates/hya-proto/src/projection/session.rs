@@ -8,6 +8,7 @@ use crate::event::{Event, FileStamp, SessionKind};
 use crate::ids::{ConfigGeneration, MessageId, PartId, ProjectId, SessionId, ToolCallId};
 use crate::message::{FinishCause, FinishReason, Role, TokenUsage, ToolPartState};
 use crate::model::{AgentName, ModelRef, ToolName};
+use crate::permission::{PermissionGrant, PermissionGrantScope};
 use crate::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::usage::{MessageUsage, SessionUsage};
 
@@ -52,6 +53,12 @@ pub struct SessionProjection {
     /// default applies. Omitted from serialized projections when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Open approval groups by normalized key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_groups: BTreeMap<String, String>,
+    /// Grants by durable grant ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_grants: BTreeMap<String, PermissionGrant>,
     /// Display title when set.
     pub title: Option<String>,
     /// Opaque session metadata object.
@@ -447,6 +454,15 @@ impl Projection {
                 error: None,
             });
         }
+    }
+
+    pub(super) fn expire_step_permissions(&mut self) {
+        self.session.active_grants.retain(|_, grant| {
+            !matches!(
+                grant.scope,
+                PermissionGrantScope::Step | PermissionGrantScope::Call
+            )
+        });
     }
 
     pub(super) fn apply_step_started(&mut self, message: &MessageId) {

@@ -295,6 +295,41 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Audit a batch of tool permission decisions.
+    PermissionBatchDecided {
+        /// Session owning the batch.
+        session: SessionId,
+        /// Assistant message owning the step.
+        message: MessageId,
+        /// Compact decision payload.
+        #[serde(flatten)]
+        batch: Box<crate::permission::PermissionBatch>,
+    },
+    /// Record issuance before waking an approval waiter.
+    PermissionGrantIssued {
+        /// Session that issued the grant.
+        session: SessionId,
+        /// Grant recorded in the event log.
+        grant: crate::permission::PermissionGrant,
+    },
+    /// Update the remaining budget of an issued grant.
+    PermissionGrantBudgetChanged {
+        /// Session that issued the grant.
+        session: SessionId,
+        /// Durable grant ID.
+        id: String,
+        /// Remaining uses after a charge.
+        budget: u32,
+    },
+    /// Record explicit revocation or budget exhaustion.
+    PermissionGrantRevoked {
+        /// Session that issued the grant.
+        session: SessionId,
+        /// Grant at the time of revocation.
+        grant: crate::permission::PermissionGrant,
+        /// Why the grant was removed.
+        reason: crate::permission::PermissionRevocation,
+    },
     /// Begin a text part (empty until deltas/replace).
     TextStart {
         /// Session this event belongs to.
@@ -445,6 +480,9 @@ pub enum Event {
         output: serde_json::Value,
         /// Execution duration in milliseconds.
         time_ms: u64,
+        /// Final permission attribution when the original batch is insufficient.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<Box<crate::permission::ToolAuthorization>>,
     },
     /// Tool failed/denied/blocked → `Error`.
     ToolError {
@@ -461,6 +499,9 @@ pub enum Event {
         /// Optional structured error (for example `{ "error": { "type", "message" } }` or `STALE_ACTOR_CLAIM`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<serde_json::Value>,
+        /// Final permission attribution when the original batch is insufficient.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<Box<crate::permission::ToolAuthorization>>,
     },
     /// Direct tool-part state overwrite (fork/copy, out-of-band progress).
     ToolPartUpdated {
@@ -749,6 +790,10 @@ impl Event {
             | Event::PartDeleted { session, .. }
             | Event::StepStarted { session, .. }
             | Event::StepFinished { session, .. }
+            | Event::PermissionBatchDecided { session, .. }
+            | Event::PermissionGrantIssued { session, .. }
+            | Event::PermissionGrantRevoked { session, .. }
+            | Event::PermissionGrantBudgetChanged { session, .. }
             | Event::TextStart { session, .. }
             | Event::TextDelta { session, .. }
             | Event::TextReplace { session, .. }

@@ -30,6 +30,77 @@ The first live subscriber allocates the `EventBus` ring. A subscription receives
 - Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v2 `ProjectionReducer` into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
 - `Projection::apply` is idempotent on `seq <= last_seq`, allowing `hya-store` to cache serialized `projection_snapshot` checkpoints in SQLite and replay only the tail of new events on read.
 
+### Permission decisions and grant audit
+
+Permission decisions are part of the native event log. They let a reader
+identify the permission snapshot, rule selectors, and scoped grants that
+governed a tool batch after the live interaction has ended. To read them,
+replay the session with `SessionStore::replay(session)` and match the native
+`Event` variants. Replay the root tree when a child used an inherited grant.
+
+- `permission_batch_decided` includes `session`, `message`, zero-based
+  `step`, `snapshot_generation`, `first_call`, and the `allowed_count`,
+  `denied_count`, and `pending_count` for that record. `denied_calls` lists
+  singleton denied call IDs. Longer denied runs use request ordinals. `groups` contains each group's opaque `key` and verbatim
+  normalized `pattern`, and `closed_groups` contains group keys.
+- Each `attribution` entry describes one authority across request ordinals
+  relative to `first_call` in `ToolCallRequested` order. The initial run uses
+  `start`, `count`, and optional `stride` (default 1). If the ordinals need
+  more runs, `additional_runs` contains their `start`, `count`, and
+  `stride`. When a bitmap is smaller, `bitset_b64` replaces the runs.
+  It uses standard unpadded Base64 with the first ordinal at the least
+  significant bit of byte 0, and `count` is its population. A bitmap spanning
+  2,560 ordinals takes at most 320 raw bytes per authority. An entry carries `outcome` (`allowed`, `denied`, or `pending`),
+  group keys, `rule_ids` (tier-qualified selectors), `grants` (each with its
+  issuing `session` and `id`), and its `source`. The optional `generation`
+  overrides the batch's snapshot generation.
+- A tool result or error may carry `authorization` with `snapshot_generation`,
+  `outcome`, `source`, optional `rule_ids`, and optional `grants`. Use it
+  for the final authority when present. SQLite records the result and its
+  authorization atomically, including while another call is still parked.
+- `permission_grant_issued` and `permission_grant_revoked` carry the issuing
+  `session` and a `grant` with `id`, `source` (`user`, `mode`, or `rule`),
+  `scope` (`call`, `step`, `turn`, `session`, or `always`), verbatim
+  `pattern`, `snapshot_generation`, and optional `budget`. Session grants
+  also carry a `binding` with the exact serialized `selector`, original
+  `roots` (serde OS strings), and optional `project`. Revocation adds `reason` (`revoked`,
+  `exhausted`, or `expired`). A `permission_grant_budget_changed` event
+  carries `session`, `id`, and the remaining `budget` at a tool-step
+  checkpoint.
+
+The initial audit is committed before prompts are published. A batch with
+`settled: true` overlays changed ordinals and closes groups. When inline
+kernel calls divide a step into multiple delegated batches, each new group
+can be recorded as it opens and one summary covers the entire step. This
+keeps kernel call order and avoids one audit event per delegated segment.
+
+For example, a run with `start: 1`, `count: 1280`, and `stride: 2` describes
+the odd ordinals of 2,560 interleaved requests. To trace an approved call,
+take its final authorization or find the run that covers its ordinal in
+the latest applicable batch. Look up any grant reference in the issuing
+session's log for its selector, scope, and issuing policy generation.
+
+The `SessionProjection` keeps `pending_groups` by key and `active_grants`
+by durable ID. Step completion expires Call and Step grants. Assistant
+`MessageFinished` clears pending groups and expires Call, Step, and Turn
+grants. System notices can finish during a live turn. Startup recovery
+terminalizes interrupted assistant messages and revokes any orphaned
+temporary grants left in already-closed sessions. Session grants are
+rehydrated from projection on first use, listing, or revocation. The live
+ledger reserves each use before dispatch. Partial balances checkpoint with
+the step's last delegated tool result, with a step-end append if that
+result is unavailable. Exhaustion is durable before the last use,
+and dispatch fences the policy generation again after that write. Restart
+restores the latest committed balance. A process crash during an unsettled
+step can leave the preceding checkpoint as the latest balance.
+Migration 0006 indexes temporary grant issuances and their terminal events
+for startup recovery. Always approvals stay in the configured permission
+store.
+
+Pre-HT-7 SQLite v2 logs replay with both maps empty. Snapshot reducer version
+16 rebuilds older cached projections from the log. SQLite's format stays at
+version 2.
+
 ### Projection cache budget
 
 Each open `SessionStore` shares one in-process projection cache with its clones.

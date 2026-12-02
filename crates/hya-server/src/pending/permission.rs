@@ -368,6 +368,19 @@ impl PermissionRequests {
                     )
                     .await?;
             }
+            let event = Event::PermissionGrantIssued {
+                session,
+                grant: hya_proto::permission::PermissionGrant {
+                    id: id.to_owned(),
+                    source: hya_proto::permission::PermissionSource::User,
+                    scope: hya_proto::permission::PermissionGrantScope::Always,
+                    pattern,
+                    snapshot_generation: 0,
+                    binding: None,
+                    budget: None,
+                },
+            };
+            self.store.append_event(session, &event).await?;
         }
         let mut entry = pending
             .remove(id)

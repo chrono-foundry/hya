@@ -31,7 +31,7 @@ use crate::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
     activation_hook_for, replace_activation_hooks,
 };
-use crate::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
+use crate::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
 use crate::runtime_registry::CompiledResourceView;
 
@@ -619,12 +619,12 @@ impl EngineHarness<'_> {
 
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
-    fn begin_step(&mut self) {
-        self.tool_gate().begin_step();
+    fn begin_step(&mut self, step: u32, mixed_order: Option<Vec<hya_proto::ToolCallId>>) {
+        self.tool_gate().begin_step(step, mixed_order);
     }
 
-    fn end_step(&mut self) {
-        self.tool_gate().end_step();
+    async fn end_step(&mut self) -> Result<(), CoreError> {
+        self.tool_gate().end_step().await
     }
 
     async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
@@ -635,8 +635,13 @@ impl ToolGate for EngineHarness<'_> {
         &mut self,
         calls: Vec<ToolCall>,
         _cancel: &CancellationToken,
+        _emit: &dyn Emit,
+        before: Vec<Event>,
+        last_batch: bool,
     ) -> Result<(), CoreError> {
-        self.tool_gate().execute_step(calls).await
+        self.tool_gate()
+            .execute_step(calls, before, last_batch)
+            .await
     }
 
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {

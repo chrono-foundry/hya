@@ -252,6 +252,24 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly finish?: FinishReason
   readonly error?: string | null
 }) |
+({ readonly type: "permission_batch_decided" } & {
+  readonly session: SessionId
+  readonly message: MessageId
+} & PermissionBatch) |
+({ readonly type: "permission_grant_issued" } & {
+  readonly session: SessionId
+  readonly grant: PermissionGrant
+}) |
+({ readonly type: "permission_grant_budget_changed" } & {
+  readonly session: SessionId
+  readonly id: string
+  readonly budget: number
+}) |
+({ readonly type: "permission_grant_revoked" } & {
+  readonly session: SessionId
+  readonly grant: PermissionGrant
+  readonly reason: PermissionRevocation
+}) |
 ({ readonly type: "text_start" } & {
   readonly session: SessionId
   readonly message: MessageId
@@ -329,6 +347,7 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly call: ToolCallId
   readonly output: unknown
   readonly time_ms: number
+  readonly authorization?: ToolAuthorization | null
 }) |
 ({ readonly type: "tool_error" } & {
   readonly session: SessionId
@@ -337,6 +356,7 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly call: ToolCallId
   readonly message_text: string
   readonly value?: unknown | null
+  readonly authorization?: ToolAuthorization | null
 }) |
 ({ readonly type: "tool_part_updated" } & {
   readonly session: SessionId
@@ -564,6 +584,77 @@ export type PermissionAskParams = {
   readonly resource: WireResource
 }
 
+export type PermissionAttribution = {
+  readonly start: number
+  readonly count: number
+  readonly stride?: number | null
+  readonly additional_runs?: ReadonlyArray<PermissionOrdinalRun>
+  readonly bitset_b64?: string | null
+  readonly outcome: PermissionOutcome
+  readonly groups?: ReadonlyArray<string>
+  readonly rule_ids?: ReadonlyArray<string>
+  readonly grants?: ReadonlyArray<PermissionGrantRef>
+  readonly source?: PermissionSource | null
+  readonly generation?: number | null
+}
+
+export type PermissionBatch = {
+  readonly snapshot_generation: number
+  readonly step: number
+  readonly first_call: ToolCallId
+  readonly settled?: boolean
+  readonly closes_step?: boolean
+  readonly allowed_count: number
+  readonly denied_count: number
+  readonly pending_count: number
+  readonly denied_calls?: ReadonlyArray<ToolCallId>
+  readonly attribution?: ReadonlyArray<PermissionAttribution>
+  readonly groups?: ReadonlyArray<PermissionGroup>
+  readonly closed_groups?: ReadonlyArray<string>
+}
+
+export type PermissionGrant = {
+  readonly id: string
+  readonly source: PermissionSource
+  readonly scope: PermissionGrantScope
+  readonly pattern: string
+  readonly snapshot_generation: number
+  readonly budget?: number | null
+  readonly binding?: PermissionGrantBinding | null
+}
+
+export type PermissionGrantBinding = {
+  readonly selector: unknown
+  readonly roots: ReadonlyArray<unknown>
+  readonly project?: ProjectId | null
+}
+
+export type PermissionGrantRef = {
+  readonly session: SessionId
+  readonly id: string
+}
+
+export type PermissionGrantScope = ("call") |
+("step") |
+("turn") |
+("session") |
+("always")
+
+export type PermissionGroup = {
+  readonly key: string
+  readonly pattern: string
+}
+
+export type PermissionOrdinalRun = {
+  readonly start: number
+  readonly count: number
+  readonly stride: number
+}
+
+export type PermissionOutcome = ("allowed") |
+("denied") |
+("pending")
+
 export type PermissionOutcomeWire = ({ readonly outcome: "allow_once" }) |
 ({ readonly outcome: "allow_always" }) |
 ({ readonly outcome: "reject" } & {
@@ -572,6 +663,14 @@ export type PermissionOutcomeWire = ({ readonly outcome: "allow_once" }) |
 ({ readonly outcome: "defer" })
 
 export type PermissionRequestId = string
+
+export type PermissionRevocation = ("revoked") |
+("exhausted") |
+("expired")
+
+export type PermissionSource = ("user") |
+("mode") |
+("rule")
 
 export type ProjectId = string
 
@@ -629,6 +728,14 @@ export type TokenUsage = {
 export type ToolAfterOutcomeWire = ({ readonly outcome: "continue" } & {
   readonly result: WireToolResult
 })
+
+export type ToolAuthorization = {
+  readonly snapshot_generation: number
+  readonly outcome: PermissionOutcome
+  readonly source: PermissionSource
+  readonly rule_ids?: ReadonlyArray<string>
+  readonly grants?: ReadonlyArray<PermissionGrantRef>
+}
 
 export type ToolBeforeOutcomeWire = ({ readonly outcome: "continue" } & {
   readonly input: unknown
@@ -836,6 +943,10 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "part_deleted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"]))) ||
     (isRecord(value) && value["type"] === "step_started" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["view"] === undefined || (value["view"] === null || isViewRef(value["view"])))) ||
     (isRecord(value) && value["type"] === "step_finished" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && (value["finish"] === undefined || isFinishReason(value["finish"])) && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string"))) ||
+    (isRecord(value) && value["type"] === "permission_batch_decided" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && isPermissionBatch(value)) ||
+    (isRecord(value) && value["type"] === "permission_grant_issued" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("grant" in value && isPermissionGrant(value["grant"]))) ||
+    (isRecord(value) && value["type"] === "permission_grant_budget_changed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && ("budget" in value && (typeof value["budget"] === "number" && Number.isInteger(value["budget"]) && value["budget"] >= 0))) ||
+    (isRecord(value) && value["type"] === "permission_grant_revoked" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("grant" in value && isPermissionGrant(value["grant"])) && ("reason" in value && isPermissionRevocation(value["reason"]))) ||
     (isRecord(value) && value["type"] === "text_start" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"]))) ||
     (isRecord(value) && value["type"] === "text_delta" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("delta" in value && typeof value["delta"] === "string")) ||
     (isRecord(value) && value["type"] === "text_replace" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("text" in value && typeof value["text"] === "string")) ||
@@ -847,8 +958,8 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "tool_input_start" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"]))) ||
     (isRecord(value) && value["type"] === "tool_input_delta" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"])) && ("delta" in value && typeof value["delta"] === "string")) ||
     (isRecord(value) && value["type"] === "tool_call_requested" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("name" in value && isToolName(value["name"])) && ("input" in value && true) && (value["provider_data"] === undefined || (value["provider_data"] === null || true))) ||
-    (isRecord(value) && value["type"] === "tool_result" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("output" in value && true) && ("time_ms" in value && (typeof value["time_ms"] === "number" && Number.isInteger(value["time_ms"]) && value["time_ms"] >= 0))) ||
-    (isRecord(value) && value["type"] === "tool_error" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("message_text" in value && typeof value["message_text"] === "string") && (value["value"] === undefined || (value["value"] === null || true))) ||
+    (isRecord(value) && value["type"] === "tool_result" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("output" in value && true) && ("time_ms" in value && (typeof value["time_ms"] === "number" && Number.isInteger(value["time_ms"]) && value["time_ms"] >= 0)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
+    (isRecord(value) && value["type"] === "tool_error" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("call" in value && isToolCallId(value["call"])) && ("message_text" in value && typeof value["message_text"] === "string") && (value["value"] === undefined || (value["value"] === null || true)) && (value["authorization"] === undefined || (value["authorization"] === null || isToolAuthorization(value["authorization"])))) ||
     (isRecord(value) && value["type"] === "tool_part_updated" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("part" in value && isPartId(value["part"])) && ("state" in value && isToolPartState(value["state"]))) ||
     (isRecord(value) && value["type"] === "context_compacted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("strategy" in value && isCompactionStrategy(value["strategy"])) && ("from_message" in value && isMessageId(value["from_message"])) && ("to_message" in value && isMessageId(value["to_message"])) && ("folded_count" in value && (typeof value["folded_count"] === "number" && Number.isInteger(value["folded_count"]) && value["folded_count"] >= 0)) && ("input_tokens_est" in value && (typeof value["input_tokens_est"] === "number" && Number.isInteger(value["input_tokens_est"]) && value["input_tokens_est"] >= 0)) && ("threshold" in value && (typeof value["threshold"] === "number" && Number.isInteger(value["threshold"]) && value["threshold"] >= 0)) && (value["step_cut"] === undefined || (value["step_cut"] === null || isStepCut(value["step_cut"])))) ||
     (isRecord(value) && value["type"] === "session_forked" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("source" in value && isSessionId(value["source"])) && (value["before_message"] === undefined || (value["before_message"] === null || isMessageId(value["before_message"])))) ||
@@ -972,6 +1083,48 @@ export function isPermissionAskParams(value: unknown): value is PermissionAskPar
   return isRecord(value) && (value["session"] === undefined || (value["session"] === null || isSessionId(value["session"]))) && ("action" in value && isAction(value["action"])) && ("resource" in value && isWireResource(value["resource"]))
 }
 
+export function isPermissionAttribution(value: unknown): value is PermissionAttribution {
+  return isRecord(value) && ("start" in value && (typeof value["start"] === "number" && Number.isInteger(value["start"]) && value["start"] >= 0)) && ("count" in value && (typeof value["count"] === "number" && Number.isInteger(value["count"]) && value["count"] >= 0)) && (value["stride"] === undefined || (value["stride"] === null || (typeof value["stride"] === "number" && Number.isInteger(value["stride"]) && value["stride"] >= 0))) && (value["additional_runs"] === undefined || (Array.isArray(value["additional_runs"]) && value["additional_runs"].every((item: unknown) => isPermissionOrdinalRun(item)))) && (value["bitset_b64"] === undefined || (value["bitset_b64"] === null || typeof value["bitset_b64"] === "string")) && ("outcome" in value && isPermissionOutcome(value["outcome"])) && (value["groups"] === undefined || (Array.isArray(value["groups"]) && value["groups"].every((item: unknown) => typeof item === "string"))) && (value["rule_ids"] === undefined || (Array.isArray(value["rule_ids"]) && value["rule_ids"].every((item: unknown) => typeof item === "string"))) && (value["grants"] === undefined || (Array.isArray(value["grants"]) && value["grants"].every((item: unknown) => isPermissionGrantRef(item)))) && (value["source"] === undefined || (value["source"] === null || isPermissionSource(value["source"]))) && (value["generation"] === undefined || (value["generation"] === null || (typeof value["generation"] === "number" && Number.isInteger(value["generation"]) && value["generation"] >= 0)))
+}
+
+export function isPermissionBatch(value: unknown): value is PermissionBatch {
+  return isRecord(value) && ("snapshot_generation" in value && (typeof value["snapshot_generation"] === "number" && Number.isInteger(value["snapshot_generation"]) && value["snapshot_generation"] >= 0)) && ("step" in value && (typeof value["step"] === "number" && Number.isInteger(value["step"]) && value["step"] >= 0)) && ("first_call" in value && isToolCallId(value["first_call"])) && (value["settled"] === undefined || typeof value["settled"] === "boolean") && (value["closes_step"] === undefined || typeof value["closes_step"] === "boolean") && ("allowed_count" in value && (typeof value["allowed_count"] === "number" && Number.isInteger(value["allowed_count"]) && value["allowed_count"] >= 0)) && ("denied_count" in value && (typeof value["denied_count"] === "number" && Number.isInteger(value["denied_count"]) && value["denied_count"] >= 0)) && ("pending_count" in value && (typeof value["pending_count"] === "number" && Number.isInteger(value["pending_count"]) && value["pending_count"] >= 0)) && (value["denied_calls"] === undefined || (Array.isArray(value["denied_calls"]) && value["denied_calls"].every((item: unknown) => isToolCallId(item)))) && (value["attribution"] === undefined || (Array.isArray(value["attribution"]) && value["attribution"].every((item: unknown) => isPermissionAttribution(item)))) && (value["groups"] === undefined || (Array.isArray(value["groups"]) && value["groups"].every((item: unknown) => isPermissionGroup(item)))) && (value["closed_groups"] === undefined || (Array.isArray(value["closed_groups"]) && value["closed_groups"].every((item: unknown) => typeof item === "string")))
+}
+
+export function isPermissionGrant(value: unknown): value is PermissionGrant {
+  return isRecord(value) && ("id" in value && typeof value["id"] === "string") && ("source" in value && isPermissionSource(value["source"])) && ("scope" in value && isPermissionGrantScope(value["scope"])) && ("pattern" in value && typeof value["pattern"] === "string") && ("snapshot_generation" in value && (typeof value["snapshot_generation"] === "number" && Number.isInteger(value["snapshot_generation"]) && value["snapshot_generation"] >= 0)) && (value["budget"] === undefined || (value["budget"] === null || (typeof value["budget"] === "number" && Number.isInteger(value["budget"]) && value["budget"] >= 0))) && (value["binding"] === undefined || (value["binding"] === null || isPermissionGrantBinding(value["binding"])))
+}
+
+export function isPermissionGrantBinding(value: unknown): value is PermissionGrantBinding {
+  return isRecord(value) && ("selector" in value && true) && ("roots" in value && (Array.isArray(value["roots"]) && value["roots"].every((item: unknown) => true))) && (value["project"] === undefined || (value["project"] === null || isProjectId(value["project"])))
+}
+
+export function isPermissionGrantRef(value: unknown): value is PermissionGrantRef {
+  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string")
+}
+
+export function isPermissionGrantScope(value: unknown): value is PermissionGrantScope {
+  return (value === "call") ||
+    (value === "step") ||
+    (value === "turn") ||
+    (value === "session") ||
+    (value === "always")
+}
+
+export function isPermissionGroup(value: unknown): value is PermissionGroup {
+  return isRecord(value) && ("key" in value && typeof value["key"] === "string") && ("pattern" in value && typeof value["pattern"] === "string")
+}
+
+export function isPermissionOrdinalRun(value: unknown): value is PermissionOrdinalRun {
+  return isRecord(value) && ("start" in value && (typeof value["start"] === "number" && Number.isInteger(value["start"]) && value["start"] >= 0)) && ("count" in value && (typeof value["count"] === "number" && Number.isInteger(value["count"]) && value["count"] >= 0)) && ("stride" in value && (typeof value["stride"] === "number" && Number.isInteger(value["stride"]) && value["stride"] >= 0))
+}
+
+export function isPermissionOutcome(value: unknown): value is PermissionOutcome {
+  return (value === "allowed") ||
+    (value === "denied") ||
+    (value === "pending")
+}
+
 export function isPermissionOutcomeWire(value: unknown): value is PermissionOutcomeWire {
   return (isRecord(value) && value["outcome"] === "allow_once") ||
     (isRecord(value) && value["outcome"] === "allow_always") ||
@@ -980,6 +1133,18 @@ export function isPermissionOutcomeWire(value: unknown): value is PermissionOutc
 }
 
 export function isPermissionRequestId(value: unknown): value is PermissionRequestId { return typeof value === "string" }
+
+export function isPermissionRevocation(value: unknown): value is PermissionRevocation {
+  return (value === "revoked") ||
+    (value === "exhausted") ||
+    (value === "expired")
+}
+
+export function isPermissionSource(value: unknown): value is PermissionSource {
+  return (value === "user") ||
+    (value === "mode") ||
+    (value === "rule")
+}
 
 export function isProjectId(value: unknown): value is ProjectId { return typeof value === "string" }
 
@@ -1031,6 +1196,10 @@ export function isTokenUsage(value: unknown): value is TokenUsage {
 
 export function isToolAfterOutcomeWire(value: unknown): value is ToolAfterOutcomeWire {
   return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("result" in value && isWireToolResult(value["result"])))
+}
+
+export function isToolAuthorization(value: unknown): value is ToolAuthorization {
+  return isRecord(value) && ("snapshot_generation" in value && (typeof value["snapshot_generation"] === "number" && Number.isInteger(value["snapshot_generation"]) && value["snapshot_generation"] >= 0)) && ("outcome" in value && isPermissionOutcome(value["outcome"])) && ("source" in value && isPermissionSource(value["source"])) && (value["rule_ids"] === undefined || (Array.isArray(value["rule_ids"]) && value["rule_ids"].every((item: unknown) => typeof item === "string"))) && (value["grants"] === undefined || (Array.isArray(value["grants"]) && value["grants"].every((item: unknown) => isPermissionGrantRef(item))))
 }
 
 export function isToolBeforeOutcomeWire(value: unknown): value is ToolBeforeOutcomeWire {

@@ -1410,6 +1410,7 @@ mod tests {
                     call: call1,
                     output: serde_json::json!({"output": "ok"}),
                     time_ms: 1,
+                    authorization: None,
                 },
             ),
             env(

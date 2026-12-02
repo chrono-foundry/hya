@@ -23,7 +23,7 @@ pub const ABI_VERSION_V2: u32 = 2;
 /// Bumped only when the ABI contract or cross-boundary dependency/toolchain
 /// surface changes; `hya` host releases that leave the ABI intact keep this
 /// value unchanged.
-pub const ABI_SEMVER: &str = "2.0.0";
+pub const ABI_SEMVER: &str = "2.1.0";
 
 /// Resolved target-specific ABI dependency fingerprint (`name=version:features;...`).
 pub const ABI_DEPENDENCIES: &str = env!("HYA_ABI_DEPENDENCIES");

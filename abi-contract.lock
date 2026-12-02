@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "abi_version": 2,
-  "abi_semver": "2.0.0",
+  "abi_semver": "2.1.0",
   "rust_toolchain": "1.100.1",
-  "abi_contract_digest": "2e4340ea4bd9e7fdf01ff00bbc1ba84084faddaa1bc35e8936b3d351d6e40700",
+  "abi_contract_digest": "e1b77b5879e4533a6afd9de7fa69b1f7f8750a91479d664f96bf63046b14c2fa",
   "abi_dependencies": {
     "indexmap": "2.14.2:default,serde,std",
     "serde_json": "1.0.151:alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std",

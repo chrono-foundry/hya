@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use base64::Engine as _;
 use futures::stream::{FuturesUnordered, StreamExt};
+use hya_proto::permission::{
+    PermissionAttribution, PermissionBatch, PermissionGroup, PermissionOutcome as AuditOutcome,
+    PermissionSource,
+};
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_tool::effects::{EffectClass, Exclusivity, ResourceKey, ToolCallEffects};
 use hya_tool::permission_batch::{
@@ -69,6 +74,8 @@ pub(super) struct ToolState {
     pub(super) defer_notices: bool,
     step: PreparedStep,
     step_lifetime: Option<super::super::scoped_grants::GrantLifetime>,
+    step_number: u32,
+    mixed_audit: Option<BatchAudit>,
 }
 
 #[derive(Default)]
@@ -77,6 +84,269 @@ struct PreparedStep {
     permission: Option<ToolPermission>,
     generation: u64,
     fs_generation: u64,
+    audit: Option<BatchAudit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AuditDecision {
+    generation: u64,
+    outcome: AuditOutcome,
+    source: PermissionSource,
+    rules: Vec<String>,
+    groups: Vec<String>,
+    grants: Vec<hya_proto::permission::PermissionGrantRef>,
+}
+
+impl AuditDecision {
+    fn authorization(&self) -> hya_proto::permission::ToolAuthorization {
+        hya_proto::permission::ToolAuthorization {
+            snapshot_generation: self.generation,
+            outcome: self.outcome,
+            source: self.source,
+            rule_ids: self.rules.clone(),
+            grants: self.grants.clone(),
+        }
+    }
+
+    fn new(
+        generation: u64,
+        approval: Option<&CallApproval>,
+        permission: Option<&ToolPermission>,
+        outcome: AuditOutcome,
+    ) -> Self {
+        let mut rules = approval
+            .into_iter()
+            .flat_map(CallApproval::rule_ids)
+            .map(|(tier, selector)| format!("{tier}:{selector}"))
+            .collect::<Vec<_>>();
+        rules.sort_unstable();
+        rules.dedup();
+        let grants = match (approval, permission) {
+            (Some(approval), Some(permission)) => permission.grant_audit_refs(approval.grants()),
+            _ => Vec::new(),
+        };
+        let source = if !grants.is_empty() {
+            PermissionSource::User
+        } else if !rules.is_empty() {
+            PermissionSource::Rule
+        } else {
+            PermissionSource::Mode
+        };
+        Self {
+            generation,
+            outcome,
+            source,
+            rules,
+            groups: Vec::new(),
+            grants,
+        }
+    }
+}
+
+struct BatchAudit {
+    order: Vec<ToolCallId>,
+    initial: HashMap<ToolCallId, AuditDecision>,
+    actual: HashMap<ToolCallId, AuditDecision>,
+    groups: HashMap<hya_tool::permission_batch::ApprovalGroupKey, String>,
+}
+
+impl BatchAudit {
+    fn new(calls: &[ToolCall]) -> Self {
+        Self::for_order(calls.iter().map(|call| call.call).collect())
+    }
+
+    fn for_order(order: Vec<ToolCallId>) -> Self {
+        Self {
+            order,
+            initial: HashMap::new(),
+            actual: HashMap::new(),
+            groups: HashMap::new(),
+        }
+    }
+
+    fn new_groups(&mut self, asks: &[GroupedAsk]) -> Vec<PermissionGroup> {
+        let mut groups = Vec::new();
+        for ask in asks {
+            self.groups.entry(ask.key.clone()).or_insert_with(|| {
+                let key = ask.key.id();
+                groups.push(PermissionGroup {
+                    key: key.clone(),
+                    pattern: ask.key.pattern.clone(),
+                });
+                key
+            });
+        }
+        groups
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        step: u32,
+        generation: u64,
+        groups: Vec<PermissionGroup>,
+        settled: bool,
+        closes_step: bool,
+    ) -> Event {
+        let mut batch = PermissionBatch {
+            snapshot_generation: generation,
+            step,
+            first_call: self.order[0],
+            settled,
+            closes_step,
+            allowed_count: 0,
+            denied_count: 0,
+            pending_count: 0,
+            denied_calls: Vec::new(),
+            attribution: Vec::new(),
+            groups,
+            closed_groups: Vec::new(),
+        };
+        if settled {
+            batch.closed_groups.extend(self.groups.values().cloned());
+            batch.closed_groups.sort_unstable();
+        }
+        let mut by_authority = HashMap::new();
+        for (ordinal, id) in self.order.iter().enumerate() {
+            let initial = self.initial.get(id);
+            let decision = if settled {
+                self.actual
+                    .get(id)
+                    .filter(|actual| initial != Some(*actual))
+            } else {
+                initial
+            };
+            let Some(decision) = decision else { continue };
+            match decision.outcome {
+                AuditOutcome::Allowed => batch.allowed_count += 1,
+                AuditOutcome::Denied => batch.denied_count += 1,
+                AuditOutcome::Pending => batch.pending_count += 1,
+            }
+            let override_generation =
+                (decision.generation != generation).then_some(decision.generation);
+            let next = batch.attribution.len();
+            let index = *by_authority.entry(decision).or_insert(next);
+            if index == next {
+                batch.attribution.push(PermissionAttribution {
+                    start: ordinal,
+                    count: 1,
+                    stride: None,
+                    additional_runs: Vec::new(),
+                    bitset_b64: None,
+                    outcome: decision.outcome,
+                    groups: decision.groups.clone(),
+                    rule_ids: decision.rules.clone(),
+                    grants: decision.grants.clone(),
+                    source: Some(decision.source),
+                    generation: override_generation,
+                });
+            } else {
+                let attribution = &mut batch.attribution[index];
+                let (start, count, stride) =
+                    if let Some(run) = attribution.additional_runs.last_mut() {
+                        (run.start, &mut run.count, Some(&mut run.stride))
+                    } else {
+                        (attribution.start, &mut attribution.count, None)
+                    };
+                let distance = stride
+                    .as_ref()
+                    .map_or(attribution.stride.unwrap_or(1), |distance| **distance);
+                if *count == 1 {
+                    *count += 1;
+                    if let Some(stride) = stride {
+                        *stride = ordinal - start;
+                    } else if ordinal != start + 1 {
+                        attribution.stride = Some(ordinal - start);
+                    }
+                } else if ordinal - start == *count * distance {
+                    *count += 1;
+                } else {
+                    attribution
+                        .additional_runs
+                        .push(hya_proto::permission::PermissionOrdinalRun {
+                            start: ordinal,
+                            count: 1,
+                            stride: 1,
+                        });
+                }
+            }
+        }
+        for attribution in &mut batch.attribution {
+            let Some(last) = attribution.additional_runs.last() else {
+                continue;
+            };
+            let span = last.start + (last.count - 1) * last.stride - attribution.start + 1;
+            let bytes = span.div_ceil(8);
+            // Compare only the JSON fields that differ between encodings.
+            let encoded_len = (bytes * 4).div_ceil(3) + r#","bitset_b64":"""#.len();
+            let run_fields = serde_json::to_vec(&attribution.additional_runs)
+                .unwrap_or_else(|_| unreachable!("ordinal runs serialize"))
+                .len()
+                + r#","additional_runs":"#.len();
+            let count = attribution.count
+                + attribution
+                    .additional_runs
+                    .iter()
+                    .map(|run| run.count)
+                    .sum::<usize>();
+            let stride_field = attribution
+                .stride
+                .map_or(0, |stride| r#","stride":"#.len() + stride.to_string().len());
+            if encoded_len + count.to_string().len()
+                >= run_fields + stride_field + attribution.count.to_string().len()
+            {
+                continue;
+            }
+            let mut packed = vec![0u8; bytes];
+            let mut set_run = |start: usize, count: usize, stride: usize| {
+                for index in 0..count {
+                    let offset = start + index * stride - attribution.start;
+                    packed[offset / 8] |= 1 << (offset % 8);
+                }
+            };
+            set_run(
+                attribution.start,
+                attribution.count,
+                attribution.stride.unwrap_or(1),
+            );
+            for run in &attribution.additional_runs {
+                set_run(run.start, run.count, run.stride);
+            }
+            attribution.bitset_b64 =
+                Some(base64::engine::general_purpose::STANDARD_NO_PAD.encode(packed));
+            attribution.count = count;
+            attribution.stride = None;
+            attribution.additional_runs.clear();
+        }
+        // A denied span already identifies every call in request order.
+        // Singletons also keep the original ID for common sparse denials.
+        batch.denied_calls.extend(
+            batch
+                .attribution
+                .iter()
+                .filter(|run| {
+                    run.outcome == AuditOutcome::Denied
+                        && run.count == 1
+                        && run.additional_runs.is_empty()
+                })
+                .map(|run| self.order[run.start]),
+        );
+        Event::PermissionBatchDecided {
+            session,
+            message,
+            batch: Box::new(batch),
+        }
+    }
+
+    fn changed(&self) -> bool {
+        !self.groups.is_empty()
+            || self
+                .actual
+                .iter()
+                .any(|(id, actual)| self.initial.get(id) != Some(actual))
+    }
 }
 
 struct PreparedCall {
@@ -229,6 +499,7 @@ impl PreparedStep {
         mut prepared: Option<PreparedApproval>,
         consent: &mut CallConsent,
         deferred: &mut Option<DeferredApproval>,
+        audit: &mut Option<AuditDecision>,
     ) -> Result<
         (
             PermissionPlane,
@@ -244,15 +515,25 @@ impl PreparedStep {
         loop {
             let (generation, plane, snapshot) = permission.step_view();
             if snapshot.is_none() && (call.own_call || plane.invocation_model().is_none()) {
-                return authorize_invocation(
+                let result = authorize_invocation(
                     call.invocation,
                     permission,
                     message,
                     call.call,
                     call.own_call,
                 )
-                .await
-                .map(|(plane, generation)| (plane, generation, None, Vec::new(), None));
+                .await;
+                let (decided_generation, outcome) = match &result {
+                    Ok((_, current)) => (*current, AuditOutcome::Allowed),
+                    Err(_) => (generation, AuditOutcome::Denied),
+                };
+                let mut evidence = AuditDecision::new(decided_generation, None, None, outcome);
+                if call.own_call {
+                    evidence.source = PermissionSource::User;
+                }
+                *audit = Some(evidence);
+                return result
+                    .map(|(plane, generation)| (plane, generation, None, Vec::new(), None));
             }
             let plane = plane.for_tool_call(message, call.call);
             let plane = if call.own_call {
@@ -287,6 +568,16 @@ impl PreparedStep {
             };
             let parent_roots = permission.live_parent_roots().await;
             permission.apply_grants(call.call, &mut decision, parent_roots.as_ref());
+            let mut evidence = AuditDecision::new(
+                generation,
+                Some(&decision),
+                Some(permission),
+                AuditOutcome::Denied,
+            );
+            if !consent.is_empty() && evidence.grants.is_empty() {
+                evidence.source = PermissionSource::User;
+            }
+            *audit = Some(evidence);
             let mut grants: Vec<_> = decision.grants().collect();
             grants.sort_unstable_by_key(|id| id.0);
             grants.dedup();
@@ -321,6 +612,9 @@ impl PreparedStep {
                 .await?;
             match plane {
                 Some(plane) if permission.generation() == generation => {
+                    if let Some(evidence) = audit {
+                        evidence.outcome = AuditOutcome::Allowed;
+                    }
                     return Ok((plane, generation, Some(paths), grants, parent_roots));
                 }
                 Some(_) => {}
@@ -335,7 +629,9 @@ impl PreparedStep {
 }
 
 impl TurnToolGate<'_> {
-    pub(super) fn begin_step(&mut self) {
+    pub(super) fn begin_step(&mut self, step: u32, mixed_order: Option<Vec<ToolCallId>>) {
+        self.state.step_number = step;
+        self.state.mixed_audit = mixed_order.map(BatchAudit::for_order);
         self.state.step_lifetime = Some(
             self.engine
                 .session_permissions
@@ -344,11 +640,31 @@ impl TurnToolGate<'_> {
         );
     }
 
-    pub(super) fn end_step(&mut self) {
+    pub(super) async fn end_step(&mut self) -> Result<(), CoreError> {
+        let checkpoint = self
+            .engine
+            .flush_permission_budget(self.session, self.actor_claim)
+            .await;
         self.state.step_lifetime = None;
+        checkpoint
     }
 
     pub(super) async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
+        let mut events = Vec::new();
+        self.prepare(calls, &mut events).await?;
+        if !events.is_empty() {
+            self.engine
+                .emit_batch_for_actor(self.actor_claim, self.session, events)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare(
+        &mut self,
+        calls: &[&ToolCall],
+        events: &mut Vec<Event>,
+    ) -> Result<(), CoreError> {
         self.state.step = PreparedStep::default();
         let mut step = PreparedStep::default();
         self.engine.validate_actor_claim(self.actor_claim).await?;
@@ -384,25 +700,17 @@ impl TurnToolGate<'_> {
             };
             inputs.push((call, input));
         }
-        let rewritten = inputs
-            .iter()
-            .filter_map(|(call, input)| {
-                let input = input.as_ref().ok()?;
-                (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
-                    session: self.session,
-                    message: self.message,
-                    part: call.part,
-                    state: hya_proto::ToolPartState::Running {
-                        input: input.clone(),
-                    },
-                })
+        events.extend(inputs.iter().filter_map(|(call, input)| {
+            let input = input.as_ref().ok()?;
+            (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
+                session: self.session,
+                message: self.message,
+                part: call.part,
+                state: hya_proto::ToolPartState::Running {
+                    input: input.clone(),
+                },
             })
-            .collect::<Vec<_>>();
-        if !rewritten.is_empty() {
-            self.engine
-                .emit_batch_for_actor(self.actor_claim, self.session, rewritten)
-                .await?;
-        }
+        }));
         for (call, input) in inputs {
             let prepared = input.map(|input| {
                 let tool = self.resolve_call_tool(call, &input);
@@ -492,8 +800,13 @@ impl TurnToolGate<'_> {
         Ok(())
     }
 
-    pub(super) async fn execute_step(&mut self, calls: Vec<ToolCall>) -> Result<(), CoreError> {
-        let result = self.partition_step_boxed(calls).await;
+    pub(super) async fn execute_step(
+        &mut self,
+        calls: Vec<ToolCall>,
+        before: Vec<Event>,
+        last_batch: bool,
+    ) -> Result<(), CoreError> {
+        let result = self.partition_step_boxed(calls, before, last_batch).await;
         self.state.step = PreparedStep::default();
         result
     }
@@ -502,9 +815,11 @@ impl TurnToolGate<'_> {
     fn partition_step_boxed<'b>(
         &'b mut self,
         calls: Vec<ToolCall>,
+        before: Vec<Event>,
+        last_batch: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send + 'b>>
     {
-        Box::pin(self.partition_step(calls))
+        Box::pin(self.partition_step(calls, before, last_batch))
     }
 
     #[inline(never)]
@@ -513,17 +828,39 @@ impl TurnToolGate<'_> {
         tc: ToolCall,
         consent: Result<CallConsent, PermissionError>,
         refresh: bool,
+        checkpoint: bool,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<CallProgress, CoreError>> + Send + 'b>,
     > {
-        Box::pin(self.call_ready(tc, consent, refresh))
+        Box::pin(self.call_ready(tc, consent, refresh, checkpoint))
     }
 
-    async fn partition_step(&mut self, calls: Vec<ToolCall>) -> Result<(), CoreError> {
-        self.prepare_step(&calls.iter().collect::<Vec<_>>()).await?;
+    async fn partition_step(
+        &mut self,
+        calls: Vec<ToolCall>,
+        mut before: Vec<Event>,
+        last_batch: bool,
+    ) -> Result<(), CoreError> {
+        let prepared = self
+            .prepare(&calls.iter().collect::<Vec<_>>(), &mut before)
+            .await;
+        if let Err(error) = prepared {
+            if !before.is_empty() {
+                self.engine
+                    .emit_batch_for_actor(self.actor_claim, self.session, before)
+                    .await?;
+            }
+            return Err(error);
+        }
+        let mut audit = BatchAudit::new(&calls);
+        let mixed = self.state.mixed_audit.is_some();
+        if let Some(mixed) = &self.state.mixed_audit {
+            audit.groups.clone_from(&mixed.groups);
+        }
         let finished = self.cancel.child_token();
         let _finish = finished.clone().drop_guard();
         let mut asks = Vec::new();
+        let mut groups = Vec::new();
         let mut ready = Vec::new();
         let mut parked = FuturesUnordered::new();
         let mut earlier_writes = HashMap::<PathBuf, CancellationToken>::new();
@@ -550,9 +887,34 @@ impl TurnToolGate<'_> {
                 let prepare = decision.park(&call_plane);
                 let result = tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => return Ok(()),
+                    _ = self.cancel.cancelled() => break,
                     result = prepare => result,
                 };
+                let mut evidence_groups = match &result {
+                    Ok((pending, _, _)) => audit.new_groups(pending),
+                    Err(_) => Vec::new(),
+                };
+                groups.append(&mut evidence_groups);
+                let outcome = match &result {
+                    Err(_) => AuditOutcome::Denied,
+                    Ok((_, wait, _)) if !wait.is_empty() => AuditOutcome::Pending,
+                    Ok(_) if decision.is_denied() => AuditOutcome::Denied,
+                    Ok(_) => AuditOutcome::Allowed,
+                };
+                let mut evidence = AuditDecision::new(
+                    self.state.step.generation,
+                    Some(&decision),
+                    Some(permission),
+                    outcome,
+                );
+                if let Ok((pending, _, _)) = &result {
+                    evidence
+                        .groups
+                        .extend(pending.iter().map(|ask| audit.groups[&ask.key].clone()));
+                    evidence.groups.sort_unstable();
+                    evidence.groups.dedup();
+                }
+                audit.initial.insert(call.call, evidence);
                 match result {
                     Ok((pending, wait, consent)) => {
                         let paths = decision.file_targets().collect::<Vec<_>>();
@@ -596,23 +958,40 @@ impl TurnToolGate<'_> {
                     Err(error) => ready.push((call, Err(error))),
                 }
             }
-            if !asks.is_empty() {
-                self.engine
-                    .publish_step_approvals(
-                        permission,
-                        &plane,
-                        self.state.step.generation,
-                        asks,
-                        finished.clone(),
-                    )
-                    .await;
-            }
         } else {
             ready.extend(
                 calls
                     .into_iter()
                     .map(|call| (call, Ok(CallConsent::default()))),
             );
+        }
+        let generation = self.state.step.generation;
+        if (!mixed && !audit.initial.is_empty()) || !groups.is_empty() {
+            before.push(audit.event(
+                self.session,
+                self.message,
+                self.state.step_number,
+                generation,
+                groups,
+                false,
+                false,
+            ));
+        }
+        if !before.is_empty() {
+            let committed = self
+                .engine
+                .store
+                .commit_durable(self.actor_claim, self.session, before)
+                .await?;
+            self.engine.emit_committed(committed).await;
+        }
+        self.state.step.audit = Some(audit);
+        if !asks.is_empty() {
+            let permission = self.state.step.permission();
+            let plane = permission.plane();
+            self.engine
+                .publish_step_approvals(permission, &plane, generation, asks, finished.clone())
+                .await;
         }
         let mut ready = ready.into_iter();
         loop {
@@ -632,7 +1011,13 @@ impl TurnToolGate<'_> {
                 };
                 (call, consent, done, true)
             };
-            match self.call_ready_boxed(call, consent, refresh).await? {
+            // Polling and group publication can wake parked members in
+            // chunks. The step boundary is independent of those chunks.
+            let checkpoint = last_batch && ready.len() == 0 && parked.is_empty();
+            match self
+                .call_ready_boxed(call, consent, refresh, checkpoint)
+                .await?
+            {
                 CallProgress::Complete(..) => done.cancel(),
                 CallProgress::Parked(
                     call,
@@ -643,6 +1028,36 @@ impl TurnToolGate<'_> {
                         generation,
                     },
                 ) => {
+                    let audit = self
+                        .state
+                        .step
+                        .audit
+                        .as_mut()
+                        .unwrap_or_else(|| unreachable!("delegated batch"));
+                    let groups = audit.new_groups(&asks);
+                    if !groups.is_empty() {
+                        let notice = Event::PermissionBatchDecided {
+                            session: self.session,
+                            message: self.message,
+                            batch: Box::new(PermissionBatch {
+                                snapshot_generation: generation,
+                                step: self.state.step_number,
+                                first_call: call.call,
+                                settled: false,
+                                closes_step: false,
+                                allowed_count: 0,
+                                denied_count: 0,
+                                pending_count: 1,
+                                denied_calls: Vec::new(),
+                                attribution: Vec::new(),
+                                groups,
+                                closed_groups: Vec::new(),
+                            }),
+                        };
+                        self.engine
+                            .emit_batch_for_actor(self.actor_claim, self.session, vec![notice])
+                            .await?;
+                    }
                     let permission = self.state.step.permission();
                     self.engine
                         .publish_step_approvals(
@@ -656,6 +1071,57 @@ impl TurnToolGate<'_> {
                     parked.push(wait_for_approval(call, wait, consent, Vec::new(), done));
                 }
             }
+        }
+        let mut audit = self
+            .state
+            .step
+            .audit
+            .take()
+            .unwrap_or_else(|| unreachable!("delegated batch"));
+        if let Some(mixed) = &mut self.state.mixed_audit {
+            mixed.actual.extend(audit.initial);
+            mixed.actual.extend(audit.actual);
+            mixed.groups = audit.groups;
+            if !last_batch {
+                return Ok(());
+            }
+            audit = self
+                .state
+                .mixed_audit
+                .take()
+                .unwrap_or_else(|| unreachable!("mixed step"));
+        }
+        // A cancelled or vetoed last call can skip its completion transaction.
+        self.engine
+            .flush_permission_budget(self.session, self.actor_claim)
+            .await?;
+        let ledger = &self.engine.session_permissions.grants;
+        let step_end = if last_batch {
+            Some(ledger.mutation.lock().await)
+        } else {
+            None
+        };
+        let closes_step = last_batch && ledger.has_step_grant(self.session);
+        if last_batch {
+            self.state.step_lifetime = None;
+        }
+        if closes_step || audit.changed() {
+            let event = audit.event(
+                self.session,
+                self.message,
+                self.state.step_number,
+                generation,
+                Vec::new(),
+                true,
+                closes_step,
+            );
+            let envelopes = self
+                .engine
+                .store
+                .commit_durable(self.actor_claim, self.session, vec![event])
+                .await?;
+            drop(step_end);
+            self.engine.emit_committed(envelopes).await;
         }
         Ok(())
     }
@@ -689,14 +1155,16 @@ impl TurnToolGate<'_> {
     /// Run `tc` and record its outcome; returns `(succeeded, error_message)`.
     /// An `Err` ends the turn.
     pub(super) async fn call(&mut self, tc: ToolCall) -> Result<(bool, Option<String>), CoreError> {
-        self.begin_step();
+        self.begin_step(0, None);
         let result = match self.prepare_step(&[&tc]).await {
-            Ok(()) => Box::pin(self.call_ready(tc, Ok(CallConsent::default()), false)).await,
+            Ok(()) => Box::pin(self.call_ready(tc, Ok(CallConsent::default()), false, true)).await,
             Err(error) => Err(error),
         };
         self.state.step = PreparedStep::default();
-        self.end_step();
-        match result? {
+        let checkpoint = self.end_step().await;
+        let result = result?;
+        checkpoint?;
+        match result {
             CallProgress::Complete(succeeded, error) => Ok((succeeded, error)),
             CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
         }
@@ -707,6 +1175,7 @@ impl TurnToolGate<'_> {
         mut tc: ToolCall,
         consent: Result<CallConsent, PermissionError>,
         refresh: bool,
+        checkpoint: bool,
     ) -> Result<CallProgress, CoreError> {
         let Some(prepared) = self.state.step.calls.remove(&tc.call) else {
             unreachable!("step contains call");
@@ -797,6 +1266,9 @@ impl TurnToolGate<'_> {
         let mut notices = hya_tool::Notices::Allowed;
         let mut ran_mutating_tool = false;
         let mut deferred = None;
+        let mut actual = None;
+        let mut own_audit = None;
+        let mut final_authorization = None;
         let collect_tool = async {
             Ok::<_, CoreError>(match &tool {
                 Ok((resolved, invocation)) => {
@@ -825,6 +1297,7 @@ impl TurnToolGate<'_> {
                                         if refresh { None } else { approval },
                                         &mut consent,
                                         &mut deferred,
+                                        &mut actual,
                                     )
                                     .await;
                                 hya_proto::bench::phase::end(
@@ -954,6 +1427,7 @@ impl TurnToolGate<'_> {
                                             None,
                                             &mut consent,
                                             &mut deferred,
+                                            &mut actual,
                                         )
                                         .await
                                     {
@@ -981,6 +1455,8 @@ impl TurnToolGate<'_> {
                                 }
                                 let result = permission
                                     .dispatch_granted(
+                                        engine,
+                                        actor_claim,
                                         generation,
                                         &grants,
                                         parent_roots.as_ref(),
@@ -1007,7 +1483,7 @@ impl TurnToolGate<'_> {
                                             result
                                         },
                                     )
-                                    .await;
+                                    .await?;
                                 if let Some(result) = result {
                                     break result;
                                 }
@@ -1046,6 +1522,41 @@ impl TurnToolGate<'_> {
                 }),
             );
             return Ok(CallProgress::Parked(tc, deferred));
+        }
+        if let Some(audit) = &mut state.step.audit {
+            if let Some(evidence) = actual {
+                if state.mixed_audit.is_some() || audit.initial.get(&tc.call) != Some(&evidence) {
+                    final_authorization = Some(Box::new(evidence.authorization()));
+                }
+                audit.actual.insert(tc.call, evidence);
+            } else if refresh
+                && matches!(result, Err(ToolError::Permission(_)))
+                && let Some(initial) = audit.initial.get(&tc.call)
+            {
+                let mut denied = initial.clone();
+                denied.outcome = AuditOutcome::Denied;
+                denied.groups.clear();
+                denied.source = PermissionSource::User;
+                final_authorization = Some(Box::new(denied.authorization()));
+                audit.actual.insert(tc.call, denied);
+            }
+        } else if own_call && let Some(evidence) = actual {
+            let generation = evidence.generation;
+            let audit = BatchAudit {
+                order: vec![tc.call],
+                initial: HashMap::from([(tc.call, evidence)]),
+                actual: HashMap::new(),
+                groups: HashMap::new(),
+            };
+            own_audit = Some(audit.event(
+                session,
+                message,
+                state.step_number,
+                generation,
+                Vec::new(),
+                false,
+                false,
+            ));
         }
         let result = match tool {
             Err(error) if !cancel.is_cancelled() => Err(error),
@@ -1129,6 +1640,7 @@ impl TurnToolGate<'_> {
             }
         };
         let mut events: Vec<_> = changed.into_iter().collect();
+        events.extend(own_audit);
         let replaced = replacement.is_some();
         let mut result = replacement.unwrap_or(result);
         if activation_hooks
@@ -1189,7 +1701,7 @@ impl TurnToolGate<'_> {
         let tool_succeeded = result.is_ok() && cleanup_error.is_none();
         let error_text = result.as_ref().err().map(ToString::to_string);
         state.done |= ends_turn && tool_succeeded;
-        let event = match (cleanup_error.as_ref(), result) {
+        let mut event = match (cleanup_error.as_ref(), result) {
             (Some(error), _) => {
                 let value = match error {
                     CoreError::Tool(error) => Some(tool_error_value(error)),
@@ -1230,17 +1742,39 @@ impl TurnToolGate<'_> {
             drop(staged_guard);
             Vec::new()
         };
+        match &mut event {
+            Event::ToolResult { authorization, .. } | Event::ToolError { authorization, .. } => {
+                *authorization = final_authorization;
+            }
+            _ => unreachable!("tool completion is a result or error"),
+        }
         events.push(event);
         events.extend(observation(
             session,
             false,
             stamps_by_path.into_values().collect(),
         ));
-        let on_committed: Option<Box<dyn FnOnce() + Send>> = retains_artifact.then(|| {
-            Box::new(move || {
-                artifact_guard.disarm();
-            }) as Box<dyn FnOnce() + Send>
-        });
+        let (budget_events, budget_committed) = if checkpoint && !cancel.is_cancelled() {
+            engine
+                .permission_budget_checkpoint(session)
+                .await
+                .map_or((Vec::new(), None), |budget| {
+                    (budget.events, Some(budget.on_commit))
+                })
+        } else {
+            (Vec::new(), None)
+        };
+        let on_committed: Option<Box<dyn FnOnce() + Send>> =
+            (retains_artifact || budget_committed.is_some()).then(|| {
+                Box::new(move || {
+                    if retains_artifact {
+                        artifact_guard.disarm();
+                    }
+                    if let Some(committed) = budget_committed {
+                        committed();
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            });
         let emit_t = hya_proto::bench::phase::start();
         engine
             .emit_tool_result_with_staged(
@@ -1249,7 +1783,7 @@ impl TurnToolGate<'_> {
                 ToolResultBatch {
                     blobs,
                     events,
-                    staged: Vec::new(),
+                    staged: budget_events,
                 },
                 staged,
                 on_committed,

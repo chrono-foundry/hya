@@ -222,7 +222,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)

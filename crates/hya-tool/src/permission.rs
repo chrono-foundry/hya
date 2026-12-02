@@ -339,6 +339,10 @@ impl InvocationPolicy {
     /// Evaluate ordered regex rules under the configured model.
     #[must_use]
     pub fn evaluate(&self, invocation: &Invocation) -> InvocationDecision {
+        self.evaluate_with_rule(invocation).0
+    }
+
+    fn evaluate_with_rule(&self, invocation: &Invocation) -> (InvocationDecision, Option<&str>) {
         let mut matches = self.rules.iter().filter_map(|rule| {
             invocation
                 .subjects
@@ -346,72 +350,53 @@ impl InvocationPolicy {
                 .find(|subject| {
                     subject.target == rule.target && rule.selector.is_match(&subject.value)
                 })
-                .map(|subject| (rule.permission, subject))
+                .map(|subject| (rule, subject))
         });
-
-        match self.model {
-            PermissionModel::Allow => matches.find(|(mode, _)| *mode == Mode::Deny).map_or_else(
-                || InvocationDecision {
-                    mode: Mode::Allow,
-                    subject: invocation.primary.clone(),
-                },
-                |(_, subject)| InvocationDecision {
-                    mode: Mode::Deny,
-                    subject: subject.clone(),
-                },
-            ),
-            PermissionModel::Default => matches.next_back().map_or_else(
-                || InvocationDecision {
-                    mode: invocation.fallback,
-                    subject: invocation.primary.clone(),
-                },
-                |(mode, subject)| InvocationDecision {
+        let model = self.model;
+        let selected = match model {
+            PermissionModel::Allow | PermissionModel::Strict => {
+                matches.find(|(rule, _)| rule.permission == Mode::Deny)
+            }
+            PermissionModel::Default => matches.next_back(),
+            PermissionModel::Danger => None,
+            _ => matches.min_by_key(|(rule, _)| match rule.permission {
+                Mode::Deny => 0,
+                Mode::Ask => 1,
+                Mode::Allow => 2,
+            }),
+        };
+        if let Some((rule, subject)) = selected {
+            let mode = if rule.permission == Mode::Ask && model != PermissionModel::Default {
+                model.resolve_ask()
+            } else {
+                rule.permission
+            };
+            return (
+                InvocationDecision {
                     mode,
                     subject: subject.clone(),
                 },
+                Some(rule.selector.as_str()),
+            );
+        }
+        let mode = match model {
+            PermissionModel::Allow | PermissionModel::Danger => Mode::Allow,
+            PermissionModel::Strict => Mode::Ask,
+            PermissionModel::Default => invocation.fallback,
+            _ => model.fallback(
+                invocation.fallback == Mode::Allow,
+                invocation
+                    .operation()
+                    .is_some_and(|action| action == Action::Edit || action.as_str() == "write"),
             ),
-            PermissionModel::Strict => matches.find(|(mode, _)| *mode == Mode::Deny).map_or_else(
-                || InvocationDecision {
-                    mode: Mode::Ask,
-                    subject: invocation.primary.clone(),
-                },
-                |(_, subject)| InvocationDecision {
-                    mode: Mode::Deny,
-                    subject: subject.clone(),
-                },
-            ),
-            PermissionModel::Danger => InvocationDecision {
-                mode: Mode::Allow,
+        };
+        (
+            InvocationDecision {
+                mode,
                 subject: invocation.primary.clone(),
             },
-            model => {
-                let operation = invocation.operation();
-                let fallback = model.fallback(
-                    invocation.fallback == Mode::Allow,
-                    operation
-                        .is_some_and(|action| action == Action::Edit || action.as_str() == "write"),
-                );
-                let matched = matches.min_by_key(|(mode, _)| match mode {
-                    Mode::Deny => 0,
-                    Mode::Ask => 1,
-                    Mode::Allow => 2,
-                });
-                matched.map_or(
-                    InvocationDecision {
-                        mode: fallback,
-                        subject: invocation.primary.clone(),
-                    },
-                    |(mode, subject)| InvocationDecision {
-                        mode: if mode == Mode::Ask {
-                            model.resolve_ask()
-                        } else {
-                            mode
-                        },
-                        subject: subject.clone(),
-                    },
-                )
-            }
-        }
+            None,
+        )
     }
 }
 
@@ -488,11 +473,15 @@ impl PermissionRules {
     /// as in [`Self::evaluate`].
     #[must_use]
     fn grants(&self, action: Action, resource: &Resource) -> bool {
+        self.matching_grant(&action, resource).is_some()
+    }
+
+    fn matching_grant(&self, action: &Action, resource: &Resource) -> Option<&Rule> {
         let target = resource.pattern();
-        self.rules.iter().any(|rule| {
-            rule.action == action
+        self.rules.iter().find(|rule| {
+            &rule.action == action
                 && rule.mode == Mode::Allow
-                && if action == Action::ExternalDirectory {
+                && if *action == Action::ExternalDirectory {
                     external_directory_grant_matches(&rule.resource_pattern, &target)
                 } else {
                     glob_match(&rule.resource_pattern, &target)

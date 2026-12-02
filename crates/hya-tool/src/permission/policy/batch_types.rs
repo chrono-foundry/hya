@@ -15,7 +15,7 @@ pub use crate::effects::EffectClass;
 
 /// One approval identity. Compare keys by equality, including the private
 /// pattern kind which distinguishes a normalized shell prefix from exact text.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ApprovalGroupKey {
     pub tool: String,
     pub pattern: String,
@@ -93,6 +93,7 @@ pub(crate) struct Check {
     pub(crate) resolved_path: Option<PathBuf>,
     pub(crate) key: Option<ApprovalGroupKey>,
     pub(crate) grant: Option<GrantId>,
+    pub(crate) rules: SmallVec<[(String, std::sync::Arc<str>); 1]>,
     pub(crate) remember: Option<crate::RememberScope>,
 }
 

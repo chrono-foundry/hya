@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use hya_proto::{AgentName, Event, SessionId, ToolCallId};
+use hya_proto::{ActorClaim, AgentName, Event, SessionId, ToolCallId};
 use hya_tool::{Action, GrantScope, Mode, PermissionModel, PermissionPlane, Rule};
 
 use hya_tool::permission_batch::{
@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hooks::HookChain;
 use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
+use crate::store_bridge::commit_permission_change;
 
 use super::SessionEngine;
 use crate::{CoreError, TurnBinding};
@@ -108,6 +109,11 @@ pub(super) struct ToolPermission {
     step: Arc<dyn Fn() -> StepView + Send + Sync>,
     approver: Arc<LiveModeApprover>,
     store: hya_store::SessionStore,
+}
+
+pub(super) struct PermissionBudgetCheckpoint {
+    pub(super) events: Vec<Event>,
+    pub(super) on_commit: Box<dyn FnOnce() + Send>,
 }
 
 impl ToolPermission {
@@ -224,30 +230,67 @@ impl ToolPermission {
         );
     }
 
+    pub(super) fn grant_audit_refs(
+        &self,
+        ids: impl Iterator<Item = GrantId>,
+    ) -> Vec<hya_proto::permission::PermissionGrantRef> {
+        self.approver
+            .modes
+            .grants
+            .audit_refs(ids, self.approver.session, self.approver.root)
+    }
+
     pub(super) async fn dispatch_granted<T>(
         &self,
+        engine: &SessionEngine,
+        actor_claim: Option<&ActorClaim>,
         generation: u64,
         grants: &[GrantId],
         parent_roots: Option<&LiveParentRoots>,
         execution: impl Future<Output = T>,
-    ) -> Option<T> {
-        if !grants.is_empty() && self.live_parent_roots().await.as_ref() != parent_roots {
-            return None;
+    ) -> Result<Option<T>, CoreError> {
+        if grants.is_empty() {
+            return Ok(self.dispatch(generation, execution).await);
         }
-        self.dispatch(generation, async {
-            if self
-                .approver
-                .modes
-                .grants
-                .charge(grants, self.approver.session, self.approver.root)
-            {
-                Some(execution.await)
-            } else {
-                None
-            }
-        })
-        .await
-        .flatten()
+        let ledger = &self.approver.modes.grants;
+        let lock = ledger.mutation.clone().lock_owned().await;
+        if self.live_parent_roots().await.as_ref() != parent_roots
+            || self.generation() != generation
+        {
+            return Ok(None);
+        }
+        let session = self.approver.session;
+        let root = self.approver.root;
+        let Some(staged) = ledger.charge_plan(grants, session, root) else {
+            return Ok(None);
+        };
+        let charged = if staged.is_empty() {
+            let charged = ledger.charge(grants, session, root);
+            drop(lock);
+            charged
+        } else {
+            let ids = grants.to_vec();
+            let modes = self.approver.modes.clone();
+            let publish = engine.clone();
+            commit_permission_change(
+                &engine.store,
+                actor_claim,
+                session,
+                staged,
+                move |envelopes| {
+                    let charged = modes.grants.charge(&ids, session, root);
+                    drop(lock);
+                    publish.publish_envelopes(envelopes);
+                    charged
+                },
+            )
+            .await?
+        };
+        if charged {
+            Ok(self.dispatch(generation, execution).await)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn follow_approval(
@@ -801,55 +844,213 @@ impl SessionEngine {
         }
     }
 
-    /// Issue a process-local grant against a bound session. A Call grant
-    /// requires a call id. Step and Turn grants require a live scope.
-    pub fn issue_scoped_grant(
+    /// Issue and record a grant against a bound session. A Call grant requires
+    /// a call id. Step and Turn grants require a live scope.
+    pub async fn issue_scoped_grant(
         &self,
         session: SessionId,
         mut grant: ScopedGrant,
         call: Option<ToolCallId>,
-    ) -> Option<GrantId> {
+    ) -> Result<Option<GrantId>, CoreError> {
         use hya_tool::permission_batch::ApprovalScope;
         if (grant.scope == ApprovalScope::Call) != call.is_some() {
-            return None;
+            return Ok(None);
         }
-        let sessions = self
-            .session_permissions
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let policy = sessions
-            .get(&session)?
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        grant.issued_at_generation = (policy.view)().0;
-        let turn = self.turn_gate.grant_lifetime(session);
-        self.session_permissions.grants.issue(
+        // Serialize scope issuance with the terminal message write so replay
+        // cannot see a Step or Turn grant issued after the scope closed.
+        let message_guard = self.turn_gate.message_guard(session).await;
+        let turn = if grant.scope != ApprovalScope::Session {
+            let Some((message, lifetime)) = message_guard
+                .as_ref()
+                .and_then(|guard| self.turn_gate.grant_turn(session, guard))
+            else {
+                return Ok(None);
+            };
+            if !self
+                .store
+                .with_projection(session, |projection| {
+                    projection.session.messages.iter().any(|row| {
+                        row.id == message
+                            && row.role == hya_proto::Role::Assistant
+                            && row.finish.is_none()
+                    })
+                })
+                .await?
+            {
+                return Ok(None);
+            }
+            lifetime
+        } else {
+            std::sync::Weak::new()
+        };
+        self.load_session_grants(session).await?;
+        let ledger = &self.session_permissions.grants;
+        let lock = ledger.mutation.clone().lock_owned().await;
+        let entry = {
+            let sessions = self
+                .session_permissions
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(policy) = sessions.get(&session) else {
+                return Ok(None);
+            };
+            let policy = policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            grant.issued_at_generation = (policy.view)().0;
+            ledger.prepare_issue(
+                session,
+                grant,
+                call,
+                turn,
+                policy.scope.roots().to_vec(),
+                match &policy.grant_scope {
+                    GrantScope::Project(project) => project.parse().ok(),
+                    GrantScope::Session(_) => None,
+                },
+            )
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let id = entry.id;
+        let publish = self.clone();
+        let event = Event::PermissionGrantIssued {
             session,
-            grant,
-            call,
-            turn,
-            policy.scope.roots().to_vec(),
-            match &policy.grant_scope {
-                GrantScope::Project(project) => Some(project.parse().ok()?),
-                GrantScope::Session(_) => None,
-            },
-        )
+            grant: entry.issued(),
+        };
+        commit_permission_change(&self.store, None, session, vec![event], move |envelopes| {
+            publish
+                .session_permissions
+                .grants
+                .commit_issue(session, entry);
+            drop(lock);
+            drop(message_guard);
+            publish.publish_envelopes(envelopes);
+        })
+        .await?;
+        Ok(Some(id))
     }
 
     /// Revoke one grant issued by this session.
-    pub fn revoke_scoped_grant(&self, session: SessionId, id: GrantId) -> bool {
-        self.session_permissions.grants.revoke(session, id, true)
+    pub async fn revoke_scoped_grant(
+        &self,
+        session: SessionId,
+        id: GrantId,
+    ) -> Result<bool, CoreError> {
+        self.revoke_grant(session, id, false).await
     }
 
     /// Revoke an active step, turn, or session grant issued by this session.
-    pub fn revoke_session_grant(&self, session: SessionId, id: GrantId) -> bool {
-        self.session_permissions.grants.revoke(session, id, false)
+    pub async fn revoke_session_grant(
+        &self,
+        session: SessionId,
+        id: GrantId,
+    ) -> Result<bool, CoreError> {
+        self.revoke_grant(session, id, false).await
+    }
+
+    async fn revoke_grant(
+        &self,
+        session: SessionId,
+        id: GrantId,
+        session_only: bool,
+    ) -> Result<bool, CoreError> {
+        self.load_session_grants(session).await?;
+        let ledger = &self.session_permissions.grants;
+        let lock = ledger.mutation.clone().lock_owned().await;
+        let Some(grant) = ledger.revocation(session, id, session_only) else {
+            return Ok(false);
+        };
+        let publish = self.clone();
+        let event = Event::PermissionGrantRevoked {
+            session,
+            grant,
+            reason: hya_proto::permission::PermissionRevocation::Revoked,
+        };
+        commit_permission_change(&self.store, None, session, vec![event], move |envelopes| {
+            let revoked = publish
+                .session_permissions
+                .grants
+                .revoke(session, id, session_only);
+            drop(lock);
+            publish.publish_envelopes(envelopes);
+            revoked
+        })
+        .await
+    }
+
+    pub(super) async fn permission_budget_checkpoint(
+        &self,
+        session: SessionId,
+    ) -> Option<PermissionBudgetCheckpoint> {
+        let modes = self.session_permissions.clone();
+        let ledger = &modes.grants;
+        if !ledger.has_pending_budget(session) {
+            return None;
+        }
+        let lock = ledger.mutation.clone().lock_owned().await;
+        let (root, events) = ledger.budget_checkpoint(session);
+        if events.is_empty() {
+            ledger.finish_budget_checkpoint(session, root);
+            return None;
+        }
+        Some(PermissionBudgetCheckpoint {
+            events,
+            on_commit: Box::new(move || {
+                modes.grants.finish_budget_checkpoint(session, root);
+                drop(lock);
+            }),
+        })
+    }
+
+    pub(super) async fn flush_permission_budget(
+        &self,
+        session: SessionId,
+        actor_claim: Option<&ActorClaim>,
+    ) -> Result<(), CoreError> {
+        if let Some(checkpoint) = self.permission_budget_checkpoint(session).await {
+            let engine = self.clone();
+            commit_permission_change(
+                &self.store,
+                actor_claim,
+                session,
+                checkpoint.events,
+                move |envelopes| {
+                    (checkpoint.on_commit)();
+                    engine.publish_envelopes(envelopes);
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn load_session_grants(&self, session: SessionId) -> Result<(), CoreError> {
+        let ledger = &self.session_permissions.grants;
+        if !ledger.loaded(session) {
+            let _lock = ledger.mutation.lock().await;
+            if !ledger.loaded(session) {
+                let grants = self
+                    .store
+                    .with_projection(session, |projection| {
+                        projection.session.active_grants.clone()
+                    })
+                    .await?;
+                ledger.restore(session, grants.into_values())?;
+            }
+        }
+        Ok(())
     }
 
     /// List active step, turn, and session grants issued by this session.
-    pub fn list_session_grants(&self, session: SessionId) -> Vec<(GrantId, ScopedGrant)> {
-        self.session_permissions.grants.list(session)
+    pub async fn list_session_grants(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<(GrantId, ScopedGrant)>, CoreError> {
+        self.load_session_grants(session).await?;
+        Ok(self.session_permissions.grants.list(session))
     }
 
     /// Subscribe to temporary grant changes.
@@ -869,6 +1070,10 @@ impl SessionEngine {
         activation_hooks: Option<&Arc<HookChain>>,
     ) -> Result<ToolPermission, CoreError> {
         let root = self.permission_root(session).await?;
+        self.load_session_grants(session).await?;
+        if root != session {
+            self.load_session_grants(root).await?;
+        }
         let source = binding.scoped_permission().unwrap_or(&self.permission);
         let mut sessions = self
             .session_permissions
@@ -1439,6 +1644,8 @@ mod tests {
                 ScopedGrant::new(key, ApprovalScope::Session, Some(1), 0),
                 None,
             )
+            .await
+            .unwrap()
             .unwrap();
 
         let selected = |roots: Option<LiveParentRoots>| {
@@ -1452,8 +1659,16 @@ mod tests {
         if symlinked {
             assert_eq!(
                 handle
-                    .dispatch_granted(handle.generation(), &[id], before.as_ref(), async { true })
-                    .await,
+                    .dispatch_granted(
+                        &engine,
+                        None,
+                        handle.generation(),
+                        &[id],
+                        before.as_ref(),
+                        async { true }
+                    )
+                    .await
+                    .unwrap(),
                 Some(true),
             );
             std::fs::remove_dir_all(base_dir).unwrap();
@@ -1467,8 +1682,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             handle
-                .dispatch_granted(handle.generation(), &[id], before.as_ref(), async { true })
-                .await,
+                .dispatch_granted(
+                    &engine,
+                    None,
+                    handle.generation(),
+                    &[id],
+                    before.as_ref(),
+                    async { true }
+                )
+                .await
+                .unwrap(),
             None,
             "a launch admitted under the removed roots was fenced",
         );
@@ -1479,10 +1702,148 @@ mod tests {
         );
         assert!(selected(after).is_empty());
         assert!(
-            engine.revoke_scoped_grant(root, id),
+            engine.revoke_scoped_grant(root, id).await.unwrap(),
             "the rejected start did not charge the grant"
         );
         std::fs::remove_dir_all(base_dir).unwrap();
+    }
+
+    fn test_grant(
+        handle: &ToolPermission,
+        workdir: &Path,
+        scope: hya_tool::permission_batch::ApprovalScope,
+    ) -> ScopedGrant {
+        use hya_tool::permission_batch::BatchInvocation;
+        let snapshot = handle.step_view().2.unwrap();
+        let invocation = Invocation::command("bash", "git status");
+        let mut batch = snapshot.batch_decide(snapshot.resolve_step(
+            &[BatchInvocation {
+                call: ToolCallId::new(),
+                invocation: &invocation,
+                tool: "bash",
+                permission: hya_tool::ToolPermission::Command,
+                own_call: false,
+                input: None,
+            }],
+            workdir,
+        ));
+        ScopedGrant::new(batch.groups.pop().unwrap().key, scope, Some(1), 0)
+    }
+
+    #[tokio::test]
+    async fn last_use_rechecks_generation_after_the_durable_budget_write() {
+        use hya_tool::permission_batch::ApprovalScope;
+        let base = PermissionPlane::new(PermissionRules::default())
+            .0
+            .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
+        let (engine, binding, session, agent, workspace) = permission_fixture(base.clone()).await;
+        let handle = engine
+            .tool_call_permission(&binding, session, &agent, &[], &workspace, None)
+            .await
+            .unwrap();
+        let grant = test_grant(&handle, binding.workdir(), ApprovalScope::Session);
+        let id = engine
+            .issue_scoped_grant(session, grant, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let write = engine.store.begin_transaction().await.unwrap();
+        let generation = handle.generation();
+        let ids = [id];
+        let mut dispatch =
+            Box::pin(
+                handle.dispatch_granted(&engine, None, generation, &ids, None, async {
+                    panic!("stale last-use grant launched a tool");
+                }),
+            );
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        base.replace_policy(
+            PermissionPolicy::compile(PermissionRuleSpec {
+                deny: vec!["Bash(git *)".into()],
+                ..PermissionRuleSpec::default()
+            })
+            .unwrap(),
+        );
+        assert_ne!(handle.generation(), generation);
+        write.commit().await.unwrap();
+        assert_eq!(dispatch.await.unwrap(), None::<()>);
+        assert!(
+            engine
+                .store
+                .replay(session)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(
+                    entry.event,
+                    Event::PermissionGrantRevoked {
+                        reason: hya_proto::permission::PermissionRevocation::Exhausted,
+                        ..
+                    }
+                ))
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_grant_waiting_on_terminalization_cannot_be_issued_after_finish() {
+        use hya_proto::{FinishReason, MessageId, Role};
+        use hya_tool::permission_batch::ApprovalScope;
+        let base = PermissionPlane::new(PermissionRules::default())
+            .0
+            .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
+        let (engine, binding, session, agent, workspace) = permission_fixture(base).await;
+        let handle = engine
+            .tool_call_permission(&binding, session, &agent, &[], &workspace, None)
+            .await
+            .unwrap();
+        let grant = test_grant(&handle, binding.workdir(), ApprovalScope::Turn);
+        let lease = engine.try_begin_turn(session).unwrap();
+        let message = MessageId::new();
+        lease.set_message(message, false);
+        engine
+            .store
+            .append_events(
+                session,
+                vec![Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let finish_guard = engine.turn_gate.message_guard(session).await.unwrap();
+        let mut issue = Box::pin(engine.issue_scoped_grant(session, grant, None));
+        assert!(futures::poll!(&mut issue).is_pending());
+        engine
+            .store
+            .append_events(
+                session,
+                vec![Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    tokens: None,
+                    cause: None,
+                }],
+            )
+            .await
+            .unwrap();
+        drop(finish_guard);
+        assert_eq!(issue.await.unwrap(), None);
+        assert!(
+            engine
+                .store
+                .read_projection(session)
+                .await
+                .unwrap()
+                .session
+                .active_grants
+                .is_empty()
+        );
     }
 
     async fn permission_fixture(

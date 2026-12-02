@@ -275,7 +275,10 @@ impl CompiledPermissionSnapshot {
         let additional = std::mem::take(&mut call.additional);
         let mut checks = SmallVec::new();
         for call in std::iter::once(call).chain(additional) {
-            let mode = self.decide(&call.primary);
+            let mut rules = SmallVec::new();
+            let mode = self.decide_with_rules(&call.primary, |tier, selector| {
+                rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+            });
             let key = self.grantable(&call.primary, mode).then(|| {
                 group_key(
                     call.tool.as_deref().unwrap_or_default(),
@@ -292,10 +295,14 @@ impl CompiledPermissionSnapshot {
                 resolved_path: call.resolved_path,
                 key,
                 grant: None,
+                rules,
                 remember: None,
             });
             if let Some(external) = call.external {
-                let mode = self.decide(&external);
+                let mut rules = SmallVec::new();
+                let mode = self.decide_with_rules(&external, |tier, selector| {
+                    rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+                });
                 let key = self.grantable(&external, mode).then(|| {
                     let mut key = ApprovalGroupKey::new(
                         "ExternalDir",
@@ -312,11 +319,15 @@ impl CompiledPermissionSnapshot {
                     resolved_path: call.directory,
                     key,
                     grant: None,
+                    rules,
                     remember: None,
                 });
             }
             if let Some(bridge) = call.bridge {
-                let mode = self.bridge_mode(&bridge);
+                let mut rules = SmallVec::new();
+                let mode = self.bridge_mode(&bridge, |tier, selector| {
+                    rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+                });
                 let key = self
                     .grantable(&bridge, mode)
                     .then(|| group_key("", &bridge, None, call.effect));
@@ -327,6 +338,7 @@ impl CompiledPermissionSnapshot {
                     resolved_path: None,
                     key,
                     grant: None,
+                    rules,
                     remember: None,
                 });
             }
@@ -349,6 +361,21 @@ impl CallApproval {
                 check.grant = Some(id);
             }
         }
+    }
+
+    /// Whether any capability check rejects the invocation.
+    pub fn is_denied(&self) -> bool {
+        self.0.iter().any(|check| check.mode == Mode::Deny)
+    }
+
+    /// Selectors matched by the current decision, qualified by policy tier.
+    pub fn rule_ids(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.0.iter().flat_map(|check| {
+            check
+                .rules
+                .iter()
+                .map(|(tier, selector)| (tier.as_str(), selector.as_ref()))
+        })
     }
 
     /// Grant ids selected for execution-start charging.
@@ -531,6 +558,11 @@ impl CallApproval {
 }
 
 impl CallConsent {
+    /// Whether no concrete checks have received approval.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn covers(&self, check: &Check) -> bool {
         self.0.iter().any(|prior| {
             prior.action == check.action
@@ -639,7 +671,7 @@ impl PermissionPlane {
         let Some(policy) = &self.invocation_policy else {
             return CallApproval(SmallVec::new());
         };
-        let decision = policy.evaluate(call.invocation);
+        let (decision, selector) = policy.evaluate_with_rule(call.invocation);
         let (action, resource) = decision.subject.permission();
         let remembered = decision.mode == Mode::Ask
             && self.native_grants.lock().await.contains(&decision.subject);
@@ -660,6 +692,10 @@ impl PermissionPlane {
             mode,
             resolved_path: None,
             grant: None,
+            rules: selector
+                .into_iter()
+                .map(|selector| ("legacy".into(), std::sync::Arc::from(selector)))
+                .collect(),
             remember: Some(RememberScope::Exact(decision.subject)),
         }])
     }
@@ -672,6 +708,14 @@ impl PermissionPlane {
 }
 
 impl ApprovalGroupKey {
+    /// Opaque group identifier exposed on prompts and in durable permission audit events.
+    pub fn id(&self) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
+        static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        format!("{:016x}", KEYS.hash_one(self))
+    }
+
     /// Build a conservative identity for an unbatched ABI request.
     pub fn exact(action: &Action, resource: &Resource) -> Self {
         let mut key = Self::new(

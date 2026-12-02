@@ -70,6 +70,11 @@ impl ScopedGrant {
         }
     }
 
+    /// Exact approval identity, suitable for persisting a session grant.
+    pub fn selector(&self) -> &ApprovalGroupKey {
+        &self.key
+    }
+
     /// Compare capability identities without glob matching.
     #[must_use]
     pub fn matches(&self, key: &ApprovalGroupKey) -> bool {

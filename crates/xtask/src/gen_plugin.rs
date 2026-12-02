@@ -254,7 +254,7 @@ impl Generator {
                         self.ty(args[0])?,
                         self.ty(args[1])?
                     )),
-                    "Cow" => self.ty(args[0]),
+                    "Cow" | "Box" => self.ty(args[0]),
                     "Option" => Ok(format!("{} | null", self.ty(args[0])?)),
                     _ => {
                         self.pending.insert(name.clone());
@@ -347,7 +347,7 @@ impl Generator {
                         "(Array.isArray({value}) && {value}.every((item: unknown) => {}))",
                         self.guard(args[0], "item")?
                     ),
-                    "Cow" => self.guard(args[0], value)?,
+                    "Cow" | "Box" => self.guard(args[0], value)?,
                     "Option" => format!("({value} === null || {})", self.guard(args[0], value)?),
                     "BTreeMap" | "HashMap" => format!(
                         "(isRecord({value}) && Object.entries({value}).every(([key, item]) => {} && {}))",

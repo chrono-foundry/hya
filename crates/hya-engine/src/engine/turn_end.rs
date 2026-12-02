@@ -469,6 +469,7 @@ impl SessionEngine {
                     call: *call,
                     message_text: reason.to_string(),
                     value: Some(serde_json::json!({ "code": code })),
+                    authorization: None,
                 }),
                 _ => None,
             })

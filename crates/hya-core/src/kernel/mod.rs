@@ -25,7 +25,7 @@ use hya_proto::context::{ReasoningReplayPolicy, ToolImageReplay, current_turn_st
 use hya_proto::event::ViewRef;
 use hya_proto::{
     Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
-    TokenUsage,
+    TokenUsage, ToolCallId,
 };
 use hya_provider::{
     CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
@@ -233,10 +233,12 @@ pub trait Emit: Send + Sync {
 #[async_trait]
 pub trait ToolGate: Send {
     /// Open the scope covering all delegated batches of one tool step.
-    fn begin_step(&mut self) {}
+    fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
 
     /// Close the tool step and expire its grants.
-    fn end_step(&mut self) {}
+    async fn end_step(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
 
     /// Prepare the gate's calls from one model step before running any of them.
     /// The kernel retains its inline calls and rejects malformed arguments.
@@ -250,7 +252,13 @@ pub trait ToolGate: Send {
         &mut self,
         calls: Vec<ToolCall>,
         cancel: &CancellationToken,
+        emit: &dyn Emit,
+        before: Vec<Event>,
+        _last_batch: bool,
     ) -> Result<(), CoreError> {
+        if let Some(session) = before.first().and_then(Event::session) {
+            emit.emit(session, before).await?;
+        }
         self.prepare_step(&calls.iter().collect::<Vec<_>>()).await?;
         for call in calls {
             if cancel.is_cancelled() {
@@ -361,11 +369,19 @@ async fn execute_calls(
     gate: &mut dyn ToolGate,
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
+    finish: Option<Event>,
 ) -> Result<(), CoreError> {
+    let mut before: Vec<_> = finish.into_iter().collect();
     let delegated = |call: &ToolCall| {
         !matches!(call.name.as_str(), tools::REWRITE | tools::TODO)
             && invalid_tool_arguments(&call.input).is_none()
     };
+    let mut delegated_remaining = calls.iter().filter(|call| delegated(call)).count();
+    let mixed_order = (delegated_remaining != 0 && delegated_remaining < calls.len())
+        .then(|| calls.iter().map(|call| call.call).collect());
+    if let Some(Event::StepFinished { step, .. }) = before.first() {
+        gate.begin_step(*step, mixed_order);
+    }
     let mut calls = calls.into_iter();
     while !cancel.is_cancelled() {
         let Some(call) = calls.next() else { break };
@@ -378,8 +394,22 @@ async fn execute_calls(
             let batch = std::iter::once(call)
                 .chain(calls.by_ref().take(remaining))
                 .collect();
-            gate.execute_step(batch, cancel).await?;
+            delegated_remaining -= remaining + 1;
+            gate.execute_step(
+                batch,
+                cancel,
+                scope.emit,
+                std::mem::take(&mut before),
+                delegated_remaining == 0,
+            )
+            .await?;
             continue;
+        }
+        if !before.is_empty() {
+            scope
+                .emit
+                .emit(scope.session, std::mem::take(&mut before))
+                .await?;
         }
         if let Some(error) = invalid_tool_arguments(&call.input) {
             let outcome = Err(format!(
@@ -413,6 +443,9 @@ async fn execute_calls(
         } else if call.name == tools::TODO {
             model_todo(scope, call).await?;
         }
+    }
+    if !before.is_empty() {
+        scope.emit.emit(scope.session, before).await?;
     }
     Ok(())
 }
@@ -600,11 +633,10 @@ pub async fn drive(
         }
         let had_calls = !round.tool_calls.is_empty();
         let notify_dropped = dropped.is_some() && !reasoning_notice_delivered && had_calls;
-        emit.emit(
-            session,
-            vec![step_finished(session, message, step, round.finish, None)],
-        )
-        .await?;
+        let finish_step = step_finished(session, message, step, round.finish, None);
+        if !had_calls || round.finish == FinishReason::Cancelled || round.deadline_cut.is_some() {
+            emit.emit(session, vec![finish_step.clone()]).await?;
+        }
         if round.finish == FinishReason::Cancelled {
             return Ok(FinishReason::Cancelled);
         }
@@ -628,10 +660,20 @@ pub async fn drive(
         {
             return Ok(round.finish);
         }
-        harness.begin_step();
-        let execution = execute_calls(scope, &req.model, harness, round.tool_calls, cancel).await;
-        harness.end_step();
-        execution?;
+        if had_calls {
+            let execution = execute_calls(
+                scope,
+                &req.model,
+                harness,
+                round.tool_calls,
+                cancel,
+                Some(finish_step),
+            )
+            .await;
+            let checkpoint = harness.end_step().await;
+            execution?;
+            checkpoint?;
+        }
         if cancel.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }

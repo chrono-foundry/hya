@@ -731,6 +731,7 @@ async fn cancellation_inside_request_commit_skips_inline_tools() {
         &mut NoExternalTools,
         drained.tool_calls,
         &cancel,
+        None,
     )
     .await
     .unwrap();

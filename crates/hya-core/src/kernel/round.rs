@@ -47,6 +47,7 @@ impl ToolCall {
             call: self.call,
             output,
             time_ms,
+            authorization: None,
         }
     }
 
@@ -66,6 +67,7 @@ impl ToolCall {
             call: self.call,
             message_text,
             value,
+            authorization: None,
         }
     }
 }

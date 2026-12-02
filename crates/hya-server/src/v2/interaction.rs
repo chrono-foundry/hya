@@ -248,7 +248,7 @@ async fn list_session_grants(
     let request: pb::ListSessionGrantsRequest = super::query_request(&[], &query)?;
     let session = grant_session(&request.session)?;
     let (grants, page) =
-        super::catalog::paginate(st.engine.list_session_grants(session), &request.page)?;
+        super::catalog::paginate(st.engine.list_session_grants(session).await?, &request.page)?;
     Ok(Json(pb::ListSessionGrantsResponse {
         grants: grants
             .into_iter()
@@ -269,7 +269,7 @@ async fn revoke_session_grant(
         .parse()
         .map_err(|_| V2Error::invalid_argument("invalid grant id"))?;
     Ok(Json(pb::RevokeSessionGrantResponse {
-        revoked: st.engine.revoke_session_grant(session, GrantId(id)),
+        revoked: st.engine.revoke_session_grant(session, GrantId(id)).await?,
     }))
 }
 

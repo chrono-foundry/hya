@@ -172,11 +172,15 @@ impl TurnGate {
         }
     }
 
-    pub(super) fn grant_lifetime(&self, session: SessionId) -> std::sync::Weak<()> {
-        self.state()
-            .active
-            .get(&session)
-            .map_or_else(std::sync::Weak::new, |turn| turn.grant_lifetime.weak())
+    pub(super) fn grant_turn(
+        &self,
+        session: SessionId,
+        guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<(MessageId, std::sync::Weak<()>)> {
+        let state = self.state();
+        let turn = state.active.get(&session)?;
+        let held = tokio::sync::OwnedMutexGuard::mutex(guard);
+        Arc::ptr_eq(&turn.message_lock, held).then_some((turn.message?, turn.grant_lifetime.weak()))
     }
 
     pub(crate) fn is_active(&self, session: SessionId) -> bool {

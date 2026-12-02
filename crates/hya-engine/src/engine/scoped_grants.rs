@@ -1,11 +1,15 @@
 //! Scope ownership and execution-start charging for host grants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::permissions::LiveParentRoots;
-use hya_proto::{ProjectId, SessionId, ToolCallId};
+use hya_proto::permission::{
+    PermissionGrant, PermissionGrantBinding, PermissionGrantRef, PermissionGrantScope,
+    PermissionSource,
+};
+use hya_proto::{PermissionRequestId, ProjectId, SessionId, ToolCallId};
 use hya_tool::ProjectScope;
 use hya_tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
@@ -39,6 +43,7 @@ pub enum SessionGrantChangeKind {
 
 pub(super) struct ScopedGrants {
     state: Mutex<State>,
+    pub(super) mutation: Arc<tokio::sync::Mutex<()>>,
     events: tokio::sync::broadcast::Sender<SessionGrantChange>,
 }
 
@@ -46,6 +51,7 @@ impl Default for ScopedGrants {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            mutation: Arc::default(),
             events: tokio::sync::broadcast::channel(256).0,
         }
     }
@@ -87,13 +93,18 @@ impl Drop for GrantLifetime {
 
 #[derive(Default)]
 struct State {
-    next_id: u64,
+    loaded: HashSet<SessionId>,
+    // Consuming session -> root whose grant balances may also have changed.
+    pending_budget: HashMap<SessionId, SessionId>,
     steps: HashMap<SessionId, Weak<()>>,
     grants: HashMap<SessionId, Vec<Entry>>,
 }
 
-struct Entry {
-    id: GrantId,
+pub(super) struct Entry {
+    pub(super) id: GrantId,
+    audit_id: String,
+    binding: Option<PermissionGrantBinding>,
+    budget_dirty: bool,
     grant: ScopedGrant,
     lifetime: Option<Weak<()>>,
     call: Option<ToolCallId>,
@@ -102,6 +113,27 @@ struct Entry {
 }
 
 impl Entry {
+    pub(super) fn audit(&self, budget: Option<u32>) -> PermissionGrant {
+        PermissionGrant {
+            id: self.audit_id.clone(),
+            source: PermissionSource::User,
+            scope: match self.grant.scope {
+                ApprovalScope::Call => PermissionGrantScope::Call,
+                ApprovalScope::Step => PermissionGrantScope::Step,
+                ApprovalScope::Turn => PermissionGrantScope::Turn,
+                ApprovalScope::Session => PermissionGrantScope::Session,
+            },
+            pattern: self.grant.pattern.clone(),
+            snapshot_generation: self.grant.issued_at_generation,
+            budget,
+            binding: self.binding.clone(),
+        }
+    }
+
+    pub(super) fn issued(&self) -> PermissionGrant {
+        self.audit(self.grant.remaining_budget)
+    }
+
     fn active(&self) -> bool {
         self.lifetime
             .as_ref()
@@ -125,13 +157,138 @@ impl ScopedGrants {
         }
     }
 
+    pub(super) fn loaded(&self, session: SessionId) -> bool {
+        self.state().loaded.contains(&session)
+    }
+
+    pub(super) fn restore(
+        &self,
+        session: SessionId,
+        records: impl IntoIterator<Item = PermissionGrant>,
+    ) -> Result<(), crate::CoreError> {
+        let mut entries = Vec::new();
+        for record in records {
+            if record.scope != PermissionGrantScope::Session || record.budget == Some(0) {
+                continue;
+            }
+            let Some(binding) = record.binding else {
+                continue;
+            };
+            let selector = serde_json::from_value(binding.selector.clone()).map_err(|error| {
+                crate::CoreError::Invalid(format!(
+                    "grant {} has an invalid selector: {error}",
+                    record.id
+                ))
+            })?;
+            let uuid = record.id.parse::<PermissionRequestId>().map_err(|error| {
+                crate::CoreError::Invalid(format!("grant {} has an invalid ID: {error}", record.id))
+            })?;
+            let roots = binding
+                .roots
+                .iter()
+                .map(|root| {
+                    serde_json::from_value::<std::ffi::OsString>(root.clone()).map(PathBuf::from)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| {
+                    crate::CoreError::Invalid(format!(
+                        "grant {} has an invalid root: {error}",
+                        record.id
+                    ))
+                })?;
+            entries.push(Entry {
+                id: GrantId(uuid.as_uuid().as_u128() as u64),
+                audit_id: record.id,
+                grant: ScopedGrant::new(
+                    selector,
+                    ApprovalScope::Session,
+                    record.budget,
+                    record.snapshot_generation,
+                ),
+                lifetime: None,
+                call: None,
+                roots,
+                project: binding.project,
+                binding: Some(binding),
+                budget_dirty: false,
+            });
+        }
+        let mut state = self.state();
+        state.loaded.insert(session);
+        state.grants.entry(session).or_default().extend(entries);
+        Ok(())
+    }
+
     pub(super) fn begin_step(self: &Arc<Self>, session: SessionId) -> GrantLifetime {
         let lifetime = self.lifetime(session);
-        self.state().steps.insert(session, lifetime.weak());
+        let mut state = self.state();
+        state.steps.insert(session, lifetime.weak());
+        if let Some(grants) = state.grants.get_mut(&session) {
+            grants.retain(Entry::active);
+        }
         lifetime
     }
 
-    pub(super) fn issue(
+    pub(super) fn prepare_issue(
+        &self,
+        session: SessionId,
+        grant: ScopedGrant,
+        call: Option<ToolCallId>,
+        turn: Weak<()>,
+        roots: Vec<PathBuf>,
+        project: Option<ProjectId>,
+    ) -> Option<Entry> {
+        let state = self.state();
+        let lifetime = match grant.scope {
+            ApprovalScope::Call if call.is_none() => return None,
+            ApprovalScope::Call | ApprovalScope::Step => Some(state.steps.get(&session)?.clone()),
+            ApprovalScope::Turn => Some(turn),
+            ApprovalScope::Session => None,
+        };
+        let audit_id = PermissionRequestId::new();
+        // Preserve the numeric v2 RPC ID while the log uses the full UUID.
+        let id = GrantId(audit_id.as_uuid().as_u128() as u64);
+        let binding = if grant.scope == ApprovalScope::Session {
+            Some(PermissionGrantBinding {
+                selector: serde_json::to_value(grant.selector()).unwrap_or_else(|error| {
+                    unreachable!("approval selector must serialize: {error}")
+                }),
+                roots: roots
+                    .iter()
+                    .map(|root| {
+                        serde_json::to_value(root.as_os_str()).unwrap_or_else(|error| {
+                            unreachable!("OS string must serialize: {error}")
+                        })
+                    })
+                    .collect(),
+                project,
+            })
+        } else {
+            None
+        };
+        let entry = Entry {
+            id,
+            audit_id: audit_id.to_string(),
+            binding,
+            budget_dirty: false,
+            grant,
+            lifetime,
+            call,
+            roots,
+            project,
+        };
+        entry.active().then_some(entry)
+    }
+
+    pub(super) fn commit_issue(&self, session: SessionId, entry: Entry) {
+        let mut state = self.state();
+        let grants = state.grants.entry(session).or_default();
+        self.publish(session, &entry, SessionGrantChangeKind::Created);
+        grants.push(entry);
+    }
+
+    #[cfg(test)]
+    fn issue(
         &self,
         session: SessionId,
         grant: ScopedGrant,
@@ -140,30 +297,157 @@ impl ScopedGrants {
         roots: Vec<PathBuf>,
         project: Option<ProjectId>,
     ) -> Option<GrantId> {
-        let mut state = self.state();
-        let lifetime = match grant.scope {
-            ApprovalScope::Call if call.is_none() => return None,
-            ApprovalScope::Call | ApprovalScope::Step => Some(state.steps.get(&session)?.clone()),
-            ApprovalScope::Turn => Some(turn),
-            ApprovalScope::Session => None,
-        };
-        let id = GrantId(state.next_id);
-        let entry = Entry {
-            id,
-            grant,
-            lifetime,
-            call,
-            roots,
-            project,
-        };
-        if !entry.active() {
-            return None;
-        }
-        state.next_id += 1;
-        let grants = state.grants.entry(session).or_default();
-        self.publish(session, &entry, SessionGrantChangeKind::Created);
-        grants.push(entry);
+        let entry = self.prepare_issue(session, grant, call, turn, roots, project)?;
+        let id = entry.id;
+        self.commit_issue(session, entry);
         Some(id)
+    }
+
+    pub(super) fn audit_refs(
+        &self,
+        ids: impl Iterator<Item = GrantId>,
+        session: SessionId,
+        root: SessionId,
+    ) -> Vec<PermissionGrantRef> {
+        let mut ids = ids.peekable();
+        if ids.peek().is_none() {
+            return Vec::new();
+        }
+        let state = self.state();
+        let owners = [Some(session), (root != session).then_some(root)];
+        let mut refs: Vec<_> = ids
+            .filter_map(|id| {
+                owners.into_iter().flatten().find_map(|owner| {
+                    let entry = state
+                        .grants
+                        .get(&owner)?
+                        .iter()
+                        .find(|entry| entry.id == id)?;
+                    Some(PermissionGrantRef {
+                        session: owner,
+                        id: entry.audit_id.clone(),
+                    })
+                })
+            })
+            .collect();
+        refs.sort_unstable();
+        refs.dedup();
+        refs
+    }
+
+    pub(super) fn revocation(
+        &self,
+        session: SessionId,
+        id: GrantId,
+        session_only: bool,
+    ) -> Option<PermissionGrant> {
+        Some(
+            self.state()
+                .grants
+                .get(&session)?
+                .iter()
+                .find(|entry| {
+                    entry.id == id && (!session_only || entry.grant.scope == ApprovalScope::Session)
+                })?
+                .issued(),
+        )
+    }
+
+    pub(super) fn charge_plan(
+        &self,
+        ids: &[GrantId],
+        session: SessionId,
+        root: SessionId,
+    ) -> Option<Vec<hya_proto::Event>> {
+        let state = self.state();
+        let owners = [Some(session), (root != session).then_some(root)];
+        let mut available = 0;
+        let mut events = Vec::new();
+        for owner in owners.into_iter().flatten() {
+            for entry in state.grants.get(&owner).into_iter().flatten() {
+                if !entry.active() || !ids.contains(&entry.id) {
+                    continue;
+                }
+                available += 1;
+                if entry.grant.remaining_budget == Some(1)
+                    || entry.grant.scope == ApprovalScope::Call
+                {
+                    events.push(hya_proto::Event::PermissionGrantRevoked {
+                        session: owner,
+                        grant: entry.audit(Some(0)),
+                        reason: hya_proto::permission::PermissionRevocation::Exhausted,
+                    });
+                }
+            }
+        }
+        (available == ids.len()).then_some(events)
+    }
+
+    pub(super) fn has_pending_budget(&self, session: SessionId) -> bool {
+        self.state().pending_budget.contains_key(&session)
+    }
+
+    pub(super) fn budget_checkpoint(
+        &self,
+        session: SessionId,
+    ) -> (SessionId, Vec<hya_proto::Event>) {
+        let state = self.state();
+        let root = state
+            .pending_budget
+            .get(&session)
+            .copied()
+            .unwrap_or(session);
+        let owners = [Some(session), (session != root).then_some(root)];
+        let events = owners
+            .into_iter()
+            .flatten()
+            .flat_map(|owner| {
+                state
+                    .grants
+                    .get(&owner)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |entry| {
+                        let budget = entry
+                            .grant
+                            .remaining_budget
+                            .filter(|_| entry.budget_dirty)?;
+                        Some(hya_proto::Event::PermissionGrantBudgetChanged {
+                            session: owner,
+                            id: entry.audit_id.clone(),
+                            budget,
+                        })
+                    })
+            })
+            .collect();
+        (root, events)
+    }
+
+    pub(super) fn finish_budget_checkpoint(&self, session: SessionId, root: SessionId) {
+        let mut state = self.state();
+        state.pending_budget.remove(&session);
+        for owner in [Some(session), (session != root).then_some(root)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(entries) = state.grants.get_mut(&owner) {
+                for entry in entries {
+                    entry.budget_dirty = false;
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_step_grant(&self, session: SessionId) -> bool {
+        self.state()
+            .grants
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry.active()
+                    && matches!(entry.grant.scope, ApprovalScope::Step | ApprovalScope::Call)
+            })
     }
 
     pub(super) fn inherited_project(&self, root: SessionId) -> Option<ProjectId> {
@@ -247,18 +531,22 @@ impl ScopedGrants {
         if available != ids.len() {
             return false;
         }
+        let mut partial = false;
         for owner in owners.into_iter().flatten() {
             if let Some(grants) = state.grants.get_mut(&owner) {
                 grants.retain_mut(|entry| {
                     if ids.contains(&entry.id) {
                         if let Some(budget) = &mut entry.grant.remaining_budget {
                             *budget -= 1;
-                            let change = if *budget == 0 {
-                                SessionGrantChangeKind::Exhausted
+                            if *budget == 0 {
+                                self.publish(owner, entry, SessionGrantChangeKind::Exhausted);
                             } else {
-                                SessionGrantChangeKind::Updated
-                            };
-                            self.publish(owner, entry, change);
+                                self.publish(owner, entry, SessionGrantChangeKind::Updated);
+                                if entry.grant.scope != ApprovalScope::Call {
+                                    entry.budget_dirty = true;
+                                    partial = true;
+                                }
+                            }
                         }
                         if entry.grant.scope == ApprovalScope::Call {
                             return false;
@@ -267,6 +555,9 @@ impl ScopedGrants {
                     entry.active()
                 });
             }
+        }
+        if partial {
+            state.pending_budget.insert(session, root);
         }
         true
     }
@@ -317,6 +608,8 @@ impl ScopedGrants {
         let mut state = self.state();
         for session in sessions {
             state.steps.remove(session);
+            state.loaded.remove(session);
+            state.pending_budget.remove(session);
             if let Some(grants) = state.grants.remove(session) {
                 for entry in grants {
                     self.publish(*session, &entry, SessionGrantChangeKind::Revoked);

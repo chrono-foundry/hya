@@ -1132,6 +1132,7 @@ async fn read_in_code_writer_fanout() {
                                 call,
                                 output: serde_json::json!({"text": "x".repeat(256)}),
                                 time_ms: 1,
+                                authorization: None,
                             }
                         })
                         .collect();
