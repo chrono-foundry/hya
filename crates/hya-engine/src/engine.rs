@@ -31,6 +31,7 @@ mod revert;
 mod roots;
 mod scope_binding;
 mod scoped_grants;
+pub use scoped_grants::{SessionGrantChange, SessionGrantChangeKind};
 mod session_hooks;
 mod session_state;
 mod shell;

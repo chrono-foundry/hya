@@ -149,7 +149,8 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         "rejected shell must not write file"
     );
 
-    // 3. T2.32: multi-root Project scope + concrete ExternalDirectory allow-always per Project.
+    // 3. T2.32: multi-root Project scope; a read-only ExternalDirectory approval is never saved,
+    //    because saved directory rules do not distinguish reads from writes.
     let project1 = create_project(&env, "proj-scope-1", &[root_a.path(), root_b.path()]).await;
     let session1 = create_session_in_project(&env, &project1.id).await;
 
@@ -177,10 +178,11 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
             text_step("READ_C_FOO_DONE"),
         ])
         .unwrap();
-    let (turn, ask) = prompt_capturing_ask(&env, session1, "read outside foo", "always").await;
-    turn.expect("outside read answered always");
+    let (turn, ask) = prompt_capturing_ask(&env, session1, "read outside foo", "once").await;
+    turn.expect("outside read answered once");
     let ask = ask.expect("outside read must ask ExternalDirectory");
     assert_eq!(ask["payload"]["action"], json!("externaldirectory"));
+    assert_eq!(ask["payload"]["always"], json!([]));
     assert_eq!(
         ask["payload"]["resource"],
         json!(format!(
@@ -200,13 +202,11 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
             text_step("READ_C_BAR_DONE"),
         ])
         .unwrap();
-    env.prompt(session2, "read sibling bar")
-        .await
-        .expect("sibling session covered by project allow-always");
-    assert_no_pending(
-        &env,
-        &env.list_permissions().await.unwrap(),
-        "allow-always must cover sibling session of same Project",
+    let (turn, ask) = prompt_capturing_ask(&env, session2, "read sibling bar", "once").await;
+    turn.expect("sibling session outside read");
+    assert!(
+        ask.is_some(),
+        "an unsaved outside read must ask again in a sibling session"
     );
     assert!(
         fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_C_BAR_MARKER")

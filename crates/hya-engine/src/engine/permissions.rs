@@ -839,7 +839,24 @@ impl SessionEngine {
 
     /// Revoke one grant issued by this session.
     pub fn revoke_scoped_grant(&self, session: SessionId, id: GrantId) -> bool {
-        self.session_permissions.grants.revoke(session, id)
+        self.session_permissions.grants.revoke(session, id, false)
+    }
+
+    /// Revoke an active session-lifetime grant issued by this session.
+    pub fn revoke_session_grant(&self, session: SessionId, id: GrantId) -> bool {
+        self.session_permissions.grants.revoke(session, id, true)
+    }
+
+    /// List active session-lifetime grants issued by this session.
+    pub fn list_session_grants(&self, session: SessionId) -> Vec<(GrantId, ScopedGrant)> {
+        self.session_permissions.grants.list(session)
+    }
+
+    /// Subscribe to session-lifetime grant changes.
+    pub fn subscribe_session_grants(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<super::SessionGrantChange> {
+        self.session_permissions.grants.subscribe()
     }
 
     pub(super) async fn tool_call_permission(

@@ -222,6 +222,8 @@ message StreamEvent {
     // `DeleteMessagePart`, or a part of a failed bare round attempt that is
     // retried. Drop the part with this id from the message.
     PartDeleted part_deleted = 27;
+    // A process-local session grant changed (live-only).
+    SessionGrantChanged session_grant_changed = 28;
   }
 }
 
@@ -485,4 +487,16 @@ message CompactionApplied {
   // Whether a client asked for it (`CompactSession`) rather than the
   // context crossing its threshold.
   bool manual = 5;
+}
+
+enum SessionGrantChange {
+  SESSION_GRANT_CHANGE_UNSPECIFIED = 0;
+  SESSION_GRANT_CHANGE_CREATED = 1;
+  SESSION_GRANT_CHANGE_REVOKED = 2;
+  SESSION_GRANT_CHANGE_EXHAUSTED = 3;
+}
+
+message SessionGrantChanged {
+  SessionGrant grant = 1;
+  SessionGrantChange change = 2;
 }

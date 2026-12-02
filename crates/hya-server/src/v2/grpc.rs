@@ -170,8 +170,12 @@ impl V2Grpc {
             uri.push(if index == 0 { '?' } else { '&' });
             uri.push_str(&format!("{}={}", encode(&key), encode(&value)));
         }
-        let body = serde_json::to_vec(request)
-            .map_err(|error| Status::internal(format!("serialize request: {error}")))?;
+        let body = serde_json::to_vec(request).map_err(|error| {
+            super::V2Error::grpc_status_from_code(
+                hya_api::error::Code::InvalidArgument,
+                format!("invalid request fields: {error}"),
+            )
+        })?;
         let mut builder = axum::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -309,8 +313,8 @@ fn query_of<Req: Serialize>(request: &Req) -> Vec<(String, String)> {
     for (key, value) in map {
         let text = match value {
             Value::String(text) => text,
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
+            Value::Number(number) if number.as_u64() != Some(0) => number.to_string(),
+            Value::Bool(true) => String::from("true"),
             Value::Array(items) => {
                 for item in items {
                     if let Value::String(text) = item
@@ -329,7 +333,7 @@ fn query_of<Req: Serialize>(request: &Req) -> Vec<(String, String)> {
             }
             _ => continue,
         };
-        if !text.is_empty() && text != "0" && text != "false" {
+        if !text.is_empty() {
             query.push((key, text));
         }
     }

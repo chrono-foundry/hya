@@ -20,6 +20,8 @@ use tower::ServiceExt;
 
 use super::*;
 
+mod wire_tests;
+
 struct Probe(Option<Arc<Notify>>);
 
 #[async_trait::async_trait]
@@ -88,10 +90,14 @@ async fn approval_fixture(
         .unwrap();
     for name in ["edit", "read", "skill"] {
         tools
-            .register(Arc::new(hya_tool::NamedTool::new(
-                name,
-                Arc::new(Probe(None)),
-            )))
+            .register_with_permission(
+                Arc::new(hya_tool::NamedTool::new(name, Arc::new(Probe(None)))),
+                if name == "read" {
+                    ToolPermission::ReadOnly
+                } else {
+                    ToolPermission::Tool
+                },
+            )
             .unwrap();
     }
     let engine = Arc::new(SessionEngine::new(
@@ -237,6 +243,12 @@ async fn id_deduplicating_v2_client_replies_to_exactly_the_fifo_head() {
                 assert!(answered.insert(ask.id.clone()));
                 assert!(calls.insert(ask.call_id.unwrap()));
                 assert_eq!(ask.resource, format!("park sample {index}"));
+                let group = ask.group.unwrap();
+                assert_eq!(group.member_count, 3 - index as u32);
+                assert_eq!(
+                    group.sample_members[0].call_id,
+                    ask.call_id.unwrap().to_string()
+                );
                 assert_eq!(st.permission_requests.count().await, 1);
                 assert!(respond(&app, &ask.id, index != 0 || !reject_first, false).await);
                 resolved(&mut events, &ask.id).await;

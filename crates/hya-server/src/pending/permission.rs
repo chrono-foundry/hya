@@ -1,3 +1,4 @@
+mod group_api;
 mod groups;
 
 use std::collections::BTreeMap;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // allow: SIZE_OK - pending permission state, HTTP views, and SSE payloads share one owner.
 use hya_proto::{Envelope, Event, MessageId, PartProjection, SessionId, ToolCallId, ToolPartState};
 use hya_store::{SessionStore, StoreError};
-use hya_tool::permission_batch::ApprovalGroupKey;
+use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
 use hya_tool::{Action, AskRequest, Decision, PermissionPlane, RememberScope, Resource};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -62,6 +63,7 @@ pub(crate) struct PermissionRequestView {
     pub(crate) message_id: Option<MessageId>,
     pub(crate) call_id: Option<ToolCallId>,
     pub(crate) tool: Option<ToolCallArgs>,
+    pub(crate) group: Option<hya_api::v2::PermissionGroupInfo>,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum PermissionReply {
@@ -146,7 +148,7 @@ impl PermissionRequests {
                 };
                 let id = req.id.to_string();
                 let key = ApprovalGroupKey::exact(&req.action, &req.resource);
-                let entry = bridge.entry(req, Some(key), None).await;
+                let entry = bridge.entry(req, key, None).await;
                 // A racing mode change either follows insertion with its
                 // sweep, or is already visible to this evaluation.
                 #[cfg(test)]
@@ -168,7 +170,9 @@ impl PermissionRequests {
                     continue;
                 }
                 bridge.prune(&mut pending);
-                bridge.insert(&mut pending, id, entry);
+                if bridge.insert(&mut pending, &id, entry) {
+                    bridge.publish_requested(&id, pending.get_mut(&id).unwrap_or_else(|| unreachable!("new permission head")));
+                }
             }
         });
         requests
@@ -195,6 +199,13 @@ impl PermissionRequests {
     #[cfg(test)]
     pub(crate) fn receiver_count(&self) -> usize {
         self.events.receiver_count()
+    }
+
+    fn publish_requested(&self, id: &str, entry: &mut PendingPermission) {
+        entry.group.published = true;
+        let _ = self
+            .events
+            .send(PendingEvent::PermissionRequested(self.view(id, entry)));
     }
 
     fn publish_resolved(&self, session: Option<SessionId>, id: &str) {
@@ -239,6 +250,19 @@ impl PermissionRequests {
     ) -> Result<bool, V2Error> {
         let mut pending = self.inner.lock().await;
         self.prune(&mut pending);
+        self.reply_locked(&mut pending, session, id, reply, message, control)
+            .await
+    }
+
+    async fn reply_locked(
+        &self,
+        pending: &mut BTreeMap<String, PendingPermission>,
+        session: SessionId,
+        id: &str,
+        reply: PermissionReply,
+        message: Option<String>,
+        control: Option<&dyn crate::PermissionsControl>,
+    ) -> Result<bool, V2Error> {
         let Some(entry) = pending
             .get(id)
             .filter(|entry| entry.session == Some(session))
@@ -369,19 +393,19 @@ impl PermissionRequests {
                     }
                     let _ = waiter.reply.send(decision(applied, message.clone()));
                 }
-                self.reject_siblings(&mut pending, &rejected, message);
+                self.reject_siblings(pending, &rejected, message);
             }
             PermissionReply::Once | PermissionReply::Reject => {
                 if matches!(reply, PermissionReply::Reject)
                     && let Some(call) = entry.batch_call()
                 {
                     self.reject_siblings(
-                        &mut pending,
+                        pending,
                         &std::collections::HashSet::from([call]),
                         message.clone(),
                     );
                 }
-                self.rotate(&mut pending, id, Some(session), followers);
+                self.rotate(pending, id, Some(session), followers);
                 let _ = entry.reply.send(decision(reply, message));
             }
         }
@@ -562,11 +586,13 @@ fn always_pattern(entry: &PendingPermission, has_control: bool) -> Option<String
         if key.is_file_directory() {
             return None;
         }
+        // Saved external-directory rules do not distinguish reads from writes.
         if entry.action == Action::ExternalDirectory
-            && key
-                .canonical_directory()?
-                .to_str()
-                .is_none_or(|path| path.contains('\\'))
+            && (key.effect() == EffectClass::ReadOnly
+                || key
+                    .canonical_directory()?
+                    .to_str()
+                    .is_none_or(|path| path.contains('\\')))
         {
             return None;
         }
@@ -597,12 +623,14 @@ fn permission_view(
     entry: &PendingPermission,
     has_control: bool,
 ) -> PermissionRequestView {
+    let always = always_pattern(entry, has_control);
     PermissionRequestView {
         id: id.to_owned(),
         session: entry.session,
         action: action_name(entry.action.clone()),
         resource: entry.resource.pattern(),
-        always: always_pattern(entry, has_control).into_iter().collect(),
+        group: group_api::group_info(entry, always.is_some()),
+        always: always.into_iter().collect(),
         message_id: entry.message_id,
         call_id: entry.call_id,
         tool: entry.tool.clone(),

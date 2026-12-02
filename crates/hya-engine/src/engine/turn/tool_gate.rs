@@ -279,7 +279,7 @@ impl PreparedStep {
                             .unwrap_or_else(|| unreachable!("one invocation produces one decision"))
                             .1
                     } else {
-                        plane.legacy_call_approval(call.invocation).await
+                        plane.legacy_call_approval(&call).await
                     };
                     let paths = PathFence::new(&decision, workdir, watches, self.fs_generation);
                     PreparedApproval { decision, paths }
@@ -451,7 +451,7 @@ impl TurnToolGate<'_> {
             } else if !self.own_call {
                 let mut decisions = Vec::with_capacity(batch.len());
                 for call in &batch {
-                    decisions.push((call.call, plane.legacy_call_approval(call.invocation).await));
+                    decisions.push((call.call, plane.legacy_call_approval(call).await));
                 }
                 decisions
             } else {

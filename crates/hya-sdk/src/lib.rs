@@ -734,6 +734,102 @@ impl Sdk {
         request_id: &str,
         response: pb::respond_interaction_request::Response,
     ) -> Result<bool, SdkError> {
+        if matches!(
+            response,
+            pb::respond_interaction_request::Response::PermissionGroup(_)
+        ) {
+            return Err(SdkError::Api {
+                code: "invalid_argument".into(),
+                message: "use respond_permission_group with an Interaction".into(),
+            });
+        }
+        self.send_interaction_response(request_id, response).await
+    }
+
+    /// Page the waiting members of a pending permission group.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_interaction_members(
+        &self,
+        request_id: &str,
+        page: &pb::PageRequest,
+    ) -> Result<pb::ListInteractionMembersResponse, SdkError> {
+        let path = format!("/v2/interactions/{}/members", encode_component(request_id));
+        self.transport
+            .call(
+                reqwest::Method::GET,
+                &path,
+                Some(&page_query(page)),
+                None::<&Value>,
+            )
+            .await
+            .map_err(SdkError::from_client)
+    }
+
+    /// Answer a permission group advertised by the server.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] if the interaction has no group or the call fails.
+    pub async fn respond_permission_group(
+        &self,
+        interaction: &pb::Interaction,
+        response: pb::PermissionGroupResponse,
+    ) -> Result<bool, SdkError> {
+        if interaction.group.is_none() {
+            return Err(SdkError::Api {
+                code: "failed_precondition".into(),
+                message: "interaction does not advertise grouped approvals".into(),
+            });
+        }
+        self.send_interaction_response(
+            &interaction.id,
+            pb::respond_interaction_request::Response::PermissionGroup(response),
+        )
+        .await
+    }
+
+    /// Page active grants issued for this session.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_session_grants(
+        &self,
+        session: &str,
+        page: &pb::PageRequest,
+    ) -> Result<pb::ListSessionGrantsResponse, SdkError> {
+        let query = format!("session={}&{}", encode_component(session), page_query(page));
+        self.transport
+            .call(
+                reqwest::Method::GET,
+                "/v2/permissions/grants",
+                Some(&query),
+                None::<&Value>,
+            )
+            .await
+            .map_err(SdkError::from_client)
+    }
+
+    /// Revoke a session grant. Returns false if it is already absent.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn revoke_session_grant(&self, session: &str, grant: &str) -> Result<bool, SdkError> {
+        let path = format!("/v2/permissions/grants/{}", encode_component(grant));
+        let query = format!("session={}", encode_component(session));
+        let response: pb::RevokeSessionGrantResponse = self
+            .transport
+            .call(reqwest::Method::DELETE, &path, Some(&query), None::<&Value>)
+            .await
+            .map_err(SdkError::from_client)?;
+        Ok(response.revoked)
+    }
+
+    async fn send_interaction_response(
+        &self,
+        request_id: &str,
+        response: pb::respond_interaction_request::Response,
+    ) -> Result<bool, SdkError> {
         self.transport
             .respond_interaction(
                 request_id,

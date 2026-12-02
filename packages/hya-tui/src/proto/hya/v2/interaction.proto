@@ -24,6 +24,21 @@ service Interactions {
   // hya.http: POST /v2/interactions/{request}/respond
   rpc RespondInteraction(RespondInteractionRequest) returns (RespondInteractionResponse);
 
+  // Page the members of a pending permission group.
+  //
+  // hya.http: GET /v2/interactions/{request}/members
+  rpc ListInteractionMembers(ListInteractionMembersRequest) returns (ListInteractionMembersResponse);
+
+  // List active grants issued for a session.
+  //
+  // hya.http: GET /v2/permissions/grants
+  rpc ListSessionGrants(ListSessionGrantsRequest) returns (ListSessionGrantsResponse);
+
+  // Revoke an active grant issued for a session.
+  //
+  // hya.http: DELETE /v2/permissions/grants/{grant}
+  rpc RevokeSessionGrant(RevokeSessionGrantRequest) returns (RevokeSessionGrantResponse);
+
   // List saved permission rules (persisted allow/deny/ask decisions).
   //
   // hya.http: GET /v2/permissions/rules
@@ -69,6 +84,8 @@ message Interaction {
   google.protobuf.Struct payload = 7;
   // When the request was created.
   google.protobuf.Timestamp time_created = 8;
+  // Typed group details when the request supports grouped responses.
+  PermissionGroupInfo group = 9;
 }
 
 message ListInteractionsRequest {
@@ -115,6 +132,7 @@ message RespondInteractionRequest {
     PermissionResponse permission = 2;
     // Answer a question request.
     QuestionResponse question = 3;
+    PermissionGroupResponse permission_group = 4;
   }
 }
 
@@ -186,3 +204,89 @@ message DeleteSavedRuleRequest {
 }
 
 message DeleteSavedRuleResponse {}
+
+// Lifetime of an approval.
+enum ApprovalScope {
+  APPROVAL_SCOPE_UNSPECIFIED = 0;
+  APPROVAL_SCOPE_CALL = 1;
+  APPROVAL_SCOPE_STEP = 2;
+  APPROVAL_SCOPE_TURN = 3;
+  APPROVAL_SCOPE_SESSION = 4;
+  APPROVAL_SCOPE_ALWAYS = 5;
+}
+
+// A single permission check awaiting approval.
+message PermissionGroupMember {
+  string id = 1;
+  string message_id = 2;
+  string call_id = 3;
+  string action = 4;
+  string resource = 5;
+  string tool = 6;
+  google.protobuf.Struct input = 7;
+}
+
+message PermissionGroupInfo {
+  // Opaque identity of the normalized capability.
+  string group_key = 1;
+  // Verbatim normalized pattern.
+  string group_pattern = 2;
+  string effect_class = 3;
+  uint32 member_count = 4;
+  // Up to three members, in request order, including the head.
+  repeated PermissionGroupMember sample_members = 5;
+  repeated ApprovalScope available_scopes = 6;
+}
+
+enum PermissionGroupDecision {
+  PERMISSION_GROUP_DECISION_UNSPECIFIED = 0;
+  PERMISSION_GROUP_DECISION_ALLOW = 1;
+  PERMISSION_GROUP_DECISION_DENY_GROUP = 2;
+  PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL = 3;
+}
+
+message PermissionGroupResponse {
+  PermissionGroupDecision decision = 1;
+  // Required for ALLOW only.
+  ApprovalScope scope = 2;
+  // Positive execution limit for a temporary scoped grant. Absent means unlimited.
+  optional uint32 budget = 3;
+}
+
+message ListInteractionMembersRequest {
+  string request = 1;
+  PageRequest page = 2;
+}
+
+message ListInteractionMembersResponse {
+  repeated PermissionGroupMember members = 1;
+  PageInfo page = 2;
+}
+
+// An active, process-local grant with session lifetime.
+message SessionGrant {
+  string id = 1;
+  string session = 2;
+  string tool_or_effect = 3;
+  string pattern = 4;
+  optional uint32 remaining_budget = 5;
+}
+
+message ListSessionGrantsRequest {
+  string session = 1;
+  PageRequest page = 2;
+}
+
+message ListSessionGrantsResponse {
+  repeated SessionGrant grants = 1;
+  PageInfo page = 2;
+}
+
+message RevokeSessionGrantRequest {
+  string grant = 1;
+  string session = 2;
+}
+
+message RevokeSessionGrantResponse {
+  bool revoked = 1;
+}

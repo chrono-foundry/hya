@@ -285,6 +285,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/interactions/{request}/members": {
+      "get": {
+        "operationId": "Interactions.ListInteractionMembers",
+        "summary": "Page the members of a pending permission group.",
+        "tags": [
+          "Interactions"
+        ],
+        "x-grpc-method": "hya.v2.Interactions.ListInteractionMembers",
+        "x-server-streaming": false
+      }
+    },
     "/v2/interactions/{request}/respond": {
       "post": {
         "operationId": "Interactions.RespondInteraction",
@@ -443,6 +454,28 @@
           "Catalog"
         ],
         "x-grpc-method": "hya.v2.Catalog.ListPermissionModes",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/permissions/grants": {
+      "get": {
+        "operationId": "Interactions.ListSessionGrants",
+        "summary": "List active grants issued for a session.",
+        "tags": [
+          "Interactions"
+        ],
+        "x-grpc-method": "hya.v2.Interactions.ListSessionGrants",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/permissions/grants/{grant}": {
+      "delete": {
+        "operationId": "Interactions.RevokeSessionGrant",
+        "summary": "Revoke an active grant issued for a session.",
+        "tags": [
+          "Interactions"
+        ],
+        "x-grpc-method": "hya.v2.Interactions.RevokeSessionGrant",
         "x-server-streaming": false
       }
     },
@@ -2710,6 +2743,9 @@
           },
           "part_deleted": {
             "$ref": "#/components/schemas/PartDeleted"
+          },
+          "session_grant_changed": {
+            "$ref": "#/components/schemas/SessionGrantChanged"
           }
         }
       },
@@ -3073,6 +3109,18 @@
           }
         }
       },
+      "SessionGrantChanged": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/SessionGrant"
+          },
+          "change": {
+            "$ref": "#/components/schemas/SessionGrantChange"
+          }
+        }
+      },
       "Interaction": {
         "type": "object",
         "description": "One pending interaction request.",
@@ -3104,6 +3152,9 @@
           "time_created": {
             "type": "string",
             "format": "date-time"
+          },
+          "group": {
+            "$ref": "#/components/schemas/PermissionGroupInfo"
           }
         }
       },
@@ -3176,6 +3227,9 @@
           },
           "question": {
             "$ref": "#/components/schemas/QuestionResponse"
+          },
+          "permission_group": {
+            "$ref": "#/components/schemas/PermissionGroupResponse"
           }
         }
       },
@@ -3258,6 +3312,177 @@
           },
           "rule": {
             "type": "string"
+          }
+        }
+      },
+      "PermissionGroupMember": {
+        "type": "object",
+        "description": "A single permission check awaiting approval.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "call_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "input": {
+            "type": "object"
+          }
+        }
+      },
+      "PermissionGroupInfo": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "group_key": {
+            "type": "string"
+          },
+          "group_pattern": {
+            "type": "string"
+          },
+          "effect_class": {
+            "type": "string"
+          },
+          "member_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sample_members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PermissionGroupMember"
+            }
+          },
+          "available_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalScope"
+            }
+          }
+        }
+      },
+      "PermissionGroupResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/PermissionGroupDecision"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ApprovalScope"
+          },
+          "budget": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ListInteractionMembersRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "request": {
+            "type": "string"
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageRequest"
+          }
+        }
+      },
+      "ListInteractionMembersResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PermissionGroupMember"
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        }
+      },
+      "SessionGrant": {
+        "type": "object",
+        "description": "An active, process-local grant with session lifetime.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "tool_or_effect": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "remaining_budget": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ListSessionGrantsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageRequest"
+          }
+        }
+      },
+      "ListSessionGrantsResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionGrant"
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        }
+      },
+      "RevokeSessionGrantRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "grant": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "RevokeSessionGrantResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "revoked": {
+            "type": "boolean"
           }
         }
       },
@@ -5225,6 +5450,16 @@
           "AUTH_STATUS_NOT_APPLICABLE"
         ]
       },
+      "SessionGrantChange": {
+        "type": "string",
+        "description": "",
+        "enum": [
+          "SESSION_GRANT_CHANGE_UNSPECIFIED",
+          "SESSION_GRANT_CHANGE_CREATED",
+          "SESSION_GRANT_CHANGE_REVOKED",
+          "SESSION_GRANT_CHANGE_EXHAUSTED"
+        ]
+      },
       "InteractionType": {
         "type": "string",
         "description": "Kind of a pending interaction.",
@@ -5242,6 +5477,28 @@
           "RULE_PERMISSION_ALLOW",
           "RULE_PERMISSION_ASK",
           "RULE_PERMISSION_DENY"
+        ]
+      },
+      "ApprovalScope": {
+        "type": "string",
+        "description": "Lifetime of an approval.",
+        "enum": [
+          "APPROVAL_SCOPE_UNSPECIFIED",
+          "APPROVAL_SCOPE_CALL",
+          "APPROVAL_SCOPE_STEP",
+          "APPROVAL_SCOPE_TURN",
+          "APPROVAL_SCOPE_SESSION",
+          "APPROVAL_SCOPE_ALWAYS"
+        ]
+      },
+      "PermissionGroupDecision": {
+        "type": "string",
+        "description": "",
+        "enum": [
+          "PERMISSION_GROUP_DECISION_UNSPECIFIED",
+          "PERMISSION_GROUP_DECISION_ALLOW",
+          "PERMISSION_GROUP_DECISION_DENY_GROUP",
+          "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL"
         ]
       },
       "LogLevel": {

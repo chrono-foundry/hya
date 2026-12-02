@@ -342,6 +342,25 @@ fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
                 }),
             )
         }
+        PendingEvent::SessionGrantChanged(event) => {
+            use hya_engine::engine::SessionGrantChangeKind;
+            let change = match event.kind {
+                SessionGrantChangeKind::Created => pb::SessionGrantChange::Created,
+                SessionGrantChangeKind::Revoked => pb::SessionGrantChange::Revoked,
+                SessionGrantChangeKind::Exhausted => pb::SessionGrantChange::Exhausted,
+            };
+            (
+                event.session.to_string(),
+                Payload::SessionGrantChanged(pb::SessionGrantChanged {
+                    grant: Some(super::interaction::session_grant(
+                        event.session,
+                        event.id,
+                        event.grant,
+                    )),
+                    change: change as i32,
+                }),
+            )
+        }
         PendingEvent::Resolved { session, id } => (
             session
                 .map(|session| session.to_string())

@@ -214,6 +214,17 @@ impl Client {
         id: &str,
         response: &pb::RespondInteractionRequest,
     ) -> Result<pb::RespondInteractionResponse, ClientError> {
+        if matches!(
+            response.response,
+            Some(pb::respond_interaction_request::Response::PermissionGroup(
+                _
+            ))
+        ) {
+            return Err(ClientError::Api {
+                code: "invalid_argument".into(),
+                message: "use Sdk::respond_permission_group with an Interaction".into(),
+            });
+        }
         self.transport.respond_interaction(id, response).await
     }
 

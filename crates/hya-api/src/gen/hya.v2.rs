@@ -4839,6 +4839,9 @@ pub struct Interaction {
     /// When the request was created.
     #[prost(message, optional, tag = "8")]
     pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    /// Typed group details when the request supports grouped responses.
+    #[prost(message, optional, tag = "9")]
+    pub group: ::core::option::Option<PermissionGroupInfo>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListInteractionsRequest {
@@ -4891,7 +4894,7 @@ pub struct RespondInteractionRequest {
     pub request: ::prost::alloc::string::String,
     /// Response payload; exactly one kind is set and must match the request
     /// type.
-    #[prost(oneof = "respond_interaction_request::Response", tags = "2, 3")]
+    #[prost(oneof = "respond_interaction_request::Response", tags = "2, 3, 4")]
     pub response: ::core::option::Option<respond_interaction_request::Response>,
 }
 /// Nested message and enum types in `RespondInteractionRequest`.
@@ -4906,6 +4909,8 @@ pub mod respond_interaction_request {
         /// Answer a question request.
         #[prost(message, tag = "3")]
         Question(super::QuestionResponse),
+        #[prost(message, tag = "4")]
+        PermissionGroup(super::PermissionGroupResponse),
     }
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -4981,6 +4986,107 @@ pub struct DeleteSavedRuleRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteSavedRuleResponse {}
+/// A single permission check awaiting approval.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PermissionGroupMember {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub call_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub action: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub resource: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub tool: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "7")]
+    pub input: ::core::option::Option<::pbjson_types::Struct>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PermissionGroupInfo {
+    /// Opaque identity of the normalized capability.
+    #[prost(string, tag = "1")]
+    pub group_key: ::prost::alloc::string::String,
+    /// Verbatim normalized pattern.
+    #[prost(string, tag = "2")]
+    pub group_pattern: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub effect_class: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "4")]
+    pub member_count: u32,
+    /// Up to three members, in request order, including the head.
+    #[prost(message, repeated, tag = "5")]
+    pub sample_members: ::prost::alloc::vec::Vec<PermissionGroupMember>,
+    #[prost(enumeration = "ApprovalScope", repeated, tag = "6")]
+    pub available_scopes: ::prost::alloc::vec::Vec<i32>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct PermissionGroupResponse {
+    #[prost(enumeration = "PermissionGroupDecision", tag = "1")]
+    pub decision: i32,
+    /// Required for ALLOW only.
+    #[prost(enumeration = "ApprovalScope", tag = "2")]
+    pub scope: i32,
+    /// Positive execution limit for a temporary scoped grant. Absent means unlimited.
+    #[prost(uint32, optional, tag = "3")]
+    pub budget: ::core::option::Option<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListInteractionMembersRequest {
+    #[prost(string, tag = "1")]
+    pub request: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub page: ::core::option::Option<PageRequest>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListInteractionMembersResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub members: ::prost::alloc::vec::Vec<PermissionGroupMember>,
+    #[prost(message, optional, tag = "2")]
+    pub page: ::core::option::Option<PageInfo>,
+}
+/// An active, process-local grant with session lifetime.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionGrant {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub tool_or_effect: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub pattern: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "5")]
+    pub remaining_budget: ::core::option::Option<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSessionGrantsRequest {
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub page: ::core::option::Option<PageRequest>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSessionGrantsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub grants: ::prost::alloc::vec::Vec<SessionGrant>,
+    #[prost(message, optional, tag = "2")]
+    pub page: ::core::option::Option<PageInfo>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevokeSessionGrantRequest {
+    #[prost(string, tag = "1")]
+    pub grant: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RevokeSessionGrantResponse {
+    #[prost(bool, tag = "1")]
+    pub revoked: bool,
+}
 /// Kind of a pending interaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5047,6 +5153,77 @@ impl RulePermission {
             "RULE_PERMISSION_ALLOW" => Some(Self::Allow),
             "RULE_PERMISSION_ASK" => Some(Self::Ask),
             "RULE_PERMISSION_DENY" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+/// Lifetime of an approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ApprovalScope {
+    Unspecified = 0,
+    Call = 1,
+    Step = 2,
+    Turn = 3,
+    Session = 4,
+    Always = 5,
+}
+impl ApprovalScope {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "APPROVAL_SCOPE_UNSPECIFIED",
+            Self::Call => "APPROVAL_SCOPE_CALL",
+            Self::Step => "APPROVAL_SCOPE_STEP",
+            Self::Turn => "APPROVAL_SCOPE_TURN",
+            Self::Session => "APPROVAL_SCOPE_SESSION",
+            Self::Always => "APPROVAL_SCOPE_ALWAYS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "APPROVAL_SCOPE_UNSPECIFIED" => Some(Self::Unspecified),
+            "APPROVAL_SCOPE_CALL" => Some(Self::Call),
+            "APPROVAL_SCOPE_STEP" => Some(Self::Step),
+            "APPROVAL_SCOPE_TURN" => Some(Self::Turn),
+            "APPROVAL_SCOPE_SESSION" => Some(Self::Session),
+            "APPROVAL_SCOPE_ALWAYS" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PermissionGroupDecision {
+    Unspecified = 0,
+    Allow = 1,
+    DenyGroup = 2,
+    SplitIndividual = 3,
+}
+impl PermissionGroupDecision {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PERMISSION_GROUP_DECISION_UNSPECIFIED",
+            Self::Allow => "PERMISSION_GROUP_DECISION_ALLOW",
+            Self::DenyGroup => "PERMISSION_GROUP_DECISION_DENY_GROUP",
+            Self::SplitIndividual => "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PERMISSION_GROUP_DECISION_UNSPECIFIED" => Some(Self::Unspecified),
+            "PERMISSION_GROUP_DECISION_ALLOW" => Some(Self::Allow),
+            "PERMISSION_GROUP_DECISION_DENY_GROUP" => Some(Self::DenyGroup),
+            "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" => Some(Self::SplitIndividual),
             _ => None,
         }
     }
@@ -5198,6 +5375,89 @@ pub mod interactions_client {
                 .insert(GrpcMethod::new("hya.v2.Interactions", "RespondInteraction"));
             self.inner.unary(req, path, codec).await
         }
+        /// Page the members of a pending permission group.
+        ///
+        /// hya.http: GET /v2/interactions/{request}/members
+        pub async fn list_interaction_members(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListInteractionMembersRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListInteractionMembersResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Interactions/ListInteractionMembers",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("hya.v2.Interactions", "ListInteractionMembers"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// List active grants issued for a session.
+        ///
+        /// hya.http: GET /v2/permissions/grants
+        pub async fn list_session_grants(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListSessionGrantsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListSessionGrantsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Interactions/ListSessionGrants",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Interactions", "ListSessionGrants"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Revoke an active grant issued for a session.
+        ///
+        /// hya.http: DELETE /v2/permissions/grants/{grant}
+        pub async fn revoke_session_grant(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RevokeSessionGrantRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RevokeSessionGrantResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Interactions/RevokeSessionGrant",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Interactions", "RevokeSessionGrant"));
+            self.inner.unary(req, path, codec).await
+        }
         /// List saved permission rules (persisted allow/deny/ask decisions).
         ///
         /// hya.http: GET /v2/permissions/rules
@@ -5286,6 +5546,36 @@ pub mod interactions_server {
             request: tonic::Request<super::RespondInteractionRequest>,
         ) -> std::result::Result<
             tonic::Response<super::RespondInteractionResponse>,
+            tonic::Status,
+        >;
+        /// Page the members of a pending permission group.
+        ///
+        /// hya.http: GET /v2/interactions/{request}/members
+        async fn list_interaction_members(
+            &self,
+            request: tonic::Request<super::ListInteractionMembersRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListInteractionMembersResponse>,
+            tonic::Status,
+        >;
+        /// List active grants issued for a session.
+        ///
+        /// hya.http: GET /v2/permissions/grants
+        async fn list_session_grants(
+            &self,
+            request: tonic::Request<super::ListSessionGrantsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListSessionGrantsResponse>,
+            tonic::Status,
+        >;
+        /// Revoke an active grant issued for a session.
+        ///
+        /// hya.http: DELETE /v2/permissions/grants/{grant}
+        async fn revoke_session_grant(
+            &self,
+            request: tonic::Request<super::RevokeSessionGrantRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RevokeSessionGrantResponse>,
             tonic::Status,
         >;
         /// List saved permission rules (persisted allow/deny/ask decisions).
@@ -5463,6 +5753,147 @@ pub mod interactions_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = RespondInteractionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Interactions/ListInteractionMembers" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListInteractionMembersSvc<T: Interactions>(pub Arc<T>);
+                    impl<
+                        T: Interactions,
+                    > tonic::server::UnaryService<super::ListInteractionMembersRequest>
+                    for ListInteractionMembersSvc<T> {
+                        type Response = super::ListInteractionMembersResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ListInteractionMembersRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Interactions>::list_interaction_members(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListInteractionMembersSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Interactions/ListSessionGrants" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListSessionGrantsSvc<T: Interactions>(pub Arc<T>);
+                    impl<
+                        T: Interactions,
+                    > tonic::server::UnaryService<super::ListSessionGrantsRequest>
+                    for ListSessionGrantsSvc<T> {
+                        type Response = super::ListSessionGrantsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ListSessionGrantsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Interactions>::list_session_grants(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListSessionGrantsSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Interactions/RevokeSessionGrant" => {
+                    #[allow(non_camel_case_types)]
+                    struct RevokeSessionGrantSvc<T: Interactions>(pub Arc<T>);
+                    impl<
+                        T: Interactions,
+                    > tonic::server::UnaryService<super::RevokeSessionGrantRequest>
+                    for RevokeSessionGrantSvc<T> {
+                        type Response = super::RevokeSessionGrantResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::RevokeSessionGrantRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Interactions>::revoke_session_grant(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RevokeSessionGrantSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -6796,7 +7227,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -6902,6 +7333,9 @@ pub mod stream_event {
         /// retried. Drop the part with this id from the message.
         #[prost(message, tag = "27")]
         PartDeleted(super::PartDeleted),
+        /// A process-local session grant changed (live-only).
+        #[prost(message, tag = "28")]
+        SessionGrantChanged(super::SessionGrantChanged),
     }
 }
 /// Bundle-owned extension event emitted on a session stream.
@@ -7237,6 +7671,45 @@ pub struct CompactionApplied {
     /// context crossing its threshold.
     #[prost(bool, tag = "5")]
     pub manual: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionGrantChanged {
+    #[prost(message, optional, tag = "1")]
+    pub grant: ::core::option::Option<SessionGrant>,
+    #[prost(enumeration = "SessionGrantChange", tag = "2")]
+    pub change: i32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SessionGrantChange {
+    Unspecified = 0,
+    Created = 1,
+    Revoked = 2,
+    Exhausted = 3,
+}
+impl SessionGrantChange {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SESSION_GRANT_CHANGE_UNSPECIFIED",
+            Self::Created => "SESSION_GRANT_CHANGE_CREATED",
+            Self::Revoked => "SESSION_GRANT_CHANGE_REVOKED",
+            Self::Exhausted => "SESSION_GRANT_CHANGE_EXHAUSTED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SESSION_GRANT_CHANGE_UNSPECIFIED" => Some(Self::Unspecified),
+            "SESSION_GRANT_CHANGE_CREATED" => Some(Self::Created),
+            "SESSION_GRANT_CHANGE_REVOKED" => Some(Self::Revoked),
+            "SESSION_GRANT_CHANGE_EXHAUSTED" => Some(Self::Exhausted),
+            _ => None,
+        }
+    }
 }
 /// Generated client implementations.
 pub mod events_client {

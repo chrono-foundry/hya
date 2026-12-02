@@ -335,6 +335,9 @@ Interaction surface shared by permission and question requests.
 |---|---|---|---|---|
 | `ListInteractions` | `GET /v2/interactions` | `hya.v2.Interactions.ListInteractions` | `ListInteractionsRequest` | `ListInteractionsResponse` |
 | `RespondInteraction` | `POST /v2/interactions/{request}/respond` | `hya.v2.Interactions.RespondInteraction` | `RespondInteractionRequest` | `RespondInteractionResponse` |
+| `ListInteractionMembers` | `GET /v2/interactions/{request}/members` | `hya.v2.Interactions.ListInteractionMembers` | `ListInteractionMembersRequest` | `ListInteractionMembersResponse` |
+| `ListSessionGrants` | `GET /v2/permissions/grants` | `hya.v2.Interactions.ListSessionGrants` | `ListSessionGrantsRequest` | `ListSessionGrantsResponse` |
+| `RevokeSessionGrant` | `DELETE /v2/permissions/grants/{grant}` | `hya.v2.Interactions.RevokeSessionGrant` | `RevokeSessionGrantRequest` | `RevokeSessionGrantResponse` |
 | `ListSavedRules` | `GET /v2/permissions/rules` | `hya.v2.Interactions.ListSavedRules` | `ListSavedRulesRequest` | `ListSavedRulesResponse` |
 | `DeleteSavedRule` | `DELETE /v2/permissions/rules/{rule}` | `hya.v2.Interactions.DeleteSavedRule` | `DeleteSavedRuleRequest` | `DeleteSavedRuleResponse` |
 
@@ -347,6 +350,21 @@ session and filtered by type.
 ### `Interactions.RespondInteraction`
 
 Respond to one pending request. Exactly one response kind is set.
+
+
+### `Interactions.ListInteractionMembers`
+
+Page the members of a pending permission group.
+
+
+### `Interactions.ListSessionGrants`
+
+List active grants issued for a session.
+
+
+### `Interactions.RevokeSessionGrant`
+
+Revoke an active grant issued for a session.
 
 
 ### `Interactions.ListSavedRules`
@@ -1713,6 +1731,7 @@ One curated projected event from the event log.
 | `server_stopping` (25) | `oneof `payload`: ServerStopping` | The server is shutting down (ADR-0023): the last frame of every live stream (global and session, SSE and gRPC) before it ends, and the only frame of a stream opened while shutting down. Live-only and process-wide (`seq` 0, empty `session`). `reason` says whether a client should start the next server itself; see `ServerStopping`. |
 | `projects_updated` (26) | `oneof `payload`: ProjectsUpdated` | The Project list changed: a Project was created, updated, or deleted, a Project gained or lost a session, or a Project's `busy` flag changed. Live-only and process-wide, delivered on the global stream only (also with `interactions_only`): `seq` is 0 and `session` is empty. Re-read `ListProjects`. |
 | `part_deleted` (27) | `oneof `payload`: PartDeleted` | A part was removed from a message (durable): a part deleted through `DeleteMessagePart`, or a part of a failed bare round attempt that is retried. Drop the part with this id from the message. |
+| `session_grant_changed` (28) | `oneof `payload`: SessionGrantChanged` | A process-local session grant changed (live-only). |
 
 ### `ExtensionEvent`
 
@@ -1949,6 +1968,14 @@ automatic mid-turn strategies and by a manual `CompactSession`.
 | `folded_count` (4) | `uint32` | Number of messages folded behind the summary. |
 | `manual` (5) | `bool` | Whether a client asked for it (`CompactSession`) rather than the context crossing its threshold. |
 
+### `SessionGrantChanged`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `grant` (1) | `SessionGrant` |  |
+| `change` (2) | `SessionGrantChange` |  |
+
 ### `Interaction`
 
 One pending interaction request.
@@ -1963,6 +1990,7 @@ One pending interaction request.
 | `options` (6) | `repeated string` | Selectable option labels when the request is multiple-choice. |
 | `payload` (7) | `google.protobuf.Struct` | Structured payload as a JSON object. For a permission request: `action` (permission action, e.g. `bash`, `edit`), `resource` (the pattern being decided, e.g. the command or path), `always` (patterns an "always" reply saves), and, when the ask is correlated with a tool call, `messageId`, `callId`, `tool` (tool name), and `input` (the call's parsed arguments object exactly as recorded on the tool part: e.g. `command` for bash; the path and old/new text or patch for edit tools). |
 | `time_created` (8) | `google.protobuf.Timestamp` | When the request was created. |
+| `group` (9) | `PermissionGroupInfo` | Typed group details when the request supports grouped responses. |
 
 ### `ListInteractionsRequest`
 
@@ -2008,6 +2036,7 @@ Response to a question request.
 | `request` (1) | `string` | Interaction identifier being responded to. |
 | `permission` (2) | `oneof `response`: PermissionResponse` | Response payload; exactly one kind is set and must match the request type. Answer a permission request. |
 | `question` (3) | `oneof `response`: QuestionResponse` | Answer a question request. |
+| `permission_group` (4) | `oneof `response`: PermissionGroupResponse` |  |
 
 ### `RespondInteractionResponse`
 
@@ -2055,6 +2084,100 @@ A persisted permission rule. Deleting it revokes it live.
 |---|---|---|
 | `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project and the global scope. |
 | `rule` (2) | `string` | Rule identifier to delete. |
+
+### `PermissionGroupMember`
+
+A single permission check awaiting approval.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `message_id` (2) | `string` |  |
+| `call_id` (3) | `string` |  |
+| `action` (4) | `string` |  |
+| `resource` (5) | `string` |  |
+| `tool` (6) | `string` |  |
+| `input` (7) | `google.protobuf.Struct` |  |
+
+### `PermissionGroupInfo`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `group_key` (1) | `string` | Opaque identity of the normalized capability. |
+| `group_pattern` (2) | `string` | Verbatim normalized pattern. |
+| `effect_class` (3) | `string` |  |
+| `member_count` (4) | `uint32` |  |
+| `sample_members` (5) | `repeated PermissionGroupMember` | Up to three members, in request order, including the head. |
+| `available_scopes` (6) | `repeated ApprovalScope` |  |
+
+### `PermissionGroupResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `decision` (1) | `PermissionGroupDecision` |  |
+| `scope` (2) | `ApprovalScope` | Required for ALLOW only. |
+| `budget` (3) | `optional uint32` | Positive execution limit for a temporary scoped grant. Absent means unlimited. |
+
+### `ListInteractionMembersRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `request` (1) | `string` |  |
+| `page` (2) | `PageRequest` |  |
+
+### `ListInteractionMembersResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `members` (1) | `repeated PermissionGroupMember` |  |
+| `page` (2) | `PageInfo` |  |
+
+### `SessionGrant`
+
+An active, process-local grant with session lifetime.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` |  |
+| `session` (2) | `string` |  |
+| `tool_or_effect` (3) | `string` |  |
+| `pattern` (4) | `string` |  |
+| `remaining_budget` (5) | `optional uint32` |  |
+
+### `ListSessionGrantsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` |  |
+| `page` (2) | `PageRequest` |  |
+
+### `ListSessionGrantsResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `grants` (1) | `repeated SessionGrant` |  |
+| `page` (2) | `PageInfo` |  |
+
+### `RevokeSessionGrantRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `grant` (1) | `string` |  |
+| `session` (2) | `string` |  |
+
+### `RevokeSessionGrantResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `revoked` (1) | `bool` |  |
 
 ### `IngestLogRequest`
 
@@ -3248,6 +3371,16 @@ Authentication state of a provider route.
 | `AUTH_STATUS_AUTH_REJECTED` | 4 | Credentials present but rejected by the provider. |
 | `AUTH_STATUS_NOT_APPLICABLE` | 5 | Auth does not apply to this route kind. |
 
+### `SessionGrantChange`
+
+
+| Value | Number | Description |
+|---|---|---|
+| `SESSION_GRANT_CHANGE_UNSPECIFIED` | 0 |  |
+| `SESSION_GRANT_CHANGE_CREATED` | 1 |  |
+| `SESSION_GRANT_CHANGE_REVOKED` | 2 |  |
+| `SESSION_GRANT_CHANGE_EXHAUSTED` | 3 |  |
+
 ### `InteractionType`
 
 Kind of a pending interaction.
@@ -3268,6 +3401,29 @@ Effect of a saved permission rule.
 | `RULE_PERMISSION_ALLOW` | 1 | Allow matching calls without asking. |
 | `RULE_PERMISSION_ASK` | 2 | Ask the user for matching calls. |
 | `RULE_PERMISSION_DENY` | 3 | Deny matching calls without asking. |
+
+### `ApprovalScope`
+
+Lifetime of an approval.
+
+| Value | Number | Description |
+|---|---|---|
+| `APPROVAL_SCOPE_UNSPECIFIED` | 0 |  |
+| `APPROVAL_SCOPE_CALL` | 1 |  |
+| `APPROVAL_SCOPE_STEP` | 2 |  |
+| `APPROVAL_SCOPE_TURN` | 3 |  |
+| `APPROVAL_SCOPE_SESSION` | 4 |  |
+| `APPROVAL_SCOPE_ALWAYS` | 5 |  |
+
+### `PermissionGroupDecision`
+
+
+| Value | Number | Description |
+|---|---|---|
+| `PERMISSION_GROUP_DECISION_UNSPECIFIED` | 0 |  |
+| `PERMISSION_GROUP_DECISION_ALLOW` | 1 |  |
+| `PERMISSION_GROUP_DECISION_DENY_GROUP` | 2 |  |
+| `PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL` | 3 |  |
 
 ### `LogLevel`
 

@@ -697,6 +697,40 @@ impl pb::interactions_server::Interactions for V2Grpc {
                 .await?,
         )
     }
+    async fn list_interaction_members(
+        &self,
+        request: GrpcRequest<pb::ListInteractionMembersRequest>,
+    ) -> Result<GrpcResponse<pb::ListInteractionMembersResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = &format!(
+            "/v2/interactions/{}/members",
+            encode(&field(&inner, "request"))
+        );
+        let mut query = query_of(&inner);
+        query.retain(|(key, _)| !matches!(key.as_str(), "request"));
+        into_response(self.dispatch(&ctx, "GET", path, query, &inner).await?)
+    }
+    async fn list_session_grants(
+        &self,
+        request: GrpcRequest<pb::ListSessionGrantsRequest>,
+    ) -> Result<GrpcResponse<pb::ListSessionGrantsResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = "/v2/permissions/grants";
+        into_response(
+            self.dispatch(&ctx, "GET", path, query_of(&inner), &inner)
+                .await?,
+        )
+    }
+    async fn revoke_session_grant(
+        &self,
+        request: GrpcRequest<pb::RevokeSessionGrantRequest>,
+    ) -> Result<GrpcResponse<pb::RevokeSessionGrantResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = &format!("/v2/permissions/grants/{}", encode(&field(&inner, "grant")));
+        let mut query = query_of(&inner);
+        query.retain(|(key, _)| !matches!(key.as_str(), "grant"));
+        into_response(self.dispatch(&ctx, "DELETE", path, query, &inner).await?)
+    }
     async fn list_saved_rules(
         &self,
         request: GrpcRequest<pb::ListSavedRulesRequest>,

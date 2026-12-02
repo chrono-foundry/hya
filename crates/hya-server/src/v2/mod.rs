@@ -9,8 +9,8 @@
 mod agent_models;
 mod auth;
 pub(crate) mod bundle_api;
-mod catalog;
-mod convert;
+pub(crate) mod catalog;
+pub(crate) mod convert;
 pub(crate) mod events;
 mod grpc;
 mod interaction;

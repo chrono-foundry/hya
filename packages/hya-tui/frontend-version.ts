@@ -2,7 +2,7 @@
 export const frontendVersion = "0.55.1"
 
 /** The oldest backend release this frontend can use. */
-export const minimumBackendVersion = "0.53.0"
+export const minimumBackendVersion = "0.55.1"
 
 type ReleaseVersion = readonly [number, number, number]
 

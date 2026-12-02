@@ -658,6 +658,42 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         d.clone()
     );
 
+    check!(
+        InteractionsClient::list_session_grants,
+        ListSessionGrantsRequest,
+        "Interactions.ListSessionGrants",
+        "/v2/permissions/grants",
+        json!({"session": sess, "page": p})
+    );
+
+    // This fixture has no parked calls. The grouped-wire fixture checks
+    // successive pages against a live group on both transports.
+    let missing = hya_proto::PermissionRequestId::new().to_string();
+    assert_err(
+        get_json(
+            &app,
+            &format!("/v2/interactions/{missing}/members?page.limit=1"),
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    assert_eq!(
+        grpc_code(
+            InteractionsClient::new(ch)
+                .list_interaction_members(pb::ListInteractionMembersRequest {
+                    request: missing,
+                    page: Some(pb::PageRequest {
+                        limit: 1,
+                        cursor: String::new()
+                    }),
+                },)
+                .await
+        ),
+        tonic::Code::NotFound,
+    );
+    covered.insert("Interactions.ListInteractionMembers");
+
     let catalog: Vec<Value> = serde_json::from_str(include_str!(
         "../../../../packages/hya-tui/src/operations.json"
     ))

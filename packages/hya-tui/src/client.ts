@@ -204,6 +204,36 @@ export interface Interaction {
   options?: string[]
   /** Permission requests: `{action, resource, always, messageId, callId, tool, input}`; `callId` matches the waiting tool card. */
   payload?: { callId?: string; [key: string]: unknown }
+  group?: PermissionGroupInfo
+}
+
+export type ApprovalScope = "APPROVAL_SCOPE_CALL" | "APPROVAL_SCOPE_STEP" | "APPROVAL_SCOPE_TURN" | "APPROVAL_SCOPE_SESSION" | "APPROVAL_SCOPE_ALWAYS"
+
+export interface PermissionGroupMember {
+  id: string
+  messageId?: string
+  callId?: string
+  action: string
+  resource?: string
+  tool?: string
+  input?: Record<string, unknown>
+}
+
+export interface PermissionGroupInfo {
+  groupKey: string
+  groupPattern?: string
+  effectClass: string
+  memberCount: number
+  sampleMembers: PermissionGroupMember[]
+  availableScopes: ApprovalScope[]
+}
+
+export interface SessionGrant {
+  id: string
+  session: string
+  toolOrEffect: string
+  pattern?: string
+  remainingBudget?: number
 }
 
 export interface ModelSummary {
@@ -533,6 +563,7 @@ export interface StreamEvent {
   permissionRequested?: { interaction?: Interaction }
   questionRequested?: { interaction?: Interaction }
   interactionResolved?: { request?: string }
+  sessionGrantChanged?: { grant?: SessionGrant; change?: "SESSION_GRANT_CHANGE_CREATED" | "SESSION_GRANT_CHANGE_REVOKED" | "SESSION_GRANT_CHANGE_EXHAUSTED" }
   /** Session metadata changed; `permissionMode` is set (root session only) when the tree's mode changed. `busy` (live-only, seq 0) mirrors `SessionInfo.busy` and is carried on root sessions' global-stream frames only (`docs/protocol/README.md` "Session list push"). */
   sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }
   /** A root session was created (also a fork); global-stream only, durable (`docs/protocol/README.md` "Session list push"). */

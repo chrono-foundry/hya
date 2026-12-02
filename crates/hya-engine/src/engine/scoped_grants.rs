@@ -11,8 +11,43 @@ use hya_tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
 };
 
-#[derive(Default)]
-pub(super) struct ScopedGrants(Mutex<State>);
+/// A change to the active session grants of one session.
+#[derive(Clone, Debug)]
+pub struct SessionGrantChange {
+    /// Session that issued the grant.
+    pub session: SessionId,
+    /// Process-local identity.
+    pub id: GrantId,
+    /// Grant and budget at the time of the change.
+    pub grant: ScopedGrant,
+    /// What happened to the grant.
+    pub kind: SessionGrantChangeKind,
+}
+
+/// Lifecycle transition of a session grant.
+#[derive(Clone, Copy, Debug)]
+pub enum SessionGrantChangeKind {
+    /// A grant was issued.
+    Created,
+    /// The grant was revoked or the issuing session was removed.
+    Revoked,
+    /// The last permitted execution charged the grant.
+    Exhausted,
+}
+
+pub(super) struct ScopedGrants {
+    state: Mutex<State>,
+    events: tokio::sync::broadcast::Sender<SessionGrantChange>,
+}
+
+impl Default for ScopedGrants {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            events: tokio::sync::broadcast::channel(256).0,
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -41,7 +76,7 @@ impl Entry {
 
 impl ScopedGrants {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -87,6 +122,7 @@ impl ScopedGrants {
         state.next_id += 1;
         let grants = state.grants.entry(session).or_default();
         grants.retain(Entry::active);
+        self.publish(session, &entry, SessionGrantChangeKind::Created);
         grants.push(entry);
         Some(id)
     }
@@ -178,6 +214,9 @@ impl ScopedGrants {
                     if ids.contains(&entry.id) {
                         if let Some(budget) = &mut entry.grant.remaining_budget {
                             *budget -= 1;
+                            if *budget == 0 {
+                                self.publish(owner, entry, SessionGrantChangeKind::Exhausted);
+                            }
                         }
                         if entry.grant.scope == ApprovalScope::Call {
                             return false;
@@ -190,21 +229,57 @@ impl ScopedGrants {
         true
     }
 
-    pub(super) fn revoke(&self, session: SessionId, id: GrantId) -> bool {
+    pub(super) fn revoke(&self, session: SessionId, id: GrantId, session_only: bool) -> bool {
         let mut state = self.state();
         let Some(grants) = state.grants.get_mut(&session) else {
             return false;
         };
         let original = grants.len();
-        grants.retain(|entry| entry.id != id);
+        grants.retain(|entry| {
+            if entry.id != id || session_only && entry.grant.scope != ApprovalScope::Session {
+                return true;
+            }
+            self.publish(session, entry, SessionGrantChangeKind::Revoked);
+            false
+        });
         grants.len() != original
+    }
+
+    pub(super) fn list(&self, session: SessionId) -> Vec<(GrantId, ScopedGrant)> {
+        self.state()
+            .grants
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.grant.scope == ApprovalScope::Session && entry.active())
+            .map(|entry| (entry.id, entry.grant.clone()))
+            .collect()
+    }
+
+    pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SessionGrantChange> {
+        self.events.subscribe()
+    }
+
+    fn publish(&self, session: SessionId, entry: &Entry, kind: SessionGrantChangeKind) {
+        if entry.grant.scope == ApprovalScope::Session {
+            let _ = self.events.send(SessionGrantChange {
+                session,
+                id: entry.id,
+                grant: entry.grant.clone(),
+                kind,
+            });
+        }
     }
 
     pub(super) fn remove(&self, sessions: &[SessionId]) {
         let mut state = self.state();
         for session in sessions {
             state.steps.remove(session);
-            state.grants.remove(session);
+            if let Some(grants) = state.grants.remove(session) {
+                for entry in grants {
+                    self.publish(*session, &entry, SessionGrantChangeKind::Revoked);
+                }
+            }
         }
     }
 }
@@ -361,7 +436,7 @@ mod tests {
 
         let step = issue(ApprovalScope::Step, None);
         assert_eq!(selected(child, &in_scope), None);
-        assert!(ledger.revoke(root, step));
+        assert!(ledger.revoke(root, step, false));
         for kind in [ApprovalScope::Turn, ApprovalScope::Session] {
             let inherited = issue(kind, None);
             assert_eq!(selected(child, &out_of_scope), None);

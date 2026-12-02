@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Static effect of a tool for the step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EffectClass {
     ReadOnly,
     WorkspaceWrite,
@@ -28,6 +28,7 @@ pub enum EffectClass {
 pub struct ApprovalGroupKey {
     pub tool: String,
     pub pattern: String,
+    pub(crate) effect: EffectClass,
     pub(crate) shell_prefix: bool,
     pub(crate) operation: Option<String>,
     pub(crate) directory: Option<std::ffi::OsString>,

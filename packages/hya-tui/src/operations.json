@@ -156,6 +156,12 @@
     "streaming": false
   },
   {
+    "method": "GET",
+    "path": "/v2/interactions/{request}/members",
+    "operationId": "Interactions.ListInteractionMembers",
+    "streaming": false
+  },
+  {
     "method": "POST",
     "path": "/v2/interactions/{request}/respond",
     "operationId": "Interactions.RespondInteraction",
@@ -243,6 +249,18 @@
     "method": "GET",
     "path": "/v2/permission-modes",
     "operationId": "Catalog.ListPermissionModes",
+    "streaming": false
+  },
+  {
+    "method": "GET",
+    "path": "/v2/permissions/grants",
+    "operationId": "Interactions.ListSessionGrants",
+    "streaming": false
+  },
+  {
+    "method": "DELETE",
+    "path": "/v2/permissions/grants/{grant}",
+    "operationId": "Interactions.RevokeSessionGrant",
     "streaming": false
   },
   {

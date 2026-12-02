@@ -281,6 +281,7 @@ impl CompiledPermissionSnapshot {
                     call.tool.as_deref().unwrap_or_default(),
                     &call.primary,
                     call.directory.clone(),
+                    call.effect,
                 )
             });
             let canonical_directory = call.resolved_path.as_ref().and(call.directory.as_ref());
@@ -299,6 +300,7 @@ impl CompiledPermissionSnapshot {
                     let mut key = ApprovalGroupKey::new(
                         "ExternalDir",
                         grant_directory(&external.resource.pattern()).to_owned(),
+                        call.effect,
                     );
                     key.directory = canonical_directory.map(|path| path.as_os_str().to_owned());
                     key
@@ -317,7 +319,7 @@ impl CompiledPermissionSnapshot {
                 let mode = self.bridge_mode(&bridge);
                 let key = self
                     .grantable(&bridge, mode)
-                    .then(|| group_key("", &bridge, None));
+                    .then(|| group_key("", &bridge, None, call.effect));
                 checks.push(Check {
                     action: bridge.action,
                     resource: bridge.resource,
@@ -631,13 +633,13 @@ fn accept(
 
 impl PermissionPlane {
     /// Prepare invocation-policy checks for a plane without a compiled snapshot.
-    pub async fn legacy_call_approval(&self, invocation: &Invocation) -> CallApproval {
+    pub async fn legacy_call_approval(&self, call: &BatchInvocation<'_>) -> CallApproval {
         use crate::RememberScope;
 
         let Some(policy) = &self.invocation_policy else {
             return CallApproval(SmallVec::new());
         };
-        let decision = policy.evaluate(invocation);
+        let decision = policy.evaluate(call.invocation);
         let (action, resource) = decision.subject.permission();
         let remembered = decision.mode == Mode::Ask
             && self.native_grants.lock().await.contains(&decision.subject);
@@ -646,8 +648,13 @@ impl PermissionPlane {
         } else {
             decision.mode
         };
+        let key = (mode == Mode::Ask).then(|| {
+            let mut key = ApprovalGroupKey::exact(&action, &resource);
+            key.effect = effect(call.tool, call.permission);
+            key
+        });
         CallApproval(smallvec::smallvec![Check {
-            key: (mode == Mode::Ask).then(|| ApprovalGroupKey::exact(&action, &resource)),
+            key,
             action,
             resource,
             mode,
@@ -667,7 +674,11 @@ impl PermissionPlane {
 impl ApprovalGroupKey {
     /// Build a conservative identity for an unbatched ABI request.
     pub fn exact(action: &Action, resource: &Resource) -> Self {
-        let mut key = Self::new(action.as_str(), resource.pattern());
+        let mut key = Self::new(
+            action.as_str(),
+            resource.pattern(),
+            EffectClass::ProcessExec,
+        );
         key.operation = Some("legacy".into());
         key
     }
@@ -700,10 +711,16 @@ impl ApprovalGroupKey {
         self.tool != "ExternalDir" && self.directory.is_some()
     }
 
-    fn new(tool: &str, pattern: String) -> Self {
+    /// Effect class of calls that can share this approval.
+    pub fn effect(&self) -> EffectClass {
+        self.effect
+    }
+
+    fn new(tool: &str, pattern: String, effect: EffectClass) -> Self {
         Self {
             tool: tool.into(),
             pattern,
+            effect,
             shell_prefix: false,
             operation: None,
             directory: None,
@@ -739,6 +756,7 @@ fn group_key(
     tool: &str,
     primary: &ResolvedSubject,
     directory: Option<PathBuf>,
+    effect: EffectClass,
 ) -> ApprovalGroupKey {
     let action = &primary.action;
     let pattern = || primary.resource.pattern();
@@ -746,13 +764,14 @@ fn group_key(
         let mut key = ApprovalGroupKey::new(
             label,
             directory.as_deref().map_or_else(pattern, directory_pattern),
+            effect,
         );
         key.directory = directory.map(PathBuf::into_os_string);
         key
     };
     match action {
         Action::Bash => {
-            let mut key = ApprovalGroupKey::new("Bash", pattern().trim().to_owned());
+            let mut key = ApprovalGroupKey::new("Bash", pattern().trim().to_owned(), effect);
             if let Some(prefix) =
                 primary
                     .subjects
@@ -772,11 +791,13 @@ fn group_key(
         Action::WebFetch => {
             let pattern = pattern();
             let origin = web_origin(&pattern);
-            ApprovalGroupKey::new("WebFetch", origin.unwrap_or(pattern))
+            ApprovalGroupKey::new("WebFetch", origin.unwrap_or(pattern), effect)
         }
-        Action::WebSearch => ApprovalGroupKey::new("WebSearch", pattern().trim().to_owned()),
-        Action::Skill => ApprovalGroupKey::new("Skill", pattern()),
-        Action::Mcp => ApprovalGroupKey::new(&pattern(), String::new()),
+        Action::WebSearch => {
+            ApprovalGroupKey::new("WebSearch", pattern().trim().to_owned(), effect)
+        }
+        Action::Skill => ApprovalGroupKey::new("Skill", pattern(), effect),
+        Action::Mcp => ApprovalGroupKey::new(&pattern(), String::new(), effect),
         _ if action.as_str() == "write" => file_key("Write"),
         _ => {
             let provider = tool
@@ -786,6 +807,7 @@ fn group_key(
             let mut key = ApprovalGroupKey::new(
                 "Tool",
                 provider.map_or_else(pattern, |(plugin, tool)| format!("{plugin}:{tool}")),
+                effect,
             );
             key.operation = provider.map(|_| tool.to_owned());
             key
