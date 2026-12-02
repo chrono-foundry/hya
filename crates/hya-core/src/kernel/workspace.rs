@@ -61,6 +61,15 @@ pub(super) struct Batch {
     cut: Option<Cut>,
 }
 
+/// One notification fence shared by the tool receipts in a completion batch.
+pub struct ToolFileCheckpoint(Batch);
+
+impl ToolFileCheckpoint {
+    pub(super) fn observe(&self, files: &[FileStamp]) {
+        self.0.tool_observed(files);
+    }
+}
+
 impl Batch {
     /// Whether a native watch produced this batch.
     #[cfg(target_os = "linux")]
@@ -214,7 +223,7 @@ impl WorkspaceWatches {
 
     /// Fence notifications before taking the tool's own metadata samples. A later
     /// write at the same size/mtime then has a strictly newer watch revision.
-    pub(super) async fn tool_cut(&self, dir: &Path, session: SessionId) -> Batch {
+    pub(super) async fn tool_cut(&self, dir: &Path, session: SessionId) -> ToolFileCheckpoint {
         #[cfg(target_os = "linux")]
         {
             let watches = self.clone();
@@ -225,20 +234,39 @@ impl WorkspaceWatches {
                     .iter()
                     .find(|r| r.path == path)?
                     .clone();
-                root.snapshot(session, false).ok().flatten().map(|s| s.cut)
+                root.with_monitor(false, |monitor| {
+                    monitor.tool_cut(&root.path, &root.filter, session)
+                })
+                .ok()
+                .flatten()
             })
             .await
             .unwrap_or_default();
-            Batch {
+            ToolFileCheckpoint(Batch {
                 cut,
                 files: Vec::new(),
-            }
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (dir, session);
-            Batch::default()
+            ToolFileCheckpoint(Batch::default())
         }
+    }
+
+    /// Release cursors when the owning sessions are deleted.
+    pub fn remove_sessions(&self, sessions: &[SessionId]) {
+        #[cfg(target_os = "linux")]
+        {
+            let roots = lock(&self.roots).clone();
+            for root in roots {
+                if let Some(monitor) = lock(&root.monitor).active.as_ref() {
+                    monitor.remove_readers(sessions);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = sessions;
     }
 
     /// A repo-wide revision for Git capture, independent of session readers.

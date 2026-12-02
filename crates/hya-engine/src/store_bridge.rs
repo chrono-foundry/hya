@@ -2,6 +2,8 @@
 //! [`ActorClaim`] in the `hya/session-fence` claim namespace, and every append
 //! it makes commits only while that claim is current.
 
+use std::collections::{BTreeMap, HashSet};
+
 use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
 use hya_store::{
     BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
@@ -182,6 +184,8 @@ fn tool_result_events(
 ) -> Result<(Vec<FileBlob>, SessionEvents), CoreError> {
     let mut blobs = Vec::new();
     let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut observations = BTreeMap::new();
     for ToolResultBatch {
         blobs: prior,
         events: outcome,
@@ -189,8 +193,36 @@ fn tool_result_events(
     } in results
     {
         validate_fenced_events(claim, session, &outcome)?;
-        blobs.extend(prior);
-        events.extend(outcome.into_iter().map(|event| (session, event)));
+        for (hash, content) in prior {
+            if seen.insert(hash.clone()) {
+                blobs.push((hash, content));
+            }
+        }
+        for event in outcome {
+            match event {
+                Event::FilesObserved {
+                    session: source,
+                    external: false,
+                    files,
+                } if source == session => {
+                    observations.extend(files.into_iter().map(|file| (file.path.clone(), file)));
+                }
+                event => {
+                    if matches!(
+                        event,
+                        Event::FilesObserved { .. }
+                            | Event::SessionReverted { .. }
+                            | Event::SessionUnreverted { .. }
+                    ) {
+                        flush_tool_observations(session, &mut observations, &mut events);
+                    }
+                    events.push((session, event));
+                }
+            }
+        }
+        if !staged.is_empty() {
+            flush_tool_observations(session, &mut observations, &mut events);
+        }
         for event in staged {
             let target = event
                 .session()
@@ -198,7 +230,22 @@ fn tool_result_events(
             events.push((target, event));
         }
     }
+    flush_tool_observations(session, &mut observations, &mut events);
     Ok((blobs, events))
+}
+
+fn flush_tool_observations(
+    session: SessionId,
+    observations: &mut BTreeMap<String, hya_proto::event::FileStamp>,
+    events: &mut Vec<(SessionId, Event)>,
+) {
+    if let Some(event) = hya_core::kernel::file_snapshot::observation(
+        session,
+        false,
+        std::mem::take(observations).into_values().collect(),
+    ) {
+        events.push((session, event));
+    }
 }
 
 /// Apply the matching live permission mutation even if the waiting RPC or
@@ -330,6 +377,76 @@ mod tests {
     use hya_store::{ExitDrainReport, StoreHealth, WriteQueueConfig};
     use std::num::{NonZeroU16, NonZeroU32};
     use std::time::Duration;
+
+    #[test]
+    fn tool_batch_folds_observations_and_preserves_staged_order_and_change_attribution() {
+        use hya_proto::{FileChange, FileState, MessageId, ToolCallId, event::FileStamp};
+
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let calls = [ToolCallId::new(), ToolCallId::new(), ToolCallId::new()];
+        let batch = |call, size, stage| ToolResultBatch {
+            blobs: vec![("same".into(), vec![1])],
+            events: vec![
+                Event::FilesChanged {
+                    session,
+                    message,
+                    call: Some(call),
+                    files: vec![FileChange {
+                        path: "/file".into(),
+                        before: FileState::Stored {
+                            hash: "same".into(),
+                            size: 1,
+                        },
+                        observed: false,
+                    }],
+                },
+                Event::FilesObserved {
+                    session,
+                    external: false,
+                    files: vec![FileStamp {
+                        path: "/file".into(),
+                        size: Some(size),
+                        mtime_ns: None,
+                    }],
+                },
+            ],
+            staged: if stage {
+                vec![Event::SessionTitled {
+                    session,
+                    title: "barrier".into(),
+                }]
+            } else {
+                vec![]
+            },
+        };
+
+        let (blobs, events) = tool_result_events(
+            None,
+            session,
+            vec![
+                batch(calls[0], 1, false),
+                batch(calls[1], 2, true),
+                batch(calls[2], 3, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(blobs, vec![("same".into(), vec![1])]);
+        let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::FilesChanged { call: Some(a), .. },
+                Event::FilesChanged { call: Some(b), .. },
+                Event::FilesObserved { files: before_stage, .. },
+                Event::SessionTitled { .. },
+                Event::FilesChanged { call: Some(c), .. },
+                Event::FilesObserved { files: after_stage, .. },
+            ] if [*a, *b, *c] == calls
+                && before_stage.len() == 1 && before_stage[0].size == Some(2)
+                && after_stage.len() == 1 && after_stage[0].size == Some(3)
+        ));
+    }
 
     #[tokio::test]
     async fn multi_result_commit_rolls_back_blobs_and_staged_events_on_failure() {

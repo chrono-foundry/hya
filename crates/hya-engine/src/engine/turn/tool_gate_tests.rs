@@ -1647,6 +1647,230 @@ async fn parallel_step_overlaps_disjoint_writes() {
     eprintln!("2 disjoint filesystem writes in {elapsed:?}, peak in flight {peak}");
 }
 
+#[derive(Default)]
+struct NormalizerProbe {
+    active: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+struct WaveNormalizer {
+    probe: Arc<NormalizerProbe>,
+    stage: &'static str,
+    rendezvous: Option<Arc<tokio::sync::Barrier>>,
+}
+
+#[async_trait]
+impl hya_tool::PostWriteNormalizer for WaveNormalizer {
+    async fn normalize(
+        &self,
+        _: &std::path::Path,
+        path: &std::path::Path,
+    ) -> hya_tool::PostWriteOutcome {
+        {
+            let mut active = self.probe.active.lock().unwrap();
+            assert!(
+                active.insert(path.to_path_buf()),
+                "parallel normalizers on {path:?}"
+            );
+            self.probe
+                .peak
+                .fetch_max(active.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        let before = tokio::fs::read_to_string(path).await.unwrap();
+        if let Some(rendezvous) = &self.rendezvous
+            && before != "third"
+        {
+            rendezvous.wait().await;
+        }
+        if self.stage == "two" {
+            assert!(before.ends_with("|one"), "normalizers ran out of order");
+        }
+        tokio::fs::write(path, format!("{before}|{}", self.stage))
+            .await
+            .unwrap();
+        assert!(self.probe.active.lock().unwrap().remove(path));
+        hya_tool::PostWriteOutcome {
+            modified: true,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_write_normalizers_overlap_disjoint_files_and_serialize_same_file() {
+    let temp = TestDir::new();
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![
+            model_call("write", json!({"path": "a", "content": "first"})),
+            model_call("write", json!({"path": "b", "content": "second"})),
+            model_call(
+                "edit",
+                json!({"path": "a", "old": "first|one|two", "new": "third"}),
+            ),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let probe = Arc::new(NormalizerProbe::default());
+    let engine = engine.with_post_write_normalizers(vec![
+        Arc::new(WaveNormalizer {
+            probe: probe.clone(),
+            stage: "one",
+            rendezvous: Some(Arc::new(tokio::sync::Barrier::new(2))),
+        }),
+        Arc::new(WaveNormalizer {
+            probe: probe.clone(),
+            stage: "two",
+            rendezvous: None,
+        }),
+    ]);
+    cap(&engine, 3);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let peak = probe.peak.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(peak, 2);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("a")).unwrap(),
+        "third|one|two"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("b")).unwrap(),
+        "second|one|two"
+    );
+    let replay = engine.replay(session).await.unwrap();
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        3
+    );
+    eprintln!("post-write disjoint peak={peak}, same-path overlap=0, normalizer order=one,two");
+}
+
+#[tokio::test]
+async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches() {
+    use hya_core::kernel::file_snapshot::{MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
+    use hya_proto::FileState;
+    let temp = TestDir::new();
+    let names = ["a", "b", "c", "d"];
+    for (index, name) in names.iter().enumerate() {
+        std::fs::write(temp.path().join(name), [index as u8; 6]).unwrap();
+    }
+    let (tools, concurrency) = counted_tool("write", 4);
+    tools
+        .register_resolved(
+            hya_core::kernel::tools::standard_registry()
+                .resolve("edit")
+                .unwrap(),
+            &[],
+            None,
+        )
+        .unwrap();
+    let mut calls: Vec<_> = names
+        .into_iter()
+        .map(|path| model_call("write", json!({"path": path, "content": "changed"})))
+        .collect();
+    // These reads of the prior version require the initial write receipts to
+    // release their reservations, so the edits exercise a later budget load.
+    calls.extend(["a", "b"].map(|path| {
+        model_call(
+            "edit",
+            json!({
+                "path": path, "old": "changed", "new": "edited",
+            }),
+        )
+    }));
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        calls,
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let store = engine.store();
+    let mut tx = store.begin_transaction().await.unwrap();
+    // Materialize the real cap minus one six-byte snapshot. SQLite generates the
+    // seed payloads in place so the test does not allocate a 256 MiB input buffer.
+    let full_blobs = MAX_SESSION_BLOB_BYTES / MAX_FILE_BYTES - 1;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?) \
+         INSERT INTO file_blob SELECT ?, printf('seed-%d', i), ?, zeroblob(?) FROM n",
+    )
+    .bind(full_blobs as i64)
+    .bind(session.storage_key())
+    .bind(MAX_FILE_BYTES as i64)
+    .bind(MAX_FILE_BYTES as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let tail = (MAX_FILE_BYTES - 6) as usize;
+    tx.put_file_blob(session, "seed-tail", &vec![0; tail])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store.file_blob_bytes(session).await.unwrap(),
+        MAX_SESSION_BLOB_BYTES - 6
+    );
+    cap(&engine, 4);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let peak = concurrency.peak.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(peak, 4);
+    let replay = engine.replay(session).await.unwrap();
+    let states: Vec<_> = replay
+        .iter()
+        .filter_map(|entry| {
+            if let Event::FilesChanged { files, .. } = &entry.event {
+                Some(files)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .map(|file| &file.before)
+        .collect();
+    assert_eq!(states.len(), 6);
+    let stored = states
+        .iter()
+        .filter(|state| matches!(state, FileState::Stored { size: 6, .. }))
+        .count();
+    let omitted = states
+        .iter()
+        .filter(|state| {
+            matches!(state,
+                FileState::Omitted { reason, .. } if reason == "session_cap"
+            )
+        })
+        .count();
+    assert_eq!((stored, omitted), (1, 5));
+    let final_bytes = store.file_blob_bytes(session).await.unwrap();
+    assert_eq!(final_bytes, MAX_SESSION_BLOB_BYTES);
+    eprintln!(
+        "parallel_writes={peak} calls={} retained={stored} cap_omitted={omitted} committed_bytes={final_bytes}",
+        states.len(),
+    );
+}
+
 #[tokio::test]
 async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
     use hya_proto::ToolPartState;

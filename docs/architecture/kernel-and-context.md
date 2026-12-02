@@ -28,6 +28,27 @@ the next checkpoint. A file explicitly read from `target/debug/` is checked for
 later size and modification-time changes. Tools can read these paths under
 the usual workspace permissions.
 
+The tool scheduler shares a notification fence across each group of ready
+receipts. At that fence it incorporates pending notifications without scanning
+the journal or copying reader state. Reconciliation visits only paths newer
+than the session's cursor. Each root keeps up to 4,096 cursors, evicts the least
+recently used cursor when full, and removes cursors for deleted sessions.
+
+Snapshot accounting runs automatically with file tools. For example, when
+parallel `edit` calls replace two files with identical pre-edit contents, the
+batch computes one SHA-256 digest on Tokio's blocking pool and stores one copy
+for that session. The session completion lock covers the blob inventory read,
+budget reservation, and publication. A snapshot that would exceed the 256 MiB
+session budget records `FileState::Omitted { size, reason: "session_cap" }`.
+
+Each changed call retains its own `FilesChanged { session, message, call,
+files }` event for replay and revert, where `files` carries each path and its
+prior state. The same store batch writes the blobs and folds tool observations
+into `FilesObserved { session, external: false, files }` with the latest stamp
+per path. Staged events preserve their receipt boundary. The `write` and
+`edit` reservations cover the ordered post-write normalizers and snapshot
+capture, so disjoint files can normalize concurrently.
+
 The session folds observations into its file revision. After reconciling,
 `workspace.state` returns a `"<session>:<file revision>"` string when a native
 watch is available and an empty option otherwise.

@@ -9,14 +9,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::super::{
     SessionEngine,
-    file_snapshot::{BlobBudget, FileCapture, observation},
+    file_snapshot::{BatchBlobBudget, FileCapture, observation},
     tool_reservation::ToolReservation,
     turn_gate::TurnHold,
 };
 use crate::{
     CoreError,
     hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks},
-    store_bridge::{SessionStoreExt as _, ToolResultBatch},
+    store_bridge::ToolResultBatch,
 };
 
 pub(super) struct BashCapture {
@@ -87,7 +87,7 @@ impl BashCapture {
     pub(super) async fn snapshot(
         &self,
         call: Option<ToolCallId>,
-        budget: &mut BlobBudget,
+        budget: &mut BatchBlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         let Some(pending) = &self.pending else {
             unreachable!("armed capture");
@@ -118,7 +118,7 @@ impl PendingCapture {
     async fn snapshot(
         &self,
         call: Option<ToolCallId>,
-        budget: &mut BlobBudget,
+        budget: &mut BatchBlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         self.files
             .clone()
@@ -135,16 +135,21 @@ impl PendingCapture {
     }
 
     async fn commit(self, call: Option<ToolCallId>) -> Result<(), CoreError> {
-        let (blobs, changed, stamps) = self.snapshot(call, &mut BlobBudget::default()).await?;
+        let cancel = CancellationToken::new();
+        let completion = self
+            .engine
+            .lock_tool_completion(self.session, &cancel)
+            .await?;
+        let (blobs, changed, stamps) = self.snapshot(call, &mut BatchBlobBudget::default()).await?;
         let events: Vec<_> = changed
             .into_iter()
             .chain(observation(self.session, false, stamps))
             .collect();
         if !events.is_empty() {
-            let envelopes = self
-                .engine
-                .store
-                .commit_tool_results(
+            scope_optional_activation_hooks(
+                self.session,
+                self.activation,
+                self.engine.publish_tool_results(
                     self.actor.as_ref(),
                     self.session,
                     vec![ToolResultBatch {
@@ -152,14 +157,14 @@ impl PendingCapture {
                         events,
                         staged: Vec::new(),
                     }],
-                )
-                .await?;
-            scope_optional_activation_hooks(
-                self.session,
-                self.activation,
-                self.engine.emit_committed(envelopes),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    completion,
+                    &cancel,
+                ),
             )
-            .await;
+            .await?;
         }
         Ok(())
     }

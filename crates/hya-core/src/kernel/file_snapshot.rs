@@ -27,7 +27,7 @@
 //! deduplicated by hash within a session and deleted with it. A capture
 //! failure never fails the tool call: it only loses the snapshot.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ use hya_store::{FileBlob, SessionStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::ToolFileCheckpoint;
 use crate::error::CoreError;
 
 /// Prepared blobs, revert event, and workspace observations for a completed tool.
@@ -250,12 +251,6 @@ impl FileCapture {
         }
     }
 
-    /// Whether finishing this capture can allocate revert blobs.
-    #[must_use]
-    pub fn may_capture_blobs(&self) -> bool {
-        matches!(self.0, Capture::Paths(_) | Capture::Shell(_))
-    }
-
     /// Prepare the revert snapshot and stamps once the tool has ended.
     /// A failed mutation can still leave changed files behind.
     pub async fn finish(
@@ -267,30 +262,6 @@ impl FileCapture {
         output: Option<&Value>,
         workspace: (&super::WorkspaceWatches, &Path),
     ) -> Result<CapturedFiles, CoreError> {
-        self.finish_in_batch(
-            store,
-            session,
-            message,
-            call,
-            output,
-            workspace,
-            &mut BlobBudget::default(),
-        )
-        .await
-    }
-
-    /// Finish using the same uncommitted blob budget as the other receipts in this batch.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn finish_in_batch(
-        self,
-        store: &SessionStore,
-        session: SessionId,
-        message: MessageId,
-        call: ToolCallId,
-        output: Option<&Value>,
-        workspace: (&super::WorkspaceWatches, &Path),
-        budget: &mut BlobBudget,
-    ) -> Result<CapturedFiles, CoreError> {
         self.finish_span(
             store,
             session,
@@ -298,7 +269,7 @@ impl FileCapture {
             Some(call),
             output,
             workspace,
-            budget,
+            &mut BatchBlobBudget::default(),
         )
         .await
     }
@@ -313,24 +284,49 @@ impl FileCapture {
         call: Option<ToolCallId>,
         output: Option<&Value>,
         workspace: (&super::WorkspaceWatches, &Path),
-        budget: &mut BlobBudget,
+        budget: &mut BatchBlobBudget,
+    ) -> Result<CapturedFiles, CoreError> {
+        self.finish_in_wave(
+            store, session, message, call, output, workspace, budget, &mut None,
+        )
+        .await
+    }
+
+    /// Finish a receipt using the completion wave's notification fence and blob budget.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_in_wave(
+        self,
+        store: &SessionStore,
+        session: SessionId,
+        message: MessageId,
+        call: Option<ToolCallId>,
+        output: Option<&Value>,
+        workspace: (&super::WorkspaceWatches, &Path),
+        budget: &mut BatchBlobBudget,
+        checkpoint: &mut Option<ToolFileCheckpoint>,
     ) -> Result<CapturedFiles, CoreError> {
         if matches!(self.0, Capture::None) {
             return Ok((Vec::new(), None, Vec::new()));
         }
         let (watches, workdir) = workspace;
-        let mut watch = if matches!(self.0, Capture::Shell(_)) {
-            watches
-                .changes(
-                    store,
-                    session,
-                    store.read_projection_shared(session).await?,
-                    BTreeMap::new(),
-                    false,
-                )
-                .await
+        let mut shell_watch = if matches!(self.0, Capture::Shell(_)) {
+            *checkpoint = None;
+            Some(
+                watches
+                    .changes(
+                        store,
+                        session,
+                        store.read_projection_shared(session).await?,
+                        BTreeMap::new(),
+                        false,
+                    )
+                    .await,
+            )
         } else {
-            watches.tool_cut(workdir, session).await
+            if checkpoint.is_none() {
+                *checkpoint = Some(watches.tool_cut(workdir, session).await);
+            }
+            None
         };
         let (blobs, event, stamps) = self
             .finish_at(
@@ -339,12 +335,18 @@ impl FileCapture {
                 message,
                 call,
                 output,
-                std::mem::take(&mut watch.files),
+                shell_watch
+                    .as_mut()
+                    .map_or_else(Vec::new, |watch| std::mem::take(&mut watch.files)),
                 watches,
                 budget,
             )
             .await?;
-        watch.tool_observed(&stamps);
+        if let Some(watch) = shell_watch {
+            watch.tool_observed(&stamps);
+        } else if let Some(checkpoint) = checkpoint {
+            checkpoint.observe(&stamps);
+        }
         Ok((blobs, event, stamps))
     }
 
@@ -358,7 +360,7 @@ impl FileCapture {
         output: Option<&Value>,
         shell_changes: Vec<FileStamp>,
         watches: &super::WorkspaceWatches,
-        budget: &mut BlobBudget,
+        budget: &mut BatchBlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         let mut stamps = Vec::new();
         let (changed, observed) = match self.0 {
@@ -1040,31 +1042,47 @@ async fn head_tree(root: &Path) -> Option<String> {
     (!tree.is_empty()).then_some(tree)
 }
 
+#[derive(Default)]
 enum BudgetState {
+    #[default]
     Unloaded,
-    Loaded(u64),
+    Loaded {
+        used: u64,
+        hashes: HashSet<String>,
+    },
     Unavailable,
 }
 
-/// Running total of a session's blobs, so the cap is checked without a
-/// query per file.
-pub struct BlobBudget {
-    state: BudgetState,
-}
-
-impl Default for BlobBudget {
-    fn default() -> Self {
-        Self {
-            state: BudgetState::Unloaded,
-        }
+impl BudgetState {
+    async fn load(store: &SessionStore, session: SessionId) -> Result<Self, hya_store::StoreError> {
+        let inventory = store.file_blob_inventory(session).await?;
+        Ok(Self::Loaded {
+            used: inventory.values().sum(),
+            hashes: inventory.into_keys().collect(),
+        })
     }
 }
 
-impl BlobBudget {
-    /// Load the current size of the session's stored file contents.
+/// Blob accounting for one session's completion batch. The caller holds the
+/// session's completion guard from the first inventory through blob/event
+/// publication. That makes checking and reserving bytes atomic across both
+/// concurrent receipts and successive batches, including RAM acknowledgments.
+#[derive(Default)]
+pub struct BatchBlobBudget {
+    state: BudgetState,
+    content: HashMap<Vec<u8>, String>,
+    #[cfg(test)]
+    inventory_reads: usize,
+    #[cfg(test)]
+    hashed_bytes: usize,
+}
+
+impl BatchBlobBudget {
+    /// Load eagerly for revert, which propagates store errors before changing files.
     pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
         Ok(Self {
-            state: BudgetState::Loaded(store.file_blob_bytes(session).await?),
+            state: BudgetState::load(store, session).await?,
+            ..Self::default()
         })
     }
 
@@ -1079,6 +1097,8 @@ impl BlobBudget {
         let state = self
             .keep_prior(store, session, read_prior(path).await, &mut blobs)
             .await?;
+        // Revert stores one file at a time and only needs the retained hashes.
+        self.content.clear();
         if let Some((hash, content)) = blobs.pop() {
             store.put_file_blob(session, &hash, &content).await?;
         }
@@ -1103,45 +1123,57 @@ impl BlobBudget {
             }
         };
         let size = bytes.len() as u64;
-        let used = match self.state {
-            BudgetState::Loaded(used) => used,
-            BudgetState::Unavailable => {
-                return Ok(FileState::Omitted {
-                    size,
-                    reason: "store unavailable".to_string(),
-                });
+        if matches!(self.state, BudgetState::Unloaded) {
+            #[cfg(test)]
+            {
+                self.inventory_reads += 1;
             }
-            BudgetState::Unloaded => {
-                let timeout = store.read_timeout();
-                let used_res =
-                    match tokio::time::timeout(timeout, store.file_blob_bytes(session)).await {
-                        Ok(res) => res,
-                        Err(_) => Err(hya_store::StoreError::StorageTimeout {
-                            operation: "file_blob_bytes",
-                            timeout,
-                        }),
-                    };
-                match used_res {
-                    Ok(used) => {
-                        self.state = BudgetState::Loaded(used);
-                        used
-                    }
-                    Err(error) => {
-                        self.state = BudgetState::Unavailable;
-                        return omit_or_propagate_budget_error(session, size, error);
-                    }
+            match BudgetState::load(store, session).await {
+                Ok(state) => self.state = state,
+                Err(error) => {
+                    self.state = BudgetState::Unavailable;
+                    return omit_or_propagate_budget_error(session, size, error);
                 }
             }
-        };
-        if used.saturating_add(size) > MAX_SESSION_BLOB_BYTES {
+        }
+        let BudgetState::Loaded { used, hashes } = &mut self.state else {
             return Ok(FileState::Omitted {
                 size,
-                reason: "session_cap".to_string(),
+                reason: "store unavailable".to_string(),
             });
+        };
+        let fits = used.saturating_add(size) <= MAX_SESSION_BLOB_BYTES;
+        let mut content = std::mem::take(&mut self.content);
+        let (content, hash, blob, _hashed) = tokio::task::spawn_blocking(move || {
+            if let Some(hash) = content.get(&bytes).cloned() {
+                return (content, hash, None, false);
+            }
+            let hash = content_hash(&bytes);
+            let blob = fits.then(|| bytes.clone());
+            content.insert(bytes, hash.clone());
+            (content, hash, blob, true)
+        })
+        .await
+        .map_err(|error| {
+            CoreError::Invalid(format!("file snapshot hashing task failed: {error}"))
+        })?;
+        self.content = content;
+        #[cfg(test)]
+        if _hashed {
+            self.hashed_bytes += size as usize;
         }
-        let hash = content_hash(&bytes);
-        blobs.push((hash.clone(), bytes));
-        self.state = BudgetState::Loaded(used.saturating_add(size));
+        if !hashes.contains(&hash) {
+            if !fits {
+                return Ok(FileState::Omitted {
+                    size,
+                    reason: "session_cap".to_string(),
+                });
+            }
+            *used += size;
+            hashes.insert(hash.clone());
+            let bytes = blob.unwrap_or_else(|| unreachable!("new hash with available budget"));
+            blobs.push((hash.clone(), bytes));
+        }
         Ok(FileState::Stored { hash, size })
     }
 }
@@ -1344,7 +1376,7 @@ mod tests {
                     Some(&output),
                     Vec::new(),
                     &watches,
-                    &mut BlobBudget::default(),
+                    &mut BatchBlobBudget::default(),
                 )
                 .await
                 .unwrap();
@@ -1531,7 +1563,7 @@ mod tests {
                 let session = SessionId::new();
                 let bytes = vec![b'x'; size];
                 tokio::fs::write(&source, &bytes).await.unwrap();
-                let mut budget = BlobBudget::load(&store, session).await.unwrap();
+                let mut budget = BatchBlobBudget::load(&store, session).await.unwrap();
                 let t = Instant::now();
                 for _ in 0..100 {
                     black_box(content_hash(black_box(&bytes)));
@@ -1594,6 +1626,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_blob_budget_reuses_stored_hash_and_hashes_omitted_content_once() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let session = SessionId::new();
+        let stored = b"stored";
+        let hash = content_hash(stored);
+        let mut budget = BatchBlobBudget {
+            state: BudgetState::Loaded {
+                used: MAX_SESSION_BLOB_BYTES,
+                hashes: HashSet::from([hash.clone()]),
+            },
+            ..BatchBlobBudget::default()
+        };
+        let mut blobs = Vec::new();
+        for _ in 0..2 {
+            let state = budget
+                .keep_prior(&store, session, Prior::Content(stored.to_vec()), &mut blobs)
+                .await
+                .unwrap();
+            assert_eq!(
+                state,
+                FileState::Stored {
+                    hash: hash.clone(),
+                    size: stored.len() as u64
+                }
+            );
+            let state = budget
+                .keep_prior(
+                    &store,
+                    session,
+                    Prior::Content(b"omitted".to_vec()),
+                    &mut blobs,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                state,
+                FileState::Omitted {
+                    size: 7,
+                    reason: "session_cap".into()
+                }
+            );
+        }
+        assert!(blobs.is_empty());
+        assert_eq!(budget.hashed_bytes, stored.len() + 7);
+    }
+
+    #[tokio::test]
+    async fn edit_wave_loads_and_commits_once_and_hashes_distinct_contents() {
+        const CALLS: usize = 16;
+        const UNIQUE: usize = 4;
+        const BYTES: usize = 32 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+        let session = SessionId::new();
+        let message = MessageId::new();
+        let watches = crate::kernel::WorkspaceWatches::default();
+        let mut budget = BatchBlobBudget::default();
+        let mut checkpoint = None;
+        let mut blobs = Vec::new();
+        let mut events = Vec::new();
+        for index in 0..CALLS {
+            let name = format!("file-{index}");
+            let path = dir.path().join(&name);
+            tokio::fs::write(&path, vec![(index % UNIQUE) as u8; BYTES])
+                .await
+                .unwrap();
+            let capture = FileCapture::full("edit", &json!({"path": name}), dir.path()).await;
+            tokio::fs::write(&path, b"edited").await.unwrap();
+            let (prior, event, _) = capture
+                .finish_in_wave(
+                    &store,
+                    session,
+                    message,
+                    Some(ToolCallId::new()),
+                    Some(&json!("ok")),
+                    (&watches, dir.path()),
+                    &mut budget,
+                    &mut checkpoint,
+                )
+                .await
+                .unwrap();
+            blobs.extend(prior);
+            events.push((session, event.unwrap()));
+        }
+        assert_eq!(budget.inventory_reads, 1);
+        assert_eq!(budget.hashed_bytes, UNIQUE * BYTES);
+        assert_eq!(blobs.len(), UNIQUE);
+        let before = store.write_queue_metrics().unwrap().writer_groups;
+        let envelopes = store
+            .append_events_batch_with_blobs(session, blobs, events)
+            .await
+            .unwrap();
+        let transactions = store.write_queue_metrics().unwrap().writer_groups - before;
+        assert_eq!(transactions, 1);
+        assert_eq!(envelopes.len(), CALLS);
+        assert_eq!(
+            store.file_blob_bytes(session).await.unwrap(),
+            (UNIQUE * BYTES) as u64
+        );
+        for envelope in envelopes {
+            let Event::FilesChanged {
+                files,
+                call: Some(_),
+                ..
+            } = envelope.event
+            else {
+                panic!("expected an attributed file change");
+            };
+            let FileState::Stored { hash, size } = &files[0].before else {
+                panic!("duplicate contents must still be restorable");
+            };
+            let index = files[0]
+                .path
+                .rsplit_once('-')
+                .unwrap()
+                .1
+                .parse::<usize>()
+                .unwrap();
+            assert_eq!(*size, BYTES as u64);
+            assert_eq!(
+                store.file_blob(session, hash).await.unwrap().unwrap(),
+                vec![(index % UNIQUE) as u8; BYTES],
+            );
+        }
+        eprintln!(
+            "edits={CALLS} inventory_queries={} write_transactions={transactions} unique_blob_inserts={UNIQUE} sha256_bytes={} candidate_bytes={}",
+            budget.inventory_reads,
+            budget.hashed_bytes,
+            CALLS * BYTES,
+        );
+    }
+
+    #[tokio::test]
     async fn file_capture_omits_with_store_unavailable_when_first_blob_budget_read_fails() {
         let dir = tempfile::Builder::new()
             .prefix("hya-snapshot-omitted-")
@@ -1626,7 +1792,7 @@ mod tests {
         let capture = FileCapture::full("write", &json!({ "path": "a.txt" }), &workdir).await;
         tokio::fs::write(&file, b"after").await.unwrap();
         // Unlink the database file before `read_pool` opens any connection so the first
-        // `file_blob_bytes` query fails with SQLITE_CANTOPEN.
+        // `file_blob_inventory` query fails with SQLITE_CANTOPEN.
         std::fs::remove_file(&db).unwrap();
 
         let (blobs, event, _stamps) = capture
@@ -1638,7 +1804,7 @@ mod tests {
                 Some(&json!("ok")),
                 Vec::new(),
                 &crate::kernel::WorkspaceWatches::default(),
-                &mut BlobBudget::default(),
+                &mut BatchBlobBudget::default(),
             )
             .await
             .expect("edit must continue when initial blob-budget read fails");
@@ -1766,7 +1932,7 @@ mod tests {
                 Some(&json!("ok")),
                 Vec::new(),
                 &crate::kernel::WorkspaceWatches::default(),
-                &mut BlobBudget::default(),
+                &mut BatchBlobBudget::default(),
             ),
         )
         .await
@@ -1832,7 +1998,7 @@ mod tests {
                 Some(&json!("ok")),
                 Vec::new(),
                 &crate::kernel::WorkspaceWatches::default(),
-                &mut BlobBudget::default(),
+                &mut BatchBlobBudget::default(),
             ),
         )
         .await

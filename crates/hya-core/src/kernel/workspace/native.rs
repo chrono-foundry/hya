@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use hashlink::LinkedHashMap;
 use hya_proto::SessionId;
 use hya_proto::event::FileStamp;
 use hya_store::DatabasePaths;
 
 const MAX_DIRTY: usize = 8192;
-const MAX_READERS: usize = 256;
+const MAX_READERS: usize = 4096;
 const SELF_EVENTS: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 const TOPOLOGY_EVENTS: u32 =
     libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
@@ -32,15 +33,39 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Journal {
     rev: u64,
     floor: u64,
-    paths: BTreeMap<PathBuf, u64>,
-    readers: HashMap<SessionId, Reader>,
+    paths: LinkedHashMap<PathBuf, u64>,
+    readers: LinkedHashMap<SessionId, Reader>,
+    next_reader: u64,
 }
 
 #[derive(Default)]
 struct Reader {
+    generation: u64,
     polled: BTreeSet<String>,
     cut: Option<u64>,
     own: HashMap<String, (u64, FileStamp)>,
+}
+
+impl Journal {
+    fn reader(&mut self, session: SessionId) -> &Reader {
+        if !self.readers.contains_key(&session) {
+            if self.readers.len() == MAX_READERS {
+                self.readers.pop_front();
+            }
+            self.next_reader += 1;
+            self.readers.insert(
+                session,
+                Reader {
+                    generation: self.next_reader,
+                    ..Reader::default()
+                },
+            );
+        }
+        &*self
+            .readers
+            .to_back(&session)
+            .unwrap_or_else(|| unreachable!("reader registered"))
+    }
 }
 
 pub(super) struct Monitor {
@@ -54,39 +79,62 @@ pub(super) struct Monitor {
     watch_id: u64,
     initial_files: Option<Vec<FileStamp>>,
     journal: Arc<Mutex<Journal>>,
+    #[cfg(test)]
+    measurement: CheckpointMeasurement,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CheckpointMeasurement {
+    fences: usize,
+    journal_entries_scanned: usize,
+    lock_held: Duration,
 }
 
 #[derive(Clone)]
 pub(super) struct Cut {
     journal: Arc<Mutex<Journal>>,
     session: SessionId,
+    generation: u64,
     rev: u64,
 }
 
 impl Cut {
+    fn reader<'a>(&self, journal: &'a mut Journal) -> Option<&'a mut Reader> {
+        journal
+            .readers
+            .get_mut(&self.session)
+            .filter(|reader| reader.generation == self.generation)
+    }
+
     pub(super) fn acknowledge(self) {
-        let mut j = lock(&self.journal);
-        let reader = j.readers.entry(self.session).or_default();
-        reader.cut = Some(reader.cut.unwrap_or_default().max(self.rev));
-        reader.own.retain(|_, (rev, _)| *rev > self.rev);
+        if let Some(reader) = self.reader(&mut lock(&self.journal)) {
+            reader.cut = Some(reader.cut.unwrap_or_default().max(self.rev));
+            reader.own.retain(|_, (rev, _)| *rev > self.rev);
+        }
     }
 
     pub(super) fn set_polled(&self, paths: &BTreeSet<String>) {
-        lock(&self.journal)
-            .readers
-            .entry(self.session)
-            .or_default()
-            .polled
-            .clone_from(paths);
+        if let Some(reader) = self.reader(&mut lock(&self.journal)) {
+            reader.polled.clone_from(paths);
+        }
     }
 
     pub(super) fn observe_tool(&self, files: &[FileStamp]) {
-        let mut j = lock(&self.journal);
-        let reader = j.readers.entry(self.session).or_default();
-        for file in files {
-            reader
-                .own
-                .insert(file.path.clone(), (self.rev, file.clone()));
+        if files.is_empty() {
+            return;
+        }
+        if let Some(reader) = self.reader(&mut lock(&self.journal)) {
+            for file in files {
+                let entry = reader
+                    .own
+                    .entry(file.path.clone())
+                    .or_insert_with(|| (self.rev, file.clone()));
+                if entry.0 <= self.rev {
+                    entry.0 = self.rev;
+                    entry.1.clone_from(file);
+                }
+            }
         }
     }
 }
@@ -219,6 +267,8 @@ impl Monitor {
             watch_id: NEXT_WATCH.fetch_add(1, Ordering::Relaxed),
             initial_files: None,
             journal: Arc::new(Mutex::new(Journal::default())),
+            #[cfg(test)]
+            measurement: CheckpointMeasurement::default(),
         };
         let mut initial = collect_initial.then(Vec::new);
         monitor.attach(path, &filter, initial.as_mut())?;
@@ -432,11 +482,50 @@ impl Monitor {
             return Err(io::Error::other("workspace root replaced"));
         }
         let mut journal = lock(&self.journal);
+        #[cfg(test)]
+        let acquired = Instant::now();
         let topology = self.read_changes(filter, &mut journal)?;
         let revision = journal.rev;
+        #[cfg(test)]
+        {
+            self.measurement.fences += 1;
+            self.measurement.lock_held += acquired.elapsed();
+        }
         drop(journal);
         self.update_directories(topology, filter)?;
         Ok((self.watch_id, revision))
+    }
+
+    /// Tool observations only need a revision fence, not a reconciliation delta.
+    pub(super) fn tool_cut(
+        &mut self,
+        root: &Path,
+        filter: &Arc<Filter>,
+        session: SessionId,
+    ) -> io::Result<Cut> {
+        let (_, rev) = self.revision(root, filter)?;
+        let mut journal = lock(&self.journal);
+        #[cfg(test)]
+        let acquired = Instant::now();
+        let generation = journal.reader(session).generation;
+        #[cfg(test)]
+        {
+            self.measurement.lock_held += acquired.elapsed();
+        }
+        drop(journal);
+        Ok(Cut {
+            journal: self.journal.clone(),
+            session,
+            generation,
+            rev,
+        })
+    }
+
+    pub(super) fn remove_readers(&self, sessions: &[SessionId]) {
+        let mut journal = lock(&self.journal);
+        for session in sessions {
+            journal.readers.remove(session);
+        }
     }
 
     pub fn snapshot(
@@ -445,35 +534,35 @@ impl Monitor {
         filter: &Arc<Filter>,
         session: SessionId,
     ) -> io::Result<Snapshot> {
-        let meta = fs::symlink_metadata(root)?;
-        if self.root_id != (meta.dev(), meta.ino()) {
-            return Err(io::Error::other("workspace root replaced"));
-        }
+        self.revision(root, filter)?;
         let mut j = lock(&self.journal);
-        let topology = self.read_changes(filter, &mut j)?;
-        if j.readers.len() >= MAX_READERS && !j.readers.contains_key(&session) {
-            j.readers.clear();
-        }
-        let reader = j.readers.entry(session).or_default();
+        #[cfg(test)]
+        let acquired = Instant::now();
+        let reader = j.reader(session);
         let polled = reader.polled.clone();
         let since = reader.cut;
         let own = reader.own.clone();
+        let generation = reader.generation;
         let paths = since.filter(|v| *v >= j.floor).map(|v| {
-            if v == j.rev {
-                BTreeMap::new()
-            } else {
-                j.paths
-                    .iter()
-                    .filter(|(_, rev)| **rev > v)
-                    .map(|(p, r)| (p.clone(), *r))
-                    .collect()
-            }
+            j.paths
+                .iter()
+                .rev()
+                .take_while(|(_, rev)| {
+                    #[cfg(test)]
+                    {
+                        self.measurement.journal_entries_scanned += 1;
+                    }
+                    **rev > v
+                })
+                .map(|(p, r)| (p.clone(), *r))
+                .collect()
         });
         let snapshot = Snapshot {
             polled,
             cut: Cut {
                 journal: self.journal.clone(),
                 session,
+                generation,
                 rev: j.rev,
             },
             paths,
@@ -482,16 +571,137 @@ impl Monitor {
             // change invalidates the initial samples and triggers inventory.
             initial_files: self.initial_files.take().filter(|_| j.rev == 0),
         };
-        drop(j);
-        self.update_directories(topology, filter)?;
+        #[cfg(test)]
+        {
+            self.measurement.lock_held += acquired.elapsed();
+        }
         Ok(snapshot)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn read_waves_scan_journal_once_at_reconciliation() -> io::Result<()> {
+        const WAVE: usize = 8;
+        for reads in [16, 2_560] {
+            for sample in 0..5 {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path().canonicalize()?;
+                let files: Vec<_> = (0..reads)
+                    .map(|index| root.join(index.to_string()))
+                    .collect();
+                for path in &files {
+                    fs::write(path, b"before")?;
+                }
+                let filter = Arc::new(Filter::new(root.clone(), None, false));
+                let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+                let session = SessionId::new();
+                monitor.snapshot(&root, &filter, session)?.cut.acknowledge();
+                monitor.measurement = CheckpointMeasurement::default();
+
+                for wave in files.chunks(WAVE) {
+                    for path in wave {
+                        fs::write(path, b"changed")?;
+                        assert_eq!(fs::read(path)?, b"changed");
+                    }
+                    let cut = monitor.tool_cut(&root, &filter, session)?;
+                    let stamps: Vec<_> = wave
+                        .iter()
+                        .filter_map(|path| super::super::file_snapshot::stamp_sync(path))
+                        .collect();
+                    assert_eq!(stamps.len(), wave.len());
+                    cut.observe_tool(&stamps);
+                }
+                assert_eq!(monitor.measurement.fences, reads / WAVE);
+                assert_eq!(monitor.measurement.journal_entries_scanned, 0);
+                let receipt_lock_ns =
+                    monitor.measurement.lock_held.as_nanos() as f64 / reads as f64;
+                let snapshot = monitor.snapshot(&root, &filter, session)?;
+                assert_eq!(snapshot.paths.as_ref().map(BTreeMap::len), Some(reads));
+                assert_eq!(snapshot.own.len(), reads);
+                let measurement = &monitor.measurement;
+                assert_eq!(measurement.journal_entries_scanned, reads);
+                let total_lock_ns = measurement.lock_held.as_nanos() as f64 / reads as f64;
+                eprintln!(
+                    "reads={reads} sample={sample} fences={} scanned={} receipt_lock_ns/read={receipt_lock_ns:.1} total_lock_ns/read={total_lock_ns:.1}",
+                    measurement.fences, measurement.journal_entries_scanned,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thousand_live_sessions_keep_their_workspace_cursors() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
+        let monitor = Mutex::new(Monitor::new(&root, filter.clone(), false)?);
+        let sessions: Vec<_> = (0..1_000).map(|_| SessionId::new()).collect();
+        let ready = std::sync::Barrier::new(8);
+        let resets = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for chunk in sessions.chunks(125) {
+                let (monitor, root, filter, ready, resets) =
+                    (&monitor, &root, &filter, &ready, &resets);
+                scope.spawn(move || {
+                    for &session in chunk {
+                        lock(monitor)
+                            .snapshot(root, filter, session)
+                            .unwrap()
+                            .cut
+                            .acknowledge();
+                    }
+                    ready.wait();
+                    for &session in chunk {
+                        let snapshot = lock(monitor).snapshot(root, filter, session).unwrap();
+                        if snapshot.paths.is_none() {
+                            resets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(lock(&lock(&monitor).journal).readers.len(), 1_000);
+        let resets = resets.load(Ordering::Relaxed);
+        eprintln!("sessions=1000 concurrent_workers=8 cursor_resets={resets}");
+        assert_eq!(resets, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reader_lru_and_removal_fence_old_cuts() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
+        let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+        let oldest = SessionId::new();
+        let evicted = SessionId::new();
+        let oldest_cut = monitor.tool_cut(&root, &filter, oldest)?;
+        let evicted_cut = monitor.tool_cut(&root, &filter, evicted)?;
+        for _ in 2..MAX_READERS {
+            monitor.tool_cut(&root, &filter, SessionId::new())?;
+        }
+        monitor.tool_cut(&root, &filter, oldest)?;
+        monitor.tool_cut(&root, &filter, SessionId::new())?;
+        assert_eq!(lock(&monitor.journal).readers.len(), MAX_READERS);
+        assert!(lock(&monitor.journal).readers.contains_key(&oldest));
+        assert!(!lock(&monitor.journal).readers.contains_key(&evicted));
+        monitor.remove_readers(&[oldest]);
+        oldest_cut.acknowledge();
+        assert!(!lock(&monitor.journal).readers.contains_key(&oldest));
+
+        // A late acknowledgment also cannot advance a replacement cursor.
+        monitor.tool_cut(&root, &filter, evicted)?;
+        evicted_cut.acknowledge();
+        assert!(monitor.snapshot(&root, &filter, evicted)?.paths.is_none());
+        Ok(())
+    }
 
     #[test]
     fn path_revision_changes_when_a_file_becomes_a_symlink() -> io::Result<()> {

@@ -15,7 +15,7 @@ pub mod round;
 pub mod tools;
 mod view;
 mod workspace;
-pub use workspace::WorkspaceWatches;
+pub use workspace::{ToolFileCheckpoint, WorkspaceWatches};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

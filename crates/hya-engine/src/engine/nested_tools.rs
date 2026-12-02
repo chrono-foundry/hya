@@ -127,7 +127,7 @@ impl NestedTools for TurnNestedTools {
                 .before_hooks
                 .as_ref()
                 .filter(|hooks| hooks.needs_before_effects(name, false))
-                .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class),
+                .map(|_| call_effects(&self.binding, &resolved, &input).effect_class),
             session: self.session,
             message: self.message,
             call,
@@ -178,7 +178,7 @@ impl NestedTools for TurnNestedTools {
         hook_context.effect = self
             .after_hooks
             .as_ref()
-            .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class);
+            .map(|_| call_effects(&self.binding, &resolved, &input).effect_class);
         let mut after_hooks = self
             .after_hooks
             .as_deref()
@@ -190,7 +190,7 @@ impl NestedTools for TurnNestedTools {
         let (result, capture, reservation) = loop {
             let classify = || {
                 Footprint::new(
-                    call_effects(&self.engine, &self.binding, &resolved, &input),
+                    call_effects(&self.binding, &resolved, &input),
                     resolved.tool.name(),
                     &input,
                     self.binding.workdir(),
@@ -215,7 +215,7 @@ impl NestedTools for TurnNestedTools {
             };
             let name = resolved.tool.name();
             let capture = if matches!(name, "bash" | "shell")
-                && call_effects(&self.engine, &self.binding, &resolved, &input).exclusivity
+                && call_effects(&self.binding, &resolved, &input).exclusivity
                     != hya_tool::effects::Exclusivity::Exclusive
             {
                 file_snapshot::FileCapture::default()
@@ -263,7 +263,6 @@ impl NestedTools for TurnNestedTools {
             self.overloaded.store(true, Ordering::Relaxed);
         }
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut capture = Some(capture);
         let parallel_replacement = if after_hooks
             .is_some_and(|hooks| !hooks.needs_ordered_tool_after(name, hook_context.effect))
         {
@@ -286,27 +285,6 @@ impl NestedTools for TurnNestedTools {
             None
         };
         // File history still belongs to the outer transcript part.
-        let mut pre_capture = if after_hooks.is_none() {
-            Some(
-                Box::pin(
-                    capture
-                        .take()
-                        .unwrap_or_else(|| unreachable!("capture available"))
-                        .finish(
-                            &self.engine.store,
-                            self.session,
-                            self.message,
-                            self.base.operation.source_tool_call_id(),
-                            result.as_ref().ok(),
-                            (&self.engine.workspace_watches, self.binding.workdir()),
-                        ),
-                )
-                .await
-                .map_err(core_error)?,
-            )
-        } else {
-            None
-        };
         let completion = self
             .engine
             .lock_tool_completion(self.session, &ctx.cancel)
@@ -332,24 +310,16 @@ impl NestedTools for TurnNestedTools {
             }
             _ => parallel_replacement,
         };
-        let (blobs, changed, stamps) = match pre_capture.take() {
-            Some(captured) => captured,
-            None => Box::pin(
-                capture
-                    .take()
-                    .unwrap_or_else(|| unreachable!("capture available"))
-                    .finish(
-                        &self.engine.store,
-                        self.session,
-                        self.message,
-                        self.base.operation.source_tool_call_id(),
-                        result.as_ref().ok(),
-                        (&self.engine.workspace_watches, self.binding.workdir()),
-                    ),
-            )
-            .await
-            .map_err(core_error)?,
-        };
+        let (blobs, changed, stamps) = Box::pin(capture.finish(
+            &self.engine.store,
+            self.session,
+            self.message,
+            self.base.operation.source_tool_call_id(),
+            result.as_ref().ok(),
+            (&self.engine.workspace_watches, self.binding.workdir()),
+        ))
+        .await
+        .map_err(core_error)?;
         let events: Vec<_> = changed.into_iter().collect();
         let cancelled = ctx.cancel.is_cancelled()
             || self

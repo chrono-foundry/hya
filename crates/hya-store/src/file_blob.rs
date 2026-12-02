@@ -6,6 +6,8 @@
 //! under theirs; events carry only the hash. Rows are scoped to the session
 //! and removed with it.
 
+use std::collections::HashMap;
+
 use hya_proto::{Envelope, Event, SessionId};
 use sqlx::Row;
 
@@ -150,6 +152,29 @@ impl SessionStore {
                     .fetch_optional(conn)
                     .await?;
             Ok(row.map(|row| row.get::<Vec<u8>, _>(0)))
+        })
+        .await
+    }
+
+    /// Read the session's blob hashes and sizes in one query. Include blobs
+    /// acknowledged in memory during a storage stall, counting each hash once.
+    pub async fn file_blob_inventory(
+        &self,
+        session: SessionId,
+    ) -> Result<HashMap<String, u64>, StoreError> {
+        let mut sizes = self
+            .write_queue
+            .as_ref()
+            .map(|queue| queue.queued_blob_sizes(session))
+            .unwrap_or_default();
+        self.run_read_bounded("file_blob_inventory", async |conn| {
+            let rows: Vec<(String, i64)> =
+                sqlx::query_as("SELECT hash, size FROM file_blob WHERE session_id = ?")
+                    .bind(session.storage_key())
+                    .fetch_all(conn)
+                    .await?;
+            sizes.extend(rows.into_iter().map(|(hash, size)| (hash, size as u64)));
+            Ok(sizes)
         })
         .await
     }

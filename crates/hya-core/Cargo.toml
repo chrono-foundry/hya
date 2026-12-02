@@ -35,4 +35,5 @@ tempfile = "3"
 hya-runtime-abi = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+hashlink = "0.10"
 tempfile = "3"

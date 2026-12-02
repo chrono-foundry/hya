@@ -24,7 +24,7 @@ use hya_tool::{
 };
 use tokio::sync::Mutex;
 
-use super::super::file_snapshot::{BlobBudget, FileCapture, observation};
+use super::super::file_snapshot::{BatchBlobBudget, FileCapture, observation};
 use super::super::host_runtime::StagedEvent;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
@@ -462,7 +462,12 @@ struct RanCall<'a> {
 enum CompletionCapture {
     Before(FileCapture, Option<ToolCallId>),
     Bash(BashCapture, Option<ToolCallId>),
-    Finished(hya_core::kernel::file_snapshot::CapturedFiles),
+}
+
+#[derive(Default)]
+struct CaptureWave {
+    budget: BatchBlobBudget,
+    checkpoint: Option<hya_core::kernel::ToolFileCheckpoint>,
 }
 
 // Retain the workspace reservation through the last shell's file receipt.
@@ -1496,7 +1501,7 @@ impl TurnToolGate<'_> {
     }
 
     fn effects_for(&self, resolved: &ResolvedTool, input: &serde_json::Value) -> ToolCallEffects {
-        call_effects(self.engine, self.binding, resolved, input)
+        call_effects(self.binding, resolved, input)
     }
 
     fn resolve_call_tool(
@@ -1908,9 +1913,7 @@ impl TurnToolGate<'_> {
                                             cancel,
                                             || {
                                                 Footprint::new(
-                                                    call_effects(
-                                                        engine, binding, resolved, &tc.input,
-                                                    ),
+                                                    call_effects(binding, resolved, &tc.input),
                                                     resolved.tool.name(),
                                                     &tc.input,
                                                     binding.workdir(),
@@ -1936,8 +1939,7 @@ impl TurnToolGate<'_> {
                                 let exclusive_shell = shell
                                     && effects.as_ref().map_or_else(
                                         || {
-                                            call_effects(engine, binding, resolved, &tc.input)
-                                                .exclusivity
+                                            call_effects(binding, resolved, &tc.input).exclusivity
                                                 == Exclusivity::Exclusive
                                         },
                                         |effects| effects.exclusivity == Exclusivity::Exclusive,
@@ -2128,21 +2130,8 @@ impl TurnToolGate<'_> {
             };
         let file_capture = if let Some(capture) = bash_capture {
             CompletionCapture::Bash(capture, Some(tc.call))
-        } else if after_hooks.is_some() || file_capture.may_capture_blobs() {
-            CompletionCapture::Before(file_capture, Some(tc.call))
         } else {
-            let cap_t = hya_proto::bench::phase::start();
-            let captured = Box::pin(file_capture.finish(
-                &engine.store,
-                session,
-                message,
-                tc.call,
-                result.as_ref().ok(),
-                (&engine.workspace_watches, binding.workdir()),
-            ))
-            .await?;
-            hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
-            CompletionCapture::Finished(captured)
+            CompletionCapture::Before(file_capture, Some(tc.call))
         };
         let stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
         let after_hooks = after_hooks.cloned();
@@ -2196,7 +2185,7 @@ impl TurnToolGate<'_> {
         };
         let mut outcome = (false, None);
         let mut failure = None;
-        let mut budget = BlobBudget::default();
+        let mut capture_wave = CaptureWave::default();
         for call in calls {
             // After-hooks can consult the committed watermark for notices.
             // Publish a staged prefix before running another such hook.
@@ -2207,7 +2196,7 @@ impl TurnToolGate<'_> {
                     .publish(engine, actor_claim, session, completion, cancel)
                     .await?;
                 completion = engine.lock_tool_completion(session, cancel).await?;
-                budget = BlobBudget::default();
+                capture_wave = CaptureWave::default();
             }
             let mut receipt = match call {
                 CompletedCall::Blocked(tc, reason) => {
@@ -2245,7 +2234,7 @@ impl TurnToolGate<'_> {
                         *call,
                         audit.as_deref_mut(),
                         cancel,
-                        &mut budget,
+                        &mut capture_wave,
                     )
                     .await?
                 }
@@ -2318,7 +2307,7 @@ impl TurnToolGate<'_> {
         }: RanCall<'_>,
         audit: Option<&mut BatchAudit>,
         cancel: &CancellationToken,
-        budget: &mut BlobBudget,
+        capture_wave: &mut CaptureWave,
     ) -> Result<CallReceipt, CoreError> {
         let mut own_audit = None;
         let mut final_authorization = None;
@@ -2389,24 +2378,29 @@ impl TurnToolGate<'_> {
         let staged_eligible = result.is_ok();
         let mut bash_capture = None;
         let (blobs, changed, stamps) = match file_capture {
-            CompletionCapture::Finished(captured) => captured,
             CompletionCapture::Bash(capture, call) => {
                 let cap_t = hya_proto::bench::phase::start();
-                let captured = capture.snapshot(call, budget).await?;
+                capture_wave.checkpoint = None;
+                let captured = capture.snapshot(call, &mut capture_wave.budget).await?;
                 hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
                 bash_capture = Some(capture);
                 captured
             }
             CompletionCapture::Before(before, call) => {
                 let cap_t = hya_proto::bench::phase::start();
-                let captured = Box::pin(before.finish_span(
+                // Ordered after-hooks run between receipts and can touch the workspace.
+                if after_hooks.is_some() {
+                    capture_wave.checkpoint = None;
+                }
+                let captured = Box::pin(before.finish_in_wave(
                     &engine.store,
                     session,
                     message,
                     call,
                     result.as_ref().ok(),
                     (&engine.workspace_watches, binding.workdir()),
-                    budget,
+                    &mut capture_wave.budget,
+                    &mut capture_wave.checkpoint,
                 ))
                 .await?;
                 hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
@@ -2578,15 +2572,12 @@ fn schedule_conflict(left: Option<&ToolCallEffects>, right: Option<&ToolCallEffe
 }
 
 pub(crate) fn call_effects(
-    engine: &SessionEngine,
     binding: &TurnBinding,
     resolved: &ResolvedTool,
     input: &serde_json::Value,
 ) -> ToolCallEffects {
     let mut effects = resolved.call_effects(input, binding.workdir());
-    if resolved.tool.ends_turn()
-        || (effects.effect_class == EffectClass::WorkspaceWrite && !engine.post_write.is_empty())
-    {
+    if resolved.tool.ends_turn() {
         effects.exclusivity = Exclusivity::Exclusive;
     }
     effects

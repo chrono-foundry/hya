@@ -16,7 +16,7 @@ use std::path::Path;
 use hya_proto::{Event, FileRestore, FileState, MessageId, Role, SessionId};
 
 use super::SessionEngine;
-use super::file_snapshot::BlobBudget;
+use super::file_snapshot::BatchBlobBudget;
 use crate::error::CoreError;
 
 /// Which user message a revert hides from.
@@ -128,7 +128,7 @@ impl SessionEngine {
                 targets.push((record.path.clone(), record.before.clone(), record.observed));
             }
         }
-        let mut budget = BlobBudget::load(&self.store, session).await?;
+        let mut budget = BatchBlobBudget::load(&self.store, session).await?;
         let mut files = Vec::with_capacity(targets.len());
         for (path, restored, observed) in targets {
             files.push(
@@ -217,7 +217,7 @@ impl SessionEngine {
         path: String,
         restored: FileState,
         observed: bool,
-        budget: &mut BlobBudget,
+        budget: &mut BatchBlobBudget,
     ) -> Result<FileRestore, CoreError> {
         let target = Path::new(&path);
         let saved = budget.snapshot_path(&self.store, session, target).await?;
