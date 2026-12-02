@@ -5,7 +5,7 @@
     <img src="docs/assets/hya-logo-light.svg" alt="Hya" width="300">
   </picture>
   <br>
-  <strong>Agents built for the long horizon — verified at every step, modular by design.</strong>
+  <strong>Agent built for the long horizon — verified at every step, modular by design, work in swarm.</strong>
 </p>
 
 <p align="center">
