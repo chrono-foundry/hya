@@ -46,3 +46,7 @@ crate-type = ["cdylib"]
 name = "wrong_abi_v2_bundle"
 path = "tests/fixtures/wrong_abi_v2_bundle.rs"
 crate-type = ["cdylib"]
+
+[dev-dependencies.hya-native-v3-wire]
+path = "../hya-native-v3-wire"
+features = ["bundle-runtime"]

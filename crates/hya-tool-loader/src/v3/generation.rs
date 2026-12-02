@@ -7,16 +7,19 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hya_native_v3_wire::{
     dispatch,
     handles::{HandleIdentity, HandleTable},
+    panic::contain,
     wire,
 };
+use hya_proto::SessionId;
 use prost::Message as _;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
+use tokio_util::task::TaskTracker;
 
-use super::ffi;
 use super::payload::{Payload, SlabAllocation, Slabs, discard, slice};
 use super::rpc::{Call, CallOptions, Frame, FrameCallback, HostObject, Inbound, Outbound, lock};
 use super::{LoadedV3, V3Failure};
+use super::{control, ffi};
 
 pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
@@ -25,6 +28,7 @@ pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
             Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(2)
+                .max_blocking_threads(16)
                 .thread_name("hya-native-v3")
                 .build()
         })
@@ -38,7 +42,43 @@ pub(super) struct Anchor {
     pub(super) inbound: Weak<Inbound>,
     pub(super) slabs: Arc<Slabs>,
     handles: Arc<HandleTable<HostObject>>,
+    releases: TaskTracker,
+    pub(super) runtime: tokio::runtime::Handle,
     pub(super) allocating: AtomicBool,
+}
+
+impl Anchor {
+    fn guarded<T>(&self, fallback: T, f: impl FnOnce() -> T) -> T {
+        contain(&self.bundle_id, f).unwrap_or_else(|message| {
+            let bundle_id = self.bundle_id.clone();
+            self.runtime
+                .spawn_blocking(move || report_panic(&bundle_id, &message));
+            fallback
+        })
+    }
+
+    fn dispose_handles(&self, removed: Vec<HostObject>) {
+        if !removed.is_empty() {
+            let bundle_id = self.bundle_id.clone();
+            self.releases.spawn_blocking_on(
+                move || {
+                    for value in removed {
+                        if let Err(message) = contain(&bundle_id, || drop(value)) {
+                            report_panic(&bundle_id, &message);
+                        }
+                    }
+                },
+                &self.runtime,
+            );
+        }
+    }
+}
+
+pub(super) fn report_panic(bundle_id: &str, message: &str) {
+    // A tracing subscriber can itself be the source of the unwind.
+    let _ = contain(bundle_id, || {
+        tracing::error!(bundle_id, code = ffi::STATUS_INTERNAL, "{message}");
+    });
 }
 
 // SAFETY: the table is immutable and ctx points back to the boxed anchor.
@@ -80,6 +120,7 @@ impl Anchor {
         let slabs = Arc::new(Slabs::new(generation));
         let handles = Arc::new(HandleTable::new(generation));
         let inbound = Arc::new(Inbound::new(
+            Arc::from(bundle_id),
             executor()?.handle().clone(),
             Arc::clone(&slabs),
             Arc::clone(&handles),
@@ -108,6 +149,8 @@ impl Anchor {
             inbound: Arc::downgrade(&inbound),
             slabs,
             handles,
+            releases: TaskTracker::new(),
+            runtime: inbound.runtime.clone(),
             allocating: AtomicBool::new(false),
         });
         let anchor = NonNull::from(Box::leak(anchor));
@@ -167,40 +210,60 @@ unsafe fn dispatch_host(
 ) {
     // SAFETY: every table callback receives its own stable anchor.
     let anchor = unsafe { &*ctx.cast::<Anchor>() };
-    if let Some(inbound) = anchor.inbound.upgrade() {
-        unsafe { inbound.invoke(header, complete, user, frame, out_cancel) };
-    } else {
-        if !out_cancel.is_null() {
-            unsafe { out_cancel.write(0) };
-        }
-        let id = if !header.is_null()
+    let header_id = || {
+        if !header.is_null()
             && (unsafe { (*header).struct_size } as usize) >= ffi::CALL_HEADER_V3_0_SIZE
         {
-            unsafe { discard((*header).attachments, &anchor.slabs) };
             unsafe { (*header).call_id }
         } else {
             0
-        };
-        let status = ffi::Status {
-            code: ffi::STATUS_UNAVAILABLE,
-            message: super::payload::EMPTY,
-            detail: super::payload::EMPTY,
-        };
-        unsafe { complete(user, id, &status, super::payload::EMPTY, ptr::null()) };
+        }
+    };
+    let result = contain(&anchor.bundle_id, || {
+        if let Some(inbound) = anchor.inbound.upgrade() {
+            unsafe { inbound.invoke(header, complete, user, frame, out_cancel) };
+            true
+        } else {
+            false
+        }
+    });
+    let (code, message) = match result {
+        Ok(true) => return,
+        Ok(false) => (ffi::STATUS_UNAVAILABLE, String::new()),
+        Err(message) => (ffi::STATUS_INTERNAL, message),
+    };
+    if !out_cancel.is_null() {
+        unsafe { out_cancel.write(0) };
     }
+    let id = header_id();
+    if id != 0 {
+        unsafe { discard((*header).attachments, &anchor.slabs) };
+    }
+    let status = ffi::Status {
+        code,
+        message: super::payload::bytes(message.as_bytes()),
+        detail: super::payload::EMPTY,
+    };
+    unsafe { complete(user, id, &status, super::payload::EMPTY, ptr::null()) };
 }
 
 unsafe extern "C" fn host_cancel(ctx: *mut c_void, id: u64) {
-    if let Some(inbound) = unsafe { &*ctx.cast::<Anchor>() }.inbound.upgrade() {
-        inbound.cancel(id);
-    }
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    anchor.guarded((), || {
+        if let Some(inbound) = anchor.inbound.upgrade() {
+            inbound.cancel(id);
+        }
+    });
 }
 
 unsafe extern "C" fn host_grant(ctx: *mut c_void, id: u64, credits: u64) -> ffi::StatusCode {
-    unsafe { &*ctx.cast::<Anchor>() }
-        .inbound
-        .upgrade()
-        .map_or(ffi::STATUS_NOT_FOUND, |inbound| inbound.grant(id, credits))
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    anchor.guarded(ffi::STATUS_INTERNAL, || {
+        anchor
+            .inbound
+            .upgrade()
+            .map_or(ffi::STATUS_NOT_FOUND, |inbound| inbound.grant(id, credits))
+    })
 }
 
 unsafe extern "C" fn alloc(
@@ -209,44 +272,59 @@ unsafe extern "C" fn alloc(
     out_id: *mut ffi::Handle,
     out_ptr: *mut *mut u8,
 ) -> ffi::StatusCode {
-    if out_id.is_null() || out_ptr.is_null() || size == 0 {
-        return ffi::STATUS_INVALID_ARGUMENT;
-    }
     let anchor = unsafe { &*ctx.cast::<Anchor>() };
-    if !anchor.allocating.load(Ordering::Acquire) {
-        return ffi::STATUS_UNAVAILABLE;
-    }
-    let mut data = Vec::new();
-    if data.try_reserve_exact(size).is_err() {
-        return ffi::STATUS_RESOURCE_EXHAUSTED;
-    }
-    data.resize(size, 0);
-    let data = SlabAllocation::new(data.into_boxed_slice());
-    let ptr = data.ptr();
-    let Some(id) = anchor.slabs.insert(data) else {
-        return ffi::STATUS_RESOURCE_EXHAUSTED;
-    };
-    unsafe {
-        out_id.write(id.handle_id);
-        out_ptr.write(ptr);
-    }
-    ffi::STATUS_OK
+    anchor.guarded(ffi::STATUS_INTERNAL, || {
+        if out_id.is_null() || out_ptr.is_null() || size == 0 {
+            return ffi::STATUS_INVALID_ARGUMENT;
+        }
+        if !anchor.allocating.load(Ordering::Acquire) {
+            return ffi::STATUS_UNAVAILABLE;
+        }
+        let mut data = Vec::new();
+        if data.try_reserve_exact(size).is_err() {
+            return ffi::STATUS_RESOURCE_EXHAUSTED;
+        }
+        data.resize(size, 0);
+        let data = SlabAllocation::new(data.into_boxed_slice());
+        let ptr = data.ptr();
+        let Some(id) = anchor.slabs.insert(data) else {
+            return ffi::STATUS_RESOURCE_EXHAUSTED;
+        };
+        unsafe {
+            out_id.write(id.handle_id);
+            out_ptr.write(ptr);
+        }
+        ffi::STATUS_OK
+    })
 }
 
 unsafe extern "C" fn release_slab(ctx: *mut c_void, id: ffi::Handle) {
-    unsafe { &*ctx.cast::<Anchor>() }.slabs.remove(id);
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    anchor.guarded((), || {
+        anchor.slabs.remove(id);
+    });
 }
 
 unsafe extern "C" fn release_slabs(ctx: *mut c_void, ids: *const ffi::Handle, len: usize) {
-    if let Some(ids) = unsafe { slice(ids, len) } {
-        unsafe { &*ctx.cast::<Anchor>() }.slabs.release(ids);
-    }
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    anchor.guarded((), || {
+        if let Some(ids) = unsafe { slice(ids, len) } {
+            anchor.slabs.release(ids);
+        }
+    });
 }
 
 unsafe extern "C" fn release_handles(ctx: *mut c_void, ids: *const ffi::Handle, len: usize) {
-    if let Some(ids) = unsafe { slice(ids, len) } {
-        unsafe { &*ctx.cast::<Anchor>() }.handles.release(ids);
-    }
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    anchor.guarded((), || {
+        if let Some(ids) = unsafe { slice(ids, len) } {
+            anchor.dispose_handles(
+                ids.iter()
+                    .filter_map(|&id| anchor.handles.remove(id))
+                    .collect(),
+            );
+        }
+    });
 }
 
 /// A cloneable caller bound to a negotiated generation.
@@ -259,8 +337,8 @@ pub struct V3Client {
 }
 
 impl V3Client {
-    /// Start an invocation. A stream callback runs on the delivering thread
-    /// and may grant credit or start another call. It must return promptly.
+    /// Start an invocation. Stream handlers run in order on the host's
+    /// blocking pool, and can grant credit or start another call.
     pub fn invoke(
         &self,
         options: CallOptions,
@@ -270,7 +348,23 @@ impl V3Client {
         if !self.encodings.contains(&options.encoding) {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
-        self.outbound.invoke(options, payload, frame, false)
+        self.outbound.invoke(options, payload, frame, None, false)
+    }
+
+    /// Start a call with a host-minted token for this session's run notices.
+    /// Replaces `options.context_token` and revokes it at terminal completion.
+    pub fn invoke_for_session(
+        &self,
+        session: SessionId,
+        options: CallOptions,
+        payload: Payload,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+    ) -> Result<Call, ffi::StatusCode> {
+        if !self.encodings.contains(&options.encoding) {
+            return Err(ffi::STATUS_INVALID_ARGUMENT);
+        }
+        self.outbound
+            .invoke(options, payload, frame, Some(session), false)
     }
 
     /// Signal advisory cancellation without freeing request state.
@@ -365,7 +459,7 @@ impl Lifecycle {
                     .iter()
                     .map(|&encoding| encoding as u32)
                     .collect(),
-                outbound: Arc::new(Outbound::new(table, call, Arc::clone(&anchor.get().slabs))),
+                outbound: Arc::new(Outbound::new(table, call, &inbound)),
             },
             runtime: inbound.runtime.clone(),
             anchor: Mutex::new(Some(anchor)),
@@ -381,12 +475,15 @@ impl Lifecycle {
             return;
         };
         self.client.outbound.close();
-        self.inbound.close();
         let generation = Arc::clone(self);
-        self.runtime.spawn(generation.drain(anchor));
+        self.runtime
+            .spawn(control::RUN.scope(control::current_run(), generation.drain(anchor)));
     }
 
     async fn drain(self: Arc<Self>, anchor: AnchorLease) {
+        // Close job admission and wait for the host to reap supervised children.
+        self.inbound.controls.drain_jobs().await;
+        self.inbound.close();
         self.client.outbound.drained().await;
         self.inbound.drained().await;
 
@@ -417,6 +514,7 @@ impl Lifecycle {
                             attachments: Vec::new(),
                         },
                         None,
+                        None,
                         true,
                     );
                     match call {
@@ -441,8 +539,16 @@ impl Lifecycle {
         } else {
             self.client.outbound.disable();
         }
+        if report.finish_status == Some(ffi::STATUS_INTERNAL) {
+            report_panic(&anchor.get().bundle_id, "bundle finish returned INTERNAL");
+        }
         if report.finish_status == Some(ffi::STATUS_OK) {
-            report.leaked_handles = anchor.get().handles.reclaim();
+            let anchor_ref = anchor.get();
+            let removed = anchor_ref.handles.drain();
+            report.leaked_handles = removed.len();
+            anchor_ref.dispose_handles(removed.into_values().collect());
+            anchor_ref.releases.close();
+            anchor_ref.releases.wait().await;
             report.leaked_slabs = anchor.get().slabs.reclaim();
             anchor.reclaim();
         } else {

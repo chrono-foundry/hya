@@ -6,11 +6,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use hya_native_v3_wire::{dispatch, wire};
+use hya_native_v3_wire::{dispatch, panic::contain, wire};
 use sha2::{Digest as _, Sha256};
 
-use super::generation::{Anchor, Lifecycle};
-use super::rpc::{HostRpc, next_call_id};
+use super::control;
+use super::generation::{Anchor, Lifecycle, report_panic};
+use super::rpc::{HostRpc, Reply, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
 use wire::handshake::{
     DescribeResponse, InterfaceGrant, NegotiateRequest, UnavailableInterface, UnavailableReason,
@@ -99,8 +100,16 @@ fn load_entry(
     rpc: HostRpc,
     timeout: Duration,
 ) -> Result<LoadedV3, V3Failure> {
-    let (anchor, inbound, generation) = Anchor::new(bundle_id, host_log)?;
+    let (anchor, inbound, generation) = Anchor::open(bundle_id, host_log)?;
+    let mut interfaces = rpc.interfaces;
+    interfaces.retain(|(_, id, _)| {
+        !control::INTERFACES
+            .iter()
+            .any(|(_, builtin, _)| id == builtin)
+    });
+    interfaces.extend(control::INTERFACES);
     // SAFETY: the lease keeps the native table live, even on handshake failure.
+    let mut quiesced = false;
     let negotiated = unsafe {
         handshake(
             entry,
@@ -110,8 +119,18 @@ fn load_entry(
             version,
             providers,
             timeout,
-            &rpc.interfaces,
-        )?
+            &interfaces,
+            &mut quiesced,
+        )
+    };
+    let negotiated = match negotiated {
+        Ok(negotiated) => negotiated,
+        Err(failure) => {
+            if quiesced {
+                anchor.reclaim();
+            }
+            return Err(failure);
+        }
     };
     let Negotiated {
         table,
@@ -121,7 +140,25 @@ fn load_entry(
         request,
     } = negotiated;
     inbound.activate(
-        rpc.dispatch,
+        Some(Arc::new({
+            let controls = Arc::clone(&inbound.controls);
+            move |call, payload| {
+                let controls = Arc::clone(&controls);
+                let dispatch = rpc.dispatch.clone();
+                Box::pin(async move {
+                    match call.options.interface_id {
+                        dispatch::INTERFACE_DEADLINE_SERVICE
+                        | dispatch::INTERFACE_BACKGROUND_JOBS => {
+                            controls.dispatch(call, &payload.message).await
+                        }
+                        _ => match dispatch {
+                            Some(dispatch) => dispatch(call, payload).await,
+                            None => Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]),
+                        },
+                    }
+                })
+            }
+        })),
         request
             .granted
             .iter()
@@ -155,33 +192,45 @@ unsafe extern "C" fn host_log(
     fields: ffi::Bytes,
 ) {
     // SAFETY: the native table retains its anchor until quiescence.
-    let bundle_id = unsafe { &*ctx.cast::<Anchor>() }.bundle_id.as_str();
-    // SAFETY: the caller lends these slices for the duration of this callback.
-    let (Some(target), Some(message), Some(fields)) = (
-        unsafe { borrowed(target, |s| String::from_utf8_lossy(s).into_owned()) },
-        unsafe { borrowed(message, |s| String::from_utf8_lossy(s).into_owned()) },
-        unsafe { borrowed(fields, |s| String::from_utf8_lossy(s).into_owned()) },
-    ) else {
-        return;
-    };
-    macro_rules! log {
-        ($level:ident) => {
-            tracing::event!(
-                tracing::Level::$level,
-                bundle_id,
-                native_target = target,
-                fields_json = fields,
-                "{message}"
-            )
+    let anchor = unsafe { &*ctx.cast::<Anchor>() };
+    let bundle_id = anchor.bundle_id.as_str();
+    if let Err(message) = contain(bundle_id, || {
+        // SAFETY: the caller lends these slices for the duration of this callback.
+        let (Some(target), Some(message), Some(fields)) = (
+            unsafe { borrowed(target, |s| String::from_utf8_lossy(s).into_owned()) },
+            unsafe { borrowed(message, |s| String::from_utf8_lossy(s).into_owned()) },
+            unsafe { borrowed(fields, |s| String::from_utf8_lossy(s).into_owned()) },
+        ) else {
+            return;
         };
-    }
-    match level {
-        ffi::LOG_TRACE => log!(TRACE),
-        ffi::LOG_DEBUG => log!(DEBUG),
-        ffi::LOG_INFO => log!(INFO),
-        ffi::LOG_WARN => log!(WARN),
-        ffi::LOG_ERROR => log!(ERROR),
-        _ => {}
+        let bundle_id = bundle_id.to_owned();
+        anchor.runtime.spawn_blocking(move || {
+            if let Err(message) = contain(&bundle_id, || {
+                macro_rules! log {
+                    ($level:ident) => {
+                        tracing::event!(
+                            tracing::Level::$level,
+                            bundle_id = bundle_id.as_str(),
+                            native_target = target,
+                            fields_json = fields,
+                            "{message}"
+                        )
+                    };
+                }
+                match level {
+                    ffi::LOG_TRACE => log!(TRACE),
+                    ffi::LOG_DEBUG => log!(DEBUG),
+                    ffi::LOG_INFO => log!(INFO),
+                    ffi::LOG_WARN => log!(WARN),
+                    ffi::LOG_ERROR => log!(ERROR),
+                    _ => {}
+                }
+            }) {
+                report_panic(&bundle_id, &message);
+            }
+        });
+    }) {
+        report_panic(bundle_id, &message);
     }
 }
 
@@ -280,6 +329,7 @@ unsafe fn handshake(
     providers: bool,
     timeout: Duration,
     host_interfaces: &[(&str, u32, u32)],
+    quiesced: &mut bool,
 ) -> Result<Negotiated, V3Failure> {
     let mut output = ffi::BundleTable {
         abi_major: 0,
@@ -306,54 +356,73 @@ unsafe fn handshake(
             size_of::<ffi::BundleTable>(),
         )?
     };
-    let call = table
-        .call
-        .ok_or_else(|| manifest("Describe", "bundle call function is null"))?;
-    let bootstrap = wire::Encoding::try_from(table.bootstrap_encoding as i32)
-        .ok()
-        .filter(|encoding| ENCODINGS.contains(encoding))
-        .ok_or_else(|| {
-            manifest(
-                "Describe",
-                format!("unknown bootstrap encoding {}", table.bootstrap_encoding),
-            )
-        })?;
-    let describe: DescribeResponse = exchange(
-        &table,
-        call,
-        bootstrap,
-        dispatch::HANDSHAKE_DESCRIBE,
-        "Describe",
-        &wire::Empty {},
-        timeout,
-    )?;
-    if describe.bundle_id != bundle_id || describe.bundle_version != version {
-        return Err(manifest(
+    let result = (|| {
+        let call = table
+            .call
+            .ok_or_else(|| manifest("Describe", "bundle call function is null"))?;
+        let bootstrap = wire::Encoding::try_from(table.bootstrap_encoding as i32)
+            .ok()
+            .filter(|encoding| ENCODINGS.contains(encoding))
+            .ok_or_else(|| {
+                manifest(
+                    "Describe",
+                    format!("unknown bootstrap encoding {}", table.bootstrap_encoding),
+                )
+            })?;
+        let describe: DescribeResponse = exchange(
+            &table,
+            call,
+            bootstrap,
+            dispatch::HANDSHAKE_DESCRIBE,
             "Describe",
-            format!(
-                "expected {bundle_id}@{version}, got {}@{}",
-                describe.bundle_id, describe.bundle_version
-            ),
-        ));
+            bundle_id,
+            &wire::Empty {},
+            timeout,
+        )?;
+        if describe.bundle_id != bundle_id || describe.bundle_version != version {
+            return Err(manifest(
+                "Describe",
+                format!(
+                    "expected {bundle_id}@{version}, got {}@{}",
+                    describe.bundle_id, describe.bundle_version
+                ),
+            ));
+        }
+        let request = negotiate(&describe, host_interfaces)?;
+        let registrations = registrations(&describe, providers)?;
+        let _: wire::Empty = exchange(
+            &table,
+            call,
+            bootstrap,
+            dispatch::HANDSHAKE_NEGOTIATE,
+            "Negotiate",
+            bundle_id,
+            &request,
+            timeout,
+        )?;
+        Ok(Negotiated {
+            table,
+            call,
+            description: describe,
+            registrations,
+            request,
+        })
+    })();
+    if result
+        .as_ref()
+        .is_err_and(|failure| !matches!(failure, V3Failure::Timeout { .. }))
+        && let Some(finish) = table.finish
+    {
+        // Bootstrap itself is synchronous, but a bundle may join its own
+        // runtime in finish. Run that join outside the caller's runtime.
+        let ctx = table.ctx as usize;
+        *quiesced = std::thread::Builder::new()
+            .spawn(move || unsafe { finish(ctx as *mut c_void) })
+            .ok()
+            .and_then(|thread| thread.join().ok())
+            == Some(ffi::STATUS_OK);
     }
-    let request = negotiate(&describe, host_interfaces)?;
-    let registrations = registrations(&describe, providers)?;
-    let _: wire::Empty = exchange(
-        &table,
-        call,
-        bootstrap,
-        dispatch::HANDSHAKE_NEGOTIATE,
-        "Negotiate",
-        &request,
-        timeout,
-    )?;
-    Ok(Negotiated {
-        table,
-        call,
-        description: describe,
-        registrations,
-        request,
-    })
+    result
 }
 
 const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
@@ -535,6 +604,7 @@ struct Completion {
     header: ffi::CallHeader,
     _request: Vec<u8>,
     method: &'static str,
+    bundle_id: String,
     response: Mutex<Option<Result<Vec<u8>, V3Failure>>>,
     ready: Condvar,
 }
@@ -556,27 +626,39 @@ unsafe extern "C" fn complete(
     // including when the host has already timed out.
     let completion = unsafe { Arc::from_raw(user.cast::<Completion>()) };
     let method = completion.method;
-    let result = if completion.header.call_id != call_id {
-        Err(manifest(method, "completion call ID mismatch"))
-    } else if let Some(status) = unsafe { status.as_ref() } {
-        if status.code != ffi::STATUS_OK {
-            let message =
-                unsafe { borrowed(status.message, |s| String::from_utf8_lossy(s).into_owned()) }
-                    .unwrap_or_default();
-            Err(V3Failure::Status {
-                method,
-                code: status.code,
-                message,
-            })
-        } else if unsafe { attachments.as_ref() }.is_some_and(|attachments| attachments.len != 0) {
-            Err(manifest(method, "unexpected bootstrap attachments"))
+    let result = contain(&completion.bundle_id, || {
+        if completion.header.call_id != call_id {
+            Err(manifest(method, "completion call ID mismatch"))
+        } else if let Some(status) = unsafe { status.as_ref() } {
+            if status.code != ffi::STATUS_OK {
+                let message = unsafe {
+                    borrowed(status.message, |s| String::from_utf8_lossy(s).into_owned())
+                }
+                .unwrap_or_default();
+                Err(V3Failure::Status {
+                    method,
+                    code: status.code,
+                    message,
+                })
+            } else if unsafe { attachments.as_ref() }
+                .is_some_and(|attachments| attachments.len != 0)
+            {
+                Err(manifest(method, "unexpected bootstrap attachments"))
+            } else {
+                unsafe { borrowed(response, <[u8]>::to_vec) }
+                    .ok_or_else(|| manifest(method, "invalid response slice"))
+            }
         } else {
-            unsafe { borrowed(response, <[u8]>::to_vec) }
-                .ok_or_else(|| manifest(method, "invalid response slice"))
+            Err(manifest(method, "missing completion status"))
         }
-    } else {
-        Err(manifest(method, "missing completion status"))
-    };
+    })
+    .unwrap_or_else(|message| {
+        Err(V3Failure::Status {
+            method,
+            code: ffi::STATUS_INTERNAL,
+            message,
+        })
+    });
     let mut slot = completion
         .response
         .lock()
@@ -592,6 +674,7 @@ fn exchange<Request, Reply>(
     encoding: wire::Encoding,
     method_id: u32,
     method: &'static str,
+    bundle_id: &str,
     request: &Request,
     timeout: Duration,
 ) -> Result<Reply, V3Failure>
@@ -622,6 +705,7 @@ where
         },
         _request: request,
         method,
+        bundle_id: bundle_id.into(),
         response: Mutex::new(None),
         ready: Condvar::new(),
     });

@@ -308,8 +308,10 @@ async fn cmd_exec(
             run_headless_lead(&engine, session, agent, cancel.clone(), prompt),
         )
         .await;
-        hya_tool::deadline::shutdown_background_jobs().await;
         let stop_seen = stop.is_some();
+        signals
+            .drain_background_jobs_on_exit(&exit_store, stop_seen)
+            .await;
         if !stop_seen {
             signals
                 .finish_with_store_report(
@@ -363,7 +365,9 @@ async fn cmd_exec(
     let shutdown_res = signals
         .finish_with_store_report(&exit_store, already_stopped, headless.shutdown())
         .await;
-    hya_tool::deadline::shutdown_background_jobs().await;
+    signals
+        .drain_background_jobs_on_exit(&exit_store, already_stopped)
+        .await;
     let (turn, stop) = body_result?;
     shutdown_res?;
     exit_if_stopped(stop);

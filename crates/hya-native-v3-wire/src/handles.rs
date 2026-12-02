@@ -94,13 +94,17 @@ impl<T> HandleTable<T> {
 
     /// Release and count any entries still owned by the peer at shutdown.
     pub fn reclaim(&self) -> usize {
-        let entries = std::mem::take(
+        self.drain().len()
+    }
+
+    /// Take all entries so the owner can dispose of their values off the caller's thread.
+    pub fn drain(&self) -> HashMap<Handle, T> {
+        std::mem::take(
             &mut *self
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        entries.len()
+        )
     }
 }
 

@@ -254,7 +254,7 @@ and is authoritative for HT-13 to HT-18.
 | Four exported symbols, `NativePluginContext`, `NativeRegistrations` vectors and the 32-byte lockstep digest (`crates/hya-runtime-abi/src/abi.rs:41`, `:290`) | `hya_v3_entry` and two growable function tables (D1). Registrations are descriptor entries with opaque handles. The v2 digest and `ABI_SOURCES` stay frozen apart from the HT-7 `2.1.0` bump (R1). | Bundle identity, release version, registration order | HT-12.2, HT-13, HT-18 |
 | `ExtensionPlanes`, keyed by the closed three-variant `ExtensionPlaneId` (`ParentSession`, `AgentRoster`, `PostWrite`) (`crates/hya-tool/src/tool.rs:68`) | Per-call `context_token` with typed context fields: parent lineage and agent roster as request data on tool calls; `PostWrite` as a reservation-scoped capability the tool calls while it holds the file reservation. No production bundle reads `ParentSession` today, so it ships as a field, not a service. | Engine supplies lineage and roster through the tool gate; multi-agent reads `AgentRoster` in task dispatch and listing; hashline calls `PostWrite` inside the file lock and coding-extras supplies the formatter | HT-14.3, HT-15.2, HT-15.5 |
 | `hya_native_with_runtime_v2`: the bundle enters a private one-worker Tokio runtime, falling back to the host `Handle` (`crates/hya-runtime-abi/src/abi.rs:367`). Session-title captures the handle at service start to launch title jobs; workflow captures it to release root activity from `Drop`, including cancellation (`bundles/builtin/workflow/native/core/src/dag.rs:161`) | Private executors per side (D7). The SDK owns the bundle runtime; nothing enters the host's. Title jobs become bundle-owned tasks under the service drain contract. Workflow root-activity release becomes explicit tracked teardown driven by cancel and terminal completion, not a destructor. | Title jobs run off the turn path; root activity is released on success, failure and cancellation | HT-13.3, HT-14.3, HT-17.2 |
-| `hya_native_share_deadline_v2` and the shared `ProcessDeadline` cell with `BackgroundJobs` (`crates/hya-runtime-abi/src/abi.rs:405`, `crates/hya-tool/src/deadline.rs:45`) | Every call header carries `deadline_mono_ns` and `budget_ns`. Bundles ask a host `DeadlineService` for stage watermarks (normal, wrap-up, final, over). Background job admission, cancellation and the CLI-exit drain (`crates/hya-tool/src/deadline.rs:227`) stay host-owned: direct-shell returns a declarative `bash` call and the host runs and registers it. | Multi-agent's two `deadline::current()` reads (headless wrap-up, supervisor wait budget); host stage windows; exit drain of yielded jobs | HT-12.2, HT-13.3, HT-17.4 |
+| `hya_native_share_deadline_v2` and the shared `ProcessDeadline` cell with `BackgroundJobs` (`crates/hya-runtime-abi/src/abi.rs:405`, `crates/hya-tool/src/deadline.rs:45`) | Every call header carries `deadline_mono_ns` and `budget_ns`. The host owns session notice watermarks and job admission. Bundles request supervised subprocesses over `BackgroundJobs`. The host owns and reaps each registered child before the CLI exits. The host also owns the drain for declarative shell operations. | Multi-agent's two `deadline::current()` reads (headless wrap-up, supervisor wait budget); host stage windows; exit drain of yielded jobs | HT-12.2, HT-13.3, HT-17.4 |
 | `NativeStreamPermit` RAII guard returned by `NativeHook::model_stream_permit`; multi-agent's governor uses 28 reserved and up to 100 general permits (`bundles/builtin/multi-agent/native/core/src/governor.rs:15`) | Host-native configurable depth-tiered stream governor (R4), built in HT-1.5 and wired in HT-15.3. `hya/multi-agent` sets the tiers over the control plane in HT-17.4. Admission, release on retry, finish or cancellation, and depth accounting run in the host with zero boundary crossings per stream. | Depth-zero reservation isolated from the subagent pool; release on every terminal path; scales to ≥ 1,000 concurrent streams (HT-0.2 post-fix, HT-19.1) | HT-1.5, HT-15.3, HT-17.4 |
 | `TurnAdmission` callback passed to `run_turn_with_admission` and invoked under the turn lease (`crates/hya-app/src/host_runtime.rs:321`) | Bundle-exported admission service. The bundle passes its service handle in the `RunTurnWithAdmission` request; the host calls `Admit` under the lease after fenced readiness. | Callback outcome, re-entry into scoped storage during admission, cancellation, sidecar loss | HT-14.2 |
 | `StagedEventsGuard` and post-commit `FnOnce` (`crates/hya-engine/src/engine.rs:669`, `crates/hya-runtime-abi/src/host.rs:171`) | Per-call staging token minted by the host for the ordered result transaction, plus an explicit post-commit receipt delivered as data. | Failed, abandoned or superseded results leave uncommitted mailbox effects unapplied | HT-6.6, HT-14.2, HT-15.2 |
@@ -313,17 +313,20 @@ The library is never closed, even when a later step fails (D8): the entry
 has already run bundle code that may have registered thread-locals or
 `atexit` handlers.
 
-HT-13.1 implements steps 1–5. Handshake is a bundle-provided service.
-`Negotiate` grants no host interfaces at this milestone, so a bundle that
-requires a host interface fails activation. Host control services, service
-startup, provider adapters and `BundleApi` dispatch arrive in later
-milestones. The loader retains the manifest and opaque registrations for
-these adapters.
+HT-13 implements loading, handshake and bidirectional RPC. Handshake is a
+bundle-provided service. The loader offers `DeadlineService` and
+`BackgroundJobs` at revision 2. It can also negotiate application-provided
+interfaces configured through `HostRpc`. Service startup and the engine's
+typed tool, hook, provider and BundleApi adapters are later milestones.
+The loader retains the manifest and opaque registrations for those adapters.
 
 After each bootstrap call returns to the host, the loader waits up to five
 seconds for its terminal callback. It reports `Describe` or `Negotiate` on
 timeout and keeps the request alive for a late completion. Native code
-executes in-process, so the deadline covers the callback wait.
+executes in-process, so the timeout covers the callback wait. After other
+handshake failures with a validated table, the host attempts `finish` on
+a separate thread. It reclaims the host table only if the bundle acknowledges
+quiescence.
 
 For a compiled library that implements the handshake, declare its ABI
 major and relative library path in `bundle.yaml`:
@@ -542,10 +545,12 @@ Disabling or reloading a v3 bundle runs, in order:
 
 1. Stop admitting new calls to the bundle; new calls complete with
    `UNAVAILABLE`.
-2. Cancel the bundle's in-flight calls in both directions and wait for
-   every terminal completion. Reverse RPC admission is closed during
-   teardown. Logging and release of existing host resources are still
-   available to the bundle's stop methods.
+2. Cancel the bundle's outbound work and signal its registered subprocesses.
+   Close job registration and wait for the host supervisors to reap the children.
+   Then close reverse RPC admission,
+   cancel outstanding reverse calls and wait for terminal completion in both
+   directions. Logging and release of existing host resources remain available
+   to the bundle's stop methods.
 3. Call `Service.Stop` on each exported service and wait for completion.
    Stop is idempotent and also accepts a service that never started.
 4. Close every conduit the bundle owns or reads. Pending lossless items are
@@ -688,8 +693,10 @@ again and asynchronously await that result. Each side runs its own executor.
   through the receiving callback. Copy borrowed data or accept a transferred
   slab to retain it.
 - A frame callback may grant more credit or schedule another RPC. It must
-  return promptly. Cancel, grant, release, and finish must never invoke a
-  callback inline. Work already running elsewhere may complete concurrently.
+  return promptly. Cancel, grant and release must never invoke a callback
+  inline. Finish may join the bundle's workers on a blocking thread and must
+  never call back into the host. Work already running elsewhere may complete
+  concurrently.
 
 For example, a Rust host installs a `HostRpc` with its offered interfaces
 and async dispatcher using `load_bundle_v3_with_host`. The dispatcher
@@ -722,9 +729,108 @@ Status codes use the gRPC numbering so protobuf tooling maps them directly:
 `UNAVAILABLE` 14, `DATA_LOSS` 15, `UNAUTHENTICATED` 16.
 
 `hya_v3_status` carries the code, a UTF-8 message and optional encoded
-`hya.native.v3.ErrorDetail` bytes. A caught panic or C++ exception
-completes with `INTERNAL`, message `panic in bundle <bundle_id>: <payload>`.
-`HostError` and `ToolError` variants map onto these codes in HT-14.
+`hya.native.v3.ErrorDetail` bytes. Every Rust C entry point uses
+`std::panic::catch_unwind` and every C++ C entry point uses `try` /
+`catch (...)`. Rust shims also catch unwinds during future construction and
+polling. A failed call completes once with `INTERNAL` and message
+`panic in bundle <bundle_id>: <payload>`. Status-code-only slots return
+`INTERNAL` with the bundle identity in host diagnostics. Void housekeeping
+slots log `INTERNAL` with the identity. A frame receiver that panics records
+the error on the call, requests cancellation and consumes the C terminal
+callback before delivering the error to its waiter. Terminal callbacks also contain
+unwinds from application wakers during delivery.
+
+A rejected or failed call releases received slabs and request storage.
+Host instance handles exported from a reverse call are provisional until
+successful completion. Failure reclaims them, and frame payloads cannot
+publish them. Each call has its own unwind and resource ownership boundary.
+Rust bundles must build with unwinding enabled. Process crashes and aborts
+have the behavior in §1.7. `HostError` and `ToolError` variants map onto
+these codes in HT-14.
+
+#### Threading
+
+Each generation using the Rust bundle shim owns a Tokio executor with one
+worker for `CONCURRENCY_UNSPECIFIED` or `CONCURRENCY_SERIAL` and two for
+`CONCURRENCY_CONCURRENT`. The shim uses the same number as its blocking
+worker limit. One worker still allows independent calls to interleave when
+they await. The host's v3 executor has two async workers and a separate
+blocking pool capped at 16. The host never polls a bundle future, and the
+bundle never enters or schedules onto a host runtime. C and C++ bundles
+select their own executor and follow the same isolation and callback rules.
+
+The C callbacks may run on any thread. They may do bounded bookkeeping, copy
+borrowed bytes, transfer ownership or wake work. They must return without
+waiting for RPCs, I/O, jobs, another callback, or an async executor. The
+Rust transport queues host stream consumers in delivery order and runs
+them on the host blocking pool. The caller controls the number of queued
+items through granted credits. The host returns the terminal reply to its
+Rust caller after earlier consumers finish. Rust bundle dispatch and its
+reverse RPC awaiters run only on the bundle executor.
+
+To use the Rust shim, enable `hya-native-v3-wire`'s `bundle-runtime` feature
+and call `bundle_runtime::enter(bundle_id, host, output, || Config { ... })`
+from the symbol shim, with application initialization inside the closure.
+Use the chosen `Config.concurrency` in `Describe` as well. Dispatch receives
+a call-scoped `Request` and returns a `Response`. Use `Request::frame` for
+credited delivery and `Request::call_host` for a unary reverse call.
+
+#### Deadlines and session notices
+
+The host stamps an active run's absolute deadline on `CLOCK_MONOTONIC` and
+its original, whole budget in nanoseconds. Tool, hook, driver, service and
+other application invocations share the same header path. A caller that
+already has an explicit pair can forward it via `CallOptions`. The first
+handshake requests have no run scope. For an unbudgeted call both fields
+are zero. A bundle forwards both fields unchanged when issuing a reverse
+call on behalf of the request. The Rust shim does this in
+`Request::call_host`. Subprocess cleanup remains available after the run's
+deadline.
+
+The host exposes `hya.native.v3.host.DeadlineService` (interface 8, revision 2).
+Use a live token from `V3Client::invoke_for_session` to identify the owning
+session. A missing, expired or foreign token returns `PERMISSION_DENIED`.
+The host keeps the stage watermark on its run object across turns and
+across bundle generations. It derives the stage from the whole run budget
+using the existing wrap-up, final and grace windows. Both encodings use
+the definitions in `host.proto`.
+
+| Method | Request → response | Semantics |
+| --- | --- | --- |
+| `GetWatermarks` (1) | `Empty` → `GetWatermarksResponse` | Returns the current stage and the absolute window start times as `uint64` fields `wrap_up_mono_ns`, `final_mono_ns` and `over_mono_ns`. Stage precedence is over, final, wrap-up, normal. Unbudgeted calls return the default message. |
+| `TakeNotice` (2) | `Empty` → `TakeNoticeResponse { DeadlineStage stage }` | Atomically takes the newly reached wrap-up or final notice, or returns `UNSPECIFIED` if no notice is due. Over is announced as final and skipped stages are not replayed. |
+| `MarkNotified` (3) | `MarkNotifiedRequest { DeadlineStage stage }` → `Empty` | Advances the session watermark without delivering a notice. Accepts wrap-up, final and over (recorded as final). Other values return `INVALID_ARGUMENT`. |
+
+For example, a headless hook calls `TakeNotice` with the token from its
+`Intercept` request. If it takes wrap-up, the next tool for that session
+receives `UNSPECIFIED` until final. Another session has its own watermark.
+
+#### Subprocess registration and drain
+
+The host offers `hya.native.v3.host.BackgroundJobs` (interface 9, revision 2).
+A bundle calls `Register` to start a supervised direct child. The host
+takes ownership before it returns the job ID, so dropping the reply or
+panicking in the bundle leaves the child under host supervision. The
+command receives an argument vector, inherits the host working directory
+and environment, and uses the null device for its standard streams. Executables used here must supervise their own
+descendants. Jobs are scoped to the bundle generation and survive the
+originating call. Job RPCs accept a zero context token.
+
+On CLI exit, SIGINT, SIGTERM or generation shutdown, the host closes the
+corresponding admission gate, cancels each supervised child and waits to
+reap it. The drain requires no acknowledgement from the bundle.
+
+| Method | Request → response | Semantics |
+| --- | --- | --- |
+| `Register` (4) | `RegisterJobRequest { string program, repeated string args }` → `RegisterJobResponse { uint64 job, uint32 pid }` | Admits and launches one direct child. Closed admission returns `UNAVAILABLE`. An empty program returns `INVALID_ARGUMENT`. |
+| `WaitForCancellation` (5) | `JobRef { uint64 job }` → `Empty` | Waits for a stop request or natural completion. An unknown job returns `NOT_FOUND`. Cancelling the wait leaves the supervisor running. |
+| `Complete` (6) | `JobRef` → `Empty` | Waits for the host to reap the child. An already absent job completes immediately. |
+| `Cancel` (2) | `CancelRequest { uint64 job }` → `CancelResponse { bool signalled }` | Signals a known child and returns whether it existed. The host still waits to reap it. |
+
+For example, register `program = "sleep"` with `args = ["30"]`, then send
+`Cancel` with the returned job ID followed by `Complete` to wait for reaping.
+`Admit` (1) and `Drain` (3) remain reserved for the declarative host-run path
+and currently return `UNIMPLEMENTED`.
 
 ### 3.5 Bytes, attachments and slabs
 

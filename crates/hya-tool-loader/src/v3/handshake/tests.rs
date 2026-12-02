@@ -211,6 +211,7 @@ fn append_only_tables_work_in_both_directions() {
             false,
             BOOTSTRAP_TIMEOUT,
             &[],
+            &mut false,
         )
     }
     .unwrap();
@@ -230,6 +231,7 @@ fn append_only_tables_work_in_both_directions() {
                 false,
                 BOOTSTRAP_TIMEOUT,
                 &[],
+                &mut false,
             )
         },
         Err(V3Failure::TableSize { table: "host", .. }),
@@ -295,5 +297,7 @@ fn reuses_sha256_mapping_after_failed_negotiation() {
     assert_eq!(handle, pinned_library(&payload, digest).unwrap());
 }
 
+#[path = "tests/isolated.rs"]
+mod isolated;
 #[path = "tests/rpc.rs"]
 mod rpc;

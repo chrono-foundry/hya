@@ -1613,6 +1613,7 @@ dependencies = [
  "hya-bundle-tooling",
  "hya-cli-driver-example",
  "hya-engine",
+ "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
  "hya-provider",
@@ -1622,6 +1623,7 @@ dependencies = [
  "hya-server",
  "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "hya-updater",
  "hya-version",
  "hyper",
@@ -1949,6 +1951,8 @@ dependencies = [
  "protoc-bin-vendored",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

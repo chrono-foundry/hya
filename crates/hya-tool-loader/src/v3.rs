@@ -8,6 +8,8 @@ use thiserror::Error;
 use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 
 #[cfg(unix)]
+mod control;
+#[cfg(unix)]
 mod generation;
 #[cfg(unix)]
 mod payload;

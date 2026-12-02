@@ -280,7 +280,7 @@ async fn shutdown_waits_for_reverse_terminal_and_accounts_for_retained_resources
     assert_eq!(bounded(reverse.wait()).await.code, ffi::STATUS_CANCELLED);
     let report = bounded(stopped).await;
     assert_eq!(report.finish_status, Some(ffi::STATUS_OK));
-    assert_eq!(report.leaked_handles, 1);
+    assert_eq!(report.leaked_handles, 0);
     assert_eq!(report.leaked_slabs, 1);
     assert_eq!(slab.bytes(), b"slab");
     assert_eq!(slab.media(), ffi::MEDIA_TEXT);
@@ -609,7 +609,12 @@ async fn declined_finish_keeps_handles_available_to_a_late_native_release() {
     let late_release: unsafe extern "C" fn(u64) =
         unsafe { std::mem::transmute(crate::library::symbol(library, b"late_release\0").unwrap()) };
     unsafe { late_release(id) };
-    assert_eq!(probe.strong_count(), 0);
+    bounded(async {
+        while probe.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -663,4 +668,47 @@ async fn application_error_follows_the_last_frame_at_zero_credit() {
         bounded(loaded.shutdown()).await.finish_status,
         Some(ffi::STATUS_OK)
     );
+}
+
+#[tokio::test]
+async fn panicking_unary_waker_cannot_unwind_through_host_completion() {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct PanickingWaker(Arc<AtomicBool>);
+    impl Wake for PanickingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+            panic!("host terminal waker");
+        }
+    }
+
+    let ready = Arc::new(Notify::new());
+    let release = Arc::clone(&ready);
+    let loaded = load_peer(with_dispatch(Arc::new(move |_, _| {
+        let release = Arc::clone(&release);
+        Box::pin(async move {
+            release.notified().await;
+            Reply::new(ffi::STATUS_OK, vec![])
+        })
+    })));
+    let client = loaded.client();
+    let call = client
+        .invoke(options(1, ffi::ENCODING_PROTOBUF), Payload::default(), None)
+        .unwrap();
+    let mut wait = std::pin::pin!(call.wait());
+    let woke = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(PanickingWaker(Arc::clone(&woke))));
+    assert!(matches!(
+        wait.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    ready.notify_one();
+    bounded(async {
+        while !woke.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(wait.await.code, ffi::STATUS_OK);
+        assert_eq!(loaded.shutdown().await.finish_status, Some(ffi::STATUS_OK));
+    })
+    .await;
 }

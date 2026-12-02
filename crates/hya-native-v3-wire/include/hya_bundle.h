@@ -70,10 +70,15 @@ extern "C" {
 #define HYA_V3_EXTENSION_REGISTRY_INVOKE_HOOK 4
 #define HYA_V3_INTERFACE_DEADLINE_SERVICE 8
 #define HYA_V3_DEADLINE_SERVICE_GET_WATERMARKS 1
+#define HYA_V3_DEADLINE_SERVICE_TAKE_NOTICE 2
+#define HYA_V3_DEADLINE_SERVICE_MARK_NOTIFIED 3
 #define HYA_V3_INTERFACE_BACKGROUND_JOBS 9
 #define HYA_V3_BACKGROUND_JOBS_ADMIT 1
 #define HYA_V3_BACKGROUND_JOBS_CANCEL 2
 #define HYA_V3_BACKGROUND_JOBS_DRAIN 3
+#define HYA_V3_BACKGROUND_JOBS_REGISTER 4
+#define HYA_V3_BACKGROUND_JOBS_WAIT_FOR_CANCELLATION 5
+#define HYA_V3_BACKGROUND_JOBS_COMPLETE 6
 #define HYA_V3_INTERFACE_BUSY_LEASES 10
 #define HYA_V3_BUSY_LEASES_ACQUIRE 1
 #define HYA_V3_BUSY_LEASES_RELEASE 2
@@ -225,6 +230,8 @@ typedef struct hya_v3_call_header {
 /* Callbacks can run inline or on any thread. All frame callbacks return
  * before the single terminal callback starts. Response slices last through
  * the receiving callback. Request slices and token last through completion.
+ * Callbacks enqueue work and return without waiting for I/O or an executor.
+ * Rust entry points catch unwinds and C++ entry points catch exceptions.
  * A caught panic or exception completes INTERNAL with bundle identity. */
 typedef void (*hya_v3_frame_fn)(void *user, uint64_t call_id,
     hya_v3_bytes_t frame, const hya_v3_attachments_t *attachments);
