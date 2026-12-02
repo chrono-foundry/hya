@@ -7,10 +7,14 @@ import "google/protobuf/descriptor.proto";
 // Dispatch assignments are permanent and independent of declaration order.
 extend google.protobuf.ServiceOptions {
   uint32 interface_id = 53000;
+  // Omitted for the initial revision (1).
+  uint32 interface_revision = 53001;
 }
 
 extend google.protobuf.MethodOptions {
   uint32 method_id = 53000;
+  // Omitted for methods introduced in revision 1.
+  uint32 introduced_in = 53001;
 }
 
 enum Encoding {

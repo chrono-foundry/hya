@@ -17,7 +17,7 @@ mod payload;
 mod rpc;
 
 #[cfg(unix)]
-pub use generation::{ShutdownReport, V3Client};
+pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]
 pub use payload::{Attachment, Payload, Slab};
 #[cfg(unix)]

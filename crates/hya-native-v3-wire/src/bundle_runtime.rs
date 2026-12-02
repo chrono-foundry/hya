@@ -6,16 +6,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::ffi::*;
 use crate::panic::{contain, contain_future};
+use crate::rpc::{CallError, Encoded, FrameBatch, Method, Packet, WireMessage};
 use crate::wire::handshake::Concurrency;
 
 /// Application dispatch, including the bundle's Describe and Negotiate handlers.
@@ -42,6 +44,10 @@ pub struct Response {
     pub message: String,
     /// Encoded payload.
     pub payload: Vec<u8>,
+    /// Out-of-band response data in table order.
+    pub attachments: Vec<AttachmentData>,
+    /// Encoded error detail.
+    pub detail: Vec<u8>,
 }
 
 impl Response {
@@ -51,6 +57,8 @@ impl Response {
             code,
             message: String::new(),
             payload: Vec::new(),
+            attachments: Vec::new(),
+            detail: Vec::new(),
         }
     }
 
@@ -70,6 +78,43 @@ impl Response {
     }
 }
 
+impl From<Result<Encoded<AttachmentData>, CallError>> for Response {
+    fn from(result: Result<Encoded<AttachmentData>, CallError>) -> Self {
+        match result {
+            Ok(packet) => Self {
+                attachments: packet.attachments,
+                ..Self::ok(packet.message)
+            },
+            Err(CallError {
+                code,
+                message,
+                detail,
+            }) => Self {
+                message,
+                detail,
+                ..Self::status(code)
+            },
+        }
+    }
+}
+
+impl From<Response> for Result<Encoded<AttachmentData>, CallError> {
+    fn from(reply: Response) -> Self {
+        if reply.code == STATUS_OK {
+            Ok(Packet {
+                message: reply.payload,
+                attachments: reply.attachments,
+            })
+        } else {
+            Err(CallError {
+                code: reply.code,
+                message: reply.message,
+                detail: reply.detail,
+            })
+        }
+    }
+}
+
 /// Header values carried into reverse calls.
 #[derive(Clone, Copy)]
 pub struct Context {
@@ -84,6 +129,7 @@ pub struct Context {
 }
 
 /// An attachment copied from incoming storage.
+#[derive(Debug)]
 pub struct AttachmentData {
     /// Wire media tag.
     pub media: u32,
@@ -108,6 +154,14 @@ pub struct Request<'call> {
 }
 
 impl Request<'_> {
+    /// Move the encoded input and attachment table into a generated dispatcher.
+    pub fn take_packet(&mut self) -> Encoded<AttachmentData> {
+        Packet {
+            message: std::mem::take(&mut self.payload),
+            attachments: std::mem::take(&mut self.attachments),
+        }
+    }
+
     /// Observe advisory cancellation.
     pub async fn cancelled(&self) {
         self.call.cancel.cancelled().await;
@@ -116,6 +170,30 @@ impl Request<'_> {
     /// Send a frame after acquiring credit. Successful dispatch must await
     /// every frame before returning a terminal reply.
     pub async fn frame(&mut self, count: u64, payload: &[u8]) -> Result<(), StatusCode> {
+        self.send_frame(count, payload, &[]).await
+    }
+
+    /// Encode and send a batch after the caller grants its item credits.
+    pub async fn send_typed_frame<M: WireMessage>(
+        &mut self,
+        batch: FrameBatch<M, AttachmentData>,
+    ) -> Result<(), CallError> {
+        let batch = batch.encode(self.context.encoding)?;
+        self.send_frame(
+            batch.items.get(),
+            &batch.packet.message,
+            &batch.packet.attachments,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn send_frame(
+        &mut self,
+        count: u64,
+        payload: &[u8],
+        attachments: &[AttachmentData],
+    ) -> Result<(), StatusCode> {
         let frame = self.call.callback.frame.ok_or(STATUS_FAILED_PRECONDITION)?;
         if count == 0 {
             return Err(STATUS_INVALID_ARGUMENT);
@@ -136,12 +214,12 @@ impl Request<'_> {
             } {
                 let user = self.call.callback.user;
                 let id = self.call.id;
+                let descriptors = borrowed_attachments(attachments);
+                let table = attachment_table(&descriptors);
                 unsafe {
                     match frame {
-                        FrameCallback::Legacy(cb) => cb(user, id, bytes(payload), ptr::null()),
-                        FrameCallback::Counted(cb) => {
-                            cb(user, id, bytes(payload), ptr::null(), count)
-                        }
+                        FrameCallback::Legacy(cb) => cb(user, id, bytes(payload), &table),
+                        FrameCallback::Counted(cb) => cb(user, id, bytes(payload), &table, count),
                     }
                 }
                 return Ok(());
@@ -163,6 +241,67 @@ impl Request<'_> {
         }
     }
 
+    /// Issue a generated host method with the originating deadline and scope.
+    pub async fn call_host_typed<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, AttachmentData>,
+    ) -> Result<Packet<O, AttachmentData>, CallError> {
+        method
+            .call(self.context.encoding, request, |id, packet| async move {
+                // SAFETY: the reverse call is scoped to the live request.
+                unsafe {
+                    self.host
+                        .call_packet(self.context, id.interface, id.method, packet)
+                        .await
+                }
+                .into()
+            })
+            .await
+    }
+
+    /// Issue a typed counted reverse call. Deliver frames on the bundle
+    /// executor and add the item credits returned by each callback.
+    pub async fn call_host_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, AttachmentData>,
+        initial_credits: NonZeroU64,
+        mut on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
+    ) -> Result<Packet<O, AttachmentData>, CallError> {
+        let counted = self.host.counted.ok_or(STATUS_UNIMPLEMENTED)?;
+        let context = self.context;
+        let (send, mut frames) = mpsc::unbounded_channel();
+        // SAFETY: the request keeps the host table live for this reverse call.
+        let (mut pending, terminal) = unsafe {
+            self.host.start_call(
+                context,
+                method.id.interface,
+                method.id.method,
+                request.encode(context.encoding)?,
+                Some((counted, send)),
+            )
+        }?;
+
+        let grant = |credits| {
+            // SAFETY: pending belongs to this request and its live host table.
+            match unsafe { (counted.grant)(self.host.ctx, pending.token, credits) } {
+                // Terminal or cancelled calls can race a grant. Use their terminal reply.
+                STATUS_OK | STATUS_NOT_FOUND | STATUS_CANCELLED => Ok(()),
+                code => Err(CallError::from(code)),
+            }
+        };
+        grant(initial_credits.get())?;
+        while let Some(frame) = frames.recv().await {
+            let extra = on_frame(frame?.decode(context.encoding)?);
+            if extra != 0 {
+                grant(extra)?;
+            }
+        }
+        Result::<Encoded<AttachmentData>, CallError>::from(pending.reply(terminal).await)?
+            .decode(context.encoding)
+    }
+
     /// Get the host endpoint for an explicitly tracked background job.
     pub fn host(&self) -> Host {
         self.host
@@ -176,7 +315,15 @@ pub struct Host {
     call: CallFn,
     cancel: Option<CancelFn>,
     release: Option<ReleaseBatchBufFn>,
+    counted: Option<CountedHost>,
     bundle_id: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct CountedHost {
+    invoke: InvokeFn,
+    grant: GrantFn,
+    cancel: CancelCallFn,
 }
 
 // SAFETY: the ABI keeps the host context live and its slots callable on any
@@ -196,57 +343,92 @@ impl Host {
         method: u32,
         payload: Vec<u8>,
     ) -> Response {
+        unsafe {
+            self.call_packet(context, interface, method, Packet::new(payload))
+                .await
+        }
+    }
+
+    async unsafe fn call_packet(
+        self,
+        context: Context,
+        interface: u32,
+        method: u32,
+        packet: Encoded<AttachmentData>,
+    ) -> Response {
+        match unsafe { self.start_call(context, interface, method, packet, None) } {
+            Ok((mut pending, terminal)) => pending.reply(terminal).await,
+            Err(code) => Response::status(code),
+        }
+    }
+
+    unsafe fn start_call(
+        self,
+        context: Context,
+        interface: u32,
+        method: u32,
+        packet: Encoded<AttachmentData>,
+        stream: Option<(CountedHost, ReverseFrames)>,
+    ) -> Result<(ReverseCancel, oneshot::Receiver<Response>), StatusCode> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         #[allow(deprecated)] // Keep the workspace MSRV.
-        let Ok(id) =
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        else {
-            return Response::status(STATUS_RESOURCE_EXHAUSTED);
-        };
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| STATUS_RESOURCE_EXHAUSTED)?;
         let (send, received) = oneshot::channel();
+        let (counted, frames) = stream.unzip();
+        let descriptors = borrowed_attachments(&packet.attachments);
+        let request = Box::new(Reverse {
+            id,
+            host: self,
+            packet,
+            descriptors,
+            send,
+            frames,
+        });
+        let header = CallHeader {
+            struct_size: CALL_HEADER_V3_0_SIZE as u32,
+            call_id: id,
+            interface_id: interface,
+            method_id: method,
+            encoding: context.encoding,
+            deadline_mono_ns: context.deadline_mono_ns,
+            budget_ns: context.budget_ns,
+            context_token: context.context_token,
+            request: bytes(&request.packet.message),
+            attachments: attachment_table(&request.descriptors),
+        };
+        let user = Box::into_raw(request).cast();
         let mut pending = ReverseCancel {
             host: self,
+            cancel: self.cancel,
             token: 0,
         };
-        {
-            let request = Box::new(Reverse {
-                id,
-                host: self,
-                payload,
-                send,
-            });
-            let header = CallHeader {
-                struct_size: CALL_HEADER_V3_0_SIZE as u32,
-                call_id: id,
-                interface_id: interface,
-                method_id: method,
-                encoding: context.encoding,
-                deadline_mono_ns: context.deadline_mono_ns,
-                budget_ns: context.budget_ns,
-                context_token: context.context_token,
-                request: bytes(&request.payload),
-                attachments: Attachments {
-                    ptr: ptr::null(),
-                    len: 0,
-                },
-            };
-            unsafe {
+        // The terminal callback owns the request and releases it after all frames.
+        unsafe {
+            if let Some(counted) = counted {
+                pending.token = id;
+                pending.cancel = Some(counted.cancel);
+                (counted.invoke)(
+                    self.ctx,
+                    &header,
+                    reverse_complete,
+                    user,
+                    Some(reverse_frame),
+                );
+            } else {
                 (self.call)(
                     self.ctx,
                     &header,
                     reverse_complete,
-                    Box::into_raw(request).cast(),
+                    user,
                     None,
                     &mut pending.token,
                 );
             }
         }
-        let response = received
-            .await
-            .unwrap_or_else(|_| Response::status(STATUS_INTERNAL));
-        pending.token = 0;
-        response
+        Ok((pending, received))
     }
 
     fn log_panic(self, message: &str, log: Option<LogFn>) {
@@ -264,23 +446,88 @@ impl Host {
     }
 }
 
+type ReverseFrames = mpsc::UnboundedSender<Result<FrameBatch<Vec<u8>, AttachmentData>, CallError>>;
+
 struct Reverse {
     id: u64,
     host: Host,
-    payload: Vec<u8>,
+    packet: Encoded<AttachmentData>,
+    descriptors: Vec<Attachment>,
     send: oneshot::Sender<Response>,
+    frames: Option<ReverseFrames>,
 }
 
 struct ReverseCancel {
     host: Host,
+    cancel: Option<CancelFn>,
     token: Cancel,
+}
+
+impl ReverseCancel {
+    async fn reply(&mut self, terminal: oneshot::Receiver<Response>) -> Response {
+        let response = terminal
+            .await
+            .unwrap_or_else(|_| Response::status(STATUS_INTERNAL));
+        self.token = 0;
+        response
+    }
 }
 
 impl Drop for ReverseCancel {
     fn drop(&mut self) {
-        if let Some(cancel) = self.host.cancel.filter(|_| self.token != 0) {
+        if let Some(cancel) = self.cancel.filter(|_| self.token != 0) {
             unsafe { cancel(self.host.ctx, self.token) };
         }
+    }
+}
+
+unsafe extern "C" fn reverse_frame(
+    user: *mut c_void,
+    id: u64,
+    frame: Bytes,
+    attachments: *const Attachments,
+    items: u64,
+) {
+    // The host serializes frames before terminal completion, which frees user.
+    let request = unsafe { &*user.cast::<Reverse>() };
+    if let Some(frames) = &request.frames {
+        let batch = contain(request.host.bundle_id, || {
+            let attachments = unsafe { receive_optional_attachments(attachments, request.host) };
+            match (
+                unsafe { slice(frame.ptr, frame.len) },
+                attachments,
+                NonZeroU64::new(items),
+            ) {
+                (Some(message), Some(attachments), Some(items)) if id == request.id => {
+                    Ok(FrameBatch {
+                        items,
+                        packet: Packet {
+                            message: message.to_vec(),
+                            attachments,
+                        },
+                    })
+                }
+                _ => Err(STATUS_DATA_LOSS.into()),
+            }
+        })
+        .unwrap_or_else(|message| {
+            Err(CallError {
+                code: STATUS_INTERNAL,
+                message,
+                detail: Vec::new(),
+            })
+        });
+        let _ = contain(request.host.bundle_id, || frames.send(batch));
+    }
+}
+
+unsafe fn receive_optional_attachments(
+    attachments: *const Attachments,
+    host: Host,
+) -> Option<Vec<AttachmentData>> {
+    match unsafe { attachments.as_ref() } {
+        Some(table) => unsafe { receive_attachments(*table, host) },
+        None => Some(Vec::new()),
     }
 }
 
@@ -293,17 +540,19 @@ unsafe extern "C" fn reverse_complete(
 ) {
     let request = unsafe { Box::from_raw(user.cast::<Reverse>()) };
     let result = contain(request.host.bundle_id, || {
-        if let Some(attachments) = unsafe { attachments.as_ref() } {
-            let _ = unsafe { receive_attachments(*attachments, request.host) };
-        }
+        let attachments = unsafe { receive_optional_attachments(attachments, request.host) };
         let status = unsafe { status.as_ref() };
         let view = unsafe { slice(response.ptr, response.len) };
-        match (status, view) {
-            (Some(status), Some(payload)) if id == request.id => Response {
+        match (status, view, attachments) {
+            (Some(status), Some(payload), Some(attachments)) if id == request.id => Response {
                 code: status.code,
                 message: unsafe { slice(status.message.ptr, status.message.len) }
                     .map_or_else(String::new, |s| String::from_utf8_lossy(s).into_owned()),
                 payload: payload.to_vec(),
+                attachments,
+                detail: unsafe { slice(status.detail.ptr, status.detail.len) }
+                    .unwrap_or_default()
+                    .to_vec(),
             },
             _ => Response::status(STATUS_DATA_LOSS),
         }
@@ -337,17 +586,11 @@ impl Callback {
         let status = Status {
             code: response.code,
             message: bytes(response.message.as_bytes()),
-            detail: EMPTY,
+            detail: bytes(&response.detail),
         };
-        unsafe {
-            (self.complete)(
-                self.user,
-                id,
-                &status,
-                bytes(&response.payload),
-                ptr::null(),
-            )
-        };
+        let descriptors = borrowed_attachments(&response.attachments);
+        let table = attachment_table(&descriptors);
+        unsafe { (self.complete)(self.user, id, &status, bytes(&response.payload), &table) };
     }
 }
 
@@ -391,7 +634,23 @@ pub unsafe fn enter(
         return STATUS_FAILED_PRECONDITION;
     };
     let log = unsafe { (*host).log };
+    // cancel_call is the last counted slot. A shorter host can still serve unary calls.
+    let counted = if (unsafe { (*host).struct_size } as usize)
+        >= core::mem::offset_of!(HostTable, cancel_call) + size_of::<Option<CancelCallFn>>()
+    {
+        match unsafe { ((*host).invoke, (*host).grant, (*host).cancel_call) } {
+            (Some(invoke), Some(grant), Some(cancel)) => Some(CountedHost {
+                invoke,
+                grant,
+                cancel,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let host = Host {
+        counted,
         ctx: unsafe { (*host).ctx },
         call: call_host,
         cancel: unsafe { (*host).cancel },
@@ -651,6 +910,27 @@ unsafe extern "C" fn finish(ctx: *mut c_void) -> StatusCode {
     .unwrap_or(STATUS_INTERNAL)
 }
 
+// The message owner keeps these borrowed descriptors and their backing bytes
+// alive together through completion (requests) or callback return (replies).
+fn borrowed_attachments(attachments: &[AttachmentData]) -> Vec<Attachment> {
+    attachments
+        .iter()
+        .map(|data| Attachment {
+            kind: ATTACHMENT_BORROWED,
+            bytes: bytes(&data.bytes),
+            slab_id: 0,
+            media: data.media,
+        })
+        .collect()
+}
+
+fn attachment_table(descriptors: &[Attachment]) -> Attachments {
+    Attachments {
+        ptr: descriptors.as_ptr(),
+        len: descriptors.len(),
+    }
+}
+
 unsafe fn receive_attachments(attachments: Attachments, host: Host) -> Option<Vec<AttachmentData>> {
     struct Release(Attachments, Host);
     impl Drop for Release {
@@ -745,9 +1025,12 @@ mod tests {
                 call: unused_call,
                 cancel: None,
                 release: None,
+                counted: None,
                 bundle_id: "acme/waker",
             },
-            payload: vec![],
+            packet: Packet::default(),
+            descriptors: Vec::new(),
+            frames: None,
             send,
         });
         let mut receive = std::pin::pin!(receive);

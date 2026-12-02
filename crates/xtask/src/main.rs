@@ -4,6 +4,7 @@
 mod abi_lock;
 mod boundary;
 mod gen_api;
+mod gen_native;
 mod gen_plugin;
 mod gen_relay;
 mod gen_schemas;
@@ -42,6 +43,8 @@ const TASKS: &[(&str, Task)] = &[
     ("stage-bun-programs", release_staging::run_bun_programs),
     ("release-rehearsal", release_rehearsal::run),
     ("gen-api", gen_api::run),
+    ("gen-native", gen_native::run),
+    ("check-native", gen_native::run_check),
     ("gen-relay", gen_relay::run),
     ("gen-schemas", gen_schemas::run),
     ("gen-plugin", gen_plugin::run),

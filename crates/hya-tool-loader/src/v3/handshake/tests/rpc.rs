@@ -712,3 +712,135 @@ async fn panicking_unary_waker_cannot_unwind_through_host_completion() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn generated_bundle_calls_round_trip_with_plain_c_and_report_unknown_methods() {
+    use hya_native_v3_wire::{dispatch::bundle::tool, rpc::Packet, wire::bundle};
+    use wire::tool_result::Outcome;
+
+    let loaded = load_peer(with_dispatch(Arc::new(|_, _| {
+        Box::pin(async { panic!("unexpected reverse call") })
+    })));
+    let client = loaded.client();
+    let wide = 9_007_199_254_740_993;
+    let raw_json = br#"{ "n": 900719925474099312345 }"#;
+    for encoding in [ffi::ENCODING_PROTOBUF, ffi::ENCODING_PROTOJSON] {
+        let mut request = Packet::new(bundle::SubmitBatchRequest {
+            handle: wide,
+            ..Default::default()
+        });
+        for (operation_id, media, data) in [
+            ("a", ffi::MEDIA_JSON, raw_json.as_slice()),
+            ("b", ffi::MEDIA_TEXT, b"hello"),
+        ] {
+            let arguments = request
+                .attach(Attachment::Bytes {
+                    media,
+                    data: data.to_vec(),
+                })
+                .unwrap();
+            request.message.calls.push(bundle::ToolBatchItem {
+                operation_id: operation_id.into(),
+                call: Some(wire::ToolInvocation {
+                    arguments: Some(arguments),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let reply = bounded(client.call(tool::SUBMIT_BATCH, options(0, encoding), request))
+            .await
+            .unwrap();
+        for (i, (media, bytes)) in [
+            (ffi::MEDIA_TEXT, b"hello".as_slice()),
+            (ffi::MEDIA_JSON, raw_json),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = reply.message.completions[i].result.as_ref().unwrap();
+            assert_eq!(result.time_millis, Some(wide + i as u64));
+            let Some(Outcome::Output(reference)) = result.outcome.as_ref() else {
+                panic!("missing reply attachment");
+            };
+            let Attachment::Bytes {
+                media: actual,
+                data,
+            } = reply.attachment(reference).unwrap()
+            else {
+                panic!("expected borrowed attachment");
+            };
+            assert_eq!((*actual, data.as_slice()), (media, bytes));
+        }
+        let error = bounded(client.call(
+            tool::CANCEL_OPERATION,
+            options(0, encoding),
+            Packet::new(bundle::CancelOperationRequest {
+                handle: wide,
+                operation_id: "a".into(),
+            }),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ffi::STATUS_UNIMPLEMENTED);
+    }
+    assert_eq!(
+        bounded(loaded.shutdown()).await.finish_status,
+        Some(ffi::STATUS_OK)
+    );
+}
+
+#[tokio::test]
+async fn revision_one_dispatch_rejects_a_revision_two_method_before_decoding() {
+    use hya_native_v3_wire::{dispatch::host::background_jobs, rpc::Packet};
+
+    struct RevisionOne;
+    impl background_jobs::Handler<(), ()> for RevisionOne {}
+
+    assert_eq!(background_jobs::REGISTER.id.since, 2);
+    let encoding = ffi::ENCODING_PROTOJSON;
+    let error = background_jobs::REGISTER
+        .call(
+            encoding,
+            Packet::new(wire::host::RegisterJobRequest::default()),
+            |address, _| {
+                background_jobs::dispatch(
+                    &RevisionOne,
+                    &(),
+                    1,
+                    address.method,
+                    encoding,
+                    Packet::new(b"malformed json".to_vec()),
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ffi::STATUS_UNIMPLEMENTED);
+}
+
+#[tokio::test]
+async fn revision_one_deadline_dispatch_rejects_revision_two_methods() {
+    use hya_native_v3_wire::{dispatch::host::deadline_service, rpc::Packet};
+
+    struct RevisionOne;
+    impl deadline_service::Handler<(), ()> for RevisionOne {}
+
+    for method in [
+        deadline_service::TAKE_NOTICE.id,
+        deadline_service::MARK_NOTIFIED.id,
+    ] {
+        assert_eq!(method.since, 2);
+        let error = deadline_service::dispatch(
+            &RevisionOne,
+            &(),
+            1,
+            method.method,
+            ffi::ENCODING_PROTOJSON,
+            Packet::new(b"malformed json".to_vec()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ffi::STATUS_UNIMPLEMENTED);
+    }
+}

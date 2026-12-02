@@ -795,7 +795,8 @@ fn independent_c_bundle_transfers_slab_and_drains_conduit() {
     use std::{ffi::CString, os::unix::ffi::OsStrExt, path::Path, process::Command};
 
     let crate_path = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = std::env::temp_dir().join(format!("hya-abi-v3-ffi-{}.so", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("hya-abi-v3-ffi.so");
     let build = Command::new("cc")
         .args([
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
@@ -815,7 +816,6 @@ fn independent_c_bundle_transfers_slab_and_drains_conduit() {
 
     let path = CString::new(output.as_os_str().as_bytes()).unwrap();
     let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    std::fs::remove_file(output).unwrap();
     assert!(!library.is_null());
     let drive = unsafe { libc::dlsym(library, c"drive_v3".as_ptr()) };
     assert!(!drive.is_null());

@@ -19,6 +19,7 @@ clap = { workspace = true }
 eventsource-stream = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
+heck = "0.5"
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
@@ -35,6 +36,7 @@ libc = { workspace = true }
 pbjson-build = { workspace = true }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { workspace = true }
+prost-build = { workspace = true }
 prost-types = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 reqwest = { workspace = true }

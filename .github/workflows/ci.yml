@@ -154,6 +154,8 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           cargo test --locked -p xtask --bin xtask sdk_is_deterministic_and_matches_manifest
+          # Uses the vendored protoc, which the archive-only test job lacks.
+          cargo test --locked -p xtask --bin xtask -- gen_native::tests
           cargo test --locked -p hya-bundle-tooling --lib native_registry_and_git_source_builds_use_the_released_sdk
       - name: generated v2 API drift check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
@@ -170,6 +172,23 @@ jobs:
       - name: native ABI contract lock check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: target/debug/xtask check-abi
+      - name: native ABI v3 descriptor compatibility
+        if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
+        env:
+          NATIVE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$NATIVE_BASE_SHA" && "$NATIVE_BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            if ! git cat-file -e "$NATIVE_BASE_SHA^{commit}"; then
+              git fetch --no-tags --depth=1 origin "$NATIVE_BASE_SHA"
+            fi
+            if git cat-file -e "$NATIVE_BASE_SHA:proto/hya/native/v3/descriptor.lock" 2>/dev/null; then
+              target/debug/xtask check-native --baseline "$NATIVE_BASE_SHA"
+              exit
+            fi
+          fi
+          target/debug/xtask check-native
       - name: stage prebuilt binaries
         shell: bash
         run: |
@@ -230,7 +249,7 @@ jobs:
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst" \
             --workspace-remap . \
             --profile ci \
-            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(sdk_is_deterministic_and_matches_manifest)'
+            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(sdk_is_deterministic_and_matches_manifest) and not (package(xtask) and test(/^(gen_native)::tests::/))'
 
   e2e:
     needs: [changes, build-bin]

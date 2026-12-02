@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [package.metadata.hya]
-version-reference = "hya"
+version-reference = "abi"
 
 [lints]
 workspace = true
@@ -16,20 +16,15 @@ workspace = true
 pbjson.workspace = true
 prost.workspace = true
 serde.workspace = true
-
-[build-dependencies]
-heck = "0.5"
-pbjson-build.workspace = true
-prost.workspace = true
-prost-build.workspace = true
-protoc-bin-vendored.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 hya-runtime-abi.workspace = true
 libc.workspace = true
 prost-types.workspace = true
-serde_json.workspace = true
+tempfile = "3"
 
 [features]
 bundle-runtime = ["dep:tokio", "dep:tokio-util"]

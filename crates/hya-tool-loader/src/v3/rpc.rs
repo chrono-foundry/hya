@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{future::Future, pin::Pin, ptr};
@@ -7,6 +8,7 @@ use std::{future::Future, pin::Pin, ptr};
 use hya_native_v3_wire::{
     handles::{HandleIdentity, HandleTable},
     panic::{contain, contain_future},
+    rpc::{CallError, FrameBatch, WireMessage},
 };
 use hya_proto::SessionId;
 
@@ -73,6 +75,41 @@ impl Reply {
     }
 }
 
+impl From<Result<Payload, CallError>> for Reply {
+    fn from(result: Result<Payload, CallError>) -> Self {
+        match result {
+            Ok(payload) => Self {
+                payload,
+                ..Self::status(ffi::STATUS_OK)
+            },
+            Err(CallError {
+                code,
+                message,
+                detail,
+            }) => Self {
+                code,
+                message,
+                detail,
+                payload: Payload::default(),
+            },
+        }
+    }
+}
+
+impl From<Reply> for Result<Payload, CallError> {
+    fn from(reply: Reply) -> Self {
+        if reply.code == ffi::STATUS_OK {
+            Ok(reply.payload)
+        } else {
+            Err(CallError {
+                code: reply.code,
+                message: reply.message,
+                detail: reply.detail,
+            })
+        }
+    }
+}
+
 /// A stream delivery with its charge in item credits.
 #[derive(Debug)]
 pub struct Frame {
@@ -82,6 +119,21 @@ pub struct Frame {
     pub item_count: u64,
     /// Encoded batch and attachments.
     pub payload: Payload,
+}
+
+impl Frame {
+    /// Decode a received counted stream batch using the call encoding.
+    pub fn decode<M: WireMessage>(
+        self,
+        encoding: u32,
+    ) -> Result<FrameBatch<M, super::Attachment>, CallError> {
+        let items = NonZeroU64::new(self.item_count).ok_or(ffi::STATUS_INVALID_ARGUMENT)?;
+        FrameBatch {
+            items,
+            packet: self.payload,
+        }
+        .decode(encoding)
+    }
 }
 
 /// Runs on the host executor after FFI admission. Implementations must await
@@ -232,6 +284,16 @@ impl Incoming {
             }
             changed.await;
         }
+    }
+
+    /// Encode and send a batch after the caller grants its item credits.
+    pub async fn send_typed_frame<M: WireMessage>(
+        &self,
+        batch: FrameBatch<M, super::Attachment>,
+    ) -> Result<(), CallError> {
+        let batch = batch.encode(self.options.encoding)?;
+        self.send_frame(batch.items.get(), batch.packet).await?;
+        Ok(())
     }
 
     /// Wait for enough item credits, then deliver one frame batch. Errors are
@@ -982,7 +1044,7 @@ unsafe fn receive(
         ptr: ptr::null(),
         len: 0,
     });
-    unsafe { Payload::receive(message, descriptors, slabs) }
+    unsafe { super::payload::receive(message, descriptors, slabs) }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

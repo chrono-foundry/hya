@@ -19,6 +19,6 @@ pub use v2_tools::{
 pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};
 #[cfg(unix)]
 pub use v3::{
-    Attachment, Call, CallOptions, Frame, HostDispatch, HostRpc, Incoming, Payload, Reply,
-    ShutdownReport, Slab, V3Client, load_bundle_v3_with_host,
+    Attachment, Call, CallOptions, CountedCall, Frame, HostDispatch, HostRpc, Incoming, Payload,
+    Reply, ShutdownReport, Slab, V3Client, load_bundle_v3_with_host,
 };

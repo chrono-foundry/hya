@@ -929,6 +929,7 @@ enum DeadlineStage {
 // Stage watermarks use the same monotonic clock as the C header.
 service DeadlineService {
   option (hya.native.v3.interface_id) = 8;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc GetWatermarks(Empty) returns (GetWatermarksResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -936,10 +937,12 @@ service DeadlineService {
 
   rpc TakeNotice(Empty) returns (TakeNoticeResponse) {
     option (hya.native.v3.method_id) = 2;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc MarkNotified(MarkNotifiedRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 3;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 
@@ -961,6 +964,7 @@ message GetWatermarksResponse {
 // The host owns admission, cancellation and CLI-exit draining for yielded work.
 service BackgroundJobs {
   option (hya.native.v3.interface_id) = 9;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Admit(AdmitRequest) returns (AdmitResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -977,14 +981,17 @@ service BackgroundJobs {
   // Atomically admit and start a host-supervised direct child.
   rpc Register(RegisterJobRequest) returns (RegisterJobResponse) {
     option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc WaitForCancellation(JobRef) returns (Empty) {
     option (hya.native.v3.method_id) = 5;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc Complete(JobRef) returns (Empty) {
     option (hya.native.v3.method_id) = 6;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 

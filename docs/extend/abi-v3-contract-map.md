@@ -12,12 +12,10 @@ numbers are defined in `crates/hya-native-v3-wire/include/hya_bundle.h` and
 Compile a C11 or C++17 bundle against `hya_bundle.h`. A Rust host or bundle can
 use `hya-native-v3-wire` for the C layouts, compiled messages and dispatch
 constants. Run `cargo test -p hya-native-v3-wire` to check the C layout and
-the protobuf and protojson encodings. To refresh the standalone header after
-adding a service or method, run:
-
-```sh
-HYA_NATIVE_V3_UPDATE_HEADER=1 cargo check -p hya-native-v3-wire
-```
+both encodings. Regenerate the header and Rust bindings with
+`cargo run -p xtask -- gen-native` after adding a service or method. See
+[Native ABI v3 service bindings](native-v3-services.md) for typed calls,
+dispatchers, and descriptor lock checks.
 
 For example, a bundle that read an entire projection to render the latest
 20 messages can require `hya.native.v3.host.SessionStore` revision 1. After
@@ -52,9 +50,9 @@ interfaces and encoding. Interface names in negotiation are the fully
 qualified protobuf service names. Every service and method has a nonzero
 custom option, `hya.native.v3.interface_id` or `hya.native.v3.method_id`.
 The initial revision of each interface is 1. A method ID is local to its
-interface. IDs and field numbers remain assigned across revisions. The
-build compiles the descriptor set with vendored `protoc`, emits Rust IDs,
-and checks the IDs in the C header against those options.
+interface. IDs and field numbers remain assigned across revisions.
+`gen-native` compiles the descriptor set with vendored `protoc` and emits the
+Rust and C dispatch bindings. `check-native` checks their freshness.
 
 | Package below `hya.native.v3` | File | Contract |
 | --- | --- | --- |
@@ -72,7 +70,10 @@ preserve the original UTF-8 bytes, including numbers of arbitrary
 precision. Text and opaque payloads carry their own media tags. OS paths in
 the schema use raw `bytes`, base64-encoded in protojson. Canonical protojson
 represents 64-bit integers as decimal strings and readers ignore unknown
-fields. The C status uses gRPC numbering. Optional `ErrorDetail` supplies
+fields. Older protojson readers reject unknown enum names in existing
+fields, so existing enums cannot gain variants. Define a new enum with a
+new field or method when the vocabulary needs to grow. The C status uses
+gRPC numbering. Optional `ErrorDetail` supplies
 the original error domain and reason, including a stale-fence reason on a
 precondition failure and a sequence conflict reason on an aborted append.
 The reducer's resident-memory metric uses the source field

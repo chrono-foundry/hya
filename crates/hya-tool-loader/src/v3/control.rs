@@ -20,12 +20,12 @@ pub(super) const INTERFACES: [(&str, u32, u32); 2] = [
     (
         "hya.native.v3.host.DeadlineService",
         dispatch::INTERFACE_DEADLINE_SERVICE,
-        2,
+        dispatch::host::deadline_service::REVISION,
     ),
     (
         "hya.native.v3.host.BackgroundJobs",
         dispatch::INTERFACE_BACKGROUND_JOBS,
-        2,
+        dispatch::host::background_jobs::REVISION,
     ),
 ];
 
