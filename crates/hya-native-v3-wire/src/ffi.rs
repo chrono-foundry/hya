@@ -10,6 +10,12 @@ pub type Handle = u64;
 /// C type `hya_v3_cancel_t`.
 pub type Cancel = Handle;
 
+/// C type `hya_v3_conduit_handle_t`.
+pub type ConduitHandle = Handle;
+
+/// C type `hya_v3_conduit_delivery_class_t`.
+pub type ConduitDeliveryClass = u32;
+
 /// C constant `HYA_V3_ABI_MAJOR`.
 pub const ABI_MAJOR: u32 = 3;
 
@@ -64,6 +70,12 @@ pub const STATUS_DATA_LOSS: u32 = 15;
 /// C constant `HYA_V3_STATUS_UNAUTHENTICATED`.
 pub const STATUS_UNAUTHENTICATED: u32 = 16;
 
+/// Conduit push accepted a prefix and armed a capacity edge.
+pub const STATUS_TRY_AGAIN: u32 = 17;
+
+/// The conduit is closed.
+pub const STATUS_CLOSED: u32 = 18;
+
 /// C constant `HYA_V3_ENCODING_PROTOBUF`.
 pub const ENCODING_PROTOBUF: u32 = 1;
 
@@ -105,6 +117,9 @@ pub const CONDUIT_READABLE: u32 = 1;
 
 /// C constant `HYA_V3_CONDUIT_WRITABLE`.
 pub const CONDUIT_WRITABLE: u32 = 2;
+
+/// C constant `HYA_V3_CONDUIT_CLOSED`.
+pub const CONDUIT_CLOSED: u32 = 3;
 
 /// C constant `HYA_V3_CONDUIT_RECORD_DATA`.
 pub const CONDUIT_RECORD_DATA: u32 = 1;
@@ -281,6 +296,76 @@ pub struct ConduitCloseResult {
     pub undelivered_lossless: u64,
 }
 
+/// C layout `hya_v3_conduit_config_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitConfig {
+    /// Size of the supplied configuration.
+    pub struct_size: u32,
+    /// Direction from the bundle's perspective.
+    pub direction: u32,
+    /// Delivery policy.
+    pub delivery_class: ConduitDeliveryClass,
+    /// Nominal record kind understood by the peers.
+    pub record_kind: u32,
+    /// Per-session bytes including headers and backing slabs.
+    pub session_byte_cap: u64,
+    /// Total bytes including headers and backing slabs.
+    pub global_byte_cap: u64,
+    /// Per-session record limit.
+    pub session_record_cap: usize,
+    /// Total record limit.
+    pub global_record_cap: usize,
+}
+
+/// C layout `hya_v3_conduit_record_header_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitRecordHeader {
+    /// Size of the supplied header, including any extension.
+    pub header_size: u32,
+    /// Payload kind.
+    pub kind: u32,
+    /// Application flags.
+    pub flags: u32,
+    /// Nonzero routing key.
+    pub session_id: u64,
+    /// Application stream ID.
+    pub stream_id: u64,
+    /// Key within the session for conflatable delivery.
+    pub conflation_key: u64,
+    /// Application sequence number.
+    pub seq: u64,
+    /// Host allocation ID, or zero for an empty payload.
+    pub slab_id: Handle,
+    /// Start of the initialized range in the slab.
+    pub slab_offset: usize,
+    /// Length of the initialized range.
+    pub payload_len: usize,
+}
+
+/// C layout `hya_v3_conduit_push_batch_result_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConduitPushBatchResult {
+    /// Length of the input prefix consumed, including drops.
+    pub consumed: usize,
+    /// Count of dropped inputs in the prefix.
+    pub dropped: usize,
+    /// Count of unread records replaced by inputs in the prefix.
+    pub conflated: usize,
+}
+
+/// C layout `hya_v3_conduit_read_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitRead {
+    /// Known header prefix, with a newly transferred slab ID.
+    pub header: ConduitRecordHeader,
+    /// Payload valid until release of the slab ID.
+    pub payload: Bytes,
+}
+
 /// C layout `hya_v3_host_table_t`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -319,6 +404,12 @@ pub struct HostTable {
     pub invoke: Option<InvokeFn>,
     /// Request advisory cancellation by call ID.
     pub cancel_call: Option<CancelCallFn>,
+    /// Open a batch conduit and set its class and watermarks.
+    pub conduit_open_batch: Option<ConduitOpenBatchFn>,
+    /// Push an array of strided headers, transferring consumed slabs.
+    pub conduit_push_batch: Option<ConduitPushBatchFn>,
+    /// Drain into caller storage and transfer the returned slabs.
+    pub conduit_drain_batch: Option<ConduitDrainBatchFn>,
 }
 
 /// C layout `hya_v3_bundle_table_t`.
@@ -452,6 +543,34 @@ pub type ConduitCloseFn = unsafe extern "C" fn(
     ctx: *mut c_void,
     id: Handle,
     out_result: *mut ConduitCloseResult,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_open_batch_fn`.
+pub type ConduitOpenBatchFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    token: Handle,
+    config: *const ConduitConfig,
+    out_id: *mut ConduitHandle,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_push_batch_fn`.
+pub type ConduitPushBatchFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: ConduitHandle,
+    headers: *const c_void,
+    len: usize,
+    stride: usize,
+    out_result: *mut ConduitPushBatchResult,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_drain_batch_fn`.
+pub type ConduitDrainBatchFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: ConduitHandle,
+    session_id: u64,
+    out: *mut ConduitRead,
+    capacity: usize,
+    out_len: *mut usize,
 ) -> StatusCode;
 
 /// C function pointer `hya_v3_conduit_notify_fn`.

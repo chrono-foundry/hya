@@ -139,6 +139,7 @@ fn load_entry(
         registrations,
         request,
     } = negotiated;
+    anchor.get().conduits.activate(table);
     anchor.get().allocating.store(true, Ordering::Release);
     let lifecycle = Lifecycle::new(
         anchor,

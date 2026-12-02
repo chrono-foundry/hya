@@ -172,7 +172,9 @@ enum {
     HYA_V3_STATUS_INTERNAL = 13,
     HYA_V3_STATUS_UNAVAILABLE = 14,
     HYA_V3_STATUS_DATA_LOSS = 15,
-    HYA_V3_STATUS_UNAUTHENTICATED = 16
+    HYA_V3_STATUS_UNAUTHENTICATED = 16,
+    HYA_V3_STATUS_TRY_AGAIN = 17, /* conduit backpressure */
+    HYA_V3_STATUS_CLOSED = 18     /* conduit terminal state */
 };
 
 enum {
@@ -287,7 +289,8 @@ enum {
 
 enum {
     HYA_V3_CONDUIT_READABLE = 1,
-    HYA_V3_CONDUIT_WRITABLE = 2
+    HYA_V3_CONDUIT_WRITABLE = 2,
+    HYA_V3_CONDUIT_CLOSED = 3
 };
 
 enum {
@@ -336,7 +339,9 @@ typedef struct hya_v3_conduit_close_result {
     uint64_t undelivered_lossless;
 } hya_v3_conduit_close_result_t;
 
-/* Open reserves max_record_bytes of global credit, with
+/* The prototype open, push and drain slots are reserved on production hosts.
+ * Use the batch slots below.
+ * Open reserves max_record_bytes of global credit, with
  * 0 < max_record_bytes <= conduit_cap. Open can fail RESOURCE_EXHAUSTED.
  * Charge the record, its descriptor array, key and inline bytes to the
  * conduit. The host slab budget covers retained slab backing bytes. */
@@ -356,13 +361,77 @@ typedef hya_v3_status_code_t (*hya_v3_conduit_push_fn)(void *ctx,
  * A LAG record precedes remaining data after droppable eviction. */
 typedef hya_v3_status_code_t (*hya_v3_conduit_drain_fn)(void *ctx,
     hya_v3_handle_t id, uint64_t max_bytes, hya_v3_conduit_batch_t *out_batch);
+/* Shared close slot for batch conduits. */
 typedef hya_v3_status_code_t (*hya_v3_conduit_close_fn)(void *ctx,
     hya_v3_handle_t id, hya_v3_conduit_close_result_t *out_result);
-/* One pending edge of each kind. Schedule work and return without blocking
- * or reentering the conduit. WRITABLE follows a backpressured push once
- * at least max_record_bytes of credit is available. */
+/* For batch conduits, schedule work and return without blocking. READABLE
+ * follows empty -> nonempty. WRITABLE follows an armed push that can make
+ * progress. CLOSED supersedes pending edges. Callbacks are asynchronous,
+ * coalesced, serialized per conduit, and drained before finish. */
 typedef void (*hya_v3_conduit_notify_fn)(void *ctx, hya_v3_handle_t id,
     uint32_t edge);
+
+/* Batch conduit configuration, fixed at open. Byte caps include the fixed
+ * record header and the entire backing slab. Each session cap is at most
+ * half its corresponding conduit-wide cap. */
+typedef hya_v3_handle_t hya_v3_conduit_handle_t;
+typedef uint32_t hya_v3_conduit_delivery_class_t;
+
+typedef struct hya_v3_conduit_config {
+    uint32_t struct_size;
+    uint32_t direction;
+    hya_v3_conduit_delivery_class_t delivery_class;
+    uint32_t record_kind;
+    uint64_t session_byte_cap;
+    uint64_t global_byte_cap;
+    size_t session_record_cap;
+    size_t global_record_cap;
+} hya_v3_conduit_config_t;
+
+typedef struct hya_v3_conduit_record_header {
+    uint32_t header_size;
+    uint32_t kind;
+    uint32_t flags;
+    uint64_t session_id; /* nonzero, peer-agreed routing key */
+    uint64_t stream_id;
+    uint64_t conflation_key;
+    uint64_t seq;
+    hya_v3_handle_t slab_id; /* zero for an empty payload */
+    size_t slab_offset;
+    size_t payload_len;
+} hya_v3_conduit_record_header_t;
+
+typedef struct hya_v3_conduit_push_batch_result {
+    size_t consumed; /* input prefix whose slab ownership transferred */
+    size_t dropped;  /* dropped inputs within consumed */
+    size_t conflated; /* unread records replaced by inputs within consumed */
+} hya_v3_conduit_push_batch_result_t;
+
+typedef struct hya_v3_conduit_read {
+    hya_v3_conduit_record_header_t header;
+    hya_v3_bytes_t payload; /* valid until the receiver releases header.slab_id */
+} hya_v3_conduit_read_t;
+
+/* Use a live context token. The returned handle belongs to this bundle
+ * generation and remains valid independently of the originating call. */
+typedef hya_v3_status_code_t (*hya_v3_conduit_open_batch_fn)(void *ctx,
+    hya_v3_handle_t token, const hya_v3_conduit_config_t *config,
+    hya_v3_conduit_handle_t *out_id);
+/* headers points to len initialized headers spaced stride bytes apart.
+ * header_size is at least sizeof(hya_v3_conduit_record_header_t) and at
+ * most stride. The host reads only the known prefix. A slab ID may appear
+ * once in a batch. TRY_AGAIN arms a writable edge for the first unconsumed
+ * record. Drop or conflation reclaims the affected slab in the host. */
+typedef hya_v3_status_code_t (*hya_v3_conduit_push_batch_fn)(void *ctx,
+    hya_v3_conduit_handle_t id, const void *headers, size_t len, size_t stride,
+    hya_v3_conduit_push_batch_result_t *out_result);
+/* Drain into caller storage. session_id=0 selects round-robin drainage;
+ * any other value selects that session. On OK, out_len can be zero.
+ * Each returned nonzero slab ID belongs to the caller, even for a kind it
+ * skips. Release by ID through release_batch_bufs or release_batch_buf. */
+typedef hya_v3_status_code_t (*hya_v3_conduit_drain_batch_fn)(void *ctx,
+    hya_v3_conduit_handle_t id, uint64_t session_id, hya_v3_conduit_read_t *out,
+    size_t capacity, size_t *out_len);
 
 enum {
     HYA_V3_LOG_TRACE = 1,
@@ -395,6 +464,9 @@ typedef struct hya_v3_host_table {
     hya_v3_release_handles_fn release_batch_bufs;
     hya_v3_invoke_fn invoke;
     hya_v3_cancel_call_fn cancel_call;
+    hya_v3_conduit_open_batch_fn conduit_open_batch;
+    hya_v3_conduit_push_batch_fn conduit_push_batch;
+    hya_v3_conduit_drain_batch_fn conduit_drain_batch;
 } hya_v3_host_table_t;
 
 typedef struct hya_v3_bundle_table {

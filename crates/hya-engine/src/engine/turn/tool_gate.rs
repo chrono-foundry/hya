@@ -2583,6 +2583,7 @@ pub(crate) fn call_effects(
     effects
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_body(
     permission: &ToolPermission,
     resolved: &ResolvedTool,

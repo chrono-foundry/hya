@@ -152,6 +152,9 @@ impl Endpoint {
                 release_batch_bufs: None,
                 invoke: None,
                 cancel_call: None,
+                conduit_open_batch: None,
+                conduit_push_batch: None,
+                conduit_drain_batch: None,
             };
             let mut bundle = BundleTable {
                 abi_major: 0,
