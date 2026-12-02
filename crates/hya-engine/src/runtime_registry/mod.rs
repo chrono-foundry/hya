@@ -7,6 +7,7 @@ use hya_bundle::{BundleCatalog, BundleError, ExportKind, HandoffPolicy, Resource
 
 use crate::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
 use crate::catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
+use crate::hooks::HookChain;
 use hya_proto::{ConfigGeneration, ModelRef, ToolName, ToolSchema};
 use hya_provider::ReasoningEffort;
 use hya_tool::{
@@ -75,6 +76,7 @@ struct RuntimeSnapshot {
     tools: ToolRegistrySnapshot,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
+    global_plugin_hooks: Option<Arc<HookChain>>,
     masks: SnapshotMasks,
     schemes: SnapshotSchemes,
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
@@ -96,6 +98,7 @@ pub struct RuntimeRegistry {
     publication: Mutex<ConfigGeneration>,
     binding_revision: AtomicU64,
     active: RwLock<Arc<RuntimeSnapshot>>,
+    plugin_hook_generation: AtomicU64,
     /// Published scope overlays and their composed snapshots. Locked only
     /// while `publication` is held.
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
@@ -335,6 +338,7 @@ impl RuntimeRegistry {
         Self {
             publication: Mutex::new(ConfigGeneration::INITIAL),
             binding_revision: AtomicU64::new(0),
+            plugin_hook_generation: AtomicU64::new(ConfigGeneration::INITIAL.get()),
             scopes: Mutex::new(HashMap::new()),
             active: RwLock::new(Arc::new(RuntimeSnapshot {
                 generation: ConfigGeneration::INITIAL,
@@ -343,6 +347,7 @@ impl RuntimeRegistry {
                 tools,
                 skills: BTreeMap::new(),
                 sources: BTreeMap::new(),
+                global_plugin_hooks: None,
                 masks: Arc::new(BTreeMap::new()),
                 schemes: Arc::new(BTreeMap::new()),
                 native_bundle_apis: Arc::clone(&native_bundle_apis),
@@ -865,6 +870,7 @@ impl RuntimeRegistry {
             tools: current.tools.clone(),
             skills: current.skills.clone(),
             sources: current.sources.clone(),
+            global_plugin_hooks: current.global_plugin_hooks.clone(),
             masks: Arc::clone(&current.masks),
             schemes: Arc::clone(&current.schemes),
             native_bundle_apis: Arc::clone(&self.native_bundle_apis),
@@ -1027,12 +1033,18 @@ impl RuntimeRegistry {
     /// these dispatchers; a config removal releases them at publication.
     #[must_use]
     pub fn global_plugin_hooks(&self) -> Vec<crate::hooks::HookEntry> {
-        self.active()
-            .sources
-            .values()
-            .filter(|source| source.id.kind() == RuntimeSourceKind::Plugin)
-            .filter_map(|source| source.hooks.clone())
-            .collect()
+        self.global_plugin_chain()
+            .map_or_else(Vec::new, |hooks| hooks.entries().to_vec())
+    }
+
+    pub(crate) fn global_plugin_chain(&self) -> Option<Arc<HookChain>> {
+        #[cfg(test)]
+        crate::hooks::publish_counts::PLUGIN_LOCKS.with(|n| n.set(n.get() + 1));
+        self.active().global_plugin_hooks.clone()
+    }
+
+    pub(crate) fn plugin_hook_generation(&self) -> u64 {
+        self.plugin_hook_generation.load(Ordering::Acquire)
     }
 
     fn active(&self) -> Arc<RuntimeSnapshot> {
@@ -1074,16 +1086,30 @@ impl RuntimeRegistry {
         candidate: RuntimeCandidate,
         retired: &mut Vec<Arc<RuntimeSnapshot>>,
     ) -> Result<Arc<RuntimeSnapshot>, RuntimeRefreshError> {
-        let published = Arc::new(candidate.into_snapshot(
+        let global_plugin_hooks: Vec<_> = candidate
+            .sources
+            .values()
+            .filter(|source| source.id.kind() == RuntimeSourceKind::Plugin)
+            .filter_map(|source| source.hooks.clone())
+            .collect();
+        let mut published = candidate.into_snapshot(
             allocate_generation(last_generation)?,
             current.basic_tools.clone(),
             Arc::clone(&self.native_bundle_apis),
-        ));
+        );
+        published.global_plugin_hooks = (!global_plugin_hooks.is_empty())
+            .then(|| Arc::new(HookChain::new(global_plugin_hooks)));
+        let published = Arc::new(published);
         self.remember_source_owners(published.sources.values());
-        *self
-            .active
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = published.clone();
+        {
+            let mut active = self
+                .active
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = Arc::clone(&published);
+            self.plugin_hook_generation
+                .store(published.generation.get(), Ordering::Release);
+        }
         // Cached compositions must not pin retired global sources. The
         // overlay and live turn bindings survive; the next bind recomposes.
         retired.extend(

@@ -133,6 +133,8 @@ impl HookChain {
     /// A chain in dispatch order.
     #[must_use]
     pub fn new(entries: Vec<HookEntry>) -> Self {
+        #[cfg(test)]
+        super::publish_counts::CHAIN_BUILDS.with(|n| n.set(n.get() + 1));
         Self { entries }
     }
 

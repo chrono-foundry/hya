@@ -282,10 +282,7 @@ impl SessionEngine {
         });
         self.emit_batch_for_actor(actor_claim, session, events)
             .await?;
-        let emit = TurnEmit {
-            engine: self,
-            actor_claim,
-        };
+        let emit = TurnEmit::new(self, actor_claim, session);
         let provider = Arc::clone(&router);
         let scope = kernel::Scope {
             watches: &self.workspace_watches,

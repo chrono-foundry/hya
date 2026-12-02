@@ -12,8 +12,8 @@ mod activation;
 mod chain;
 
 pub(crate) use activation::{
-    activation_hook_for, replace_activation_hooks, scope_activation_hooks,
-    scope_optional_activation_hooks,
+    activation_hook_for, activation_hook_generation, replace_activation_hooks,
+    scope_activation_hooks, scope_optional_activation_hooks,
 };
 pub use chain::{HookChain, HookEntry};
 pub use hya_runtime_abi::{
@@ -139,3 +139,16 @@ pub fn apply_chat_params(request: &mut hya_provider::CompletionRequest, value: s
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod publish_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static PLUGIN_LOCKS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static ACTIVATION_LOCKS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static CAPTURE_LOCKS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static CHAIN_BUILDS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static LIVE_CLOCKS: Cell<usize> = const { Cell::new(0) };
+    }
+}
