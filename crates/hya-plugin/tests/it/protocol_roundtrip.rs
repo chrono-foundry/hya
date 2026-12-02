@@ -103,6 +103,12 @@ fn hook_name_uses_dotted_wire_form() {
 #[test]
 fn tool_info_wire_key_is_camel_case() {
     let info = ToolInfo {
+        effects: Some(hya_tool::effects::EffectSelector {
+            effect_class: hya_tool::effects::EffectClass::WorkspaceWrite,
+            exclusivity: None,
+            read_set: Vec::new(),
+            write_set: vec!["/path".into()],
+        }),
         name: "remember".into(),
         description: "remember a fact".into(),
         input_schema: json!({"type": "object"}),
@@ -130,6 +136,7 @@ fn initialize_result_roundtrip() {
                 name: HookName::Event.into(),
             }],
             tools: vec![ToolInfo {
+                effects: None,
                 name: "t".into(),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),

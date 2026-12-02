@@ -1083,6 +1083,7 @@ for line in sys.stdin:
                 ],
                 tools: vec![
                     ToolInfo {
+                        effects: None,
                         name: "zeta".to_string(),
                         description: "zeta tool".to_string(),
                         input_schema: json!({
@@ -1091,6 +1092,7 @@ for line in sys.stdin:
                         }),
                     },
                     ToolInfo {
+                        effects: None,
                         name: "alpha".to_string(),
                         description: "alpha tool".to_string(),
                         input_schema: json!({ "type": "object" }),

@@ -286,13 +286,11 @@ fn collect_harness_tool_candidates(
         // exactly once (the qualified spelling is not also advertised).
         let promoted_bare = winner_bare_name(masks, name.as_str());
         let (short_name, resolved) = match promoted_bare {
-            Some(bare) => (
-                bare.clone(),
-                ResolvedTool {
-                    tool: Arc::new(NamedTool::new(bare.clone(), resolved.tool)),
-                    permission: resolved.permission,
-                },
-            ),
+            Some(bare) => {
+                let mut resolved = resolved;
+                resolved.tool = Arc::new(NamedTool::new(bare.clone(), resolved.tool));
+                (bare, resolved)
+            }
             None => (name.clone(), resolved),
         };
         let qualified = harness_id("tool", &name);
@@ -494,24 +492,14 @@ fn collect_harness_mcp_candidates(
             .cloned()
             .collect::<Vec<_>>();
         // A mask winner is advertised under the bare name it won, exactly once.
-        let (short_name, resolved) = match winner_bare_name(masks, &export.canonical_name) {
+        let mut resolved = export.resolved_tool();
+        let short_name = match winner_bare_name(masks, &export.canonical_name) {
             Some(bare) => {
                 aliases.retain(|alias| alias != &bare);
-                (
-                    bare.clone(),
-                    ResolvedTool {
-                        tool: Arc::new(NamedTool::new(bare.clone(), export.tool.clone())),
-                        permission: export.permission,
-                    },
-                )
+                resolved.tool = Arc::new(NamedTool::new(bare.clone(), resolved.tool));
+                bare
             }
-            None => (
-                export.canonical_name.clone(),
-                ResolvedTool {
-                    tool: export.tool.clone(),
-                    permission: export.permission,
-                },
-            ),
+            None => export.canonical_name.clone(),
         };
         let qualified = harness_id("mcp", &export.canonical_name);
         out.insert(

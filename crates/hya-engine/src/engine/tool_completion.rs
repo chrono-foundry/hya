@@ -12,7 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::host_runtime::{ACTIVE_STAGED_CALL_KEY, StagedCallKey, StagedEvent, StagedEvents};
-use crate::hooks::{HookChain, NativeToolAfterInput, NativeToolResult};
+use crate::hooks::{
+    HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeToolResult,
+};
 
 impl SessionEngine {
     pub(super) fn open_staged_events(
@@ -104,6 +107,26 @@ pub(super) struct ToolHookContext<'a> {
 }
 
 impl ToolHookContext<'_> {
+    pub(super) async fn apply_tool_execute_before_hooks(
+        &self,
+        hooks: &HookChain,
+        input: Value,
+    ) -> Result<Value, String> {
+        match hooks
+            .tool_execute_before(NativeToolBeforeInput {
+                session: self.session,
+                message: self.message,
+                call: self.call,
+                tool: self.tool.to_owned(),
+                input,
+            })
+            .await
+        {
+            NativeToolBeforeOutcome::Continue { input } => Ok(input),
+            NativeToolBeforeOutcome::Veto { reason } => Err(reason),
+        }
+    }
+
     /// Return a hook replacement, preserving permission and overload errors.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_tool_execute_after_hooks(

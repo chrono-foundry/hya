@@ -101,11 +101,13 @@ fn prepared_plugin_source(
     let exports = plugin
         .tools()
         .into_iter()
-        .map(|tool| {
+        .zip(&contributions.tools)
+        .map(|(tool, declaration)| {
             let local_name = tool.name().to_string();
             let qualified = format!("{}__{local_name}", plugin.id());
             let exposed = owner.named_tool(qualified, tool);
             PreparedExport::tool(local_name, Vec::new(), exposed, ToolPermission::Tool)
+                .with_effect_selector(declaration.effects.clone())
         })
         .collect();
     Ok(PreparedSource::new(id, declaration_digest, owner, exports).with_skills(skills))

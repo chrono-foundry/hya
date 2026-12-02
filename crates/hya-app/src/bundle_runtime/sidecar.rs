@@ -259,17 +259,28 @@ pub fn bind_bundle_sidecar_tools(
             })?;
     }
     for resource in selected {
-        bound.push(ResolvedTool {
-            tool: plugin
-                .tool(&resource.local_id, &resource.stable_id)
-                .ok_or_else(|| {
-                    CoreError::Invalid(format!(
-                        "missing bundle sidecar tool `{}`",
-                        resource.local_id
-                    ))
-                })?,
-            permission: ToolPermission::Tool,
-        });
+        let effects = hya_tool_loader::tool_effect_selector(resource)
+            .map_err(CoreError::Invalid)?
+            .or_else(|| {
+                declarations
+                    .iter()
+                    .find(|declaration| declaration.name == resource.local_id)
+                    .and_then(|declaration| declaration.effects.clone())
+            });
+        bound.push(
+            ResolvedTool::new(
+                plugin
+                    .tool(&resource.local_id, &resource.stable_id)
+                    .ok_or_else(|| {
+                        CoreError::Invalid(format!(
+                            "missing bundle sidecar tool `{}`",
+                            resource.local_id
+                        ))
+                    })?,
+                ToolPermission::Tool,
+            )
+            .with_effect_selector(effects),
+        );
     }
     Ok(Arc::from(bound))
 }

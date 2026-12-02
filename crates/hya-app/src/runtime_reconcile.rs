@@ -98,6 +98,7 @@ pub(crate) struct PreparedExport {
     aliases: Vec<String>,
     tool: Arc<dyn Tool>,
     permission: ToolPermission,
+    effects: Option<hya_tool::effects::EffectSelector>,
 }
 
 pub(crate) struct PreparedSource {
@@ -195,7 +196,16 @@ impl PreparedExport {
             aliases,
             tool,
             permission,
+            effects: None,
         }
+    }
+
+    pub(crate) fn with_effect_selector(
+        mut self,
+        effects: Option<hya_tool::effects::EffectSelector>,
+    ) -> Self {
+        self.effects = effects;
+        self
     }
 }
 
@@ -246,6 +256,7 @@ impl PreparedSource {
                     export.tool,
                     export.permission,
                 )
+                .with_effect_selector(export.effects)
             })
             .collect();
         let source = RuntimeSource::new(self.id, self.declaration_digest, self.owner, exports)

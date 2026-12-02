@@ -555,6 +555,9 @@ pub struct ToolInfo {
     pub description: String,
     /// JSON Schema for tool input; `type` must be the string `"object"` or the host drops the tool.
     pub input_schema: Value,
+    /// Optional host scheduling declaration for this tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<hya_tool::effects::EffectSelector>,
 }
 
 /// One API endpoint declared in the initialize reply.

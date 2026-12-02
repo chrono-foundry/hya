@@ -1799,6 +1799,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let old_binding = rt.bind_turn(&turn_dir).unwrap();
     rt.publish_catalog(new_cat).unwrap();
     let echo = ToolInfo {
+        effects: None,
         name: "echo".into(),
         description: "sidecar echo".into(),
         input_schema: json!({"type": "object"}),
@@ -1826,6 +1827,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
         Err(CoreError::Invalid(_))
     ));
     let beta = ToolInfo {
+        effects: None,
         name: "beta".into(),
         description: "beta".into(),
         input_schema: json!({"type": "object"}),

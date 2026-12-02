@@ -177,6 +177,27 @@ impl CodeModeTool {
     }
 }
 
+/// Register the built-in code-mode tool with outer call effects.
+pub fn register(
+    registry: &hya_tool::ToolRegistry,
+    tool: Arc<dyn Tool>,
+) -> Result<(), hya_tool::DuplicateName> {
+    registry.register_resolved(
+        hya_tool::ResolvedTool::new(tool, hya_tool::ToolPermission::Tool)
+            .with_effects(Arc::new(call_effects)),
+        &[],
+        None,
+    )
+}
+
+/// Declare the outer call's effects. Scripts can dispatch nested tools or a
+/// judge request and persist a trace, so the current runtime is exclusive.
+fn call_effects(_: &Value, _: &Path) -> hya_tool::effects::ToolCallEffects {
+    use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+
+    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
+}
+
 #[async_trait]
 impl Tool for CodeModeTool {
     fn name(&self) -> &str {

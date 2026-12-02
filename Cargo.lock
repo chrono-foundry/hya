@@ -1666,6 +1666,7 @@ dependencies = [
  "base64 0.22.1",
  "hya-bundle",
  "hya-proto",
+ "hya-tool",
  "hya-version",
  "serde",
  "serde_json",
@@ -1772,6 +1773,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
+ "hya-core",
  "hya-proto",
  "hya-tool",
  "oxc_allocator",

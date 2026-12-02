@@ -39,6 +39,17 @@ export default async () => ({
 
 The `context` passed to `execute(input, context)` contains `{ sessionID: string, metadata({ title?, metadata? }): void }`.
 
+A standalone Bun plugin can put `effects: { effect_class: "read_only" }` on
+a tool definition. Process plugins use the same optional `effects` object on
+each tool in the `initialize` reply. Bundle sidecars declare effects in the
+descriptor referenced by `resources.tools`. See the
+[tool descriptor contract](hyabundle-spec.md#declaring-call-effects) for the
+selector fields and ordering rules.
+
+For MCP servers, `tools/list` entries with `annotations.readOnlyHint: true`
+declare read-only effects. Missing and false hints retain exclusive effects.
+MCP invocation permissions apply independently of the annotation.
+
 ### Path B: Full Protocol Process (`extensions.process` or `config.toml` `[plugins.<id>]`)
 
 When you need **all 19 lifecycle hooks**, **custom `apis:` HTTP endpoints**, **custom `permission_modes:`**, **host capabilities** (`tool.call`, `session.usage`), or want to write your plugin in **Rust, Go, Python, or standalone TypeScript**, declare an explicit `extensions.process` in `bundle.yaml` (or as `[plugins.<id>]` in `config.toml` or in a Project plugin manifest at `.hya/plugins/<name>/plugin.toml`).

@@ -43,30 +43,88 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Paths named by the add, delete, update and move headers of a patch.
-fn patch_paths(patch: &str) -> impl Iterator<Item = &str> {
-    patch.lines().filter_map(|line| {
-        [
-            "*** Add File:",
-            "*** Delete File:",
-            "*** Update File:",
-            "*** Move to:",
-        ]
-        .iter()
-        .find_map(|prefix| line.trim().strip_prefix(prefix))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatchHeader {
+    Add,
+    Delete,
+    Update,
+    Move,
 }
 
-/// Extract patch targets from either supported input field.
+fn patch_header(line: &str) -> Option<(PatchHeader, &str)> {
+    [
+        ("*** Add File:", PatchHeader::Add),
+        ("*** Delete File:", PatchHeader::Delete),
+        ("*** Update File:", PatchHeader::Update),
+        ("*** Move to:", PatchHeader::Move),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| Some((kind, line.strip_prefix(prefix)?.trim())))
+}
+
+/// Extract patch targets from either supported input field for file tracking.
 pub fn patch_input_paths(input: &serde_json::Value) -> impl Iterator<Item = &str> {
     input
         .get("patchText")
         .and_then(serde_json::Value::as_str)
         .or_else(|| input.get("patch").and_then(serde_json::Value::as_str))
         .into_iter()
-        .flat_map(patch_paths)
+        .flat_map(|patch| {
+            patch.lines().filter_map(|line| {
+                let (_, path) = patch_header(line.trim())?;
+                (!path.is_empty()).then_some(path)
+            })
+        })
+}
+
+// Accept only patch syntax whose complete footprint we can establish. The
+// bundle still owns applying hunks and validating context against file contents.
+pub(crate) fn patch_targets(input: &serde_json::Value) -> Option<Vec<(PatchHeader, &str)>> {
+    let patch = match (input.get("patchText"), input.get("patch")) {
+        (Some(text), None) | (None, Some(text)) => text.as_str()?,
+        _ => return None,
+    };
+    if patch.lines().any(|line| line.contains('\r')) {
+        return None;
+    }
+    let mut lines = patch.trim().lines().peekable();
+    if lines.next()?.trim() != "*** Begin Patch" {
+        return None;
+    }
+    let mut targets = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.trim() == "*** End Patch" {
+            return (lines.next().is_none() && !targets.is_empty()).then_some(targets);
+        }
+        let (kind, path) = patch_header(line)?;
+        if kind == PatchHeader::Move || path.is_empty() {
+            return None;
+        }
+        targets.push((kind, path));
+        match kind {
+            PatchHeader::Add => while lines.next_if(|line| line.starts_with('+')).is_some() {},
+            PatchHeader::Update => {
+                if let Some((PatchHeader::Move, destination)) =
+                    lines.peek().and_then(|line| patch_header(line))
+                {
+                    if destination.is_empty() {
+                        return None;
+                    }
+                    targets.push((PatchHeader::Move, destination));
+                    lines.next();
+                }
+                while lines.next_if(|line| line.starts_with("@@")).is_some() {
+                    while lines
+                        .next_if(|line| line.starts_with([' ', '+', '-']))
+                        .is_some()
+                    {}
+                    lines.next_if_eq(&"*** End of File");
+                }
+            }
+            PatchHeader::Delete | PatchHeader::Move => {}
+        }
+    }
+    None
 }
 
 /// Convert a path to the slash-separated spelling used in tool output.

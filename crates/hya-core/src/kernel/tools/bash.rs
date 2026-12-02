@@ -54,6 +54,13 @@ static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
         .unwrap_or_else(|| PathBuf::from("sh"))
 });
 
+pub(super) fn call_effects(_: &Value, _: &Path) -> hya_tool::effects::ToolCallEffects {
+    use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+
+    // The executable and its startup behavior come from the host environment.
+    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
+}
+
 pub(super) struct Bash;
 
 #[derive(Deserialize)]

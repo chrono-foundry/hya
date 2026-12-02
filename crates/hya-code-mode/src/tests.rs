@@ -1679,3 +1679,39 @@ async fn nested_overload_retains_its_type_at_the_script_boundary() {
         Err(ToolError::Other(report)) if report.contains("different failure")
     ));
 }
+
+#[test]
+fn all_seven_host_tools_declare_effects() {
+    use hya_tool::effects::{EffectClass, Exclusivity};
+
+    let tools = hya_core::kernel::tools::standard_registry();
+    register(
+        &tools,
+        Arc::new(CodeModeTool::new(CodeModeConfig::default())),
+    )
+    .unwrap();
+    let workdir = tempfile::tempdir().unwrap();
+    for (name, class) in [
+        ("read", EffectClass::ReadOnly),
+        ("grep", EffectClass::ReadOnly),
+        ("skill", EffectClass::ReadOnly),
+        ("write", EffectClass::WorkspaceWrite),
+        ("edit", EffectClass::WorkspaceWrite),
+        ("bash", EffectClass::ProcessExec),
+        (TOOL_NAME, EffectClass::ProcessExec),
+    ] {
+        let tool = tools.resolve(name).unwrap();
+        assert!(
+            tool.has_declared_effects(),
+            "missing declaration for {name}"
+        );
+        let effects = tool.call_effects(
+            &json!({"path": "demo.txt", "command": "git status"}),
+            workdir.path(),
+        );
+        assert_eq!(effects.effect_class, class, "{name}");
+        if matches!(name, "bash" | TOOL_NAME) {
+            assert_eq!(effects.exclusivity, Exclusivity::Exclusive, "{name}");
+        }
+    }
+}

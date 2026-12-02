@@ -343,6 +343,45 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
   - Native: matches `Tool::name()` registered into `NativeRegistrations::tools` by `hya_native_register_v2`; mismatches fail bundle loading.
 - **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core`.
 
+#### Declaring call effects
+
+Declare `effects` in the JSON or YAML tool descriptor referenced by
+`bundle.yaml` under `resources.tools`. Hya evaluates it against the arguments
+after `tool.execute.before` has finished. This gives the host the tool's file
+footprint and ordering requirements while keeping permission checks independent.
+
+For example, a descriptor for a tool that updates a file in place could include:
+
+```yaml
+name: update_document
+description: Update one document in the workspace.
+permission: tool
+effects:
+  effect_class: workspace_write
+  read_set: [/document/path]
+  write_set: [/document/path]
+```
+
+- `effect_class` is required. It accepts `read_only`, `workspace_write`,
+  `process_exec`, `network_external`, `session_control`, or `irreversible`.
+- `read_set` and `write_set` are optional arrays of JSON pointers. Each pointer
+  selects one path string, absolute or relative to the bound workdir. For
+  example, `/document/path` selects `notes.txt` from
+  `{"document":{"path":"notes.txt"}}`. Resource keys use the device and inode
+  of an existing target and retain the canonical path for overlap checks.
+  Missing targets retain their suffix under the nearest existing canonical
+  directory. Directory reads cover descendants, and changing an ancestor of
+  a missing target conflicts with access to that target.
+- `exclusivity` is optional and accepts `concurrent` or `exclusive`. A read
+  declaration with no writes and a workspace write with bounded targets can
+  declare concurrency. Other classes, unresolved selectors and URI targets
+  require exclusivity. Session-control calls are ordering barriers.
+- When `effects` is absent, tools with `read_only` permission receive the
+  concurrent read default. Other tools receive an exclusive default. ABI v2
+  `hya/hashline` overrides of `read` and `grep` share an additional cap of
+  eight active calls per session, including aliases and nested calls. A call
+  above the cap returns a tool overload error.
+
 ### 4.2 Hook Descriptor (`hooks/hooks.json` or `hooks/<id>.json`)
 
 Aligned with Claude Code's `hooks/hooks.json` semantics:

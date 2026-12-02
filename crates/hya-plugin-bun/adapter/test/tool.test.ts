@@ -27,7 +27,7 @@ test("declares tools without args as permissive object schemas", () => {
   ])
 })
 
-test("accepts plain JSON-Schema args objects verbatim", () => {
+test("exports JSON Schema and effect selectors verbatim", () => {
   const schema = {
     type: "object",
     properties: { name: { type: "string" } },
@@ -39,6 +39,7 @@ test("accepts plain JSON-Schema args objects verbatim", () => {
         greet: {
           description: "Greet a user",
           args: schema,
+          effects: { effect_class: "read_only", read_set: ["/name"] },
           execute: async () => "unused",
         },
       },
@@ -49,6 +50,7 @@ test("accepts plain JSON-Schema args objects verbatim", () => {
     name: "greet",
     description: "Greet a user",
     inputSchema: schema,
+    effects: { effect_class: "read_only", read_set: ["/name"] },
   })
 })
 

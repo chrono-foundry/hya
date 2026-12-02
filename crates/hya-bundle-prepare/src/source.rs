@@ -383,6 +383,9 @@ pub(crate) struct SourceToolDescriptor {
     #[allow(dead_code)]
     #[serde(default)]
     pub permission: Option<SourceToolPermission>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<hya_tool::effects::EffectSelector>,
     #[serde(default)]
     pub aliases: Vec<SourceToolDescriptorAlias>,
     #[allow(dead_code)]

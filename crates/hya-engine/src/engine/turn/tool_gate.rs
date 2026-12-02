@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_tool::effects::{EffectClass, Exclusivity, ResourceKey, ToolCallEffects};
 use hya_tool::permission_batch::{
     BatchDecision, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk, ParkedApproval,
 };
@@ -27,9 +28,7 @@ use super::bash_artifact::BashArtifactGuard;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
-use crate::hooks::{
-    HookChain, HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome, activation_hook_for,
-};
+use crate::hooks::{HookPoint, activation_hook_for};
 use crate::kernel::{ToolCall, WorkspaceWatches};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
@@ -83,6 +82,7 @@ struct PreparedStep {
 struct PreparedCall {
     input: serde_json::Value,
     tool: Result<(ResolvedTool, Invocation), ToolError>,
+    effects: Option<ToolCallEffects>,
     approval: Option<PreparedApproval>,
 }
 
@@ -369,8 +369,9 @@ impl TurnToolGate<'_> {
                     call: call.call,
                     tool: &call.name,
                 };
-                let input =
-                    apply_tool_execute_before_hooks(hooks, &context, call.input.clone()).await;
+                let input = context
+                    .apply_tool_execute_before_hooks(hooks, call.input.clone())
+                    .await;
                 if activation_hooks
                     .as_ref()
                     .is_some_and(|hooks| !hooks.is_healthy())
@@ -405,7 +406,18 @@ impl TurnToolGate<'_> {
         for (call, input) in inputs {
             let prepared = input.map(|input| {
                 let tool = self.resolve_call_tool(call, &input);
+                let effects = tool.as_ref().ok().map(|(resolved, _)| {
+                    let mut effects = resolved.call_effects(&input, self.binding.workdir());
+                    if effects.effect_class == EffectClass::WorkspaceWrite
+                        && !self.engine.post_write.is_empty()
+                    {
+                        // Normalizers may do work beyond the target.
+                        effects.exclusivity = Exclusivity::Exclusive;
+                    }
+                    effects
+                });
                 PreparedCall {
+                    effects,
                     input,
                     tool,
                     approval: None,
@@ -514,19 +526,19 @@ impl TurnToolGate<'_> {
         let mut asks = Vec::new();
         let mut ready = Vec::new();
         let mut parked = FuturesUnordered::new();
-        let mut earlier_writes = HashMap::<PathBuf, tokio_util::sync::CancellationToken>::new();
+        let mut earlier_writes = HashMap::<PathBuf, CancellationToken>::new();
+        let mut earlier_write_keys = Vec::<(ResourceKey, CancellationToken)>::new();
         if let Some(permission) = &self.state.step.permission {
             let plane = permission.plane();
             let parent_roots = permission.live_parent_roots().await;
             for call in calls {
-                let approval = self
+                let prepared = self
                     .state
                     .step
                     .calls
-                    .get_mut(&call.call)
-                    .and_then(|call| call.as_mut().ok())
-                    .and_then(|call| call.approval.as_mut());
-                let Some(approval) = approval else {
+                    .get(&call.call)
+                    .and_then(|call| call.as_ref().ok());
+                let Some(approval) = prepared.and_then(|call| call.approval.as_ref()) else {
                     ready.push((call, Ok(CallConsent::default())));
                     continue;
                 };
@@ -545,14 +557,26 @@ impl TurnToolGate<'_> {
                     Ok((pending, wait, consent)) => {
                         let paths = decision.file_targets().collect::<Vec<_>>();
                         let writes = matches!(call.name.as_str(), "write" | "edit" | "apply_patch");
-                        let predecessors: Vec<_> = if writes {
-                            paths
-                                .iter()
-                                .filter_map(|&path| earlier_writes.get(path).cloned())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                        let keys = prepared
+                            .and_then(|call| call.effects.as_ref())
+                            .into_iter()
+                            .flat_map(|effects| &effects.write_set);
+                        let mut predecessors: Vec<_> = keys
+                            .clone()
+                            .flat_map(|key| {
+                                earlier_write_keys
+                                    .iter()
+                                    .filter(move |(earlier, _)| key.overlaps(earlier))
+                                    .map(|(_, done)| done.clone())
+                            })
+                            .collect();
+                        if writes {
+                            predecessors.extend(
+                                paths
+                                    .iter()
+                                    .filter_map(|&path| earlier_writes.get(path).cloned()),
+                            );
+                        }
                         if wait.is_empty() && predecessors.is_empty() {
                             ready.push((call, Ok(consent)));
                             continue;
@@ -563,6 +587,9 @@ impl TurnToolGate<'_> {
                             for path in paths {
                                 earlier_writes.insert(path.to_owned(), done.clone());
                             }
+                        }
+                        for key in keys {
+                            earlier_write_keys.push((key.clone(), done.clone()));
                         }
                         parked.push(wait_for_approval(call, wait, consent, predecessors, done));
                     }
@@ -712,12 +739,18 @@ impl TurnToolGate<'_> {
             call: tc.call,
             tool: &tc.name,
         };
-        let tool_hooks = engine
-            .active_hook_dispatcher(session)
-            .filter(|hooks| hooks.handles(HookPoint::ToolExecuteAfter));
+        let dispatcher = engine.active_hook_dispatcher(session);
+        let before_hooks = dispatcher
+            .as_ref()
+            .filter(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
+        let tool_hooks = dispatcher
+            .as_ref()
+            .filter(|hooks| hooks.handles(HookPoint::ToolExecuteAfter))
+            .cloned();
         let PreparedCall {
             input,
             tool,
+            effects,
             approval,
         } = match prepared {
             Ok(prepared) => prepared,
@@ -873,7 +906,9 @@ impl TurnToolGate<'_> {
                                 external_dirs: external_dirs.into(),
                                 workspace: workspace.clone(),
                                 activation_hooks: activation_hooks.clone(),
+                                before_hooks: before_hooks.cloned(),
                                 after_hooks: tool_hooks.clone(),
+                                effects: Default::default(),
                                 caller: resolved.tool.name().to_string(),
                                 stamps: Arc::clone(&nested_stamps),
                                 base: ctx.clone(),
@@ -951,7 +986,12 @@ impl TurnToolGate<'_> {
                                         parent_roots.as_ref(),
                                         async {
                                             ran_mutating_tool = resolved.permission
-                                                != hya_tool::ToolPermission::ReadOnly;
+                                                != hya_tool::ToolPermission::ReadOnly
+                                                || effects.as_ref().is_some_and(|effects| {
+                                                    effects.effect_class != EffectClass::ReadOnly
+                                                        || effects.exclusivity
+                                                            == Exclusivity::Exclusive
+                                                });
                                             let exec_t = hya_proto::bench::phase::start();
                                             let result =
                                                 staged_guard
@@ -1001,6 +1041,7 @@ impl TurnToolGate<'_> {
                 Ok(PreparedCall {
                     input: tc.input.clone(),
                     tool,
+                    effects,
                     approval: None,
                 }),
             );
@@ -1221,26 +1262,6 @@ impl TurnToolGate<'_> {
             return Err(error);
         }
         Ok(CallProgress::Complete(tool_succeeded, error_text))
-    }
-}
-
-async fn apply_tool_execute_before_hooks(
-    hooks: &HookChain,
-    context: &ToolHookContext<'_>,
-    input: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    match hooks
-        .tool_execute_before(NativeToolBeforeInput {
-            session: context.session,
-            message: context.message,
-            call: context.call,
-            tool: context.tool.to_string(),
-            input,
-        })
-        .await
-    {
-        NativeToolBeforeOutcome::Continue { input } => Ok(input),
-        NativeToolBeforeOutcome::Veto { reason } => Err(reason),
     }
 }
 

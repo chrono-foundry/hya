@@ -11,16 +11,7 @@ use crate::{
     ToolPermission,
 };
 
-/// Static effect of a tool for the step.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum EffectClass {
-    ReadOnly,
-    WorkspaceWrite,
-    ProcessExec,
-    NetworkExternal,
-    SessionControl,
-    Irreversible,
-}
+pub use crate::effects::EffectClass;
 
 /// One approval identity. Compare keys by equality, including the private
 /// pattern kind which distinguishes a normalized shell prefix from exact text.

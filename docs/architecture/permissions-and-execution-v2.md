@@ -848,24 +848,34 @@ permission mode and rule interfaces are described in
 
 ### 3.2 Effect classes
 
-| Class | Default source | Mode fallback input | Default approval scope | Scheduler rule |
+HT-6.1 computes `ToolCallEffects` from the effective input after
+`tool.execute.before`. The declared class and filesystem footprint describe
+the tool's behavior. Permission mode and approval scope are decided separately.
+
+| Class | Default source | Mode fallback input | Default approval scope | HT-6.1 effect metadata |
 | --- | --- | --- | --- | --- |
-| `ReadOnly` | `ToolPermission::ReadOnly` (`read`, `grep`, `skill`), `registry.rs:112` | `read_only = true` | `session` | Runs in parallel; waits only for an earlier `WorkspaceWrite` to the same canonical path. |
-| `WorkspaceWrite` | `edit`, `write` | `file_edit = true` inside `ProjectScope` | `turn` | Serialized per canonical path, in model order. |
-| `ProcessExec` | `ToolPermission::Command` (`bash`); `ToolPermission::Tool` without a declared class | — | `step` | Serialized with other `ProcessExec` and with every `WorkspaceWrite`. |
-| `NetworkExternal` | `ToolPermission::Mcp`; `webfetch` and `websearch` through their bundle descriptors' declaration | — | `turn` | Runs in parallel. |
-| `SessionControl` | `ToolPermission::Task` | — | `step` | Serialized with other `SessionControl` calls. |
-| `Irreversible` | Declared by a tool or bundle descriptor only | — | `call`, never preselected wider | Barrier: starts after every earlier call has finished and before any later call starts. |
+| `ReadOnly` | `ToolPermission::ReadOnly`, the built-in `read`, `grep` and `skill`, and MCP with `annotations.readOnlyHint: true` | `read_only = true` for tools with read-only permission | `session` for read approvals | Concurrent. Filesystem readers declare their resolved targets. |
+| `WorkspaceWrite` | `edit`, `write`, and `hya/coding-extras` `apply_patch` | `file_edit = true` inside `ProjectScope` | `turn` | Concurrent when the footprint is bounded. Unresolved targets and host post-write normalizers require exclusivity. |
+| `ProcessExec` | `bash`, outer Code Mode calls, and unannotated general tools | — | `step` | Exclusive. |
+| `NetworkExternal` | MCP by default. Bundles can also declare it. | — | `turn` | Exclusive. Only MCP's explicit true read-only hint opts into `ReadOnly` effects while retaining MCP permissions. |
+| `SessionControl` | `ToolPermission::Task` and ABI v2 `hya/multi-agent` `wait` | — | `step` | Exclusive barrier. |
+| `Irreversible` | Explicit tool or descriptor declaration | — | `call`, never preselected wider | Exclusive. |
+
+Filesystem targets overlap by canonical name or device and inode identity.
+Directory reads cover descendants. Recursive grep reserves a workspace-wide
+read because ignore files and hardlink aliases can lie outside its search root.
+Writes also conflict when a missing path
+is an ancestor of another target. Code Mode and other callers sharing one
+nested execution context run the before hook before authorization and reserve
+effects from file capture through result completion. A reservation is compatible with other reads and disjoint
+bounded calls. ABI v2 hashline readers also share an eight-call session cap.
 
 A group with an `ExternalDir` key defaults to `step` unless its class's
-default is narrower. In HT-5.4, where calls run one at a time, the only
-ordering kept between a parked call and a later allowed call is the
-same-path write rule: a later `WorkspaceWrite` on the same canonical path
-waits for the earlier parked write. Reads run in the ready partition.
-Calls emitted in one step carry no other
-ordering contract. HT-6.2 applies the whole table. HT-6 adds an optional
-effect declaration to tool descriptors; a missing one uses the default
-source column.
+default is narrower. The turn gate executes ready calls serially and holds
+a later overlapping write behind an earlier parked write. HT-6.2 adds the
+conflict-aware scheduler for model steps. Its rules use this metadata to
+dispatch independent calls together and preserve model order for conflicts
+and barriers.
 
 ### 3.3 Group-key normalization
 

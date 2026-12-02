@@ -556,13 +556,18 @@ pub(crate) async fn prepare_source(
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                exports.push(RuntimeSourceExport::tool(
-                    local,
-                    canonical.clone(),
-                    metadata.aliases.clone(),
-                    named,
-                    ToolPermission::Tool,
-                ));
+                let effects =
+                    hya_tool_loader::tool_effect_selector(metadata).map_err(CoreError::Invalid)?;
+                exports.push(
+                    RuntimeSourceExport::tool(
+                        local,
+                        canonical.clone(),
+                        metadata.aliases.clone(),
+                        named,
+                        ToolPermission::Tool,
+                    )
+                    .with_effect_selector(effects),
+                );
                 for claim in &mut claims {
                     if bundle.agents().is_empty() && claim.canonical_tool == metadata.stable_id {
                         claim.canonical_tool = canonical.clone();
@@ -599,11 +604,17 @@ pub(crate) async fn prepare_source(
                     .await
                     .map_err(|error| invalid("start bundle MCP", error))?,
             );
-            for tool in server.tools() {
+            for (tool, effects) in server.tools_with_effects() {
                 declaration.update(
                     serde_json::to_vec(&tool.schema())
                         .map_err(|error| invalid("encode MCP schema", error))?,
                 );
+                if let Some(effects) = effects {
+                    declaration.update(
+                        serde_json::to_vec(effects)
+                            .map_err(|error| invalid("encode MCP effects", error))?,
+                    );
+                }
                 let prefix = format!("mcp__{}__", server.name());
                 let local = tool
                     .name()
@@ -620,14 +631,18 @@ pub(crate) async fn prepare_source(
                     bundle.namespace(),
                     resource.local_id
                 );
-                let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                exports.push(RuntimeSourceExport::tool(
-                    format!("mcp/{}/{local}", resource.local_id),
-                    canonical,
-                    Vec::new(),
-                    named,
-                    ToolPermission::Mcp,
-                ));
+                let named: Arc<dyn Tool> =
+                    Arc::new(NamedTool::new(canonical.clone(), tool.clone()));
+                exports.push(
+                    RuntimeSourceExport::tool(
+                        format!("mcp/{}/{local}", resource.local_id),
+                        canonical,
+                        Vec::new(),
+                        named,
+                        ToolPermission::Mcp,
+                    )
+                    .with_effect_selector(effects.clone()),
+                );
             }
             resources.extend(server.resources());
             owner._mcp.push(server);

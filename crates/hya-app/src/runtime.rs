@@ -1130,9 +1130,7 @@ async fn build_session_engine_with_mcp_defer(
             settings.code_judge().cloned(),
             child_agents,
         ) {
-            registry
-                .register_with_permission(tool, hya_tool::ToolPermission::Tool)
-                .context("register core code-mode tool")?;
+            hya_code_mode::register(&registry, tool).context("register core code-mode tool")?;
         }
     }
     let runtime_registry = RuntimeRegistry::new(registry, catalog)

@@ -1,9 +1,23 @@
 import type { ExtensionHooks } from "./loader/init"
 
+export type ToolEffects = {
+  readonly effect_class:
+    | "read_only"
+    | "workspace_write"
+    | "process_exec"
+    | "network_external"
+    | "session_control"
+    | "irreversible"
+  readonly exclusivity?: "concurrent" | "exclusive"
+  readonly read_set?: readonly string[]
+  readonly write_set?: readonly string[]
+}
+
 export type ToolInfo = {
   readonly name: string
   readonly description: string
   readonly inputSchema: unknown
+  readonly effects?: ToolEffects
 }
 
 export type ToolContext = {
@@ -43,6 +57,7 @@ export type ToolRegistry = {
 export type ExtensionToolDefinition = {
   readonly description: string
   readonly args?: unknown
+  readonly effects?: ToolEffects
   readonly execute: (
     args: unknown,
     context: ToolContext,
@@ -93,6 +108,7 @@ export function buildToolRegistry(hooks: readonly ExtensionHooks[]): ToolRegistr
         name,
         description: value.description,
         inputSchema: inputSchemaFromArgs(value.args),
+        ...(value.effects === undefined ? {} : { effects: value.effects }),
       })
     }
   }
