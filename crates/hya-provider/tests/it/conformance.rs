@@ -982,3 +982,102 @@ fn chat_compat_uses_declarative_wire_fields() {
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("stream_options").is_none());
 }
+
+#[test]
+fn chat_decodes_escaped_deltas_and_keeps_first_choice_and_usage() {
+    let events = decode_with(
+        &OpenAiChatProtocol,
+        &[
+            r#"{"choices":[{"delta":{"reasoning_content":"plan\n\t\u263a","content":"say \"hi\"\\"}},{"delta":{"content":"ignore"},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"again\t"},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_\u0031","function":{"name":"read","arguments":"{\n\t\"path\":"}},{"index":0,"function":{"arguments":"\"a\\\\b\u263a\"\n}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":2}}}"#,
+            "[DONE]",
+        ],
+    );
+    assert_eq!(
+        summarize(&events),
+        [
+            "reasoning_start",
+            "reasoning_delta:plan\n\t☺",
+            "reasoning_end",
+            "text_start",
+            "text_delta:say \"hi\"\\",
+            "text_end",
+            "reasoning_start",
+            "reasoning_delta:again\t",
+            "reasoning_end",
+            "tool_start:read",
+            "tool_input_delta",
+            "tool_input_delta",
+            "tool_call:read:{\"path\":\"a\\\\b☺\"}",
+            "finish:ToolCalls",
+        ]
+    );
+    let args: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolInputDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args, ["{\n\t\"path\":", "\"a\\\\b☺\"\n}"]);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCallRequested {
+        provider_data: Some(data), ..
+    } if data["call_id"] == "call_1")));
+    assert!(
+        matches!(events.last(), Some(Event::MessageFinished { tokens: Some(tokens), .. })
+        if *tokens == TokenUsage { input: 6, output: 3, reasoning: 2, cache_read: 5, cache_write: 0, reasoning_unknown: false })
+    );
+}
+
+#[test]
+fn chat_retains_permissive_shapes_and_reports_malformed_json() {
+    use hya_provider::{Decoder as _, OpenAiChatDecoder, ProviderError};
+
+    let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+    for ignored in [
+        r#"{"choices":[{"delta":{"reasoning_content":null,"reasoning":"ignored","content":42}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_content":{},"reasoning":"ignored"}}]}"#,
+        r#"{"choices":[{"delta":[null,null,"ignored",null]}]}"#,
+        r#"{"choices":{"delta":{"content":"ignored"}}}"#,
+    ] {
+        assert!(decoder.push(ignored).unwrap().is_empty());
+    }
+    for malformed in [
+        r#"{"choices":[{"delta":{"content":"ignored"}}],"extra":1e999}"#,
+        r#"{"choices":[{"delta":{"content":"ignored"}}],"extra":"\uD800"}"#,
+        r#"{"choices":[{"delta":{"content":"ignored"}}, {"unused": [1,]}]}"#,
+        r#"{"choices":[{"delta":{"content":"unterminated"#,
+    ] {
+        let expected = serde_json::from_str::<serde_json::Value>(malformed).unwrap_err();
+        let Err(ProviderError::Json(actual)) = decoder.push(malformed) else {
+            panic!("expected a JSON error for {malformed}");
+        };
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    let events = decoder
+        .push(r#"{"choices":[{"delta":{"content":"first","content":"last"}}]}"#)
+        .unwrap();
+    assert_eq!(summarize(&events), ["text_start", "text_delta:last"]);
+}
+
+#[test]
+fn chat_preserves_serde_raw_value_wrapper_semantics() {
+    use hya_provider::{Decoder as _, OpenAiChatDecoder, ProviderError};
+
+    let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+    let invalid =
+        r#"{"choices":[{"delta":{"content":"discard"}},{"$serde_json::private::RawValue":"{"}]}"#;
+    let expected = serde_json::from_str::<serde_json::Value>(invalid).unwrap_err();
+    let Err(ProviderError::Json(actual)) = decoder.push(invalid) else {
+        panic!("expected the legacy raw wrapper error");
+    };
+    assert_eq!(actual.to_string(), expected.to_string());
+
+    let wrapped = r#"{"$serde_json::private::RawValue":"{\"choices\":[{\"delta\":{\"content\":\"wrapped\"}}]}"}"#;
+    assert_eq!(
+        summarize(&decoder.push(wrapped).unwrap()),
+        ["text_start", "text_delta:wrapped"]
+    );
+}

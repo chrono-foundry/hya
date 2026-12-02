@@ -1200,13 +1200,26 @@ pub(super) fn route_for_models(
     let prompt_cache = provider
         .prompt_cache
         .unwrap_or_else(|| protocol.supports_prompt_cache());
-    let mut route = HttpProvider::new(
-        provider.id.clone(),
-        protocol,
-        &provider.base_url,
-        credential.route_credential(),
-        models.iter().map(|model| model.id.clone()),
-    )?
+    let models_ids = models.iter().map(|model| model.id.clone());
+    let mut route = if kinds
+        .protocol("openai")
+        .is_some_and(|builtin| Arc::ptr_eq(builtin, &protocol))
+    {
+        HttpProvider::new_openai_chat(
+            provider.id.clone(),
+            &provider.base_url,
+            credential.route_credential(),
+            models_ids,
+        )
+    } else {
+        HttpProvider::new(
+            provider.id.clone(),
+            protocol,
+            &provider.base_url,
+            credential.route_credential(),
+            models_ids,
+        )
+    }?
     .with_model_metadata(
         models
             .iter()

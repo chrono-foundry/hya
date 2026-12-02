@@ -20,8 +20,7 @@ that need identical inputs.
 ## Usage
 
 Run the commands from the repository root. Each command builds its test
-binary if needed. Capture stdout separately for each run. E2 and E5 have
-two tests each.
+binary if needed. Capture stdout separately for each run.
 
 | Experiment | Command |
 | --- | --- |
@@ -30,10 +29,18 @@ two tests each.
 | E2b SQLite writer overload | `cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture` |
 | E3 round-robin projection reads | `cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture` |
 | E4 request preparation | `cargo test --release -p hya-core --test perf_request perf_request_passes -- --ignored --nocapture` |
-| E5a SSE frame decoder | `cargo test --release -p hya-provider --test it perf_decoder_per_frame -- --ignored --nocapture` |
-| E5b SSE loopback transport | `cargo test --release -p hya-provider --test it perf_sse_loopback -- --ignored --nocapture` |
+| E5a SSE frame decoder | `cargo test --release -p hya-provider --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
+| E5b SSE loopback transport | `cargo test --release -p hya-provider --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
 | E6 event hub | `cargo test --release -p hya-server --lib hub_cost_per_event -- --ignored --nocapture` |
 | E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
+
+E5b opens one loopback HTTP stream per sample and sends chunks of 32
+content frames. For both ordinary content and the literal `"error"` token, it runs five
+samples unpaced and five with a 1 ms delay
+between content writes. The allocator counts reallocation calls and their
+new sizes as well as initial allocations. The per-batch denominator counts
+nonempty batches emitted by the stream, including the finish batch. HTTP may
+split a write into multiple body reads.
 
 For example, run E1 five times at 16 and 64 calls, then group the records by
 call count and report the median and range for each metric.

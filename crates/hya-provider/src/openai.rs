@@ -11,6 +11,8 @@ use crate::{
 mod decoder;
 
 pub use decoder::OpenAiChatDecoder;
+#[cfg(feature = "http-client")]
+pub(crate) use decoder::may_have_error_field;
 
 /// OpenAI Chat Completions request encoder + SSE decoder factory (`kind: openai`).
 pub struct OpenAiChatProtocol;

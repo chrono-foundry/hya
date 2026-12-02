@@ -25,6 +25,12 @@ kind and part within that batch. Starts, ends, and deltas for other parts keep
 their original order. The round consumes those batches directly and controls
 cross-read live update timing.
 
+Routes created with `HttpProvider::new_openai_chat` use the built-in decoder,
+which borrows unescaped JSON text and appends
+content, reasoning, and tool argument fragments directly to the current batch.
+Escaped strings are decoded before appending. Protocols passed to `HttpProvider::new` return events through ABI v2 `Decoder::push(data: &str)`, and the HTTP pump
+coalesces their returned deltas using the same kind and part boundaries.
+
 Host code registers HTTP routes with `ProviderRouter::with_http` and opens
 them with `HttpProvider::stream_batches(request, session, message)` or
 `ProviderRouter::stream_batches(request, session, message)`. Both yield
