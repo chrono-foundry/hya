@@ -73,11 +73,12 @@ pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Scope {
     pub session: SessionId,
     pub run: Option<&'static RunDeadline>,
     pub deadline_mono_ns: u64,
+    pub stage: Option<Arc<super::rpc::EventStager>>,
 }
 
 #[derive(Default)]
@@ -130,7 +131,7 @@ impl Controls {
         let encoding = call.options.encoding;
         let scope = lock(&self.scopes)
             .get(&call.options.context_token)
-            .copied()
+            .cloned()
             .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         match call.options.method_id {
             dispatch::DEADLINE_SERVICE_GET_WATERMARKS => {

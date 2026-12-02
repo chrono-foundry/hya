@@ -310,6 +310,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
     /// Read-only host services behind the process's capabilities.
     pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
+    pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
 }
 
 /// Publishable endpoint declarations: parsed path templates plus the JSON
@@ -368,6 +369,7 @@ pub(crate) async fn prepare_source(
         apis,
         permission_modes,
         reads,
+        host_runtime,
     } = parts;
     let bundle_config = config.location();
     let id = &bundle.identity().id;
@@ -426,7 +428,15 @@ pub(crate) async fn prepare_source(
     let mut owner = BundleOwner {
         plugin: None,
         _native_v3: hya_tool_loader::is_v3_bundle(bundle)
-            .then(|| hya_tool_loader::load_bundle_v3(bundle))
+            .then(|| {
+                #[cfg(unix)]
+                return crate::native_v3::load(bundle, host_runtime);
+                #[cfg(not(unix))]
+                {
+                    let _ = host_runtime;
+                    hya_tool_loader::load_bundle_v3(bundle)
+                }
+            })
             .transpose()
             .map_err(|error| CoreError::Invalid(error.to_string()))?,
         _mcp: Vec::new(),
@@ -657,6 +667,13 @@ pub(crate) async fn prepare_source(
         }
         owner._root = Some(root);
     }
+    #[cfg(unix)]
+    let native_apis = owner
+        ._native_v3
+        .as_ref()
+        .map(|loaded| crate::native_v3::apis(bundle, loaded))
+        .transpose()?
+        .flatten();
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         declaration.finalize().into(),
@@ -681,6 +698,10 @@ pub(crate) async fn prepare_source(
                 })
                 .collect(),
         );
+    }
+    #[cfg(unix)]
+    if let Some((apis, provider)) = native_apis {
+        source = source.with_apis(apis, provider);
     }
     if let Some(provider) = api_provider {
         source = source.with_apis(source_apis(bundle, apis)?, provider);
@@ -764,6 +785,7 @@ for line in sys.stdin:
                 apis: &[],
                 permission_modes: &[],
                 reads: None,
+                host_runtime: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -899,6 +921,7 @@ for line in sys.stdin:
                 apis: prepared.bundle_apis("acme/apis"),
                 permission_modes: &[],
                 reads: None,
+                host_runtime: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -973,6 +996,7 @@ for line in sys.stdin:
                 apis: &[],
                 permission_modes: modes,
                 reads: None,
+                host_runtime: None,
             },
             &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
         )

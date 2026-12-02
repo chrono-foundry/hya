@@ -925,11 +925,20 @@ impl RuntimeRegistry {
         handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
     ) -> Result<(), crate::BundleApiError> {
         let apis = crate::bundle_apis::SourceApis::from_native_handlers(bundle_id, handlers)?;
+        self.register_native_api_source(bundle_id, apis);
+        Ok(())
+    }
+
+    /// Publish a checked native API source for the bundle's active scopes.
+    pub fn register_native_api_source(
+        &self,
+        bundle_id: &str,
+        apis: crate::bundle_apis::SourceApis,
+    ) {
         self.native_bundle_apis
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(bundle_id.to_string(), apis);
-        Ok(())
     }
 
     /// The API endpoints `bundle_id` serves in the live generation.

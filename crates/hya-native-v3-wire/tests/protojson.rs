@@ -64,7 +64,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
             );)+
         };
     }
-    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
+    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
     messages!(
         SequenceRange,
         TokenUsage,

@@ -10,6 +10,7 @@ archive.include = [
   { path = "debug/build/hya-cli-driver-example/ci-archive/out/libhya_cli_driver_example.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libtest_v2_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libwrong_abi_v2_bundle.so", relative-to = "target", on-missing = "error" },
+  { path = "debug/examples/libtest_v3_host_peer.so", relative-to = "target", on-missing = "error" },
 ]
 
 [profile.ci-e2e]

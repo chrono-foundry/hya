@@ -171,6 +171,7 @@ pub struct SessionEngine {
     staged_events: host_runtime::StagedEvents,
     tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
+    fenced_sidecars: Arc<crate::FencedSidecars>,
     /// Runtime-owner claim used for durable stop/start records.
     runtime_owner: hya_proto::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
@@ -214,6 +215,7 @@ impl Clone for SessionEngine {
             staged_events: Arc::clone(&self.staged_events),
             tool_completion: Arc::clone(&self.tool_completion),
             sidecar_environment: self.sidecar_environment.clone(),
+            fenced_sidecars: self.fenced_sidecars.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
             stream_governor: Arc::clone(&self.stream_governor),
@@ -283,6 +285,7 @@ impl SessionEngine {
             staged_events: Arc::default(),
             tool_completion: Arc::default(),
             sidecar_environment: None,
+            fenced_sidecars: Arc::default(),
             runtime_owner,
             turn_gate,
             stream_governor: Arc::default(),
@@ -492,6 +495,27 @@ impl SessionEngine {
         )
     }
 
+    /// Capture the current tool-result staging authority for a reverse RPC.
+    /// It accepts events until that tool result leaves the staging phase.
+    pub fn capture_event_stager(
+        &self,
+        session: SessionId,
+    ) -> Option<
+        impl Fn(hya_proto::Event, OnStagedCommit) -> Result<(), hya_runtime_abi::HostError>
+        + Send
+        + Sync
+        + use<>,
+    > {
+        let key = host_runtime::ACTIVE_STAGED_CALL_KEY
+            .try_with(|&key| key)
+            .ok()?;
+        if key.0 != session {
+            return None;
+        }
+        let staged = Arc::clone(&self.staged_events);
+        Some(move |event, on_commit| host_runtime::stage_for_call(&staged, key, event, on_commit))
+    }
+
     /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
     /// engine's store, bus, permission plane, and turn gate.
     #[must_use]
@@ -511,6 +535,13 @@ impl SessionEngine {
     #[must_use]
     pub fn with_sidecar_environment(mut self, environment: Arc<dyn SidecarEnvironment>) -> Self {
         self.sidecar_environment = Some(environment);
+        self
+    }
+
+    /// Share the bundle-driven sidecar table with the host runtime so session
+    /// lifecycle operations can close its entries.
+    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::FencedSidecars>) -> Self {
+        self.fenced_sidecars = sidecars;
         self
     }
 

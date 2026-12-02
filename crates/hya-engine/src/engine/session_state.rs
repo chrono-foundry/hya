@@ -87,6 +87,7 @@ impl SessionEngine {
             return Ok(false);
         }
         self.session_permissions.grants.remove(&[session]);
+        self.fenced_sidecars.close_session(session).await;
         if self.turn_active(session) {
             // The running turn still reads the session's captured bundle
             // hooks and channel policy: fire `session.end` without the
@@ -391,6 +392,9 @@ impl SessionEngine {
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session).await?;
         let (deleted, removed_sessions) = self.store.delete_session_tree(session).await?;
+        for &removed in &removed_sessions {
+            self.fenced_sidecars.close_session(removed).await;
+        }
         self.session_permissions.remove(&removed_sessions);
         super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
         super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);

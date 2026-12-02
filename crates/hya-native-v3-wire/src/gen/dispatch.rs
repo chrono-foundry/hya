@@ -237,6 +237,10 @@ pub const REWRITER_REWRITE_NOW: u32 = 2;
 pub const INTERFACE_POST_WRITE: u32 = 110;
 /// Dispatch method ID for PostWrite.Normalize.
 pub const POST_WRITE_NORMALIZE: u32 = 1;
+/// Dispatch interface ID for CommitObserver.
+pub const INTERFACE_COMMIT_OBSERVER: u32 = 111;
+/// Dispatch method ID for CommitObserver.Committed.
+pub const COMMIT_OBSERVER_COMMITTED: u32 = 1;
 /// Dispatch interface ID for Protocol.
 pub const INTERFACE_PROTOCOL: u32 = 201;
 /// Dispatch method ID for Protocol.Encode.
@@ -297,6 +301,7 @@ pub const INTERFACES: &[(&str, u32)] = &[
     ("hya.native.v3.bundle.Tool", 108),
     ("hya.native.v3.bundle.Rewriter", 109),
     ("hya.native.v3.bundle.PostWrite", 110),
+    ("hya.native.v3.bundle.CommitObserver", 111),
     ("hya.native.v3.provider.Protocol", 201),
     ("hya.native.v3.provider.OAuth", 202),
     ("hya.native.v3.provider.OAuthHost", 203),
@@ -327,6 +332,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.bundle.Tool", 108, 1),
     ("hya.native.v3.bundle.Rewriter", 109, 1),
     ("hya.native.v3.bundle.PostWrite", 110, 1),
+    ("hya.native.v3.bundle.CommitObserver", 111, 1),
     ("hya.native.v3.provider.Protocol", 201, 1),
     ("hya.native.v3.provider.OAuth", 202, 1),
     ("hya.native.v3.provider.OAuthHost", 203, 1),
@@ -384,6 +390,10 @@ pub mod bundle {
     crate::rpc::service! {
         post_write = (110, 1);
         NORMALIZE: normalize(crate::wire::bundle::NormalizeRequest) -> crate::wire::bundle::NormalizeResponse = (1, 1);
+    }
+    crate::rpc::service! {
+        commit_observer = (111, 1);
+        COMMITTED: committed(crate::wire::bundle::CommitNotice) -> crate::wire::Empty = (1, 1);
     }
 }
 /// Typed handshake service contracts.

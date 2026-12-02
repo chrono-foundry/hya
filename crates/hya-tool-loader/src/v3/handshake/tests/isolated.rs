@@ -191,6 +191,7 @@ async fn typed_stream(
     assert_eq!(sequences, [1, 2]);
 
     let mut packet = Packet::new(wire::BundleApiResult {
+        prepared_event_offers: Vec::new(),
         status: 200,
         body: None,
     });

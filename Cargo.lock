@@ -1556,6 +1556,7 @@ dependencies = [
  "hya-core",
  "hya-engine",
  "hya-mcp",
+ "hya-native-v3-wire",
  "hya-paths",
  "hya-plugin",
  "hya-proto",

@@ -18,7 +18,10 @@ use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 use super::payload::{Attachment, Payload, SlabAllocation, Slabs, discard, slice};
-use super::rpc::{Call, CallOptions, Frame, FrameCallback, HostObject, Inbound, Outbound, lock};
+use super::rpc::{
+    Call, CallOptions, EventStager, Frame, FrameCallback, HostObject, Inbound, Outbound,
+    ReversePeer, lock,
+};
 use super::{LoadedV3, V3Failure};
 use super::{control, ffi};
 
@@ -446,7 +449,23 @@ impl V3Client {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
         self.outbound
-            .invoke(options, payload, frame, Some(session), false)
+            .invoke(options, payload, frame, Some((session, None)), false)
+    }
+
+    /// Start a tool after-hook with authority to stage extension events in its
+    /// pending result transaction. The C token expires with this call.
+    pub fn invoke_for_staged_session(
+        &self,
+        session: SessionId,
+        options: CallOptions,
+        payload: Payload,
+        stage: Arc<EventStager>,
+    ) -> Result<Call, ffi::StatusCode> {
+        if !self.encodings.contains(&options.encoding) {
+            return Err(ffi::STATUS_INVALID_ARGUMENT);
+        }
+        self.outbound
+            .invoke(options, payload, None, Some((session, Some(stage))), false)
     }
 
     /// Signal advisory cancellation without freeing request state.
@@ -550,6 +569,14 @@ impl Lifecycle {
             exports,
             encoding: negotiation.encoding(),
         })
+    }
+
+    pub(super) fn reverse_peer(&self, registrations: &[(u32, u64)]) -> ReversePeer {
+        ReversePeer {
+            outbound: Arc::downgrade(&self.client.outbound),
+            exports: Arc::from(registrations),
+            runtime: self.runtime.clone(),
+        }
     }
 
     fn start(self: &Arc<Self>) {

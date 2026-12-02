@@ -66,5 +66,7 @@ message ModelChunk {
     TokenUsage usage = 4;
     FinishReason finished = 5;
     OperationError error = 6;
+    AttachmentRef text_body = 7;
+    AttachmentRef reasoning_body = 8;
   }
 }

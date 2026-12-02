@@ -1606,6 +1606,128 @@ impl<'de> serde::Deserialize<'de> for CommandOutcome {
         deserializer.deserialize_struct("hya.native.v3.bundle.CommandOutcome", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for CommitNotice {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.receipt_id != 0 {
+            len += 1;
+        }
+        if self.staging_token != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.CommitNotice", len)?;
+        if self.receipt_id != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("receiptId", ToString::to_string(&self.receipt_id).as_str())?;
+        }
+        if self.staging_token != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("stagingToken", ToString::to_string(&self.staging_token).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CommitNotice {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "receipt_id",
+            "receiptId",
+            "staging_token",
+            "stagingToken",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ReceiptId,
+            StagingToken,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "receiptId" | "receipt_id" => Ok(GeneratedField::ReceiptId),
+                            "stagingToken" | "staging_token" => Ok(GeneratedField::StagingToken),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CommitNotice;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.CommitNotice")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CommitNotice, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut receipt_id__ = None;
+                let mut staging_token__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ReceiptId => {
+                            if receipt_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("receiptId"));
+                            }
+                            receipt_id__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::StagingToken => {
+                            if staging_token__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("stagingToken"));
+                            }
+                            staging_token__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CommitNotice {
+                    receipt_id: receipt_id__.unwrap_or_default(),
+                    staging_token: staging_token__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.CommitNotice", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for DeclaredHookInput {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>

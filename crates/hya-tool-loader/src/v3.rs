@@ -12,6 +12,8 @@ mod control;
 #[cfg(unix)]
 mod generation;
 #[cfg(unix)]
+mod host_services;
+#[cfg(unix)]
 mod payload;
 #[cfg(unix)]
 mod rpc;
@@ -19,9 +21,11 @@ mod rpc;
 #[cfg(unix)]
 pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]
+pub use host_services::{HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, runtime_host_rpc};
+#[cfg(unix)]
 pub use payload::{Attachment, Payload, Slab};
 #[cfg(unix)]
-pub use rpc::{Call, CallOptions, Frame, HostDispatch, HostRpc, Incoming, Reply};
+pub use rpc::{Call, CallOptions, EventStager, Frame, HostDispatch, HostRpc, Incoming, Reply};
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;
@@ -159,13 +163,18 @@ pub fn is_v3_bundle(bundle: &Bundle) -> bool {
 
 /// Stage and negotiate a v3 bundle's embedded library, including project source
 /// catalogs where the resource digest serves as the declared SHA-256.
+/// Inspection negotiates supported runtime interfaces with a minimal host.
+/// Session engines supply the live runtime through `load_bundle_v3_with_host`.
 ///
 /// # Errors
 /// The library is missing or incompatible, its digest differs, or the
 /// bootstrap exchange is invalid.
 pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
     #[cfg(unix)]
-    return load_bundle_v3_with_host(bundle, HostRpc::default());
+    return load_bundle_v3_with_host(
+        bundle,
+        runtime_host_rpc(&bundle.identity().id, crate::noop_host_runtime(), None),
+    );
     #[cfg(not(unix))]
     Err(V3LoadError {
         bundle: bundle.identity().id.clone(),

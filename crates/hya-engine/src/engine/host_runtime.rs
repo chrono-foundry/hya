@@ -67,20 +67,33 @@ pub(super) fn stage_event(
         .ok()
         .filter(|(session, _)| *session == during)
         .ok_or_else(no_active_call)?;
+    stage_for_call(
+        staged,
+        key,
+        Event::Extension {
+            session: target,
+            bundle: bundle.to_owned(),
+            kind: kind.to_owned(),
+            payload,
+        },
+        on_commit,
+    )
+}
+
+pub(super) fn stage_for_call(
+    staged: &StagedEvents,
+    key: (SessionId, StagedCallKey),
+    event: Event,
+    on_commit: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), HostError> {
     staged
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_mut(&key)
-        .ok_or_else(no_active_call)?
-        .push(StagedEvent {
-            event: Event::Extension {
-                session: target,
-                bundle: bundle.to_string(),
-                kind: kind.to_string(),
-                payload,
-            },
-            on_commit,
-        });
+        .ok_or_else(|| {
+            HostError::InvalidInput(format!("session `{}` has no active tool call", key.0))
+        })?
+        .push(StagedEvent { event, on_commit });
     Ok(())
 }
 

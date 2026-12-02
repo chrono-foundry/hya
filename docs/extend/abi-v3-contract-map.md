@@ -110,13 +110,13 @@ local tokenizer seam is listed for reference.
 | `HostSessionStore::list_sessions` | Deferred |
 | `HostSessionStore::runtime_owner_id` | `host.SessionStore.RuntimeOwnerId` |
 | `HostSessionStore::find_sessions_with_extension` | `host.SessionStore.FindSessionsWithExtension` |
-| `HostSessionStore::stage_extension_event` | `host.SessionStore.StageExtensionEvent`. Per-call staging token; success receipt arrives after the result transaction commits. |
+| `HostSessionStore::stage_extension_event` | `host.SessionStore.StageExtensionEvent`. Per-call staging token; `bundle.CommitObserver.Committed` delivers the receipt after the result transaction commits. |
 | `HostSessionStore::append_batch` | `host.SessionStore.AppendBatch`. Expected sequences, session fence, claim mutations and prepared-event capabilities in one write. |
 | `HostSessionStore::project_changes` | `host.SessionStore.ProjectChanges` |
 | `HostSessionStore::allowed_workspace_roots` | `host.SessionStore.AllowedWorkspaceRoots` |
 | `HostBundleStorage::get_transient_state` | `host.BundleStorage.GetTransientState` |
 | `HostBundleStorage::set_transient_state` | `host.BundleStorage.SetTransientState` |
-| `HostBundleStorage::subscribe_transient_state` | `host.BundleStorage.SubscribeTransientState`. Conflatable snapshot and updates over a conduit. |
+| `HostBundleStorage::subscribe_transient_state` | `host.BundleStorage.SubscribeTransientState`. Conflatable snapshot and updates over a credited stream. |
 | `HostBundleStorage::get_state` | `host.BundleStorage.GetState` |
 | `HostBundleStorage::put_state` | `host.BundleStorage.PutState` |
 | `HostBundleStorage::delete_state` | Deferred |
@@ -138,7 +138,7 @@ local tokenizer seam is listed for reference.
 | `HostTurnRunner::user_text` | `host.TurnRunner.UserText` |
 | `HostTurnRunner::drain_cause` | `host.TurnRunner.DrainCause` |
 | `HostModelCaller::complete` | `host.ModelCaller.Complete` |
-| `HostModelCaller::stream` | `host.ModelCaller.Stream`. Open a conduit for model chunks including terminal reason or error. |
+| `HostModelCaller::stream` | `host.ModelCaller.Stream`. Read credited model chunks with terminal reason or error. |
 | `HostModelCaller::compact_window` | `host.ModelCaller.CompactWindow` |
 | `HostModelCaller::model_window` | Deferred |
 | `HostModelCaller::resolve_model_route` | `host.ModelCaller.ResolveModelRoute` |
@@ -616,6 +616,6 @@ name. Counts follow the inventory's static source index.
 | `BackgroundJobs` and destructor-launched work | Host-owned admission, cancellation and draining. Bundle-local tasks are covered by service stop. |
 | `ScopedHostRuntime` and foreign-event grants | Scoped C context, `PreparedEventCapability` and atomic expected sequence checks. |
 | Session fences and claim holder metadata | `SessionFence`, `ClaimRequest` and `ClaimLease`. The host verifies the recorded holder and actor before renew, release or write. |
-| `StagedEventsGuard` and post-commit closures | Tool staging token and ordered `stream.CommitReceipt` after successful commit. |
+| `StagedEventsGuard` and post-commit closures | Tool staging token and `bundle.CommitObserver.Committed` after successful commit. |
 | Per-envelope callbacks and async receivers | Filtered, bounded conduits with explicit delivery class, cursor, lag and resync behavior. |
 | `NativeStreamPermit` RAII guard | R4 depth-tier configuration and host-local stream admission and release. |

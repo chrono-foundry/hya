@@ -346,6 +346,8 @@ pub struct BundleApiOutcome {
     pub status: u16,
     /// JSON body (`Value::Null` for no body).
     pub body: Value,
+    /// Events explicitly offered by a native v3 provider, outside the JSON body.
+    pub prepared_events: Vec<hya_proto::Event>,
 }
 
 /// Why a bundle API call failed before or while reaching the process.
@@ -412,6 +414,17 @@ pub trait BundleApiProvider: Send + Sync {
     /// # Errors
     /// A bounded diagnostic when the process cannot answer.
     async fn request(&self, request: BundleApiRequest) -> Result<BundleApiReply, String>;
+
+    /// Answer a routed request with explicit prepared extension events.
+    ///
+    /// # Errors
+    /// A bounded diagnostic when the process cannot answer.
+    async fn request_with_offers(
+        &self,
+        request: BundleApiRequest,
+    ) -> Result<(BundleApiReply, Vec<hya_proto::Event>), String> {
+        Ok((self.request(request).await?, Vec::new()))
+    }
 }
 
 /// The endpoints a published bundle source serves plus the provider that
@@ -501,9 +514,9 @@ impl SourceApis {
             api: api_id.clone(),
             detail,
         };
-        let reply = self
+        let (reply, prepared_events) = self
             .provider
-            .request(BundleApiRequest {
+            .request_with_offers(BundleApiRequest {
                 api: api.id.clone(),
                 method: call.method,
                 path: call.path.clone(),
@@ -530,6 +543,7 @@ impl SourceApis {
             api: api_id,
             status: reply.status,
             body: reply.body,
+            prepared_events,
         })
     }
 }
@@ -638,6 +652,15 @@ pub fn source_apis_from_native_handlers(
 }
 
 impl SourceApis {
+    /// Create a native API source from its checked declarations and provider.
+    pub fn from_provider(apis: Vec<SourceApi>, provider: Arc<dyn BundleApiProvider>) -> Self {
+        Self {
+            apis,
+            provider,
+            _owner: None,
+        }
+    }
+
     /// Build a standalone [`SourceApis`] backed by native ABI v2 handlers.
     ///
     /// # Errors

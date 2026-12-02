@@ -80,7 +80,7 @@ pub struct CommitReceipt {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModelChunk {
-    #[prost(oneof = "model_chunk::Update", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "model_chunk::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub update: ::core::option::Option<model_chunk::Update>,
 }
 /// Nested message and enum types in `ModelChunk`.
@@ -99,5 +99,9 @@ pub mod model_chunk {
         Finished(i32),
         #[prost(message, tag = "6")]
         Error(super::super::OperationError),
+        #[prost(message, tag = "7")]
+        TextBody(super::super::AttachmentRef),
+        #[prost(message, tag = "8")]
+        ReasoningBody(super::super::AttachmentRef),
     }
 }

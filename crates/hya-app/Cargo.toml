@@ -24,6 +24,7 @@ hya-engine = { workspace = true }
 hya-provider = { workspace = true, features = ["http-client"] }
 hya-tool = { workspace = true }
 hya-tool-loader = { workspace = true }
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }
 hya-store = { workspace = true }
 hya-server = { workspace = true }
 hya-proto = { workspace = true }
@@ -65,3 +66,12 @@ libsqlite3-sys = { version = "=0.30.1", default-features = false }
 tonic = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
+
+[dev-dependencies.hya-native-v3-wire]
+path = "../hya-native-v3-wire"
+features = ["bundle-runtime"]
+
+[[example]]
+name = "test_v3_host_peer"
+path = "tests/fixtures/test_v3_host_peer.rs"
+crate-type = ["cdylib"]

@@ -161,7 +161,7 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
             "bundle.yaml",
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
         ),
-        SourceFile::new("libfixture.so", compile_v3_fixture(fixture.path(), 3)),
+        SourceFile::new("libfixture.so", compile_v3_fixture(fixture.path(), 15)),
     ])).unwrap();
     let path = "v1/artifacts/v3-demo-abi3.hyabundle";
     write(&root.join(path), &v3);
@@ -175,7 +175,7 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
     bundle(root, "v3-demo", std::slice::from_ref(&dual), "local");
     let rejected = cli(&["install", "acme/v3-demo", "-y"]).await.unwrap_err();
     assert!(
-        rejected.to_string().contains("SessionStore revision 1"),
+        rejected.to_string().contains("SessionStore revision 2"),
         "{rejected}"
     );
     assert!(

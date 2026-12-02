@@ -620,3 +620,17 @@ message NormalizeResponse {
   bool modified = 1;
   repeated string warnings = 2;
 }
+
+// Notify a bundle that its staged extension event was committed.
+service CommitObserver {
+  option (hya.native.v3.interface_id) = 111;
+  rpc Committed(CommitNotice) returns (Empty) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+message CommitNotice {
+  // The receipt_id supplied on StageExtensionEvent, exported as this service.
+  uint64 receipt_id = 1;
+  uint64 staging_token = 2;
+}

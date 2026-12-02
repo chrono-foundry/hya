@@ -308,6 +308,7 @@ pub(crate) async fn compose(
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
     reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
+    host_runtime: Option<&Arc<crate::host_runtime::AppHostRuntime>>,
 ) -> Result<Composition, CoreError> {
     let single = |catalog: &&PreparedCatalog| {
         catalog
@@ -399,6 +400,7 @@ pub(crate) async fn compose(
                         apis,
                         permission_modes,
                         reads: reads.cloned(),
+                        host_runtime,
                     },
                     &config,
                 )
@@ -435,6 +437,7 @@ pub struct InstalledBundleRefresh {
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
     host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
+    host_runtime: Option<Arc<crate::host_runtime::AppHostRuntime>>,
     /// Active built-in bundle selection from `config.toml`.
     builtin_selection: hya_bundle::BuiltinBundleSelection,
 }
@@ -460,6 +463,7 @@ impl InstalledBundleRefresh {
                 unreadable_errors: Vec::new(),
             })),
             host_reads: None,
+            host_runtime: None,
         }
     }
 
@@ -515,6 +519,18 @@ impl InstalledBundleRefresh {
     }
 
     /// Read-only host services for bundle processes.
+    pub(crate) fn with_host_runtime(
+        mut self,
+        host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
+    ) -> Self {
+        self.host_runtime = Some(host_runtime);
+        self
+    }
+
+    pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::host_runtime::AppHostRuntime>> {
+        self.host_runtime.as_ref()
+    }
+
     pub(crate) fn host_reads(&self) -> Option<&Arc<dyn hya_engine::HostSessionReads>> {
         self.host_reads.as_ref()
     }
@@ -682,6 +698,7 @@ impl InstalledBundleRefresh {
                 &config_resolver,
                 &self.sources,
                 self.host_reads.as_ref(),
+                self.host_runtime(),
             )
             .await
             {

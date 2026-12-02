@@ -1071,6 +1071,8 @@ async fn build_session_engine_with_mcp_defer(
     let registry = hya_core::kernel::tools::standard_registry();
     let mut native = crate::native_bundles::NativeInstall::default();
     let mut native_v3 = Vec::new();
+    #[cfg(unix)]
+    let mut native_v3_apis = Vec::new();
     for catalog in &active.installed {
         for bundle in catalog
             .bundles()
@@ -1078,6 +1080,18 @@ async fn build_session_engine_with_mcp_defer(
             .filter(|bundle| is_engine_native_bundle(bundle))
         {
             if hya_tool_loader::is_v3_bundle(bundle) {
+                #[cfg(unix)]
+                {
+                    let loaded = crate::native_v3::load(bundle, Some(&app_host_runtime))?;
+                    if let Some((apis, provider)) = crate::native_v3::apis(bundle, &loaded)? {
+                        native_v3_apis.push((
+                            bundle.identity().id.clone(),
+                            hya_engine::SourceApis::from_provider(apis, provider),
+                        ));
+                    }
+                    native_v3.push(loaded);
+                }
+                #[cfg(not(unix))]
                 native_v3.push(hya_tool_loader::load_bundle_v3(bundle)?);
                 continue;
             }
@@ -1183,7 +1197,8 @@ async fn build_session_engine_with_mcp_defer(
                 })
                 .with_config_file(settings.resolved_config_file())
                 .with_io_tasks(lifecycle.io_tasks.clone())
-                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
+                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
+                .with_host_runtime(app_host_runtime.clone()),
         ))
         .with_project_plugins(project_plugins)
         .with_permissions(permissions),
@@ -1219,6 +1234,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_catalog_scope_cache(settings.scopes())
         .with_catalog_refresh(catalog_refresh.clone())
         .with_sidecar_environment(sidecar_environment.clone())
+        .with_fenced_sidecars(app_host_runtime.fenced_sidecars.clone())
         .with_model_categories(categories.clone())
         // Route `categories:` failover chains into the engine's cross-model
         // plane so turn-time pre-stream failures advance through the ordered
@@ -1234,6 +1250,12 @@ async fn build_session_engine_with_mcp_defer(
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
     native.register_with(&engine)?;
+    #[cfg(unix)]
+    for (bundle, apis) in native_v3_apis {
+        engine
+            .runtime_registry()
+            .register_native_api_source(&bundle, apis);
+    }
     let agent_model_control = PersistentAgentModelControl::load(
         engine.store().clone(),
         owner_run_id,

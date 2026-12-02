@@ -94,6 +94,118 @@ impl<'de> serde::Deserialize<'de> for AgentSwitched {
         deserializer.deserialize_struct("hya.native.v3.AgentSwitched", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for AttachedEvent {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.kind.is_empty() {
+            len += 1;
+        }
+        if self.json.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.AttachedEvent", len)?;
+        if !self.kind.is_empty() {
+            struct_ser.serialize_field("kind", &self.kind)?;
+        }
+        if let Some(v) = self.json.as_ref() {
+            struct_ser.serialize_field("json", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for AttachedEvent {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "kind",
+            "json",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Kind,
+            Json,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "kind" => Ok(GeneratedField::Kind),
+                            "json" => Ok(GeneratedField::Json),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = AttachedEvent;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.AttachedEvent")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<AttachedEvent, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut kind__ = None;
+                let mut json__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Kind => {
+                            if kind__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Json => {
+                            if json__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("json"));
+                            }
+                            json__ = map_.next_value()?;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(AttachedEvent {
+                    kind: kind__.unwrap_or_default(),
+                    json: json__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.AttachedEvent", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for AttachmentRef {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -389,12 +501,18 @@ impl serde::Serialize for BundleApiResult {
         if self.body.is_some() {
             len += 1;
         }
+        if !self.prepared_event_offers.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.BundleApiResult", len)?;
         if self.status != 0 {
             struct_ser.serialize_field("status", &self.status)?;
         }
         if let Some(v) = self.body.as_ref() {
             struct_ser.serialize_field("body", v)?;
+        }
+        if !self.prepared_event_offers.is_empty() {
+            struct_ser.serialize_field("preparedEventOffers", &self.prepared_event_offers)?;
         }
         struct_ser.end()
     }
@@ -408,12 +526,15 @@ impl<'de> serde::Deserialize<'de> for BundleApiResult {
         const FIELDS: &[&str] = &[
             "status",
             "body",
+            "prepared_event_offers",
+            "preparedEventOffers",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Status,
             Body,
+            PreparedEventOffers,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -438,6 +559,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResult {
                         match value {
                             "status" => Ok(GeneratedField::Status),
                             "body" => Ok(GeneratedField::Body),
+                            "preparedEventOffers" | "prepared_event_offers" => Ok(GeneratedField::PreparedEventOffers),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -459,6 +581,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResult {
             {
                 let mut status__ = None;
                 let mut body__ = None;
+                let mut prepared_event_offers__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Status => {
@@ -475,6 +598,12 @@ impl<'de> serde::Deserialize<'de> for BundleApiResult {
                             }
                             body__ = map_.next_value()?;
                         }
+                        GeneratedField::PreparedEventOffers => {
+                            if prepared_event_offers__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("preparedEventOffers"));
+                            }
+                            prepared_event_offers__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -483,6 +612,7 @@ impl<'de> serde::Deserialize<'de> for BundleApiResult {
                 Ok(BundleApiResult {
                     status: status__.unwrap_or_default(),
                     body: body__,
+                    prepared_event_offers: prepared_event_offers__.unwrap_or_default(),
                 })
             }
         }
@@ -1821,6 +1951,9 @@ impl serde::Serialize for Event {
                 event::Payload::Extension(v) => {
                     struct_ser.serialize_field("extension", v)?;
                 }
+                event::Payload::AttachedEvent(v) => {
+                    struct_ser.serialize_field("attachedEvent", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -1919,6 +2052,8 @@ impl<'de> serde::Deserialize<'de> for Event {
             "sessionUnreverted",
             "error",
             "extension",
+            "attached_event",
+            "attachedEvent",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1967,6 +2102,7 @@ impl<'de> serde::Deserialize<'de> for Event {
             SessionUnreverted,
             Error,
             Extension,
+            AttachedEvent,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -2033,6 +2169,7 @@ impl<'de> serde::Deserialize<'de> for Event {
                             "sessionUnreverted" | "session_unreverted" => Ok(GeneratedField::SessionUnreverted),
                             "error" => Ok(GeneratedField::Error),
                             "extension" => Ok(GeneratedField::Extension),
+                            "attachedEvent" | "attached_event" => Ok(GeneratedField::AttachedEvent),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -2363,6 +2500,13 @@ impl<'de> serde::Deserialize<'de> for Event {
                             payload__ = map_.next_value::<::std::option::Option<_>>()?.map(event::Payload::Extension)
 ;
                         }
+                        GeneratedField::AttachedEvent => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("attachedEvent"));
+                            }
+                            payload__ = map_.next_value::<::std::option::Option<_>>()?.map(event::Payload::AttachedEvent)
+;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -2658,6 +2802,9 @@ impl serde::Serialize for EventToolError {
         if self.value.is_some() {
             len += 1;
         }
+        if self.authorization.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.EventToolError", len)?;
         if !self.message.is_empty() {
             struct_ser.serialize_field("message", &self.message)?;
@@ -2673,6 +2820,9 @@ impl serde::Serialize for EventToolError {
         }
         if let Some(v) = self.value.as_ref() {
             struct_ser.serialize_field("value", v)?;
+        }
+        if let Some(v) = self.authorization.as_ref() {
+            struct_ser.serialize_field("authorization", v)?;
         }
         struct_ser.end()
     }
@@ -2690,6 +2840,7 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
             "message_text",
             "messageText",
             "value",
+            "authorization",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2699,6 +2850,7 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
             Call,
             MessageText,
             Value,
+            Authorization,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -2726,6 +2878,7 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
                             "call" => Ok(GeneratedField::Call),
                             "messageText" | "message_text" => Ok(GeneratedField::MessageText),
                             "value" => Ok(GeneratedField::Value),
+                            "authorization" => Ok(GeneratedField::Authorization),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -2750,6 +2903,7 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
                 let mut call__ = None;
                 let mut message_text__ = None;
                 let mut value__ = None;
+                let mut authorization__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Message => {
@@ -2782,6 +2936,12 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
                             }
                             value__ = map_.next_value()?;
                         }
+                        GeneratedField::Authorization => {
+                            if authorization__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("authorization"));
+                            }
+                            authorization__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -2793,6 +2953,7 @@ impl<'de> serde::Deserialize<'de> for EventToolError {
                     call: call__.unwrap_or_default(),
                     message_text: message_text__.unwrap_or_default(),
                     value: value__,
+                    authorization: authorization__,
                 })
             }
         }
@@ -2822,6 +2983,9 @@ impl serde::Serialize for EventToolResult {
         if self.time_ms != 0 {
             len += 1;
         }
+        if self.authorization.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.EventToolResult", len)?;
         if !self.message.is_empty() {
             struct_ser.serialize_field("message", &self.message)?;
@@ -2840,6 +3004,9 @@ impl serde::Serialize for EventToolResult {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("timeMs", ToString::to_string(&self.time_ms).as_str())?;
         }
+        if let Some(v) = self.authorization.as_ref() {
+            struct_ser.serialize_field("authorization", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -2856,6 +3023,7 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
             "output",
             "time_ms",
             "timeMs",
+            "authorization",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2865,6 +3033,7 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
             Call,
             Output,
             TimeMs,
+            Authorization,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -2892,6 +3061,7 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
                             "call" => Ok(GeneratedField::Call),
                             "output" => Ok(GeneratedField::Output),
                             "timeMs" | "time_ms" => Ok(GeneratedField::TimeMs),
+                            "authorization" => Ok(GeneratedField::Authorization),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -2916,6 +3086,7 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
                 let mut call__ = None;
                 let mut output__ = None;
                 let mut time_ms__ = None;
+                let mut authorization__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Message => {
@@ -2950,6 +3121,12 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::Authorization => {
+                            if authorization__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("authorization"));
+                            }
+                            authorization__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -2961,6 +3138,7 @@ impl<'de> serde::Deserialize<'de> for EventToolResult {
                     call: call__.unwrap_or_default(),
                     output: output__,
                     time_ms: time_ms__.unwrap_or_default(),
+                    authorization: authorization__,
                 })
             }
         }
@@ -4956,6 +5134,9 @@ impl serde::Serialize for MessagePart {
                 message_part::Content::Media(v) => {
                     struct_ser.serialize_field("media", v)?;
                 }
+                message_part::Content::TextBody(v) => {
+                    struct_ser.serialize_field("textBody", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -4974,6 +5155,8 @@ impl<'de> serde::Deserialize<'de> for MessagePart {
             "reasoning",
             "tool",
             "media",
+            "text_body",
+            "textBody",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4983,6 +5166,7 @@ impl<'de> serde::Deserialize<'de> for MessagePart {
             Reasoning,
             Tool,
             Media,
+            TextBody,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -5010,6 +5194,7 @@ impl<'de> serde::Deserialize<'de> for MessagePart {
                             "reasoning" => Ok(GeneratedField::Reasoning),
                             "tool" => Ok(GeneratedField::Tool),
                             "media" => Ok(GeneratedField::Media),
+                            "textBody" | "text_body" => Ok(GeneratedField::TextBody),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -5064,6 +5249,13 @@ impl<'de> serde::Deserialize<'de> for MessagePart {
                                 return Err(serde::de::Error::duplicate_field("media"));
                             }
                             content__ = map_.next_value::<::std::option::Option<_>>()?.map(message_part::Content::Media)
+;
+                        }
+                        GeneratedField::TextBody => {
+                            if content__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("textBody"));
+                            }
+                            content__ = map_.next_value::<::std::option::Option<_>>()?.map(message_part::Content::TextBody)
 ;
                         }
                         GeneratedField::__SkipField__ => {
@@ -6643,6 +6835,135 @@ impl<'de> serde::Deserialize<'de> for PreparedEventCapability {
         deserializer.deserialize_struct("hya.native.v3.PreparedEventCapability", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for PreparedEventOffer {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.session.is_empty() {
+            len += 1;
+        }
+        if self.payload.is_some() {
+            len += 1;
+        }
+        if !self.kind.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.PreparedEventOffer", len)?;
+        if !self.session.is_empty() {
+            struct_ser.serialize_field("session", &self.session)?;
+        }
+        if let Some(v) = self.payload.as_ref() {
+            struct_ser.serialize_field("payload", v)?;
+        }
+        if !self.kind.is_empty() {
+            struct_ser.serialize_field("kind", &self.kind)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PreparedEventOffer {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "session",
+            "payload",
+            "kind",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Session,
+            Payload,
+            Kind,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "session" => Ok(GeneratedField::Session),
+                            "payload" => Ok(GeneratedField::Payload),
+                            "kind" => Ok(GeneratedField::Kind),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PreparedEventOffer;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.PreparedEventOffer")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PreparedEventOffer, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut session__ = None;
+                let mut payload__ = None;
+                let mut kind__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Payload => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("payload"));
+                            }
+                            payload__ = map_.next_value()?;
+                        }
+                        GeneratedField::Kind => {
+                            if kind__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PreparedEventOffer {
+                    session: session__.unwrap_or_default(),
+                    payload: payload__,
+                    kind: kind__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.PreparedEventOffer", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for ReasoningDelta {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -6919,6 +7240,9 @@ impl serde::Serialize for ReasoningPart {
         if self.provider_data.is_some() {
             len += 1;
         }
+        if self.text_body.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.ReasoningPart", len)?;
         if !self.text.is_empty() {
             struct_ser.serialize_field("text", &self.text)?;
@@ -6928,6 +7252,9 @@ impl serde::Serialize for ReasoningPart {
         }
         if let Some(v) = self.provider_data.as_ref() {
             struct_ser.serialize_field("providerData", v)?;
+        }
+        if let Some(v) = self.text_body.as_ref() {
+            struct_ser.serialize_field("textBody", v)?;
         }
         struct_ser.end()
     }
@@ -6943,6 +7270,8 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
             "reason",
             "provider_data",
             "providerData",
+            "text_body",
+            "textBody",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -6950,6 +7279,7 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
             Text,
             Reason,
             ProviderData,
+            TextBody,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6975,6 +7305,7 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
                             "text" => Ok(GeneratedField::Text),
                             "reason" => Ok(GeneratedField::Reason),
                             "providerData" | "provider_data" => Ok(GeneratedField::ProviderData),
+                            "textBody" | "text_body" => Ok(GeneratedField::TextBody),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6997,6 +7328,7 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
                 let mut text__ = None;
                 let mut reason__ = None;
                 let mut provider_data__ = None;
+                let mut text_body__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Text => {
@@ -7017,6 +7349,12 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
                             }
                             provider_data__ = map_.next_value()?;
                         }
+                        GeneratedField::TextBody => {
+                            if text_body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("textBody"));
+                            }
+                            text_body__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -7026,6 +7364,7 @@ impl<'de> serde::Deserialize<'de> for ReasoningPart {
                     text: text__.unwrap_or_default(),
                     reason: reason__,
                     provider_data: provider_data__,
+                    text_body: text_body__,
                 })
             }
         }

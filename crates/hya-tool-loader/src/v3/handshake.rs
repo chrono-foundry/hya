@@ -139,6 +139,17 @@ fn load_entry(
         registrations,
         request,
     } = negotiated;
+    anchor.get().allocating.store(true, Ordering::Release);
+    let lifecycle = Lifecycle::new(
+        anchor,
+        Arc::clone(&inbound),
+        table,
+        call,
+        generation,
+        &registrations,
+        &request,
+    );
+    inbound.attach_peer(lifecycle.reverse_peer(&registrations));
     inbound.activate(
         Some(Arc::new({
             let controls = Arc::clone(&inbound.controls);
@@ -165,16 +176,6 @@ fn load_entry(
             .map(|grant| grant.interface_id)
             .collect(),
         request.encodings.clone(),
-    );
-    anchor.get().allocating.store(true, Ordering::Release);
-    let lifecycle = Lifecycle::new(
-        anchor,
-        inbound,
-        table,
-        call,
-        generation,
-        &registrations,
-        &request,
     );
     Ok(LoadedV3 {
         description,

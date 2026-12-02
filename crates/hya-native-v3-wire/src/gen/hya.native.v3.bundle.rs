@@ -656,6 +656,14 @@ pub struct NormalizeResponse {
     #[prost(string, repeated, tag = "2")]
     pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CommitNotice {
+    /// The receipt_id supplied on StageExtensionEvent, exported as this service.
+    #[prost(uint64, tag = "1")]
+    pub receipt_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub staging_token: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum HookPoint {

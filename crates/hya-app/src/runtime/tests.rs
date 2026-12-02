@@ -2229,6 +2229,7 @@ for line in sys.stdin:
             apis: &[],
             permission_modes: &[],
             reads: None,
+            host_runtime: None,
         },
         &crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )
@@ -3332,14 +3333,14 @@ mod native_v3 {
 
         std::fs::write(
             dir.join("libfixture.so"),
-            compile_v3_fixture(binaries.path(), 3),
+            compile_v3_fixture(binaries.path(), 15),
         )?;
         let rejected = engine.refresh_bundles(&scope, &workdir).await?;
         assert!(
             rejected
                 .errors
                 .iter()
-                .any(|error| error.to_string().contains("SessionStore revision 1"))
+                .any(|error| error.to_string().contains("SessionStore revision 2"))
         );
         assert!(!rejected.binding.bundle_catalog().grants_full_tool_plane(id));
         built.shutdown().await?;

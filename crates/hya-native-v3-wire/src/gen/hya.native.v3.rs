@@ -159,12 +159,14 @@ pub struct ReasoningPart {
     pub reason: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "3")]
     pub provider_data: ::core::option::Option<AttachmentRef>,
+    #[prost(message, optional, tag = "4")]
+    pub text_body: ::core::option::Option<AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessagePart {
     #[prost(string, tag = "1")]
     pub part_id: ::prost::alloc::string::String,
-    #[prost(oneof = "message_part::Content", tags = "2, 3, 4, 5")]
+    #[prost(oneof = "message_part::Content", tags = "2, 3, 4, 5, 6")]
     pub content: ::core::option::Option<message_part::Content>,
 }
 /// Nested message and enum types in `MessagePart`.
@@ -179,6 +181,8 @@ pub mod message_part {
         Tool(super::ToolPart),
         #[prost(message, tag = "5")]
         Media(super::MediaPart),
+        #[prost(message, tag = "6")]
+        TextBody(super::AttachmentRef),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -293,12 +297,25 @@ pub struct BundleApiCall {
     #[prost(message, optional, tag = "6")]
     pub body: ::core::option::Option<AttachmentRef>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+/// A peer can explicitly offer an extension event in its own namespace.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PreparedEventOffer {
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// Domain payload encoded as UTF-8 JSON.
+    #[prost(message, optional, tag = "2")]
+    pub payload: ::core::option::Option<AttachmentRef>,
+    #[prost(string, tag = "3")]
+    pub kind: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleApiResult {
     #[prost(uint32, tag = "1")]
     pub status: u32,
     #[prost(message, optional, tag = "2")]
     pub body: ::core::option::Option<AttachmentRef>,
+    #[prost(message, repeated, tag = "3")]
+    pub prepared_event_offers: ::prost::alloc::vec::Vec<PreparedEventOffer>,
 }
 /// A granted host conduit, with max_record_bytes at most conduit_cap.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -1040,6 +1057,8 @@ pub struct EventToolResult {
     pub output: ::core::option::Option<AttachmentRef>,
     #[prost(uint64, tag = "5")]
     pub time_ms: u64,
+    #[prost(message, optional, tag = "6")]
+    pub authorization: ::core::option::Option<AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EventToolError {
@@ -1053,6 +1072,8 @@ pub struct EventToolError {
     pub message_text: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "5")]
     pub value: ::core::option::Option<AttachmentRef>,
+    #[prost(message, optional, tag = "6")]
+    pub authorization: ::core::option::Option<AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolPartUpdated {
@@ -1154,10 +1175,17 @@ pub struct EventExtension {
     pub payload: ::core::option::Option<AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AttachedEvent {
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub json: ::core::option::Option<AttachmentRef>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Event {
     #[prost(
         oneof = "event::Payload",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45"
     )]
     pub payload: ::core::option::Option<event::Payload>,
 }
@@ -1253,6 +1281,9 @@ pub mod event {
         Error(super::EventError),
         #[prost(message, tag = "44")]
         Extension(super::EventExtension),
+        /// Read-only host records with no typed v3 representation yet.
+        #[prost(message, tag = "45")]
+        AttachedEvent(super::AttachedEvent),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

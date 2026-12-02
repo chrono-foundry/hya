@@ -154,6 +154,7 @@ message ReasoningPart {
   string text = 1;
   optional string reason = 2;
   AttachmentRef provider_data = 3;
+  AttachmentRef text_body = 4;
 }
 
 message MessagePart {
@@ -163,6 +164,7 @@ message MessagePart {
     ReasoningPart reasoning = 3;
     ToolPart tool = 4;
     MediaPart media = 5;
+    AttachmentRef text_body = 6;
   }
 }
 
@@ -290,9 +292,18 @@ message BundleApiCall {
   AttachmentRef body = 6;
 }
 
+// A peer can explicitly offer an extension event in its own namespace.
+message PreparedEventOffer {
+  string session = 1;
+  // Domain payload encoded as UTF-8 JSON.
+  AttachmentRef payload = 2;
+  string kind = 3;
+}
+
 message BundleApiResult {
   uint32 status = 1;
   AttachmentRef body = 2;
+  repeated PreparedEventOffer prepared_event_offers = 3;
 }
 
 // A granted host conduit, with max_record_bytes at most conduit_cap.

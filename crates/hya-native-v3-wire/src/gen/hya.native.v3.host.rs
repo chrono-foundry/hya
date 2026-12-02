@@ -189,6 +189,10 @@ pub struct ProjectedMessage {
     pub file_changes: ::prost::alloc::vec::Vec<FileChangeRecord>,
     #[prost(message, optional, tag = "11")]
     pub error: ::core::option::Option<super::OperationError>,
+    /// When present, supplies Message in the negotiated encoding. Its nested
+    /// references select attachments from the containing ReadProjection packet.
+    #[prost(message, optional, tag = "12")]
+    pub message_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExtensionState {
@@ -258,6 +262,9 @@ pub struct ReadProjectionRequest {
     pub range: ::core::option::Option<super::MessageRange>,
     #[prost(message, optional, tag = "4")]
     pub page: ::core::option::Option<super::Page>,
+    /// Explicitly observed namespaces in addition to the caller’s own state.
+    #[prost(string, repeated, tag = "5")]
+    pub observe_bundles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadProjectionResponse {
@@ -530,6 +537,8 @@ pub struct TurnOutcome {
     pub error: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "6")]
     pub route_outcomes: ::prost::alloc::vec::Vec<RouteOutcome>,
+    #[prost(message, optional, tag = "7")]
+    pub output_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RunTurnWithAdmissionRequest {
@@ -585,6 +594,8 @@ pub struct UserTextRequest {
 pub struct UserTextResponse {
     #[prost(string, tag = "1")]
     pub text: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub text_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DrainCauseResponse {
@@ -642,6 +653,10 @@ pub struct CompleteResponse {
     pub finish_reason: i32,
     #[prost(message, optional, tag = "6")]
     pub usage: ::core::option::Option<super::TokenUsage>,
+    #[prost(message, optional, tag = "7")]
+    pub text_body: ::core::option::Option<super::AttachmentRef>,
+    #[prost(message, optional, tag = "8")]
+    pub reasoning_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct StreamResponse {
@@ -659,6 +674,8 @@ pub struct CompactWindowRequest {
 pub struct CompactWindowResponse {
     #[prost(string, optional, tag = "1")]
     pub marker: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "2")]
+    pub marker_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ResolveModelRouteRequest {
@@ -905,6 +922,8 @@ pub struct PreparedEvent {
     pub event: ::core::option::Option<super::Event>,
     #[prost(message, optional, tag = "2")]
     pub capability: ::core::option::Option<super::PreparedEventCapability>,
+    #[prost(string, tag = "3")]
+    pub session: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HasBundleRequest {

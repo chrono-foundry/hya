@@ -281,6 +281,18 @@ impl FencedSidecars {
         let _ = self.release_checked(claim).await;
     }
 
+    /// Stop the sidecar for a closed session, including any in-flight startup.
+    pub async fn close_session(&self, session: SessionId) {
+        let claim = match self.lock().get(&session) {
+            Some(SidecarSlot::Starting { claim, .. }) => Some(*claim),
+            Some(SidecarSlot::Ready(kept)) => Some(kept.claim),
+            None => None,
+        };
+        if let Some(claim) = claim {
+            self.release(&claim).await;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.lock().is_empty()

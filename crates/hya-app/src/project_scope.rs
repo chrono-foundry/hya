@@ -796,6 +796,7 @@ impl ProjectScopeRefresh {
                 &resolver,
                 self.installed.source_cache(),
                 self.installed.host_reads(),
+                self.installed.host_runtime(),
             ),
         )
         .await?;

@@ -576,6 +576,12 @@ impl serde::Serialize for ModelChunk {
                 model_chunk::Update::Error(v) => {
                     struct_ser.serialize_field("error", v)?;
                 }
+                model_chunk::Update::TextBody(v) => {
+                    struct_ser.serialize_field("textBody", v)?;
+                }
+                model_chunk::Update::ReasoningBody(v) => {
+                    struct_ser.serialize_field("reasoningBody", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -597,6 +603,10 @@ impl<'de> serde::Deserialize<'de> for ModelChunk {
             "usage",
             "finished",
             "error",
+            "text_body",
+            "textBody",
+            "reasoning_body",
+            "reasoningBody",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -607,6 +617,8 @@ impl<'de> serde::Deserialize<'de> for ModelChunk {
             Usage,
             Finished,
             Error,
+            TextBody,
+            ReasoningBody,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -635,6 +647,8 @@ impl<'de> serde::Deserialize<'de> for ModelChunk {
                             "usage" => Ok(GeneratedField::Usage),
                             "finished" => Ok(GeneratedField::Finished),
                             "error" => Ok(GeneratedField::Error),
+                            "textBody" | "text_body" => Ok(GeneratedField::TextBody),
+                            "reasoningBody" | "reasoning_body" => Ok(GeneratedField::ReasoningBody),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -694,6 +708,20 @@ impl<'de> serde::Deserialize<'de> for ModelChunk {
                                 return Err(serde::de::Error::duplicate_field("error"));
                             }
                             update__ = map_.next_value::<::std::option::Option<_>>()?.map(model_chunk::Update::Error)
+;
+                        }
+                        GeneratedField::TextBody => {
+                            if update__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("textBody"));
+                            }
+                            update__ = map_.next_value::<::std::option::Option<_>>()?.map(model_chunk::Update::TextBody)
+;
+                        }
+                        GeneratedField::ReasoningBody => {
+                            if update__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("reasoningBody"));
+                            }
+                            update__ = map_.next_value::<::std::option::Option<_>>()?.map(model_chunk::Update::ReasoningBody)
 ;
                         }
                         GeneratedField::__SkipField__ => {

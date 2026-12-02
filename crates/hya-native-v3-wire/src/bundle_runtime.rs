@@ -241,6 +241,21 @@ impl Request<'_> {
         }
     }
 
+    /// Issue an encoded reverse RPC with record-local attachments.
+    pub async fn call_host_encoded(
+        &self,
+        interface: u32,
+        method: u32,
+        packet: Encoded<AttachmentData>,
+    ) -> Response {
+        // SAFETY: the reverse call is scoped to the live request.
+        unsafe {
+            self.host
+                .call_packet(self.context, interface, method, packet)
+                .await
+        }
+    }
+
     /// Issue a generated host method with the originating deadline and scope.
     pub async fn call_host_typed<I: WireMessage, O: WireMessage>(
         &self,
@@ -249,13 +264,9 @@ impl Request<'_> {
     ) -> Result<Packet<O, AttachmentData>, CallError> {
         method
             .call(self.context.encoding, request, |id, packet| async move {
-                // SAFETY: the reverse call is scoped to the live request.
-                unsafe {
-                    self.host
-                        .call_packet(self.context, id.interface, id.method, packet)
-                        .await
-                }
-                .into()
+                self.call_host_encoded(id.interface, id.method, packet)
+                    .await
+                    .into()
             })
             .await
     }

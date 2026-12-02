@@ -173,7 +173,7 @@ mod v3 {
     async fn native_v3_packages_run_the_handshake_before_installation() {
         use hya_bundle::{BundleSource, SourceFile};
         let dir = tempfile::tempdir().unwrap();
-        for mode in [0, 3] {
+        for mode in [0, 15] {
             let source = BundleSource::new(
                 "native-v3",
                 vec![
@@ -201,7 +201,7 @@ mod v3 {
             } else {
                 let diagnostic = checked.unwrap_err().to_string();
                 assert!(
-                    diagnostic.contains("SessionStore revision 1"),
+                    diagnostic.contains("SessionStore revision 2"),
                     "{diagnostic}"
                 );
             }
