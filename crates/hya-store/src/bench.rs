@@ -90,6 +90,7 @@ pub fn snapshot() -> Counts {
 struct Pending {
     events: u64,
     bytes: u64,
+    savepoint: (u64, u64),
 }
 
 // SQLite invokes this on its connection worker, serially. The commit-hook closure
@@ -98,41 +99,46 @@ unsafe extern "C" fn trace(
     kind: u32,
     context: *mut c_void,
     statement: *mut c_void,
-    _: *mut c_void,
+    detail: *mut c_void,
 ) -> i32 {
     unsafe {
         let pending = &*context.cast::<Mutex<Pending>>();
         let statement = statement.cast::<ffi::sqlite3_stmt>();
-        let sql = CStr::from_ptr(ffi::sqlite3_sql(statement)).to_bytes();
+        let sql = ffi::sqlite3_sql(statement);
+        if sql.is_null() {
+            return 0;
+        }
+        let sql = CStr::from_ptr(sql).to_bytes();
+        let sql = sql.strip_suffix(b";").unwrap_or(sql);
         if kind == ffi::SQLITE_TRACE_STMT as u32 {
             TOTAL
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .statements += 1;
-        } else if sql.starts_with(b"INSERT INTO event_log ") {
-            let expanded = ffi::sqlite3_expanded_sql(statement);
-            let text = CStr::from_ptr(expanded).to_string_lossy();
-            // The append primitive binds (session_id, payload, ts), in that order.
-            let values = text.split_once("VALUES (").map_or("", |(_, v)| v);
-            let mut literals = values.split('\'');
-            let _ = literals.next();
-            let _ = literals.next();
-            let _ = literals.next();
-            let mut bytes = 0;
-            while let Some(fragment) = literals.next() {
-                bytes += fragment.len();
-                match literals.next() {
-                    Some("") => bytes += 1, // SQL escapes a literal quote as ''.
-                    _ => break,
-                }
+            // Optimistic inserts have no RETURNING rows. Count each top-level
+            // attempt once. Any failed or short insert rolls back the group.
+            if sql.starts_with(b"INSERT INTO event_log ")
+                && sql.ends_with(b")")
+                && !CStr::from_ptr(detail.cast()).to_bytes().starts_with(b"--")
+            {
+                count_insert(pending, statement);
             }
+        } else if kind == ffi::SQLITE_TRACE_ROW as u32 && sql.starts_with(b"INSERT INTO event_log ")
+        {
+            count_insert(pending, statement);
+        } else if kind != ffi::SQLITE_TRACE_PROFILE as u32 {
+            return 0;
+        } else if sql == b"SAVEPOINT append_op" {
             let mut p = pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            p.events += 1;
-            p.bytes += bytes as u64;
-            ffi::sqlite3_free(expanded.cast());
-        } else if sql == b"COMMIT" || sql == b"COMMIT;" {
+            p.savepoint = (p.events, p.bytes);
+        } else if sql == b"ROLLBACK TO SAVEPOINT append_op" {
+            let mut p = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (p.events, p.bytes) = p.savepoint;
+        } else if sql == b"COMMIT" {
             let mut p = pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -148,6 +154,41 @@ unsafe extern "C" fn trace(
         }
     }
     0
+}
+
+fn count_insert(pending: &Mutex<Pending>, statement: *mut ffi::sqlite3_stmt) {
+    // The callback runs with a live statement. SQLite owns the expanded
+    // string until we release it with sqlite3_free.
+    unsafe {
+        let expanded = ffi::sqlite3_expanded_sql(statement);
+        if expanded.is_null() {
+            return;
+        }
+        let text = CStr::from_ptr(expanded).to_string_lossy();
+        let values = text.split_once("VALUES (").map_or("", |(_, values)| values);
+        let mut literals = values.split('\'');
+        let _ = literals.next();
+        let mut events = 0;
+        let mut bytes = 0;
+        while literals.next().is_some() {
+            // Each tuple has one quoted blob ID and one quoted JSON payload.
+            let _ = literals.next();
+            events += 1;
+            while let Some(fragment) = literals.next() {
+                bytes += fragment.len() as u64;
+                match literals.next() {
+                    Some("") => bytes += 1, // SQL escapes a quote as ''.
+                    _ => break,
+                }
+            }
+        }
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.events += events;
+        pending.bytes += bytes;
+        ffi::sqlite3_free(expanded.cast());
+    }
 }
 
 pub(crate) async fn install(connection: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
@@ -167,7 +208,7 @@ pub(crate) async fn install(connection: &mut sqlx::SqliteConnection) -> Result<(
     unsafe {
         ffi::sqlite3_trace_v2(
             handle.as_raw_handle().as_ptr(),
-            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as u32,
+            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE | ffi::SQLITE_TRACE_ROW) as u32,
             Some(trace),
             pointer,
         );

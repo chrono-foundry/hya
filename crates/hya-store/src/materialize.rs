@@ -6,6 +6,19 @@ use sqlx::Sqlite;
 
 use crate::StoreError;
 
+// Include events that update pending_resume in the append path.
+pub(crate) fn updates_side_tables(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SessionCreated { .. }
+            | Event::MessageStarted {
+                role: Role::Assistant,
+                ..
+            }
+            | Event::MessageFinished { .. }
+    )
+}
+
 /// Materialize the side-table rows for one appended event, on the event's own
 /// transaction. Non-matching events are a cheap match away.
 pub(crate) async fn materialize_event_side_tables(

@@ -1,19 +1,19 @@
 //! Ordered append queue and single writer task for bounded synchronous commits.
 //!
 //! File-backed read-write stores route appends through one writer task running
-//! one `BEGIN IMMEDIATE` SQLite transaction per operation, with event sequence
-//! numbers assigned in writer order.
+//! bounded groups of submissions in `BEGIN IMMEDIATE` transactions, with event
+//! sequence numbers assigned in writer order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use hya_proto::{Envelope, Event, EventSeq, SessionId, now_millis};
-use sqlx::SqlitePool;
+use hya_proto::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use sqlx::{Connection as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::StoreError;
@@ -31,6 +31,18 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum wait for the append queue to drain to disk on process exit.
 pub const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+const MAX_GROUP_OPS: usize = 256;
+static APPEND_SQL: LazyLock<[String; MAX_GROUP_OPS.ilog2() as usize + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|power| {
+        let mut sql = String::from(
+            "INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?)",
+        );
+        for _ in 1..(1 << power) {
+            sql.push_str(", (?, ?, ?, ?)");
+        }
+        sql
+    })
+});
 const RETRY_BASE: Duration = Duration::from_millis(25);
 const RETRY_MAX: Duration = Duration::from_millis(250);
 
@@ -174,14 +186,17 @@ struct QueueEntry {
 }
 
 impl QueueEntry {
-    fn acknowledge(&mut self) {
+    fn acknowledge(&mut self, committed: bool) {
         if let Some(tx) = self.waiter.take().filter(|tx| !tx.is_closed()) {
-            let envelopes = self
-                .op
-                .events
-                .iter()
-                .map(|(_, env, _)| env.clone())
-                .collect();
+            let envelopes = if committed && let Some(op) = Arc::get_mut(&mut self.op) {
+                op.events.drain(..).map(|(_, env, _)| env).collect()
+            } else {
+                self.op
+                    .events
+                    .iter()
+                    .map(|(_, env, _)| env.clone())
+                    .collect()
+            };
             let _ = tx.send(Ok(envelopes));
         }
     }
@@ -292,7 +307,8 @@ struct QueueState {
     ever_degraded: Option<String>,
     flush_halted: Option<String>,
     identity_halted: Option<String>,
-    // Numbered prefix: the executing head and any acknowledged degraded tail.
+    // Numbered prefix: the active group and any acknowledged degraded tail.
+    publishing: bool,
     queue: VecDeque<QueueEntry>,
     bulk: VecDeque<QueueEntry>,
     interactive: VecDeque<QueueEntry>,
@@ -306,9 +322,11 @@ impl QueueState {
     }
 
     fn raw_can_start(&self) -> bool {
-        !self.raw_tx_active
-            && self.queue.is_empty()
-            && self.bulk.is_empty()
+        !self.raw_tx_active && self.queue.is_empty() && self.raw_has_priority()
+    }
+
+    fn raw_has_priority(&self) -> bool {
+        self.bulk.is_empty()
             && (self.interactive.is_empty() || self.interactive_streak == INTERACTIVE_BURST)
     }
 
@@ -529,6 +547,19 @@ impl WriteQueue {
             metrics.charged_bytes += entry.byte_budget.num_permits();
         }
         metrics
+    }
+
+    pub(crate) fn degraded_cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
+        let inner = &self.0.0;
+        let st = inner.state();
+        st.degraded.as_ref()?;
+        let base = inner.projections.get(session)?;
+        // The commit watermark advances before the writer runs reducers.
+        // During that interval, a stale cached base needs a disk fold.
+        if st.publishing && base.projection.last_seq < st.committed_seqs.get(session) {
+            return None;
+        }
+        Some(base.projection)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -936,12 +967,15 @@ fn sanitize_reason(reason: &str) -> String {
 }
 
 fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
+    if st.publishing {
+        return;
+    }
     while st.number_next() {}
     for entry in &mut st.queue {
         if !entry.cache_applied {
             entry.cache_applied = true;
             apply_cache(&inner.projections, &entry.op, true);
-            entry.acknowledge();
+            entry.acknowledge(false);
         }
     }
 }
@@ -1088,45 +1122,57 @@ fn queued_unpersisted_totals(st: &QueueState) -> (u64, u64) {
     (events, bytes)
 }
 
-enum OpOutcome {
-    Committed,
-    Halted(String),
+type SubmissionResult = Result<(), StoreError>;
+
+struct BatchCompletion {
+    results: Vec<SubmissionResult>,
+    halt: Option<String>,
+}
+
+enum BatchOutcome {
+    Complete(BatchCompletion),
     IdentityHalted(String),
     Retry(String),
 }
 
 async fn run_writer_task(inner: &Inner) {
     let mut backoff = RETRY_BASE;
+    let mut ops = Vec::with_capacity(MAX_GROUP_OPS);
     loop {
-        let op = {
+        if ops.is_empty() {
             let notified = inner.wake.notified();
-            let head = {
+            {
                 let mut st = inner.state();
-                if st.flush_halted.is_some()
-                    || st.raw_tx_active
-                    || (st.raw_tx_waiters != 0 && st.raw_can_start())
-                {
-                    None
-                } else {
-                    if st.queue.is_empty() {
-                        st.number_next();
-                    }
-                    st.queue.front().map(|entry| Arc::clone(&entry.op))
+                if st.flush_halted.is_none() && !st.raw_tx_active {
+                    // Recheck the raw barrier between selections to bound the
+                    // interactive burst even within a group.
+                    while st.queue.len() < MAX_GROUP_OPS
+                        && !(st.raw_tx_waiters != 0 && st.raw_has_priority())
+                        && st.number_next()
+                    {}
+                    ops.extend(
+                        st.queue
+                            .iter()
+                            .take(MAX_GROUP_OPS)
+                            .map(|entry| Arc::clone(&entry.op)),
+                    );
                 }
-            };
-            let Some(op) = head else {
+            }
+            if ops.is_empty() {
                 notified.await;
                 continue;
-            };
-            op
-        };
+            }
+        }
+
         let tx_t = hya_proto::bench::phase::start();
         let executed = {
             let execute = async {
                 match verify_file_identity(&inner.db_path, inner.db_identity) {
-                    Ok(()) => execute_op_on_disk(&inner.writer_pool, &op).await,
-                    Err(IdentityFault::Halted(reason)) => Ok(OpOutcome::IdentityHalted(reason)),
-                    Err(IdentityFault::Transient(reason)) => Ok(OpOutcome::Retry(reason)),
+                    Ok(()) => execute_batch_on_disk(&inner.writer_pool, &ops)
+                        .await
+                        .map(BatchOutcome::Complete),
+                    Err(IdentityFault::Halted(reason)) => Ok(BatchOutcome::IdentityHalted(reason)),
+                    Err(IdentityFault::Transient(reason)) => Ok(BatchOutcome::Retry(reason)),
                 }
             };
             tokio::pin!(execute);
@@ -1136,70 +1182,106 @@ async fn run_writer_task(inner: &Inner) {
                 _ = tokio::time::sleep(inner.write_timeout) => {
                     let reason = format!("write exceeded {:?} synchronous commit limit", inner.write_timeout);
                     degrade_locked(inner, &mut inner.state(), &reason);
-                    // A commit can still finish after the deadline. Keep polling
-                    // the same transaction so its outcome is never ambiguous.
+                    // A late commit can still succeed. Keep polling the same transaction.
                     execute.await
                 }
             }
         };
         hya_proto::bench::phase::end(hya_proto::bench::phase::SQLITE_TX, tx_t);
-        drop(op);
 
         let reason = match executed {
-            Ok(OpOutcome::Committed) => {
+            Ok(BatchOutcome::Complete(completion)) => {
+                publish_batch(inner, &mut ops, completion);
                 backoff = RETRY_BASE;
-                let mut st = inner.state();
-                let Some(mut entry) = st.queue.pop_front() else {
-                    unreachable!("only the writer removes its active head");
-                };
-                for (session, env, _) in &entry.op.events {
-                    st.committed_seqs.record(*session, env.seq.0);
-                }
-                if !entry.cache_applied {
-                    let apply_t = hya_proto::bench::phase::start();
-                    apply_cache(&inner.projections, &entry.op, false);
-                    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
-                }
-                // Resume commit acknowledgments on the first successful disk write.
-                // Health clears once the already acknowledged prefix is durable.
-                st.acknowledge_in_ram = false;
-                if st.queue.is_empty() && st.flush_halted.is_none() {
-                    st.degraded = None;
-                }
-                if st.is_empty() {
-                    st.interactive_streak = 0;
-                }
-                entry.acknowledge();
-                inner.queue_progress.notify_waiters();
                 continue;
             }
-            Ok(OpOutcome::Halted(reason)) => {
-                halt_flusher_locked(inner, &mut inner.state(), &reason);
-                continue;
-            }
-            Ok(OpOutcome::IdentityHalted(reason)) => {
+            Ok(BatchOutcome::IdentityHalted(reason)) => {
                 halt_identity_locked(inner, &mut inner.state(), &reason);
+                ops.clear();
                 continue;
             }
-            Ok(OpOutcome::Retry(reason)) => reason,
+            Ok(BatchOutcome::Retry(reason)) => reason,
             Err(error) if error.is_storage_fault() => error.to_string(),
             Err(error) => {
-                let mut st = inner.state();
-                if st.queue.front().is_some_and(|entry| entry.cache_applied) {
-                    halt_flusher_locked(inner, &mut st, &error.to_string());
-                } else {
-                    if let Some(tx) = st.queue.pop_front().and_then(|entry| entry.waiter) {
-                        let _ = tx.send(Err(error));
-                    }
-                    inner.queue_progress.notify_waiters();
-                }
+                // A failure of the transaction itself has no isolated submission
+                // to reject. Preserve the outstanding prefix for reporting.
+                halt_flusher_locked(inner, &mut inner.state(), &error.to_string());
+                ops.clear();
                 continue;
             }
         };
+        // Entries never leave the numbered prefix during an attempt. Keep the
+        // same group ahead of both lanes throughout backoff and recovery.
         degrade_locked(inner, &mut inner.state(), &reason);
         tokio::time::sleep(backoff).await;
+        if inner.state().flush_halted.is_some() {
+            ops.clear();
+        }
         backoff = (backoff * 2).min(RETRY_MAX);
     }
+}
+
+fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: BatchCompletion) {
+    let mut apply = [false; MAX_GROUP_OPS];
+    {
+        let mut st = inner.state();
+        st.publishing = true;
+        for (i, (op, result)) in ops.iter().zip(&completion.results).enumerate() {
+            if result.is_ok() {
+                st.acknowledge_in_ram = false;
+                apply[i] = !st.queue[i].cache_applied;
+                for (session, env, _) in &op.events {
+                    st.committed_seqs.record(*session, env.seq.0);
+                }
+            }
+        }
+        // Keep the active prefix in place until publication completes. Every
+        // read starting after these watermarks can see the committed rows.
+    }
+    let apply_t = hya_proto::bench::phase::start();
+    for (op, apply) in ops.iter().zip(apply) {
+        if apply {
+            apply_cache(&inner.projections, op, false);
+        }
+    }
+    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
+    // Return ownership to the queue before moving envelopes to the waiters.
+    ops.clear();
+
+    let mut st = inner.state();
+    let mut retained = Vec::new();
+    for result in completion.results {
+        let Some(mut entry) = st.queue.pop_front() else {
+            unreachable!("only the writer removes the active group");
+        };
+        match result {
+            Ok(()) => entry.acknowledge(true),
+            Err(error) if entry.cache_applied => {
+                completion.halt.get_or_insert_with(|| error.to_string());
+                retained.push(entry);
+            }
+            Err(error) => {
+                if let Some(tx) = entry.waiter.take() {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        }
+    }
+    for entry in retained.into_iter().rev() {
+        st.queue.push_front(entry);
+    }
+    st.publishing = false;
+    if let Some(reason) = completion.halt {
+        halt_flusher_locked(inner, &mut st, &reason);
+    } else if st.acknowledge_in_ram {
+        acknowledge_degraded(inner, &mut st);
+    } else if st.queue.is_empty() && st.flush_halted.is_none() {
+        st.degraded = None;
+    }
+    if st.is_empty() {
+        st.interactive_streak = 0;
+    }
+    inner.queue_progress.notify_waiters();
 }
 
 fn is_event_log_pk_conflict(error: &StoreError) -> bool {
@@ -1209,15 +1291,25 @@ fn is_event_log_pk_conflict(error: &StoreError) -> bool {
     let sqlx::Error::Database(db) = sqlx_err.as_ref() else {
         return false;
     };
-    db.code()
-        .and_then(|c| c.parse::<u32>().ok())
-        .is_some_and(|c| c == 1555 || ((c & 0xff) == 19 && db.message().contains("event_log.seq")))
+    db.message().contains("event_log.seq")
+        && db
+            .code()
+            .and_then(|c| c.parse::<u32>().ok())
+            .is_some_and(|c| c & 0xff == 19)
+}
+
+enum Landing {
+    Absent,
+    Matching,
+    Conflict(u64),
 }
 
 async fn verify_events_already_landed(
-    pool: &SqlitePool,
+    tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
-) -> Result<bool, StoreError> {
+) -> Result<Landing, StoreError> {
+    let mut first_match = None;
+    let mut missing = false;
     for (session, envelope, payload) in &op.events {
         let seq = i64::try_from(envelope.seq.0).map_err(|_| {
             StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
@@ -1225,27 +1317,296 @@ async fn verify_events_already_landed(
         let row: Option<(Vec<u8>, String, i64)> =
             sqlx::query_as("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
                 .bind(seq)
-                .fetch_optional(pool)
+                .fetch_optional(&mut **tx)
                 .await?;
-        let Some((disk_session, disk_payload, disk_ts)) = row else {
-            return Ok(false);
-        };
-        if disk_session != session.storage_key()
-            || disk_payload != *payload
-            || disk_ts != envelope.ts_millis
-        {
-            return Ok(false);
+        match row {
+            Some((disk_session, disk_payload, disk_ts))
+                if disk_session == session.storage_key()
+                    && disk_payload == *payload
+                    && disk_ts == envelope.ts_millis =>
+            {
+                first_match.get_or_insert(envelope.seq.0);
+            }
+            Some(_) => return Ok(Landing::Conflict(envelope.seq.0)),
+            None => missing = true,
         }
     }
-    Ok(true)
+    Ok(match first_match {
+        Some(seq) if missing => Landing::Conflict(seq),
+        Some(_) => Landing::Matching,
+        // Blob-only submissions are replayable via INSERT OR IGNORE.
+        None => Landing::Absent,
+    })
 }
 
-async fn execute_op_on_disk(pool: &SqlitePool, op: &QueuedOp) -> Result<OpOutcome, StoreError> {
-    #[cfg(test)]
-    let writer_start = Instant::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    #[cfg(test)]
-    read_in_code_tests::record_queued_acquired(writer_start, !op.blobs.is_empty());
+enum BatchAttempt {
+    Written(Vec<SubmissionResult>),
+    Rejected(StoreError),
+    Isolate,
+    Aborted { index: usize, error: StoreError },
+    Verify,
+    Conflict { prefix: usize, seq: u64 },
+}
+
+async fn execute_batch_on_disk(
+    pool: &SqlitePool,
+    ops: &[Arc<QueuedOp>],
+) -> Result<BatchCompletion, StoreError> {
+    let mut conn = pool.acquire().await?;
+    let mut verify = false;
+    let mut optimistic = ops.len() > 1;
+    let mut aborted = HashMap::new();
+    loop {
+        #[cfg(test)]
+        let writer_start = Instant::now();
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        #[cfg(test)]
+        read_in_code_tests::record_queued_acquired(
+            writer_start,
+            ops.iter().any(|op| !op.blobs.is_empty()),
+        );
+
+        let attempt = if optimistic {
+            match write_optimistic_batch(&mut tx, ops).await {
+                Ok(()) => Ok(BatchAttempt::Written(
+                    (0..ops.len()).map(|_| Ok(())).collect(),
+                )),
+                Err(error) if is_event_log_pk_conflict(&error) => Ok(BatchAttempt::Verify),
+                Err(error) if error.is_storage_fault() => Err(error),
+                Err(_) => Ok(BatchAttempt::Isolate),
+            }
+        } else {
+            write_batch(&mut tx, ops, verify, &aborted).await
+        };
+        if let Ok(BatchAttempt::Written(results)) = attempt {
+            #[cfg(test)]
+            let commit_start = Instant::now();
+            if let Err(error) = tx.commit().await {
+                conn.close_on_drop();
+                return Err(error.into());
+            }
+            #[cfg(test)]
+            read_in_code_tests::record_commit(writer_start, commit_start);
+            return Ok(BatchCompletion {
+                results,
+                halt: None,
+            });
+        }
+        let mut rollback = tx.rollback().await;
+        let retire = rollback.is_err();
+        if retire {
+            // SQLite may have ended the transaction before SQLx could roll it
+            // back. Its transaction depth is then stale.
+            conn.close_on_drop();
+            if attempt.is_ok() && sqlite_autocommit(&mut conn).await? {
+                rollback = Ok(());
+            }
+        }
+        match attempt? {
+            BatchAttempt::Rejected(error) => {
+                rollback?;
+                return Ok(BatchCompletion {
+                    results: vec![Err(error)],
+                    halt: None,
+                });
+            }
+            BatchAttempt::Isolate => {
+                rollback?;
+                optimistic = false;
+            }
+            BatchAttempt::Aborted { index, error } => {
+                rollback?;
+                aborted.insert(index, error);
+            }
+            BatchAttempt::Verify => {
+                rollback?;
+                optimistic = false;
+                verify = true;
+            }
+            BatchAttempt::Conflict { prefix, seq } => {
+                return Ok(BatchCompletion {
+                    results: (0..prefix).map(|_| Ok(())).collect(),
+                    halt: Some(format!("foreign writer conflict on event_log.seq {seq}")),
+                });
+            }
+            BatchAttempt::Written(_) => unreachable!(),
+        }
+        if retire {
+            drop(conn);
+            conn = pool.acquire().await?;
+        }
+    }
+}
+
+async fn sqlite_autocommit(conn: &mut sqlx::SqliteConnection) -> Result<bool, StoreError> {
+    let mut handle = conn.lock_handle().await?;
+    // The locked handle grants exclusive access to the live connection.
+    Ok(unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) != 0 })
+}
+
+async fn write_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    ops: &[Arc<QueuedOp>],
+    verify: bool,
+    aborted: &HashMap<usize, StoreError>,
+) -> Result<BatchAttempt, StoreError> {
+    let mut results = Vec::with_capacity(ops.len());
+    let mut failed_sessions = HashSet::new();
+    let mut failed_created_sessions = HashSet::new();
+    let mut landed_prefix = 0;
+    // The outer transaction already isolates a singleton submission.
+    let savepoint = ops.len() > 1;
+    while results.len() < ops.len() {
+        let i = results.len();
+        let op = &ops[i];
+        if verify {
+            match verify_events_already_landed(tx, op).await? {
+                Landing::Matching => {
+                    if landed_prefix == i {
+                        landed_prefix += 1;
+                    }
+                    results.push(Ok(()));
+                    continue;
+                }
+                Landing::Conflict(seq) => {
+                    return Ok(BatchAttempt::Conflict {
+                        prefix: landed_prefix,
+                        seq,
+                    });
+                }
+                Landing::Absent => {}
+            }
+        }
+
+        let failed_dependency = op
+            .blobs
+            .iter()
+            .map(|(session, _, _)| session)
+            .chain(op.events.iter().map(|(session, _, _)| session))
+            .find(|session| failed_sessions.contains(*session))
+            .or_else(|| {
+                op.events.iter().find_map(|(_, env, _)| match &env.event {
+                    Event::SessionCreated {
+                        parent: Some(parent),
+                        ..
+                    } if failed_created_sessions.contains(parent) => Some(parent),
+                    _ => None,
+                })
+            });
+
+        let result = if let Some(error) = aborted.get(&i) {
+            Err(error.clone())
+        } else if let Some(session) = failed_dependency {
+            Err(StoreError::InvalidEvent(format!(
+                "an earlier submission in the same writer group failed for session {session}"
+            )))
+        } else {
+            match write_submission(tx, op, savepoint).await {
+                Err(error) if !verify && is_event_log_pk_conflict(&error) => {
+                    return Ok(BatchAttempt::Verify);
+                }
+                Err(error) if error.is_storage_fault() => return Err(error),
+                Err(error) if !savepoint => return Ok(BatchAttempt::Rejected(error)),
+                Err(error) => {
+                    if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT append_op")
+                        .execute(&mut **tx)
+                        .await
+                    {
+                        if sqlite_autocommit(tx).await? {
+                            // Replay the entire group in a fresh transaction,
+                            // rejecting the submission that ended this one.
+                            return Ok(BatchAttempt::Aborted { index: i, error });
+                        }
+                        return Err(rollback.into());
+                    }
+                    sqlx::query("RELEASE SAVEPOINT append_op")
+                        .execute(&mut **tx)
+                        .await?;
+                    Err(error)
+                }
+                Ok(()) => Ok(()),
+            }
+        };
+        if result.is_err() {
+            failed_sessions.extend(op.blobs.iter().map(|(session, _, _)| *session));
+            for (session, env, _) in &op.events {
+                failed_sessions.insert(*session);
+                if let Event::SessionCreated { session, .. } = env.event {
+                    failed_created_sessions.insert(session);
+                    failed_sessions.insert(session);
+                }
+            }
+        }
+        results.push(result);
+    }
+    Ok(BatchAttempt::Written(results))
+}
+
+fn append_only_event(op: &QueuedOp) -> Option<&(SessionId, Envelope, String)> {
+    if op.blobs.is_empty()
+        && let [event] = op.events.as_slice()
+        && !crate::materialize::updates_side_tables(&event.1.event)
+    {
+        Some(event)
+    } else {
+        None
+    }
+}
+
+// A failed optimistic attempt is rolled back in full. The isolated pass
+// then runs each submission in order to identify failures and their dependents.
+async fn write_optimistic_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    mut ops: &[Arc<QueuedOp>],
+) -> SubmissionResult {
+    while let Some((first, rest)) = ops.split_first() {
+        let ready = ops
+            .iter()
+            .take_while(|op| append_only_event(op).is_some())
+            .count();
+        if ready == 0 {
+            write_submission(tx, first, false).await?;
+            ops = rest;
+            continue;
+        }
+        let (mut run, rest) = ops.split_at(ready);
+        ops = rest;
+        while !run.is_empty() {
+            let power = run.len().ilog2();
+            let (chunk, rest) = run.split_at(1 << power);
+            run = rest;
+            let rows = chunk.len();
+            let mut query = sqlx::query(&APPEND_SQL[power as usize]);
+            for op in chunk {
+                let Some((session, env, payload)) = append_only_event(op) else {
+                    unreachable!("only append-only submissions were selected");
+                };
+                query = crate::bind_event_insert(
+                    query,
+                    *session,
+                    Some(env.seq.0),
+                    env.ts_millis,
+                    payload,
+                )?;
+            }
+            if query.execute(&mut **tx).await?.rows_affected() != rows as u64 {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_submission(
+    tx: &mut Transaction<'_, Sqlite>,
+    op: &QueuedOp,
+    savepoint: bool,
+) -> SubmissionResult {
+    if savepoint {
+        sqlx::query("SAVEPOINT append_op")
+            .execute(&mut **tx)
+            .await?;
+    }
     for (session, hash, content) in &op.blobs {
         sqlx::query(
             "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
@@ -1254,39 +1615,24 @@ async fn execute_op_on_disk(pool: &SqlitePool, op: &QueuedOp) -> Result<OpOutcom
         .bind(hash)
         .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
         .bind(content.as_slice())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     for (session, envelope, payload) in &op.events {
-        match crate::insert_event_in_tx(
-            &mut tx,
+        crate::insert_event_in_tx(
+            tx,
             *session,
             &envelope.event,
             Some((envelope.seq.0, envelope.ts_millis, payload)),
         )
-        .await
-        {
-            Ok(_) => {}
-            Err(error) if is_event_log_pk_conflict(&error) => {
-                let conflicted_seq = envelope.seq.0;
-                drop(tx);
-                return if verify_events_already_landed(pool, op).await? {
-                    Ok(OpOutcome::Committed)
-                } else {
-                    Ok(OpOutcome::Halted(format!(
-                        "foreign writer conflict on event_log.seq {conflicted_seq}"
-                    )))
-                };
-            }
-            Err(error) => return Err(error),
-        }
+        .await?;
     }
-    #[cfg(test)]
-    let commit_start = Instant::now();
-    tx.commit().await?;
-    #[cfg(test)]
-    read_in_code_tests::record_commit(writer_start, commit_start);
-    Ok(OpOutcome::Committed)
+    if savepoint {
+        sqlx::query("RELEASE SAVEPOINT append_op")
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn read_disk_high_water(pool: &SqlitePool) -> Result<u64, StoreError> {

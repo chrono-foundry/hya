@@ -817,10 +817,8 @@ impl SessionStore {
                 (folded.projection, p, u, true)
             }
             Some(queue) => {
-                if queue.is_degraded()
-                    && let Some(base) = self.projections.get(session)
-                {
-                    return Ok(base.projection);
+                if let Some(projection) = queue.degraded_cached_projection(session) {
+                    return Ok(projection);
                 }
                 let outcome = match self.fold_once_with_queue(queue, session, None, None).await {
                     Ok(cached @ write_queue::FoldOutcome::Cached { .. }) => cached,
@@ -829,10 +827,8 @@ impl SessionStore {
                         persisted_seq,
                         unpersisted,
                     }) => {
-                        if queue.is_degraded()
-                            && let Some(base) = self.projections.get(session)
-                        {
-                            return Ok(base.projection);
+                        if let Some(projection) = queue.degraded_cached_projection(session) {
+                            return Ok(projection);
                         }
                         let first_projection = Arc::clone(&folded.projection);
                         match self
@@ -856,8 +852,8 @@ impl SessionStore {
                         }
                     }
                     Err(error @ StoreError::StoreDegraded { .. }) => {
-                        if let Some(base) = self.projections.get(session) {
-                            return Ok(base.projection);
+                        if let Some(projection) = queue.degraded_cached_projection(session) {
+                            return Ok(projection);
                         }
                         return Err(error);
                     }
@@ -1091,6 +1087,23 @@ pub(crate) fn validate_event_for_append(event: &Event) -> Result<(), StoreError>
     Ok(())
 }
 
+fn bind_event_insert<'q>(
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    session: SessionId,
+    seq: Option<u64>,
+    ts: i64,
+    payload: &'q str,
+) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, StoreError> {
+    let seq = seq.map(i64::try_from).transpose().map_err(|_| {
+        StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
+    })?;
+    Ok(query
+        .bind(seq)
+        .bind(session.storage_key())
+        .bind(payload)
+        .bind(ts))
+}
+
 pub(crate) async fn insert_event_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: SessionId,
@@ -1099,27 +1112,23 @@ pub(crate) async fn insert_event_in_tx(
 ) -> Result<(EventSeq, i64), StoreError> {
     let owned_payload;
     let (expected, ts_millis, payload) = match fixed {
-        Some((seq, ts, payload)) => {
-            let exp = i64::try_from(seq).map_err(|_| {
-                StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
-            })?;
-            (Some(exp), ts, payload)
-        }
+        Some((seq, ts, payload)) => (Some(seq), ts, payload),
         None => {
             validate_event_for_append(event)?;
             owned_payload = serde_json::to_string(event)?;
             (None, now_millis(), owned_payload.as_str())
         }
     };
-    let seq: i64 = sqlx::query_scalar(
-        "INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?) RETURNING seq",
-    )
-    .bind(expected)
-    .bind(session.storage_key())
-    .bind(payload)
-    .bind(ts_millis)
+    let seq: i64 = bind_event_insert(
+        sqlx::query("INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?) RETURNING seq"),
+        session,
+        expected,
+        ts_millis,
+        payload,
+    )?
     .fetch_one(&mut **tx)
-    .await?;
+    .await?
+    .try_get(0)?;
     materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
     match event {
         Event::MessageStarted {

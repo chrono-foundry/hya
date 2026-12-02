@@ -73,8 +73,24 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
   the entire byte budget for its lane. Limits include the active batch.
   When a lane is full, callers wait for capacity before receiving event sequence
   numbers. Dropping an admitted request leaves its write queued.
-- Healthy appends acknowledge after SQLite commit. The 2s `WRITE_TIMEOUT`
-  monitors the active write. A healthy backlog can take longer to drain.
+- The writer groups up to 256 ready submissions into one SQLite
+  `BEGIN IMMEDIATE` transaction. It starts immediately with one submission
+  when idle. A singleton uses the transaction as its rollback boundary.
+  Groups first write without savepoints, combining consecutive append-only
+  events into prepared multi-row inserts. A logical failure rolls back that
+  attempt and replays the group with a savepoint per submission. A rejected
+  append rolls back its own changes and rejects later submissions that depend on
+  its sessions, including children whose creation rolled back. For example, if
+  an append for session A fails a constraint, a later append for A fails too,
+  while a ready append for session B can still commit. Causal rejection is
+  scoped to that transaction group. A submission selected for a later group
+  is evaluated independently, even if it was already queued.
+- Healthy appends acknowledge after SQLite commit and projection cache application.
+  An I/O fault rolls back the group and retries it ahead of both lanes. On an
+  event sequence conflict, the writer verifies already committed entries by
+  session, timestamp, and payload before replaying missing submissions.
+  A conflicting row halts writes. The 2s `WRITE_TIMEOUT`
+  monitors the active group. A healthy backlog can take longer to drain.
   While recovering from a storage fault, admitted events are acknowledged
   from memory under the same limits. A successful commit restores post-commit
   acknowledgments for new appends. Health becomes healthy once the previously

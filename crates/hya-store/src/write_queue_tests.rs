@@ -1,7 +1,6 @@
 use super::*;
 use crate::SessionStore;
 use futures::poll;
-use sqlx::Connection as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
 struct Db(
@@ -11,6 +10,10 @@ struct Db(
 
 impl Db {
     async fn open(timeout: Duration) -> (Self, SessionStore, SqliteConnection) {
+        Self::open_with_ops(timeout, 2).await
+    }
+
+    async fn open_with_ops(timeout: Duration, ops: u16) -> (Self, SessionStore, SqliteConnection) {
         let guard = crate::file_store_test_lock().await;
         let dir = Self(
             std::env::temp_dir().join(format!("hya-queue-{}", SessionId::new())),
@@ -19,8 +22,8 @@ impl Db {
         std::fs::create_dir(&dir.0).unwrap();
         let path = dir.0.join("test.db");
         let config = WriteQueueConfig {
-            max_queue_ops: NonZeroU16::new(2).unwrap(),
-            max_queue_bytes: NonZeroU32::new(1024).unwrap(),
+            max_queue_ops: NonZeroU16::new(ops).unwrap(),
+            max_queue_bytes: NonZeroU32::new(1024.max(u32::from(ops) * 256)).unwrap(),
         };
         let store =
             SessionStore::connect_configured(path.to_str().unwrap(), timeout, READ_TIMEOUT, config)
@@ -230,6 +233,10 @@ async fn steady_head_progress_can_outlast_the_write_timeout() {
     let mut first = Box::pin(store.append_events(session, title(session, "first".into())));
     let mut second = Box::pin(store.append_events(session, title(session, "second".into())));
     assert!(poll!(&mut first).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(poll!(&mut second).is_pending());
     let mut barrier = Box::pin(store.begin_transaction());
     assert!(poll!(&mut barrier).is_pending());
@@ -237,10 +244,12 @@ async fn steady_head_progress_can_outlast_the_write_timeout() {
     // Advance virtual time while each actual SQLite transaction is in flight.
     // Each head gets 40s; the tail and raw barrier see 80s from submission.
     for expected in [0_i64, 1] {
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        if expected != 0 {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         let committed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
             .fetch_one(&mut viewer)
             .await
@@ -407,4 +416,423 @@ async fn permanent_halt_releases_raw_and_both_lanes_admission_waiters() {
             .await,
         Err(StoreError::StoreDegraded { .. })
     ));
+}
+
+#[tokio::test]
+async fn queued_sessions_share_one_commit_with_interactive_priority() {
+    const BULK_OPS: u16 = 16;
+    let (_db, store, mut external) = Db::open_with_ops(WRITE_TIMEOUT, BULK_OPS).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
+         WHEN NEW.payload LIKE '%reject-me%'
+         BEGIN SELECT RAISE(ABORT, 'injected constraint failure'); END",
+    )
+    .execute(&mut external)
+    .await
+    .unwrap();
+    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let before = crate::bench::snapshot();
+    let mut sessions: Vec<_> = (0..BULK_OPS).map(|_| SessionId::new()).collect();
+    sessions[3] = sessions[2];
+    let mut bulk: Vec<_> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, &session)| {
+            let text = if i == 2 { "reject-me" } else { "bulk" };
+            Box::pin(store.append_events(session, title(session, text.into())))
+        })
+        .collect();
+    // Poll to admission before the writer can run on this single-thread runtime.
+    for request in &mut bulk {
+        assert!(poll!(request).is_pending());
+    }
+    let session = SessionId::new();
+    let interactive =
+        store.append_interactive_event(session, title(session, "interactive".into()).remove(0));
+    let (interactive, bulk) = tokio::join!(interactive, futures::future::join_all(bulk));
+    let interactive = interactive.unwrap();
+    assert_eq!(interactive[0].seq, EventSeq(1));
+    assert_eq!(store.replay(session).await.unwrap(), interactive);
+    for (i, (session, result)) in sessions.into_iter().zip(bulk).enumerate() {
+        match i {
+            2 => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected constraint failure")
+            ),
+            3 => assert!(matches!(result, Err(StoreError::InvalidEvent(_)))),
+            _ => {
+                let committed = result.unwrap();
+                assert_eq!(committed[0].seq, EventSeq(2 + i as u64));
+                assert_eq!(store.replay(session).await.unwrap(), committed);
+                continue;
+            }
+        }
+        assert!(store.replay(session).await.unwrap().is_empty());
+    }
+    let after = crate::bench::snapshot();
+    assert_eq!(after.transactions - before.transactions, 1);
+    assert_eq!(after.events - before.events, u64::from(BULK_OPS) - 1);
+}
+
+#[tokio::test]
+async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() {
+    let (_db, store, mut external) = Db::open_with_ops(WRITE_TIMEOUT, 4).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
+         WHEN NEW.payload LIKE '%reject-me%'
+         BEGIN SELECT RAISE(ABORT, 'injected constraint failure'); END",
+    )
+    .execute(&mut external)
+    .await
+    .unwrap();
+    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let before = crate::bench::snapshot();
+
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let unrelated = SessionId::new();
+    let mut rejected = Box::pin(store.append_events(
+        parent,
+        vec![
+            Event::SessionCreated {
+                session: child,
+                parent: None,
+                agent: "test".into(),
+                model: "test".into(),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            },
+            title(parent, "reject-me".into()).remove(0),
+        ],
+    ));
+    let mut root_dependent =
+        Box::pin(store.append_events(parent, title(parent, "dependent".into())));
+    let mut child_dependent = Box::pin(store.append_events(child, title(child, "orphan".into())));
+    let mut other =
+        Box::pin(store.append_events(unrelated, title(unrelated, "independent".into())));
+    assert!(poll!(&mut rejected).is_pending());
+    assert!(poll!(&mut root_dependent).is_pending());
+    assert!(poll!(&mut child_dependent).is_pending());
+    assert!(poll!(&mut other).is_pending());
+
+    let (rejected, root_dependent, child_dependent, other) =
+        tokio::join!(rejected, root_dependent, child_dependent, other);
+    assert!(
+        rejected
+            .unwrap_err()
+            .to_string()
+            .contains("injected constraint failure")
+    );
+    for (result, session) in [(root_dependent, parent), (child_dependent, child)] {
+        assert!(matches!(
+            result,
+            Err(StoreError::InvalidEvent(reason)) if reason.contains(&session.to_string())
+        ));
+    }
+    let other = other.unwrap();
+    assert_eq!(store.replay(unrelated).await.unwrap(), other);
+    assert!(store.replay(parent).await.unwrap().is_empty());
+    assert!(store.replay(child).await.unwrap().is_empty());
+    let child_materialized: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session WHERE id = ?)")
+            .bind(child.storage_key())
+            .fetch_one(&mut external)
+            .await
+            .unwrap();
+    assert!(!child_materialized);
+    assert_eq!(store.health(), StoreHealth::Healthy);
+    let after = crate::bench::snapshot();
+    assert_eq!(after.transactions - before.transactions, 1);
+    assert_eq!(after.events - before.events, 1);
+    assert_eq!(
+        after.bytes - before.bytes,
+        serde_json::to_string(&other[0].event).unwrap().len() as u64
+    );
+}
+
+#[tokio::test]
+async fn full_database_rolls_back_group_and_retries_in_order() {
+    let (_db, store, mut external) = Db::open(WRITE_TIMEOUT).await;
+    let pages: u32 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&store.writer_pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!("PRAGMA max_page_count = {pages}"))
+        .execute(&store.writer_pool)
+        .await
+        .unwrap();
+
+    let first = SessionId::new();
+    let second = SessionId::new();
+    let content = vec![1; 1024 * 1024];
+    let mut event = Box::pin(
+        store.append_interactive_event(first, title(first, "before full".into()).remove(0)),
+    );
+    let mut blob = Box::pin(store.put_file_blob(second, "large", &content));
+    assert!(poll!(&mut event).is_pending());
+    assert!(poll!(&mut blob).is_pending());
+    let (event, blob) = tokio::time::timeout(WRITE_TIMEOUT, async { tokio::join!(event, blob) })
+        .await
+        .unwrap();
+    let event = event.unwrap();
+    blob.unwrap();
+    assert!(matches!(store.health(), StoreHealth::Degraded { reason } if reason.contains("full")));
+    let events_on_disk: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
+        .fetch_one(&mut external)
+        .await
+        .unwrap();
+    assert_eq!(events_on_disk, 0);
+
+    sqlx::query("PRAGMA max_page_count = 1073741823")
+        .execute(&store.writer_pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.drain_for_exit(WRITE_TIMEOUT).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+    assert_eq!(store.replay(first).await.unwrap(), event);
+    assert_eq!(
+        store.file_blob(second, "large").await.unwrap(),
+        Some(content)
+    );
+    let events_on_disk: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
+        .fetch_one(&mut external)
+        .await
+        .unwrap();
+    assert_eq!(events_on_disk, 1);
+}
+
+#[tokio::test]
+async fn ambiguous_commit_verifies_landed_prefix_and_replays_suffix() {
+    let timeout = Duration::from_millis(100);
+    let (_db, store, mut external) = Db::open(timeout).await;
+    lock(&mut external).await;
+    let a = SessionId::new();
+    let b = SessionId::new();
+    let mut first = Box::pin(store.append_events(a, title(a, "landed".into())));
+    let mut second = Box::pin(store.append_events(b, title(b, "needs retry".into())));
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut second).is_pending());
+
+    let (first, second) = tokio::join!(first, second);
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert!(matches!(store.health(), StoreHealth::Degraded { .. }));
+    sqlx::query("INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?)")
+        .bind(first[0].seq.0 as i64)
+        .bind(a.storage_key())
+        .bind(serde_json::to_string(&first[0].event).unwrap())
+        .bind(first[0].ts_millis)
+        .execute(&mut external)
+        .await
+        .unwrap();
+    unlock(&mut external).await;
+
+    assert!(matches!(
+        store.drain_for_exit(WRITE_TIMEOUT).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+    assert_eq!(store.replay(a).await.unwrap(), first);
+    assert_eq!(store.replay(b).await.unwrap(), second);
+    assert_eq!(second[0].seq.0, first[0].seq.0 + 1);
+}
+
+#[tokio::test]
+async fn full_append_group_uses_one_insert_and_counts_each_payload() {
+    let (_db, store, _) = Db::open_with_ops(WRITE_TIMEOUT, MAX_GROUP_OPS as u16).await;
+    crate::bench::install(&mut *store.writer_pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let before = crate::bench::snapshot();
+    let mut bytes = 0;
+    let submissions = (0..MAX_GROUP_OPS).map(|i| {
+        let session = SessionId::new();
+        let events = title(session, format!("L'été's title {i}"));
+        bytes += serde_json::to_string(&events[0]).unwrap().len() as u64;
+        store.append_events(session, events)
+    });
+    let envelopes = tokio::task::unconstrained(futures::future::join_all(submissions)).await;
+    for (i, result) in envelopes.into_iter().enumerate() {
+        assert_eq!(result.unwrap()[0].seq, EventSeq(i as u64 + 1));
+    }
+    let after = crate::bench::snapshot();
+    assert_eq!(after.statements - before.statements, 3);
+    assert_eq!(after.transactions - before.transactions, 1);
+    assert_eq!(after.events - before.events, MAX_GROUP_OPS as u64);
+    assert_eq!(after.bytes - before.bytes, bytes);
+}
+
+#[tokio::test]
+async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_dependents() {
+    for action in ["IGNORE", "ROLLBACK, 'trigger rolled back the transaction'"] {
+        let (_db, store, mut external) = Db::open_with_ops(WRITE_TIMEOUT, 4).await;
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let independent = SessionId::new();
+        let create = |session, parent| Event::SessionCreated {
+            session,
+            parent,
+            agent: "test".into(),
+            model: "test".into(),
+            workdir: "/tmp".into(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        };
+        store
+            .append_event(parent, &create(parent, None))
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
+             WHEN NEW.payload LIKE '%reject-me%'
+             BEGIN SELECT RAISE({action}); END"
+        ))
+        .execute(&mut external)
+        .await
+        .unwrap();
+
+        let (prefix, rejected, dependent, created) = tokio::join!(
+            store.append_events(independent, title(independent, "before failure".into())),
+            store.append_events(parent, title(parent, "reject-me".into())),
+            store.append_events(parent, title(parent, "dependent".into())),
+            store.append_events(child, vec![create(child, Some(parent))]),
+        );
+        let error = rejected.unwrap_err();
+        if action == "IGNORE" {
+            assert!(
+                matches!(error, StoreError::Sqlite(ref err) if matches!(**err, sqlx::Error::RowNotFound))
+            );
+        } else {
+            assert!(
+                error
+                    .to_string()
+                    .contains("trigger rolled back the transaction")
+            );
+        }
+        assert!(matches!(dependent, Err(StoreError::InvalidEvent(_))));
+        assert_eq!(store.replay(parent).await.unwrap().len(), 1);
+        assert_eq!(store.replay(child).await.unwrap(), created.unwrap());
+        assert_eq!(store.replay(independent).await.unwrap(), prefix.unwrap());
+        assert_eq!(store.health(), StoreHealth::Healthy);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishing() {
+    struct PausedReducer {
+        entered: Arc<Notify>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl hya_proto::ProjectionReducer for PausedReducer {
+        fn bundle_id(&self) -> &str {
+            "test/pause"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn fold_extension(&self, _: &mut Projection, _: SessionId, _: &str, _: &serde_json::Value) {
+            self.entered.notify_one();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(WRITE_TIMEOUT)
+                .unwrap();
+        }
+    }
+
+    let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let first = SessionId::new();
+    let second = SessionId::new();
+    let entered = Arc::new(Notify::new());
+    let (release, receiver) = std::sync::mpsc::channel();
+    store.register_projection_reducer(Arc::new(PausedReducer {
+        entered: Arc::clone(&entered),
+        release: Mutex::new(receiver),
+    }));
+    for session in [first, second] {
+        store
+            .append_events(session, title(session, "old".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .read_projection_shared(session)
+                .await
+                .unwrap()
+                .session
+                .title
+                .as_deref(),
+            Some("old")
+        );
+    }
+    let raw = store.begin_transaction().await.unwrap();
+    let mut first_write = Box::pin(store.append_interactive_event(
+        first,
+        Event::Extension {
+            session: first,
+            bundle: "test/pause".into(),
+            kind: "pause".into(),
+            payload: serde_json::Value::Null,
+        },
+    ));
+    let mut second_write =
+        Box::pin(store.append_interactive_event(second, title(second, "new".into()).remove(0)));
+    assert!(poll!(&mut first_write).is_pending());
+    assert!(poll!(&mut second_write).is_pending());
+    // Model the recovery interval with synchronous writes restored and health
+    // still degraded while a commit is being published.
+    store.write_queue.as_ref().unwrap().0.0.state().degraded = Some("recovering".into());
+    raw.rollback().await.unwrap();
+    tokio::time::timeout(WRITE_TIMEOUT, entered.notified())
+        .await
+        .unwrap();
+    assert!(store.write_queue.as_ref().unwrap().0.0.state().publishing);
+    let observed = store.read_projection_shared(second).await;
+    release.send(()).unwrap();
+    first_write.await.unwrap();
+    let committed = second_write.await.unwrap();
+    let observed = observed.unwrap();
+    assert_eq!(observed.last_seq, committed[0].seq.0);
+    assert_eq!(observed.session.title.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn causal_rejection_ends_at_the_group_cap() {
+    let (_db, store, mut external) =
+        Db::open_with_ops(WRITE_TIMEOUT, (MAX_GROUP_OPS + 1) as u16).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
+         WHEN NEW.payload LIKE '%reject-me%'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    )
+    .execute(&mut external)
+    .await
+    .unwrap();
+    let session = SessionId::new();
+    let unrelated = SessionId::new();
+    let submissions = (0..=MAX_GROUP_OPS).map(|i| match i {
+        0 => store.append_events(session, title(session, "reject-me".into())),
+        1 | MAX_GROUP_OPS => store.append_events(session, title(session, "dependent".into())),
+        _ => store.append_events(unrelated, title(unrelated, "independent".into())),
+    });
+    let mut results = tokio::task::unconstrained(futures::future::join_all(submissions))
+        .await
+        .into_iter();
+    assert!(results.next().unwrap().is_err());
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(StoreError::InvalidEvent(_))
+    ));
+    let later_group = results.last().unwrap().unwrap();
+    assert_eq!(later_group[0].seq, EventSeq(MAX_GROUP_OPS as u64 + 1));
+    assert_eq!(store.replay(session).await.unwrap(), later_group);
 }
