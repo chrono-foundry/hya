@@ -2135,6 +2135,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "pbjson-types",
+ "prost",
  "rand_core 0.9.5",
  "regex",
  "serde",

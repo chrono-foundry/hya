@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -15,6 +17,7 @@ use axum::routing::get;
 
 use super::Json;
 use futures::StreamExt;
+use prost::{Message as _, bytes::Bytes};
 use tokio_stream::Stream;
 
 use crate::ServerState;
@@ -136,18 +139,54 @@ impl StreamScope {
     }
 }
 
-/// A converted frame and its SSE encoding, shared by every subscriber.
-pub(crate) struct SharedFrame {
-    pub(crate) frame: pb::StreamFrame,
-    sse: SseEvent,
+/// A converted frame with one lazy encoding per wire format.
+pub struct SharedFrame {
+    pub(super) frame: pb::StreamFrame,
+    sse: OnceLock<SseEvent>,
+    protobuf: OnceLock<Bytes>,
+    #[cfg(test)]
+    protojson_encodes: AtomicU8,
+    #[cfg(test)]
+    protobuf_encodes: AtomicU8,
 }
 
 impl SharedFrame {
     fn new(frame: pb::StreamFrame) -> Arc<Self> {
-        let sse = SseEvent::default()
-            .json_data(&frame)
-            .unwrap_or_else(|error| SseEvent::default().event("error").data(error.to_string()));
-        Arc::new(Self { frame, sse })
+        Arc::new(Self {
+            frame,
+            sse: OnceLock::new(),
+            protobuf: OnceLock::new(),
+            #[cfg(test)]
+            protojson_encodes: AtomicU8::new(0),
+            #[cfg(test)]
+            protobuf_encodes: AtomicU8::new(0),
+        })
+    }
+
+    fn sse_event(&self) -> &SseEvent {
+        self.sse.get_or_init(|| {
+            #[cfg(test)]
+            self.protojson_encodes.fetch_add(1, Ordering::Relaxed);
+            SseEvent::default()
+                .json_data(&self.frame)
+                .unwrap_or_else(|error| SseEvent::default().event("error").data(error.to_string()))
+        })
+    }
+
+    pub(crate) fn protobuf_bytes(&self) -> &Bytes {
+        self.protobuf.get_or_init(|| {
+            #[cfg(test)]
+            self.protobuf_encodes.fetch_add(1, Ordering::Relaxed);
+            self.frame.encode_to_vec().into()
+        })
+    }
+
+    #[cfg(test)]
+    fn encode_counts(&self) -> (u8, u8) {
+        (
+            self.protojson_encodes.load(Ordering::Relaxed),
+            self.protobuf_encodes.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -157,7 +196,8 @@ fn session_stream(
     since_seq: u64,
     watching: Option<WatchGuard>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let events = frame_stream(st, scope, since_seq, watching).map(|frame| Ok(frame.sse.clone()));
+    let events =
+        frame_stream(st, scope, since_seq, watching).map(|frame| Ok(frame.sse_event().clone()));
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
@@ -340,11 +380,17 @@ mod events_perf;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fanout_tests {
     use super::*;
-    use hya_engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt as _;
+    use hya_engine::{
+        AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
+    };
     use hya_proto::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Barrier;
+    use std::time::Duration;
+    use tower::ServiceExt as _;
 
     pub(super) async fn state() -> crate::AppState {
         state_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
@@ -374,6 +420,176 @@ mod fanout_tests {
                 reasoning: None,
             }),
         )
+    }
+
+    #[test]
+    fn shared_frame_initializes_each_encoding_once_under_contention() {
+        let frame = SharedFrame::new(resync_frame(42));
+        assert_eq!(frame.encode_counts(), (0, 0));
+
+        let barrier = Barrier::new(8);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    barrier.wait();
+                    frame.sse_event();
+                    frame.protobuf_bytes();
+                });
+            }
+        });
+        assert_eq!(frame.encode_counts(), (1, 1));
+    }
+
+    // Tonic's uncompressed message framing is one flag byte, a four-byte
+    // big-endian length, and the protobuf message bytes.
+    fn grpc_data(message: &impl prost::Message) -> Vec<u8> {
+        let payload = message.encode_to_vec();
+        let mut data = vec![0];
+        data.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        data.extend_from_slice(&payload);
+        data
+    }
+
+    async fn grpc_body(
+        routes: &tonic::service::Routes,
+        method: &str,
+        request: &impl prost::Message,
+    ) -> Body {
+        let response = routes
+            .clone()
+            .oneshot(
+                Request::post(format!("/hya.v2.Events/{method}"))
+                    .header("content-type", "application/grpc")
+                    .body(Body::from(grpc_data(request)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(!response.headers().contains_key("grpc-status"));
+        Body::new(response.into_body())
+    }
+
+    async fn first_data(mut body: Body) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_wire_encodes_match_the_formats_subscribed() {
+        for sse in [0, 1, 8] {
+            for grpc in [0, 1, 8] {
+                let app = state().await;
+                let st = app.server_state();
+                let session = st
+                    .engine
+                    .create(CreateSession {
+                        parent: None,
+                        agent: app.agent.name.clone(),
+                        model: app.agent.model.clone(),
+                        workdir: app.agent.workdir.display().to_string(),
+                        project: None,
+                        kind: hya_proto::SessionKind::Project,
+                    })
+                    .await
+                    .unwrap();
+                let router = crate::router(app.clone());
+                let routes = crate::V2Grpc::new(app.clone()).routes();
+                // Observe the very same frame without requesting either encoding.
+                let mut probe = Box::pin(frame_stream(
+                    st.clone(),
+                    StreamScope::session(session, false),
+                    0,
+                    None,
+                ));
+
+                let mut sse_bodies = Vec::new();
+                for i in 0..sse {
+                    let path = if i % 2 == 0 {
+                        format!("/v2/sessions/{session}/events/stream")
+                    } else {
+                        "/v2/events/stream".into()
+                    };
+                    let response = router
+                        .clone()
+                        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), axum::http::StatusCode::OK);
+                    sse_bodies.push(response.into_body());
+                }
+                let mut grpc_bodies = Vec::new();
+                for i in 0..grpc {
+                    let body = if i % 2 == 0 {
+                        grpc_body(
+                            &routes,
+                            "StreamSessionEvents",
+                            &pb::StreamSessionEventsRequest {
+                                session: session.to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    } else {
+                        grpc_body(
+                            &routes,
+                            "StreamGlobalEvents",
+                            &pb::StreamGlobalEventsRequest::default(),
+                        )
+                        .await
+                    };
+                    grpc_bodies.push(body);
+                }
+
+                let envelope = hya_proto::Envelope {
+                    seq: hya_proto::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::TextDelta {
+                        session,
+                        message: hya_proto::MessageId::new(),
+                        part: hya_proto::PartId::new(),
+                        delta: "line 1\nline 2".into(),
+                    },
+                };
+                let expected = pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Event(
+                        stream_event(&envelope).unwrap(),
+                    )),
+                };
+                st.engine.bus().publish(envelope);
+                let frame = tokio::time::timeout(Duration::from_secs(5), probe.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.frame, expected);
+                assert_eq!(frame.encode_counts(), (0, 0));
+
+                let expected_sse =
+                    format!("data: {}\n\n", serde_json::to_string(&expected).unwrap());
+                for body in sse_bodies {
+                    assert_eq!(first_data(body).await.as_ref(), expected_sse.as_bytes());
+                }
+                let expected_grpc = grpc_data(&expected);
+                for body in grpc_bodies {
+                    assert_eq!(first_data(body).await.as_ref(), expected_grpc.as_slice());
+                }
+
+                let (protojson, protobuf) = frame.encode_counts();
+                println!(
+                    "wire encodes: SSE subscribers={sse} gRPC subscribers={grpc} protojson={protojson} protobuf={protobuf}"
+                );
+                assert_eq!(
+                    (protojson, protobuf),
+                    (u8::from(sse > 0), u8::from(grpc > 0))
+                );
+                app.shutdown().await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -410,7 +626,7 @@ mod fanout_tests {
                 if let Some(first) = &shared {
                     assert!(
                         Arc::ptr_eq(first, &frame),
-                        "subscriber rebuilt the frame or SSE encoding"
+                        "subscriber rebuilt the shared frame"
                     );
                 } else {
                     shared = Some(frame);
@@ -486,26 +702,23 @@ mod fanout_tests {
 
     #[tokio::test]
     async fn subscriber_excludes_notices_queued_before_grpc_subscription() {
-        use hya_api::v2::events_server::Events;
         let app = state().await;
-        let grpc = crate::V2Grpc::new(app.clone());
+        let grpc = crate::V2Grpc::new(app.clone()).routes();
         let st = app.server_state();
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"before-subscribe"}}))
             .unwrap();
-        let mut stream = grpc
-            .stream_global_events(tonic::Request::new(pb::StreamGlobalEventsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner();
+        let body = grpc_body(
+            &grpc,
+            "StreamGlobalEvents",
+            &pb::StreamGlobalEventsRequest::default(),
+        )
+        .await;
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"after-subscribe"}}))
             .unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let data = first_data(body).await;
+        let first = pb::StreamFrame::decode(&data[5..]).unwrap();
         let Some(pb::stream_frame::Frame::Event(event)) = first.frame else {
             panic!("missing event")
         };
