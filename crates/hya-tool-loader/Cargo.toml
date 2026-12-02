@@ -15,6 +15,10 @@ hya-paths.workspace = true
 async-trait = { workspace = true }
 futures = { workspace = true }
 hya-bundle = { workspace = true }
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }
+prost.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 hya-proto = { workspace = true }
 hya-provider = { workspace = true, features = ["http-client"] }
 hya-runtime-abi = { workspace = true }
@@ -29,6 +33,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 hya-bundle-prepare = { workspace = true }
 hya-provider-test-support = { workspace = true }
 

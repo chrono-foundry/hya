@@ -161,3 +161,50 @@ fn mach_o_headers_require_a_matching_dylib_slice() {
     assert!(validate_native_library_bytes(&fat, intel).is_err());
     assert!(validate_native_library_bytes(&fat[..28], arm).is_err());
 }
+
+#[cfg(unix)]
+mod v3 {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+    ));
+
+    #[tokio::test]
+    async fn native_v3_packages_run_the_handshake_before_installation() {
+        use hya_bundle::{BundleSource, SourceFile};
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0, 3] {
+            let source = BundleSource::new(
+                "native-v3",
+                vec![
+                    SourceFile::new(
+                        "bundle.yaml",
+                        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+                    ),
+                    SourceFile::new("libfixture.so", compile_v3_fixture(dir.path(), mode)),
+                ],
+            );
+            let path = dir.path().join("v3.hyabundle");
+            std::fs::write(&path, crate::write_public_package(&source).unwrap()).unwrap();
+            let public = crate::stage_package(&path, dir.path())
+                .unwrap()
+                .inspect()
+                .unwrap();
+            let bundle = &public.prepared.bundles()[0];
+            let artifact = bundle.runtime().unwrap().native_artifact.as_ref().unwrap();
+            assert_eq!(artifact.abi_version, 3);
+            assert!(artifact.abi_digest.is_empty());
+            super::super::verify_native_artifact(bundle).unwrap();
+            let checked = crate::admin::run_self_check(&public).await;
+            if mode == 0 {
+                assert_eq!(checked.unwrap(), crate::admin::SelfCheck::None);
+            } else {
+                let diagnostic = checked.unwrap_err().to_string();
+                assert!(
+                    diagnostic.contains("SessionStore revision 1"),
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
+}

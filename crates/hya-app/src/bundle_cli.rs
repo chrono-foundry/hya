@@ -165,15 +165,22 @@ pub async fn invoke_read_only_bundle_api_for(
         .find(|bundle| bundle.identity().id == bundle_id)
         .with_context(|| format!("bundle `{bundle_id}` is not active"))?;
 
+    let is_native_v3 = hya_tool_loader::is_v3_bundle(target_bundle);
     let is_native_v2 = target_bundle
         .runtime()
         .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(2));
-    if !is_native_v2 {
+    if !is_native_v2 && !is_native_v3 {
         return Ok(None);
     }
 
     let snapshot =
         build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
+    if is_native_v3 {
+        hya_tool_loader::load_bundle_v3(target_bundle)?;
+        anyhow::bail!(
+            "bundle `{bundle_id}` negotiated ABI v3, but this host does not dispatch ABI v3 BundleApi calls"
+        );
+    }
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
         noop: hya_tool_loader::noop_host_runtime(),
         config_file: crate::config::active_config_path(),

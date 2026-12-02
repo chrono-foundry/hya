@@ -127,8 +127,8 @@ IndexEntry = {
 `GET /v1/bundles/<publisher>/<name>.json` returns `BundleManifest`.
 Versions use SemVer. `hya_version_req` is a SemVer requirement on the host.
 Use `any` for portable artifacts and the full Rust target triple for native
-artifacts. Native artifacts require the ABI version and digest. Official
-artifacts require `sigstore_bundle_url`.
+artifacts. Native artifacts require the ABI version. ABI v2 artifacts also
+require the lockstep digest. Official artifacts require `sigstore_bundle_url`.
 
 ```text
 BundleManifest = { schema_version: 1, id: string, publisher: string,
@@ -272,9 +272,20 @@ Match the full digest when selecting or loading a library. The optional
 declared by `runtime.library`.
 
 ```text
-NativeArtifact = { target: string, abi_version: u32, abi_digest: SHA256,
+NativeArtifact = { target: string, abi_version: u32, abi_digest: string,
                    rustc: string, library_sha256: SHA256 }
 ```
+
+For ABI v2, `abi_digest` is the lockstep SHA-256. An ABI v3 package uses
+an empty `abi_digest` in the prepared catalog and may omit it from the
+registry artifact entry. The v3 host prefers a matching-target v3 artifact
+within the selected release, then a matching-target v2 artifact with its
+lockstep digest. Both artifacts can appear in the same `release.artifacts`
+list. Installation and verification load the v3 library and check its
+required interface revisions after verifying the library SHA-256.
+When v3 negotiation rejects the host during registry installation or upgrade,
+Hya tries the same release's digest-matched v2 artifact. The fallback goes
+through the usual archive, provenance and install checks.
 
 `library_sha256` covers the library bytes. Registry artifact `sha256` covers
 the complete `.hyabundle`. See [Native Runtime ABI v2](native-abi.md) for

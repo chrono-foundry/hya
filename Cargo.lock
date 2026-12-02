@@ -1695,6 +1695,7 @@ dependencies = [
  "hya-runtime-abi",
  "hya-server",
  "hya-tool",
+ "hya-tool-loader",
  "hya-version",
  "libc",
  "rcgen",
@@ -2199,6 +2200,7 @@ dependencies = [
  "futures",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
  "hya-provider",
@@ -2207,12 +2209,16 @@ dependencies = [
  "hya-tool",
  "hya-version",
  "libc",
+ "prost",
  "serde",
  "serde_json",
  "serde_norway",
  "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

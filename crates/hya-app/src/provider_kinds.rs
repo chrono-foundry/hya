@@ -58,7 +58,7 @@ pub async fn load_for_selection(
     load(&selection, pure).await
 }
 
-/// Register the kinds of every installed native ABI v2 bundle that declares
+/// Register the kinds of every installed native bundle that declares
 /// the `providers` capability. A load failure is returned with the bundle ID.
 fn register_installed(
     kinds: &mut ProviderKinds,
@@ -67,11 +67,18 @@ fn register_installed(
     for bundle in installed.iter().flat_map(|catalog| catalog.bundles()) {
         if !bundle.runtime().is_some_and(|runtime| {
             runtime.kind == PreparedRuntimeKind::Native
-                && runtime.abi_version == Some(2)
+                && matches!(
+                    runtime.abi_version,
+                    Some(2 | hya_tool_loader::ABI_VERSION_V3)
+                )
                 && runtime
                     .capabilities
                     .contains(&PreparedNativeCapability::Providers)
         }) {
+            continue;
+        }
+        if hya_tool_loader::is_v3_bundle(bundle) {
+            hya_tool_loader::load_bundle_v3(bundle)?;
             continue;
         }
         let id = bundle.identity().id.as_str();

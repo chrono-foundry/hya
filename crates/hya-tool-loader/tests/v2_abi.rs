@@ -1063,3 +1063,36 @@ fn dlopen_cache_reloads_when_library_is_replaced_in_place() -> Result<(), Box<dy
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[allow(clippy::unwrap_used)]
+mod v3_coexistence {
+    use super::*;
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/build_v3.rs"
+    ));
+
+    #[test]
+    fn loads_v2_and_v3_in_the_same_process() {
+        use hya_bundle::{BundleSource, SourceFile};
+
+        let v2 = find_example_cdylib("test_v2_bundle").unwrap();
+        let v2 = load_v2_from_path("hya/probe", &v2, hya_tool_loader::noop_host_runtime()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let v3 = hya_bundle_prepare::prepare_package(BundleSource::new(
+            "coexistence",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+                ),
+                SourceFile::new("libfixture.so", compile_v3_fixture(dir.path(), 0)),
+            ],
+        )).unwrap();
+        let loaded = hya_tool_loader::load_bundle_v3(&v3.bundles()[0]).unwrap();
+        assert_eq!(loaded.registrations.len(), 2);
+        assert_eq!(v2.tools.len(), 1);
+    }
+}

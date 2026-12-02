@@ -313,10 +313,49 @@ The library is never closed, even when a later step fails (D8): the entry
 has already run bundle code that may have registered thread-locals or
 `atexit` handlers.
 
+HT-13.1 implements steps 1–5. Handshake is a bundle-provided service.
+`Negotiate` grants no host interfaces at this milestone, so a bundle that
+requires a host interface fails activation. Host control services, service
+startup, provider adapters and `BundleApi` dispatch arrive in later
+milestones. The loader retains the manifest and opaque registrations for
+these adapters.
+
+After each bootstrap call returns to the host, the loader waits up to five
+seconds for its terminal callback. It reports `Describe` or `Negotiate` on
+timeout and keeps the request alive for a late completion. Native code
+executes in-process, so the deadline covers the callback wait.
+
+For a compiled library that implements the handshake, declare its ABI
+major and relative library path in `bundle.yaml`:
+
+```yaml
+runtime:
+  kind: native
+  abi_version: 3
+  library: lib/example.so
+```
+
+With a complete bundle source directory, run the same handshake checked at
+activation before publishing the package:
+
+```sh
+hya bundle pack ./example ./example.hyabundle
+hya bundle verify ./example.hyabundle
+hya bundle install ./example.hyabundle
+```
+
+Use `--scope project` to install under the project's `.hya/bundles`.
+Project bundles are activated on trusted project roots with the
+`InternalPublic` tool plane. A failed handshake is reported during catalog
+refresh and an existing publication is retained. Read-only CLI commands
+validate trust for the working directory and Project roots before opening
+a native library.
+
 ### 2.2 Handshake example
 
 The bundle describes itself; the host answers with what it grants. Both
-messages are in `hya.native.v3.handshake`. In protojson:
+messages are in `hya.native.v3.handshake`. This protojson example shows
+service revisions a later host could offer.
 
 ```json
 // Bundle -> host: Describe response
@@ -326,19 +365,19 @@ messages are in `hya.native.v3.handshake`. In protojson:
   "sdk": "hya-bundle-sdk-rust 0.1.0",
   "encodings": ["ENCODING_PROTOBUF", "ENCODING_PROTOJSON"],
   "requires": [
-    { "interface": "hya.native.v3.SessionStore", "minRevision": 1 },
-    { "interface": "hya.native.v3.ModelCaller", "minRevision": 1 }
+    { "interface": "hya.native.v3.host.SessionStore", "minRevision": 1 },
+    { "interface": "hya.native.v3.host.ModelCaller", "minRevision": 1 }
   ],
   "optional": [
-    { "interface": "hya.native.v3.CatalogReader", "minRevision": 2 }
+    { "interface": "hya.native.v3.host.CatalogReader", "minRevision": 2 }
   ],
   "exports": [
-    { "interface": "hya.native.v3.Service", "revision": 1 },
-    { "interface": "hya.native.v3.Hook", "revision": 1,
+    { "interface": "hya.native.v3.bundle.Service", "interfaceId": 101, "revision": 1, "handle": "1" },
+    { "interface": "hya.native.v3.bundle.Hook", "interfaceId": 102, "revision": 1, "handle": "2",
       "hookPoints": ["HOOK_POINT_SESSION_END", "HOOK_POINT_SESSION_RESTORE"] }
   ],
   "conduits": [
-    { "name": "events", "direction": "HOST_TO_BUNDLE",
+    { "name": "events", "direction": "DIRECTION_HOST_TO_BUNDLE",
       "class": "DELIVERY_CLASS_LOSSLESS_ORDERED", "filter": { "eventKinds": ["MESSAGE_COMPLETED"] } }
   ]
 }
@@ -350,14 +389,14 @@ messages are in `hya.native.v3.handshake`. In protojson:
   "hostVersion": "0.56.0",
   "encoding": "ENCODING_PROTOBUF",
   "granted": [
-    { "interface": "hya.native.v3.SessionStore", "interfaceId": 1, "revision": 3 },
-    { "interface": "hya.native.v3.ModelCaller", "interfaceId": 4, "revision": 1 }
+    { "interface": "hya.native.v3.host.SessionStore", "interfaceId": 1, "revision": 3 },
+    { "interface": "hya.native.v3.host.ModelCaller", "interfaceId": 4, "revision": 1 }
   ],
   "unavailable": [
-    { "interface": "hya.native.v3.CatalogReader", "reason": "REVISION_TOO_LOW", "hostRevision": 1 }
+    { "interface": "hya.native.v3.host.CatalogReader", "reason": "UNAVAILABLE_REASON_REVISION_TOO_LOW", "hostRevision": 1 }
   ],
   "deprecations": [
-    { "interface": "hya.native.v3.SessionStore", "methodId": 7, "removedAfter": "0.59.0" }
+    { "interface": "hya.native.v3.host.SessionStore", "methodId": 7, "removedAfter": "0.59.0" }
   ]
 }
 ```
@@ -373,6 +412,15 @@ Rules:
   so a bundle without a protobuf encoder can answer `Describe` in protojson.
   After `Negotiate`, the host picks one encoding from the bundle's list for
   host-originated calls. A call header may still name any encoding both sides listed.
+- `InterfaceRequirement.interface` is the fully qualified protobuf service
+  name. `min_revision` is a positive `uint32` and optional
+  `min_host_release` gives the first supporting host release, when known.
+- `DescribeResponse.concurrency` describes bundle dispatch as unspecified,
+  serial or concurrent. `Export.interface_id` and
+  `Registration.interface_id` are `uint32` dispatch IDs; their `uint64`
+  handles must be nonzero. For existing exports and descriptors the host
+  can derive a missing ID from the schema. An explicit ID lets a later
+  bundle announce a registration kind the loader has never seen.
 - Deprecation notices are logged once per load and exposed to `hya bundle
   info`.
 

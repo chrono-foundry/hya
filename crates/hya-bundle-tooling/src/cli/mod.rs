@@ -469,6 +469,7 @@ async fn run_inner(
             selection.target = target;
             if let Some(abi_digest) = abi_digest {
                 selection.abi_digest = abi_digest;
+                selection.allow_v3 = false;
             }
             let clients = crate::registry::RegistryConfig::load()?.clients(registry.as_deref())?;
             crate::registry::mirror_profile(&clients, &profile, &selection, &out).await

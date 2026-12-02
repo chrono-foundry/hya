@@ -1,11 +1,12 @@
-//! Host-side loading of Lockstep Native ABI v2 bundles. Every native bundle
-//! loads and registers its tools through
-//! [`load_native_bundle`], driven only by its own `resources.tools`
-//! descriptors.
+//! Host-side loading of native bundles.
+//! ABI v2 uses [`load_native_bundle`] to register tools under its
+//! `resources.tools` descriptors. ABI v3 uses [`load_bundle_v3`] to
+//! negotiate wire registrations.
 
 mod library;
 mod v2;
 mod v2_tools;
+mod v3;
 
 pub use hya_runtime_abi::{
     AbiError, HostRuntime, NativeAbiV2, NativePluginContext, NativeRegistrations,
@@ -13,3 +14,4 @@ pub use hya_runtime_abi::{
 pub use library::PREBUILT_BUNDLES_DIR_ENV;
 pub use v2::{MinimalHostRuntime, load_v2, load_v2_from_path, noop_host_runtime};
 pub use v2_tools::{LoadError, load_installed_native_bundle, load_native_bundle};
+pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};

@@ -3169,3 +3169,148 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
     built.shutdown().await?;
     Ok(())
 }
+
+#[cfg(unix)]
+mod native_v3 {
+    use super::*;
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+    ));
+
+    #[tokio::test]
+    async fn bootstraps_v3_in_startup_cli_and_trusted_project_refresh() -> anyhow::Result<()> {
+        use hya_engine::CatalogScope;
+
+        let home = tempdir();
+        let workdir = tempdir();
+        let binaries = tempfile::tempdir()?;
+        let _env = EnvGuard::with_home(&home, &workdir);
+        hya_bundle_prepare::install_source_preparer();
+        let id = "acme/v3-demo";
+        let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\ntool_plane: full\nruntime: { kind: native, abi_version: 3, library: libfixture.so, capabilities: [providers, apis] }\n";
+        let library = compile_v3_fixture(binaries.path(), 12);
+        let prepared = prepare_package(BundleSource::new(
+            "startup-v3",
+            vec![
+                SourceFile::new("bundle.yaml", manifest),
+                SourceFile::new("libfixture.so", library.clone()),
+            ],
+        ))?;
+        let registry_path = crate::bundle_registry_path();
+        std::fs::create_dir_all(registry_path.parent().unwrap())?;
+        let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
+        registry
+            .install(
+                &[],
+                NamespaceInstallPolicy::DenyConflicts,
+                BundleInstallCandidate {
+                    source_digest: [3; 32],
+                    prepared_digest: prepared.digest().to_string(),
+                    prepared_bytes: prepared.bytes().to_vec(),
+                    installed_at: 1_725_000_030,
+                },
+            )
+            .await?;
+
+        let config_path = config::active_config_path();
+        config::set_project_trust(&config_path, &workdir, config::ProjectTrust::None)?;
+        let marker = binaries.path().join("test_v3_bundle.c.loaded");
+        for (cwd, roots) in [
+            (workdir.clone(), Vec::new()),
+            (binaries.path().to_path_buf(), vec![workdir.clone()]),
+        ] {
+            let error = crate::invoke_read_only_bundle_api(
+                id,
+                "demo",
+                serde_json::Value::Null,
+                cwd,
+                roots,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("project trust is set to none"),
+                "{error}"
+            );
+            assert!(
+                !marker.exists(),
+                "library constructor ran before the trust check"
+            );
+        }
+        config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All)?;
+        let cli_error = crate::invoke_read_only_bundle_api(
+            id,
+            "demo",
+            serde_json::Value::Null,
+            workdir.clone(),
+            Vec::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cli_error.to_string().contains("negotiated ABI v3"),
+            "{cli_error}"
+        );
+        assert!(
+            marker.is_file(),
+            "trusted CLI invocation should load the library"
+        );
+        crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false).await?;
+
+        let (router, model) = offline_router(None);
+        let agent = agent_with_model(&model, None);
+        let settings = config::EngineSettings::load_existing_at(&config_path)?;
+        let mut built = build_session_engine(
+            SessionStore::connect_memory().await?,
+            router,
+            &agent,
+            BTreeMap::new(),
+            Vec::new(),
+            (InvocationPolicy::default(), settings),
+        )
+        .await?;
+        assert_eq!(built._native_v3[0].description.bundle_id, id);
+
+        let engine = built.engine();
+        let project = engine
+            .store()
+            .create_project("v3 fixture", &[workdir.to_string_lossy().into_owned()])
+            .await?;
+        let scope = CatalogScope::Project {
+            id: project.id,
+            roots: vec![workdir.clone()],
+        };
+        let dir = workdir.join(".hya/bundles/v3-demo");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("bundle.yaml"), manifest)?;
+        std::fs::write(dir.join("libfixture.so"), library)?;
+        let first = engine.refresh_bundles(&scope, &workdir).await?;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(
+            first.binding.bundle_catalog().bundles()[0].identity().id,
+            id
+        );
+        assert!(!first.binding.bundle_catalog().grants_full_tool_plane(id));
+
+        std::fs::write(
+            dir.join("libfixture.so"),
+            compile_v3_fixture(binaries.path(), 3),
+        )?;
+        let rejected = engine.refresh_bundles(&scope, &workdir).await?;
+        assert!(
+            rejected
+                .errors
+                .iter()
+                .any(|error| error.to_string().contains("SessionStore revision 1"))
+        );
+        assert!(!rejected.binding.bundle_catalog().grants_full_tool_plane(id));
+        built.shutdown().await?;
+        Ok(())
+    }
+}

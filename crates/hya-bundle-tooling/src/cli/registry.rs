@@ -270,8 +270,11 @@ pub(super) async fn install(
             &bundle.registry,
             installed_trust_tier(&installed, &bundle.manifest.id),
         );
-        let package = if bundle.artifact.is_some() {
-            inspect_resolved(bundle.into_prebuilt()?, &installed, strict).await?
+        if bundle.artifact.is_some() {
+            let bundle = bundle.into_prebuilt()?;
+            if let Some(package) = inspect_resolved(&bundle, &installed, strict).await? {
+                inspected.push((package, Some((bundle, strict))));
+            }
         } else {
             anyhow::ensure!(
                 !strict && bundle.manifest.trust_tier != "official",
@@ -284,12 +287,19 @@ pub(super) async fn install(
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("source.hyabundle");
             std::fs::write(&path, bytes)?;
-            Some((bundle_admin::inspect_installable(&path)?, None))
-        };
-        inspected.extend(package);
+            inspected.push(((bundle_admin::inspect_installable(&path)?, None), None));
+        }
     }
-    for (public, provenance) in inspected {
-        install_package(public, provenance, options).await?;
+    for ((public, provenance), prebuilt) in inspected {
+        match prebuilt {
+            Some((bundle, strict)) => {
+                install_prebuilt(
+                    public, provenance, &bundle, &installed, &target, strict, options,
+                )
+                .await?;
+            }
+            None => install_package(public, provenance, options).await?,
+        }
     }
     Ok(())
 }
@@ -356,10 +366,15 @@ pub(super) async fn upgrade(
             &bundle.registry,
             installed_trust_tier(&installed, &bundle.manifest.id),
         );
-        inspected.extend(inspect_resolved(bundle, &installed, strict).await?);
+        if let Some((public, provenance)) = inspect_resolved(&bundle, &installed, strict).await? {
+            inspected.push((public, provenance, bundle, strict));
+        }
     }
-    for (public, provenance) in inspected {
-        install_package(public, provenance, options).await?;
+    for (public, provenance, bundle, strict) in inspected {
+        install_prebuilt(
+            public, provenance, &bundle, &installed, &target, strict, options,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -380,7 +395,7 @@ fn installed_trust_tier(
 }
 
 async fn inspect_resolved(
-    bundle: ResolvedBundle,
+    bundle: &ResolvedBundle,
     installed: &BTreeMap<String, BundleRegistryRecord>,
     require_official: bool,
 ) -> anyhow::Result<
@@ -413,6 +428,34 @@ async fn inspect_resolved(
     let public = bundle_admin::inspect_installable(&path)?;
     bundle.check_bundle_identity(&public.prepared.bundles()[0])?;
     Ok(Some((public, archive.provenance)))
+}
+
+async fn install_prebuilt(
+    public: crate::package::PublicPackageInspection,
+    provenance: Option<hya_app::bundle_registry::BundleInstallProvenance>,
+    bundle: &ResolvedBundle,
+    installed: &BTreeMap<String, BundleRegistryRecord>,
+    target: &ArtifactTarget,
+    require_official: bool,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    let Err(error) = Box::pin(install_package(public, provenance, options)).await else {
+        return Ok(());
+    };
+    if error
+        .downcast_ref::<hya_tool_loader::V3LoadError>()
+        .is_some_and(|error| error.failure.rejects_host())
+        && let Some(fallback) = bundle.fallback_v2(target)?
+    {
+        eprintln!("{error}; using ABI v2 for the same release");
+        if let Some((public, provenance)) =
+            inspect_resolved(&fallback, installed, require_official).await?
+        {
+            Box::pin(install_package(public, provenance, options)).await?;
+        }
+        return Ok(());
+    }
+    Err(error)
 }
 
 async fn install_package(
