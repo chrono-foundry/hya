@@ -24,7 +24,7 @@ export async function handleInitialize(
   if (!params.ok) {
     return {
       response: errorResponse(request.id, ERROR_CODES.INVALID_PARAMS, params.message),
-      shouldExit: false,
+      ok: false,
     }
   }
   const activation: ActivationMetadata | undefined =
@@ -50,7 +50,7 @@ export async function handleInitialize(
           .map((error) => `${error.spec}: ${error.message}`)
           .join("; "),
       ),
-      shouldExit: false,
+      ok: false,
     }
   }
   const registry = buildToolRegistry(loaded.hooks)
@@ -61,7 +61,7 @@ export async function handleInitialize(
         ERROR_CODES.INTERNAL_ERROR,
         registry.errors.map((error) => error.message).join("; "),
       ),
-      shouldExit: false,
+      ok: false,
     }
   }
   const contributions = {
@@ -87,7 +87,7 @@ export async function handleInitialize(
       },
       ...contributions,
     }),
-    shouldExit: false,
+    ok: true,
   }
 }
 

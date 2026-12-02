@@ -17,6 +17,7 @@ import path from "node:path"
 
 import { TranslateError, translatePlugin } from "./translate"
 import { runAdapter } from "./runtime"
+import { writeWithDrain } from "./stdio"
 import { readMarketplace, withResolvedMarketplaceEntry } from "./marketplace"
 
 const VERSION = "1.0.0"
@@ -161,7 +162,7 @@ switch (startup.kind) {
   case "run":
     await runAdapter({
       input: Bun.stdin.stream(),
-      stdout: { write: (data) => process.stdout.write(data) },
+      stdout: { write: (data) => writeWithDrain(process.stdout, data) },
       stderr: { write: (data) => process.stderr.write(data) },
       version: VERSION,
       pluginId: startup.pluginId,

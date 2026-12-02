@@ -48,7 +48,7 @@ export function handleRequest(
     if (request.method === METHOD_SESSION_START || request.method === METHOD_SESSION_END) {
       return handleObservation(request.method, request.params, context)
     }
-    return { response: "", shouldExit: false }
+    return { response: "", ok: false }
   }
   return handleRequestWithResponse(request, context)
 }
@@ -61,12 +61,12 @@ function handleRequestWithResponse(
     case METHOD_SESSION_START:
     case METHOD_SESSION_END:
       return handleObservation(request.method, request.params, context).then(() => ({
-        response: okResponse(request.id, {}), shouldExit: false,
+        response: okResponse(request.id, {}), ok: true,
       }))
     case METHOD_INITIALIZE:
       return handleInitialize(request, context)
     case METHOD_SHUTDOWN:
-      return { response: okResponse(request.id, {}), shouldExit: true }
+      return { response: okResponse(request.id, {}), ok: true }
     case METHOD_TOOL_CALL:
       return {
         response: errorResponse(
@@ -74,7 +74,7 @@ function handleRequestWithResponse(
           ERROR_CODES.METHOD_NOT_FOUND,
           "the Claude adapter declares no tools in v1; plugin tools arrive through MCP",
         ),
-        shouldExit: false,
+        ok: false,
       }
     case METHOD_TOOL_EXECUTE_BEFORE:
       return handleToolExecuteBefore(request, context)
@@ -91,7 +91,7 @@ function handleRequestWithResponse(
           // An observer of a manifest-aliased bundle hook point answers null,
           // so every subscriber is reached.
           return handleDeclaredHook(point, request.params, context).then(() => ({
-            response: okResponse(request.id, null), shouldExit: false,
+            response: okResponse(request.id, null), ok: true,
           }))
         }
       }
@@ -101,7 +101,7 @@ function handleRequestWithResponse(
           ERROR_CODES.METHOD_NOT_FOUND,
           `method not found: ${request.method}`,
         ),
-        shouldExit: false,
+        ok: false,
       }
     }
   }
@@ -114,7 +114,7 @@ async function handleObservation(
 ): Promise<HandledRequest> {
   const wireName = method.slice("hook/".length) as "session.start" | "session.end"
   if (context.translation === undefined || !isHookParams(wireName, params)) {
-    return { response: "", shouldExit: false }
+    return { response: "", ok: false }
   }
   for (const group of context.translation.hookGroups[wireName] ?? []) {
     for (const hook of group.commands) {
@@ -123,7 +123,7 @@ async function handleObservation(
       }), context.bundleRoot)
     }
   }
-  return { response: "", shouldExit: false }
+  return { response: "", ok: false }
 }
 
 /** Generic dispatch for any manifest-aliased bundle hook point `<publisher>/<name>:<point>`. */
@@ -168,7 +168,7 @@ async function handleCompactionBefore(
       }), context.bundleRoot)
     }
   }
-  return { response: okResponse(request.id, { outcome: "proceed" }), shouldExit: false }
+  return { response: okResponse(request.id, { outcome: "proceed" }), ok: true }
 }
 
 async function handleToolExecuteBefore(
@@ -201,17 +201,17 @@ async function handleToolExecuteBefore(
           context.bundleRoot,
         )
       } catch (error) {
-        return { response: okResponse(request.id, { outcome: "veto", reason: `Claude guard failed: ${String(error)}` }), shouldExit: false }
+        return { response: okResponse(request.id, { outcome: "veto", reason: `Claude guard failed: ${String(error)}` }), ok: true }
       }
       const decision = toolDecisionFromClaudeStdout(run.stdout)
       if (decision !== undefined && decision.outcome === "veto") {
-        return { response: okResponse(request.id, decision), shouldExit: false }
+        return { response: okResponse(request.id, decision), ok: true }
       }
     }
   }
   return {
     response: okResponse(request.id, { outcome: "continue", input: params.input }),
-    shouldExit: false,
+    ok: true,
   }
 }
 
@@ -250,7 +250,7 @@ async function handleToolExecuteAfter(
       outcome: "continue",
       result: params.result,
     }),
-    shouldExit: false,
+    ok: true,
   }
 }
 
@@ -281,12 +281,12 @@ async function handleMessageUserBefore(
   // UserPromptSubmit blocks are advisory until the wire gains a veto variant.
   return {
     response: okResponse(request.id, { outcome: "continue", text: params.text }),
-    shouldExit: false,
+    ok: true,
   }
 }
 
 function invalidParams(id: number, message: string): HandledRequest {
-  return { response: errorResponse(id, ERROR_CODES.INVALID_PARAMS, message), shouldExit: false }
+  return { response: errorResponse(id, ERROR_CODES.INVALID_PARAMS, message), ok: false }
 }
 
 /** Run the adapter loop over one input stream. */

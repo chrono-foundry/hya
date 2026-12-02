@@ -10,12 +10,12 @@ export async function handleToolCall(
   if (!isToolCallParams(request.params)) {
     return {
       response: errorResponse(request.id, ERROR_CODES.INVALID_PARAMS, "invalid tool/call params"),
-      shouldExit: false,
+      ok: false,
     }
   }
   const reply = await callRegisteredTool(context.tools, request.params)
   return {
     response: okResponse(request.id, reply),
-    shouldExit: false,
+    ok: true,
   }
 }

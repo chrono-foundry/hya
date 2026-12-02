@@ -16,9 +16,9 @@ async function invoke<K extends HookName>(
   run: (hooks: readonly ExtensionHooks[], params: HookParams[K]) => Promise<unknown>,
 ): Promise<HandledRequest> {
   if (!isHookParams(name, request.params)) {
-    return { response: errorResponse(request.id, ERROR_CODES.INVALID_PARAMS, `invalid ${name} params`), shouldExit: false }
+    return { response: errorResponse(request.id, ERROR_CODES.INVALID_PARAMS, `invalid ${name} params`), ok: false }
   }
-  return { response: okResponse(request.id, await run(context.hooks, request.params)), shouldExit: false }
+  return { response: okResponse(request.id, await run(context.hooks, request.params)), ok: true }
 }
 
 export const handleMessageUserBefore = (request: JsonRpcRequest, context: RequestContext) =>

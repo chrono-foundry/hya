@@ -115,6 +115,19 @@ overtake requests still queued, including a request deferred while flushing
 a full batch. Frames already staged or being written retain their wire order.
 Read stdin continuously and match responses by ID while work is in flight.
 
+The bundled Bun and Claude adapters admit up to 64 ordinary messages at a
+time, including notifications. Admission follows stdin order, and each
+request holds its slot until its handler and response write finish. When
+stdout backpressures, the adapter waits for it to drain. For example, if the
+host sends 64 calls and then `shutdown`, the adapter finishes the earlier
+handlers and writes their replies before handling `shutdown`. These limits
+apply automatically in the managed Bun and Claude plugin modes.
+
+Each inbound NDJSON line may contain up to 16 MiB before its LF delimiter
+(including any preceding CR). An oversized line or stdout pipe failure
+terminates the adapter transport. Replies use the original JSON-RPC
+request IDs, and independent calls can reply out of admission order.
+
 Each connection admits up to 64 concurrent ordinary requests. Excess
 calls fail immediately with `PluginError::Overloaded` or `McpError::Overloaded`.
 `initialize`, `shutdown`, and calls made by a validated `host/capability`
