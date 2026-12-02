@@ -214,6 +214,42 @@ impl FileCapture {
         }
     }
 
+    /// Capture additional resolved writes before handing them to a native tool.
+    pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut additional = None;
+        for path in paths {
+            let captured = match &mut self.0 {
+                Capture::Paths(captured) => captured,
+                Capture::None | Capture::Read { .. } => additional.get_or_insert_with(Vec::new),
+                Capture::Shell(_) => return,
+            };
+            if !captured.iter().any(|(prior, _)| prior == &path) {
+                captured.push((path.clone(), read_prior(&path).await));
+            }
+        }
+        if let Some(captured) = additional {
+            self.0 = Capture::Paths(captured);
+        }
+    }
+
+    /// Merge write pre-images collected as a tool resolved secondary targets.
+    pub fn merge_writes(&mut self, late: Self) {
+        let Capture::Paths(late) = late.0 else {
+            return;
+        };
+        match &mut self.0 {
+            Capture::Paths(prior) => {
+                for (path, snapshot) in late {
+                    if !prior.iter().any(|(existing, _)| existing == &path) {
+                        prior.push((path, snapshot));
+                    }
+                }
+            }
+            Capture::None | Capture::Read { .. } => self.0 = Capture::Paths(late),
+            Capture::Shell(_) => {}
+        }
+    }
+
     async fn paths(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut captured = Vec::new();
         for path in paths {

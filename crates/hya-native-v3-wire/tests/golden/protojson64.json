@@ -70,6 +70,16 @@
   "hya.native.v3.bundle.BeforeRoundRequest": {
     "handle": "18446744073709551615"
   },
+  "hya.native.v3.bundle.CancelBatchRequest": {
+    "completionConduit": "9007199254740993",
+    "handle": "18446744073709551615"
+  },
+  "hya.native.v3.bundle.CancelledCall": {
+    "contextToken": "9007199254740993"
+  },
+  "hya.native.v3.bundle.EffectsRequest": {
+    "handle": "18446744073709551615"
+  },
   "hya.native.v3.bundle.CancelOperationRequest": {
     "handle": "18446744073709551615"
   },
@@ -137,6 +147,7 @@
     "handle": "18446744073709551615"
   },
   "hya.native.v3.bundle.SubmitBatchRequest": {
+    "completionConduit": "18446744073709551615",
     "handle": "18446744073709551615"
   },
   "hya.native.v3.bundle.ToolAfterInput": {

@@ -1194,6 +1194,11 @@ message Answers {
   repeated QuestionAnswer answers = 1;
 }
 
+message ReserveTargets {
+  repeated string targets = 1;
+  bool write = 2;
+}
+
 message ToolEffect {
   uint64 effect_id = 1;
   oneof effect {
@@ -1205,6 +1210,7 @@ message ToolEffect {
     AskQuestions ask = 7;
     string read_uri = 8;
     UriWriteEffect write_uri = 9;
+    ReserveTargets reserve_targets = 10;
   }
 }
 
@@ -1219,6 +1225,10 @@ message UriContent {
   AttachmentRef metadata = 3;
 }
 
+message ReservedTargets {
+  repeated string targets = 1;
+}
+
 message EffectCompletion {
   uint64 effect_id = 1;
   oneof outcome {
@@ -1231,6 +1241,7 @@ message EffectCompletion {
     UriContent uri_content = 8;
     AttachmentRef uri_result = 9;
     Empty released = 10;
+    ReservedTargets targets_reserved = 11;
   }
 }
 

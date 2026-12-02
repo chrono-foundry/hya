@@ -24,7 +24,7 @@ mod rpc;
 #[cfg(unix)]
 mod tool;
 #[cfg(unix)]
-pub use tool::{register_v3_tools, wire_actor_claim};
+pub use tool::{ToolBatchMetrics, register_v3_tools, wire_actor_claim};
 
 #[cfg(unix)]
 pub use conduit::{Conduit, ConduitItem};

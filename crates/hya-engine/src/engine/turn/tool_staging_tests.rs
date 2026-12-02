@@ -286,6 +286,7 @@ async fn dispatch_probe(
         call,
         name: name.into(),
         input,
+        raw_input: None,
     })
     .await
 }

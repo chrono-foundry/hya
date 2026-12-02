@@ -15,7 +15,9 @@ use hya_proto::permission::{
     PermissionSource,
 };
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
-use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+use hya_tool::effects::{
+    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
+};
 use hya_tool::permission_batch::{
     BatchDecision, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk, ParkedApproval,
 };
@@ -362,6 +364,7 @@ struct PreparedCall {
     input: serde_json::Value,
     tool: Result<(ResolvedTool, Invocation), ToolError>,
     effects: Option<ToolCallEffects>,
+    reported: Option<Arc<ReportedEffects>>,
     approval: Option<PreparedApproval>,
 }
 
@@ -405,16 +408,24 @@ impl ScheduledCall {
 struct RunningFootprint {
     original: Option<ToolCallEffects>,
     current: Option<ToolCallEffects>,
-    input: Option<(ResolvedTool, serde_json::Value)>,
+    input: Option<(
+        ResolvedTool,
+        serde_json::Value,
+        Option<Arc<ReportedEffects>>,
+    )>,
 }
 
 impl RunningFootprint {
     fn new(slot: &ScheduledCall) -> Self {
         let input = slot.prepared.as_ref().ok().and_then(|prepared| {
             let (resolved, _) = prepared.tool.as_ref().ok()?;
-            resolved
-                .has_declared_effects()
-                .then(|| (resolved.clone(), prepared.input.clone()))
+            (resolved.has_declared_effects() || prepared.reported.is_some()).then(|| {
+                (
+                    resolved.clone(),
+                    prepared.input.clone(),
+                    prepared.reported.clone(),
+                )
+            })
         });
         Self {
             original: slot.effects().cloned(),
@@ -840,7 +851,7 @@ impl TurnToolGate<'_> {
                 let effects = if hooks.needs_before_effects(&call.name, calls.len() > 1) {
                     self.resources
                         .resolve_tool(&call.name)
-                        .map(|tool| self.effects_for(&tool, &call.input))
+                        .map(|tool| call_effects(self.binding, &tool, &call.input, None))
                 } else {
                     None
                 };
@@ -886,15 +897,85 @@ impl TurnToolGate<'_> {
                 let effects = tool
                     .as_ref()
                     .ok()
-                    .map(|(resolved, _)| self.effects_for(resolved, &input));
+                    .map(|(resolved, _)| call_effects(self.binding, resolved, &input, None));
                 PreparedCall {
                     effects,
                     input,
                     tool,
+                    reported: None,
                     approval: None,
                 }
             });
             step.calls.insert(call.call, prepared);
+        }
+        let mut queries =
+            BTreeMap::<usize, (Arc<dyn EffectQuery>, Vec<(ToolCallId, Candidate<'_>)>)>::new();
+        for call in calls {
+            let Some((prepared, query)) =
+                step.calls[&call.call].as_ref().ok().and_then(|prepared| {
+                    let (resolved, _) = prepared.tool.as_ref().ok()?;
+                    Some((prepared, resolved.effect_query.as_ref()?))
+                })
+            else {
+                continue;
+            };
+            queries
+                .entry(Arc::as_ptr(query).cast::<()>() as usize)
+                .or_insert_with(|| (query.clone(), Vec::new()))
+                .1
+                .push((
+                    call.call,
+                    Candidate {
+                        input: &prepared.input,
+                        raw: if prepared.input == call.input {
+                            call.raw_input.as_deref()
+                        } else {
+                            None
+                        },
+                    },
+                ));
+        }
+        let workdir = self.binding.workdir();
+        let reported =
+            futures::future::join_all(queries.into_values().map(|(query, group)| async move {
+                let (ids, candidates): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+                let effects = query.query(workdir, &candidates).await;
+                (ids, effects)
+            }));
+        let reported = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+            effects = reported => effects,
+        };
+        for (ids, result) in reported {
+            match result {
+                Ok(effects) => {
+                    for (id, effect) in ids.into_iter().zip(effects) {
+                        let Some(Ok(prepared)) = step.calls.get_mut(&id) else {
+                            unreachable!("only prepared calls are queried for effects");
+                        };
+                        let Ok((resolved, _)) = prepared.tool.as_ref() else {
+                            unreachable!("prepared calls queried for effects have a resolved tool");
+                        };
+                        prepared.effects = Some(call_effects(
+                            self.binding,
+                            resolved,
+                            &prepared.input,
+                            Some(&effect),
+                        ));
+                        prepared.reported = Some(Arc::new(effect));
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("v3 tool effects query: {error}");
+                    for id in ids {
+                        let Some(call) = step.calls.get_mut(&id) else {
+                            unreachable!("queried calls belong to the step");
+                        };
+                        *call = Err(reason.clone());
+                    }
+                }
+            }
         }
         let batch: Vec<_> = calls
             .iter()
@@ -1179,6 +1260,7 @@ impl TurnToolGate<'_> {
         let mut pending: BTreeSet<_> = (0..slots.len()).collect();
         let cancel = self.cancel.clone();
         let mut running = FuturesUnordered::new();
+        let submissions = Arc::new(hya_tool::tool_host::Batch::default());
         let mut running_effects = BTreeMap::<usize, RunningFootprint>::new();
         let mut ready_completions = Vec::with_capacity(capacity);
         let mut failure = None;
@@ -1191,7 +1273,12 @@ impl TurnToolGate<'_> {
                     if let Ok(prepared) = &mut slot.prepared
                         && let Ok((resolved, _)) = &prepared.tool
                     {
-                        let effects = self.effects_for(resolved, &prepared.input);
+                        let effects = call_effects(
+                            self.binding,
+                            resolved,
+                            &prepared.input,
+                            prepared.reported.as_deref(),
+                        );
                         if prepared.effects.as_ref() != Some(&effects) {
                             prepared.approval = None;
                         }
@@ -1200,8 +1287,9 @@ impl TurnToolGate<'_> {
                     slot.epoch = Some(current_epoch);
                 }
                 for footprint in running_effects.values_mut() {
-                    if let Some((resolved, input)) = &footprint.input {
-                        let current = self.effects_for(resolved, input);
+                    if let Some((resolved, input, reported)) = &footprint.input {
+                        let current =
+                            call_effects(self.binding, resolved, input, reported.as_deref());
                         footprint.current =
                             (footprint.original.as_ref() != Some(&current)).then_some(current);
                     }
@@ -1273,7 +1361,7 @@ impl TurnToolGate<'_> {
                 }
                 tokio::select! {
                     biased;
-                    Some((index, result)) = running.next() => {
+                    Some((index, result)) = poll_running(&submissions, &mut running) => {
                         ready_completions.push((index, result));
                     }
                     Some((index, consent)) = parked.next(), if !cancel.is_cancelled() && !self.state.done => {
@@ -1288,7 +1376,7 @@ impl TurnToolGate<'_> {
                     else => break,
                 }
             }
-            while let Some(Some(ready)) = running.next().now_or_never() {
+            while let Some(Some(ready)) = poll_running(&submissions, &mut running).now_or_never() {
                 ready_completions.push(ready);
             }
             ready_completions.sort_unstable_by_key(|(index, _)| *index);
@@ -1391,7 +1479,8 @@ impl TurnToolGate<'_> {
                     last_batch && pending.is_empty(),
                     &cancel,
                 );
-                if let Err(error) = drive_while(commit, &mut running, &mut ready_completions).await
+                if let Err(error) =
+                    drive_while(&submissions, commit, &mut running, &mut ready_completions).await
                 {
                     failure.get_or_insert(error);
                     cancel.cancel();
@@ -1423,9 +1512,12 @@ impl TurnToolGate<'_> {
                         self.session,
                         vec![notice],
                     );
-                    match drive_while(persist, &mut running, &mut ready_completions).await {
+                    match drive_while(&submissions, persist, &mut running, &mut ready_completions)
+                        .await
+                    {
                         Ok(envelopes) => {
                             drive_while(
+                                &submissions,
                                 self.engine.emit_committed(envelopes),
                                 &mut running,
                                 &mut ready_completions,
@@ -1448,7 +1540,7 @@ impl TurnToolGate<'_> {
                     asks,
                     finished.clone(),
                 );
-                drive_while(publish, &mut running, &mut ready_completions).await;
+                drive_while(&submissions, publish, &mut running, &mut ready_completions).await;
             }
         }
         let last_batch = last_batch || self.state.done || self.cancel.is_cancelled();
@@ -1498,10 +1590,6 @@ impl TurnToolGate<'_> {
             self.engine.emit_committed(envelopes).await;
         }
         failure.map_or(Ok(()), Err)
-    }
-
-    fn effects_for(&self, resolved: &ResolvedTool, input: &serde_json::Value) -> ToolCallEffects {
-        call_effects(self.binding, resolved, input)
     }
 
     fn resolve_call_tool(
@@ -1706,6 +1794,7 @@ impl TurnToolGate<'_> {
             input,
             tool,
             effects,
+            reported,
             mut approval,
         } = match prepared {
             Ok(prepared) => prepared,
@@ -1713,6 +1802,9 @@ impl TurnToolGate<'_> {
                 return Ok(CallProgress::Complete(CompletedCall::Blocked(call, reason)));
             }
         };
+        if tc.raw_input.is_some() && tc.input != input {
+            tc.raw_input = None;
+        }
         tc.input = input;
         if own_call {
             let envelopes = engine
@@ -1746,6 +1838,10 @@ impl TurnToolGate<'_> {
         let mut shared_shell = false;
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let mut ends_turn = false;
+        let execution = ExecutionContext {
+            raw_input: tc.raw_input.clone(),
+            ..ExecutionContext::default()
+        };
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut notices = hya_tool::Notices::Allowed;
         let mut ran_mutating_tool = false;
@@ -1905,6 +2001,15 @@ impl TurnToolGate<'_> {
                                         }
                                     }
                                 }
+                                let bundle_slot = match hya_tool::tool_host::acquire_bundle_slot(
+                                    resolved.bundle_slots.as_ref(),
+                                    cancel,
+                                )
+                                .await
+                                {
+                                    Ok(slot) => slot,
+                                    Err(error) => break Err(error),
+                                };
                                 if let Some((held, _)) = &span {
                                     reservation = Some(held.clone());
                                 } else if !StreamGovernor::orchestrates(resolved) {
@@ -1913,7 +2018,12 @@ impl TurnToolGate<'_> {
                                             cancel,
                                             || {
                                                 Footprint::new(
-                                                    call_effects(binding, resolved, &tc.input),
+                                                    call_effects(
+                                                        binding,
+                                                        resolved,
+                                                        &tc.input,
+                                                        reported.as_deref(),
+                                                    ),
                                                     resolved.tool.name(),
                                                     &tc.input,
                                                     binding.workdir(),
@@ -1939,7 +2049,13 @@ impl TurnToolGate<'_> {
                                 let exclusive_shell = shell
                                     && effects.as_ref().map_or_else(
                                         || {
-                                            call_effects(binding, resolved, &tc.input).exclusivity
+                                            call_effects(
+                                                binding,
+                                                resolved,
+                                                &tc.input,
+                                                reported.as_deref(),
+                                            )
+                                            .exclusivity
                                                 == Exclusivity::Exclusive
                                         },
                                         |effects| effects.exclusivity == Exclusivity::Exclusive,
@@ -1949,7 +2065,7 @@ impl TurnToolGate<'_> {
                                 } else {
                                     false
                                 };
-                                let capture = if clean_span {
+                                let mut capture = if clean_span {
                                     span.as_ref()
                                         .map(|(_, prior)| prior.clone())
                                         .unwrap_or_default()
@@ -1964,6 +2080,10 @@ impl TurnToolGate<'_> {
                                     ))
                                     .await
                                 };
+                                if let Some(reported) = &reported {
+                                    capture_reported_writes(&mut capture, &ctx, &reported.writes)
+                                        .await;
+                                }
                                 hya_proto::bench::phase::end(
                                     hya_proto::bench::phase::FILE_CAPTURE,
                                     cap_t,
@@ -2029,6 +2149,8 @@ impl TurnToolGate<'_> {
                                                 engine,
                                                 message,
                                                 depth,
+                                                &execution,
+                                                bundle_slot,
                                             ));
                                             let result = if let Some(capture) = &bash_capture {
                                                 hya_core::kernel::tools::process_group::track_capture_job(
@@ -2059,7 +2181,11 @@ impl TurnToolGate<'_> {
                             };
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
                             if let Ok(output) = &result {
-                                notices = resolved.tool.notices(output);
+                                notices = execution
+                                    .notices
+                                    .get()
+                                    .copied()
+                                    .unwrap_or_else(|| resolved.tool.notices(output));
                             }
                             result
                         }
@@ -2079,6 +2205,7 @@ impl TurnToolGate<'_> {
                 input: tc.input.clone(),
                 tool,
                 effects,
+                reported,
                 approval,
             });
             return Ok(CallProgress::Retry(ScheduledCall {
@@ -2093,6 +2220,7 @@ impl TurnToolGate<'_> {
                 input: tc.input.clone(),
                 tool,
                 effects,
+                reported,
                 approval: None,
             };
             return Ok(CallProgress::Parked(call, prepared, deferred));
@@ -2101,6 +2229,9 @@ impl TurnToolGate<'_> {
             Err(error) if !cancel.is_cancelled() => Err(error),
             _ => result,
         };
+        execution
+            .take_secondary(&mut reservation, &mut file_capture)
+            .await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating_tool {
@@ -2547,9 +2678,19 @@ impl TurnToolGate<'_> {
     }
 }
 
+async fn poll_running<T>(
+    submissions: &Arc<hya_tool::tool_host::Batch>,
+    running: &mut FuturesUnordered<impl Future<Output = T>>,
+) -> Option<T> {
+    use futures::Stream as _;
+    std::future::poll_fn(|cx| submissions.poll(|| std::pin::Pin::new(&mut *running).poll_next(cx)))
+        .await
+}
+
 // A body can hold a store connection or workspace observation needed by the
 // completion phase. Keep those futures moving while the batch publishes.
 async fn drive_while<T, O>(
+    submissions: &Arc<hya_tool::tool_host::Batch>,
     work: impl Future<Output = O>,
     running: &mut FuturesUnordered<impl Future<Output = T>>,
     completed: &mut Vec<T>,
@@ -2559,7 +2700,7 @@ async fn drive_while<T, O>(
         tokio::select! {
             biased;
             result = &mut work => return result,
-            Some(result) = running.next() => completed.push(result),
+            Some(result) = poll_running(submissions, running) => completed.push(result),
         }
     }
 }
@@ -2584,12 +2725,98 @@ pub(crate) fn call_effects(
     binding: &TurnBinding,
     resolved: &ResolvedTool,
     input: &serde_json::Value,
+    reported: Option<&ReportedEffects>,
 ) -> ToolCallEffects {
-    let mut effects = resolved.call_effects(input, binding.workdir());
+    let declared = resolved.call_effects(input, binding.workdir());
+    let mut effects = match reported {
+        None => declared,
+        Some(reported) => {
+            let mut effective = reported.resolve(binding.workdir());
+            if resolved.has_declared_effects() {
+                effective.read_set.extend(declared.read_set);
+                effective.write_set.extend(declared.write_set);
+                effective.barrier |= declared.barrier;
+                if declared.exclusivity == Exclusivity::Exclusive {
+                    effective.exclusivity = Exclusivity::Exclusive;
+                }
+            }
+            if resolved.permission == hya_tool::ToolPermission::Task {
+                effective.barrier = true;
+                effective.exclusivity = Exclusivity::Exclusive;
+            }
+            effective
+        }
+    };
     if resolved.tool.ends_turn() {
         effects.exclusivity = Exclusivity::Exclusive;
     }
     effects
+}
+
+#[derive(Default)]
+pub(crate) struct ExecutionContext {
+    raw_input: Option<Arc<str>>,
+    pub(crate) notices: Arc<std::sync::OnceLock<hya_tool::Notices>>,
+    secondary: Arc<Mutex<SecondaryEffects>>,
+}
+
+#[derive(Default)]
+struct SecondaryEffects {
+    last: Option<Arc<ToolReservation>>,
+    capture: FileCapture,
+}
+
+impl ExecutionContext {
+    pub(crate) async fn take_secondary(
+        &self,
+        held: &mut Option<Arc<ToolReservation>>,
+        capture: &mut FileCapture,
+    ) {
+        let mut effects = self.secondary.lock().await;
+        if let Some(last) = effects.last.take() {
+            *held = Some(last);
+        }
+        capture.merge_writes(std::mem::take(&mut effects.capture));
+    }
+}
+
+fn resolved_writes<'a>(
+    workdir: &'a Path,
+    targets: &'a [String],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    targets
+        .iter()
+        .filter(|target| !target.contains("://"))
+        .filter_map(|target| {
+            hya_tool::project_scope::resolve_path(&hya_tool::path::resolve_file(workdir, target))
+                .ok()
+        })
+}
+
+pub(crate) async fn capture_reported_writes(
+    capture: &mut FileCapture,
+    ctx: &ToolCtx,
+    targets: &[String],
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let workspace = hya_tool::ProjectScope::for_ctx(ctx);
+    for path in resolved_writes(&ctx.workdir, targets) {
+        if workspace.contains(&path)
+            && ctx
+                .permission
+                .check_non_interactive(
+                    hya_tool::Action::Edit,
+                    &hya_tool::Resource::Path(path.to_string_lossy().into_owned()),
+                    None,
+                )
+                .await
+                .is_ok()
+        {
+            capture.add_paths([path]).await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2603,6 +2830,8 @@ pub(crate) async fn execute_body(
     engine: &SessionEngine,
     message: MessageId,
     depth: u32,
+    execution: &ExecutionContext,
+    bundle_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<serde_json::Value, ToolError> {
     let body = permission.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
@@ -2626,7 +2855,70 @@ pub(crate) async fn execute_body(
         });
     let held = reservation.map(Arc::downgrade);
     let workdir = ctx.workdir.clone();
+    let extend = {
+        let cancel = ctx.cancel.clone();
+        let workdir = workdir.clone();
+        let primary = reservation.cloned();
+        let secondary = execution.secondary.clone();
+        Arc::new(move |targets: Vec<String>, write| {
+            let (cancel, workdir, primary, secondary) = (
+                cancel.clone(),
+                workdir.clone(),
+                primary.clone(),
+                secondary.clone(),
+            );
+            let acquire = async move {
+                let mut secondary = secondary.lock().await;
+                let parent = secondary.last.clone().or(primary);
+                let classify = || {
+                    let class = if write {
+                        EffectClass::WorkspaceWrite
+                    } else {
+                        EffectClass::ReadOnly
+                    };
+                    let mut effects = ToolCallEffects::new(class, Exclusivity::Concurrent);
+                    let keys = targets
+                        .iter()
+                        .map(|target| hya_tool::effects::ResourceKey::for_target(&workdir, target));
+                    for key in keys {
+                        match key {
+                            Some(key) if write => {
+                                effects.write_set.insert(key);
+                            }
+                            Some(key) => {
+                                effects.read_set.insert(key);
+                            }
+                            None => {
+                                effects.exclusivity = Exclusivity::Exclusive;
+                            }
+                        }
+                    }
+                    Footprint::from(effects)
+                };
+                let Reservation::Held(held) = tool_reservation::WORKSPACE
+                    .reserve(&cancel, classify, parent, None)
+                    .await?
+                else {
+                    unreachable!("secondary reservation is resolved at acquisition");
+                };
+                secondary.last = held;
+                if write {
+                    secondary
+                        .capture
+                        .add_paths(resolved_writes(&workdir, &targets))
+                        .await;
+                }
+                Ok(())
+            };
+            Box::pin(acquire)
+                as std::pin::Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send>>
+        }) as Arc<hya_tool::tool_host::Extend>
+    };
     let metadata = hya_tool::tool_host::Metadata {
+        raw_input: execution.raw_input.clone(),
+        notices: execution.notices.clone(),
+        bundle_slot: std::sync::Mutex::new(bundle_slot),
+        extend,
         message,
         depth,
         stager,

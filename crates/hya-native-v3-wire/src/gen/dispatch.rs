@@ -231,6 +231,10 @@ pub const INTERFACE_TOOL: u32 = 108;
 pub const TOOL_SUBMIT_BATCH: u32 = 1;
 /// Dispatch method ID for Tool.CancelOperation.
 pub const TOOL_CANCEL_OPERATION: u32 = 2;
+/// Dispatch method ID for Tool.Effects.
+pub const TOOL_EFFECTS: u32 = 3;
+/// Dispatch method ID for Tool.CancelBatch.
+pub const TOOL_CANCEL_BATCH: u32 = 4;
 /// Dispatch interface ID for Rewriter.
 pub const INTERFACE_REWRITER: u32 = 109;
 /// Dispatch method ID for Rewriter.BeforeRound.
@@ -333,7 +337,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.bundle.UriHandler", 105, 1),
     ("hya.native.v3.bundle.Admission", 106, 1),
     ("hya.native.v3.bundle.Reducer", 107, 1),
-    ("hya.native.v3.bundle.Tool", 108, 1),
+    ("hya.native.v3.bundle.Tool", 108, 2),
     ("hya.native.v3.bundle.Rewriter", 109, 1),
     ("hya.native.v3.bundle.PostWrite", 110, 1),
     ("hya.native.v3.bundle.CommitObserver", 111, 1),
@@ -382,9 +386,11 @@ pub mod bundle {
         RELEASE: release(crate::wire::bundle::ReleaseRequest) -> crate::wire::Empty = (4, 1);
     }
     crate::rpc::service! {
-        tool = (108, 1);
+        tool = (108, 2);
         SUBMIT_BATCH: submit_batch(crate::wire::bundle::SubmitBatchRequest) -> crate::wire::bundle::SubmitBatchResponse = (1, 1);
         CANCEL_OPERATION: cancel_operation(crate::wire::bundle::CancelOperationRequest) -> crate::wire::Empty = (2, 1);
+        EFFECTS: effects(crate::wire::bundle::EffectsRequest) -> crate::wire::bundle::EffectsResponse = (3, 2);
+        CANCEL_BATCH: cancel_batch(crate::wire::bundle::CancelBatchRequest) -> crate::wire::Empty = (4, 2);
     }
     crate::rpc::service! {
         rewriter = (109, 1);

@@ -2193,6 +2193,7 @@ async fn parallel_step_2560_noop_latency_and_commits() {
                     call: ToolCallId::new(),
                     name: "probe".into(),
                     input: json!({}),
+                    raw_input: None,
                 })
                 .collect();
             let requests = calls

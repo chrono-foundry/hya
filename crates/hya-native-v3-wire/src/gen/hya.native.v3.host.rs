@@ -1197,10 +1197,17 @@ pub struct Answers {
     pub answers: ::prost::alloc::vec::Vec<QuestionAnswer>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReserveTargets {
+    #[prost(string, repeated, tag = "1")]
+    pub targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "2")]
+    pub write: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolEffect {
     #[prost(uint64, tag = "1")]
     pub effect_id: u64,
-    #[prost(oneof = "tool_effect::Effect", tags = "2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "tool_effect::Effect", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub effect: ::core::option::Option<tool_effect::Effect>,
 }
 /// Nested message and enum types in `ToolEffect`.
@@ -1223,6 +1230,8 @@ pub mod tool_effect {
         ReadUri(::prost::alloc::string::String),
         #[prost(message, tag = "9")]
         WriteUri(super::UriWriteEffect),
+        #[prost(message, tag = "10")]
+        ReserveTargets(super::ReserveTargets),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1242,10 +1251,18 @@ pub struct UriContent {
     pub metadata: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReservedTargets {
+    #[prost(string, repeated, tag = "1")]
+    pub targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EffectCompletion {
     #[prost(uint64, tag = "1")]
     pub effect_id: u64,
-    #[prost(oneof = "effect_completion::Outcome", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "effect_completion::Outcome",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub outcome: ::core::option::Option<effect_completion::Outcome>,
 }
 /// Nested message and enum types in `EffectCompletion`.
@@ -1270,6 +1287,8 @@ pub mod effect_completion {
         UriResult(super::super::AttachmentRef),
         #[prost(message, tag = "10")]
         Released(super::super::Empty),
+        #[prost(message, tag = "11")]
+        TargetsReserved(super::ReservedTargets),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

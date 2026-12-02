@@ -632,6 +632,10 @@ pub struct ToolRegistration {
     pub ends_turn: bool,
     #[prost(enumeration = "super::NoticesPolicy", tag = "4")]
     pub notices: i32,
+    #[prost(bool, tag = "5")]
+    pub conduit_completions: bool,
+    #[prost(uint32, tag = "6")]
+    pub bundle_parallelism: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RosterEntry {
@@ -702,6 +706,9 @@ pub struct SubmitBatchRequest {
     pub handle: u64,
     #[prost(message, repeated, tag = "2")]
     pub calls: ::prost::alloc::vec::Vec<ToolBatchItem>,
+    /// Nonzero selects terminal records on this lossless bundle-to-host conduit.
+    #[prost(uint64, tag = "3")]
+    pub completion_conduit: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubmitBatchResponse {
@@ -714,6 +721,48 @@ pub struct CancelOperationRequest {
     pub handle: u64,
     #[prost(string, tag = "2")]
     pub operation_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelledCall {
+    #[prost(string, tag = "1")]
+    pub call_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub context_token: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelBatchRequest {
+    #[prost(uint64, tag = "1")]
+    pub handle: u64,
+    #[prost(uint64, tag = "2")]
+    pub completion_conduit: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub calls: ::prost::alloc::vec::Vec<CancelledCall>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EffectFootprint {
+    #[prost(enumeration = "EffectClass", tag = "1")]
+    pub effect_class: i32,
+    #[prost(string, repeated, tag = "2")]
+    pub read_set: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "3")]
+    pub write_set: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "4")]
+    pub exclusive: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EffectsRequest {
+    #[prost(uint64, tag = "1")]
+    pub handle: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub workdir: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, repeated, tag = "3")]
+    pub arguments: ::prost::alloc::vec::Vec<super::AttachmentRef>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EffectsResponse {
+    /// One footprint per argument in request order.
+    #[prost(message, repeated, tag = "1")]
+    pub footprints: ::prost::alloc::vec::Vec<EffectFootprint>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RewriteContext {
@@ -1094,6 +1143,73 @@ impl ToolResultPolicy {
             "TOOL_RESULT_POLICY_SELF_BUDGETED" => Some(Self::SelfBudgeted),
             "TOOL_RESULT_POLICY_CODING" => Some(Self::Coding),
             "TOOL_RESULT_POLICY_CODING_WITH_DIFF" => Some(Self::CodingWithDiff),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ToolCompletionRecord {
+    Unspecified = 0,
+    Terminal = 1,
+}
+impl ToolCompletionRecord {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TOOL_COMPLETION_RECORD_UNSPECIFIED",
+            Self::Terminal => "TOOL_COMPLETION_RECORD_TERMINAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TOOL_COMPLETION_RECORD_UNSPECIFIED" => Some(Self::Unspecified),
+            "TOOL_COMPLETION_RECORD_TERMINAL" => Some(Self::Terminal),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum EffectClass {
+    Unspecified = 0,
+    ReadOnly = 1,
+    WorkspaceWrite = 2,
+    ProcessExec = 3,
+    NetworkExternal = 4,
+    SessionControl = 5,
+    Irreversible = 6,
+}
+impl EffectClass {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EFFECT_CLASS_UNSPECIFIED",
+            Self::ReadOnly => "EFFECT_CLASS_READ_ONLY",
+            Self::WorkspaceWrite => "EFFECT_CLASS_WORKSPACE_WRITE",
+            Self::ProcessExec => "EFFECT_CLASS_PROCESS_EXEC",
+            Self::NetworkExternal => "EFFECT_CLASS_NETWORK_EXTERNAL",
+            Self::SessionControl => "EFFECT_CLASS_SESSION_CONTROL",
+            Self::Irreversible => "EFFECT_CLASS_IRREVERSIBLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EFFECT_CLASS_UNSPECIFIED" => Some(Self::Unspecified),
+            "EFFECT_CLASS_READ_ONLY" => Some(Self::ReadOnly),
+            "EFFECT_CLASS_WORKSPACE_WRITE" => Some(Self::WorkspaceWrite),
+            "EFFECT_CLASS_PROCESS_EXEC" => Some(Self::ProcessExec),
+            "EFFECT_CLASS_NETWORK_EXTERNAL" => Some(Self::NetworkExternal),
+            "EFFECT_CLASS_SESSION_CONTROL" => Some(Self::SessionControl),
+            "EFFECT_CLASS_IRREVERSIBLE" => Some(Self::Irreversible),
             _ => None,
         }
     }

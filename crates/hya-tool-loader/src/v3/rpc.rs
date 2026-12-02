@@ -307,14 +307,24 @@ impl Incoming {
         }
     }
 
-    pub(super) fn event_stager(&self, token: u64) -> Option<Arc<EventStager>> {
+    pub(super) fn event_stager(
+        &self,
+        token: u64,
+    ) -> Result<
+        (
+            Arc<EventStager>,
+            Option<tokio_util::task::task_tracker::TaskTrackerToken>,
+        ),
+        CallError,
+    > {
         if token == 0 || token != self.options.context_token {
-            return None;
+            return Err(ffi::STATUS_PERMISSION_DENIED.into());
         }
-        lock(&self.endpoint.controls.scopes)
-            .get(&token)?
-            .stage
-            .clone()
+        let scopes = lock(&self.endpoint.controls.scopes);
+        let scope = scopes.get(&token).ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        let stage = scope.stage.clone().ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        let active = scope.tool.as_ref().map(|tool| tool.active()).transpose()?;
+        Ok((stage, active))
     }
 
     pub(super) fn tool_scope(&self) -> Result<Arc<super::tool::ToolScope>, CallError> {
@@ -738,6 +748,7 @@ struct OutboundState {
 }
 
 pub(super) struct Outbound {
+    pub(super) tool_metrics: super::tool::batch::Metrics,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -745,8 +756,8 @@ pub(super) struct Outbound {
     changed: Notify,
     slabs: Arc<Slabs>,
     bundle_id: Arc<str>,
-    runtime: tokio::runtime::Handle,
-    controls: Arc<Controls>,
+    pub(super) runtime: tokio::runtime::Handle,
+    pub(super) controls: Arc<Controls>,
 }
 
 // SAFETY: the bundle table is immutable and usable across threads. The
@@ -823,6 +834,7 @@ pub(super) fn next_call_id() -> Option<u64> {
 impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
+            tool_metrics: Default::default(),
             conduits: Arc::clone(&inbound.conduits),
             table,
             call,

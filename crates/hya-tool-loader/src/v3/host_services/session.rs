@@ -402,9 +402,7 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         req: Request<h::StageExtensionEventRequest>,
     ) -> Response<w::Empty> {
         let msg = &req.message;
-        let stage = call
-            .event_stager(msg.staging_token)
-            .ok_or_else(|| error(STATUS_PERMISSION_DENIED, "invalid staging scope"))?;
+        let (stage, _active) = call.event_stager(msg.staging_token)?;
         if msg.bundle != self.bundle {
             return Err(error(
                 STATUS_PERMISSION_DENIED,

@@ -2,7 +2,7 @@
 //! read the bundle's `resources.tools` descriptors, load its library, and
 //! register the tools it exports under those descriptors.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hya_bundle::{Bundle, PreparedNativeCapability, PreparedResource};
@@ -174,12 +174,16 @@ pub(crate) fn register_native_tools(
     registry: &ToolRegistry,
     bundle: &Bundle,
     tools: Vec<Arc<dyn Tool>>,
+    queries: HashMap<String, Arc<dyn hya_tool::effects::EffectQuery>>,
+    bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Result<(), String> {
-    register_declared(
+    register_declared_with_queries(
         registry,
         &bundle.identity().id,
         declared_tools(bundle)?,
         tools,
+        queries,
+        bundle_slots,
     )
 }
 
@@ -209,6 +213,17 @@ fn register_declared(
     identity: &str,
     declared: Vec<DeclaredTool>,
     tools: Vec<Arc<dyn Tool>>,
+) -> Result<(), String> {
+    register_declared_with_queries(registry, identity, declared, tools, HashMap::new(), None)
+}
+
+fn register_declared_with_queries(
+    registry: &ToolRegistry,
+    identity: &str,
+    declared: Vec<DeclaredTool>,
+    tools: Vec<Arc<dyn Tool>>,
+    mut queries: HashMap<String, Arc<dyn hya_tool::effects::EffectQuery>>,
+    bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Result<(), String> {
     let exported = tools
         .iter()
@@ -301,9 +316,10 @@ fn register_declared(
             .ok_or_else(|| format!("{identity} exports no `{}`", tool.name))?;
         let hashline_reader = identity == "hya/hashline"
             && matches!(tool.name.as_str(), "read" | "grep")
-            && tool.overrides.as_deref() == Some("hya/bare");
+            && tool.overrides.as_deref() == Some("hya/bare")
+            && !queries.contains_key(&tool.name);
         let resolved = ResolvedTool::new(implementation, tool.permission);
-        let resolved = if identity == "hya/coding-extras" && tool.name == "apply_patch" {
+        let mut resolved = if identity == "hya/coding-extras" && tool.name == "apply_patch" {
             resolved.with_effects(Arc::new(apply_patch_effects))
         } else if identity == "hya/multi-agent" && tool.name == "wait" {
             // The v2 tool stages acknowledgments despite its permission class.
@@ -345,6 +361,8 @@ fn register_declared(
         } else {
             resolved.with_effect_selector(tool.effects)
         };
+        resolved.effect_query = queries.remove(&tool.name);
+        resolved.bundle_slots = bundle_slots.clone();
         registry.register_resolved_builtin(
             resolved,
             tool.aliases

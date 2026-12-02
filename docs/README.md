@@ -58,6 +58,7 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Native ABI v3 projection reducers](extend/native-v3-reducers.md)** — Bundle-owned state, batch folds, and checkpoints.
 - **[Native ABI v3 hooks and stream admission](extend/native-v3-hooks.md)** — Filtered observations, typed intercepts, and depth-reserved stream capacity.
 - **[Native ABI v3 service bindings](extend/native-v3-services.md)** — Generate and use the typed host and bundle RPC bindings.
+- **[Native ABI v3 tool batches](extend/native-v3-tools.md)** — Tool registrations, scheduling effects, cancellation, and conduit completions.
 - **[Native ABI v2 to v3 Contract Map](extend/abi-v3-contract-map.md)** — C header, protobuf dispatch, and migration destinations for v2 traits and types.
 - **[Sidecar Plugins, Custom Tools & Hooks](extend/plugins-and-hooks.md)** — Writing Bun JS modules or NDJSON JSON-RPC 2.0 plugins, `host/capability` calls, and all 20 hooks.
 - **[TUI Extensions (`@hya/tui-sdk` v2)](extend/tui-extensions.md)** — Building sandboxed custom UI panels, dynamic panes, slash commands, status items, renderers, and embedded transcripts.

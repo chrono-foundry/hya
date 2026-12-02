@@ -382,6 +382,11 @@ pub struct V3Client {
 }
 
 impl V3Client {
+    /// Snapshot counters for the tool conduit transport in this generation.
+    pub fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
+        self.outbound.tool_metrics.snapshot()
+    }
+
     /// Take the host endpoint of a conduit opened by this bundle generation.
     ///
     /// # Errors

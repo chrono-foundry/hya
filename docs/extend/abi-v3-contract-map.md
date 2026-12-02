@@ -238,7 +238,7 @@ local tokenizer seam is listed for reference.
 | `Tool::result_policy` | `bundle.ToolRegistration.result_policy` |
 | `Tool::ends_turn` | `bundle.ToolRegistration.ends_turn` |
 | `Tool::notices` | `ToolResult.notices`, with registration-level policy and per-result restriction. |
-| `Tool::execute` | `bundle.Tool.SubmitBatch`, per-item scoped context, batched effects and operation-correlated completions. `CancelOperation` cancels an item. |
+| `Tool::execute` | `bundle.Tool.SubmitBatch`, per-item scoped context, batched effects and operation-correlated completions. `CancelBatch` cancels selected calls in the [conduit protocol](native-v3-tools.md). |
 | `NestedTools::list` | `host.ToolHost.ListNested` |
 | `NestedTools::call` | `host.ToolHost.CallNested` or the nested-call batch effect. |
 | `NestedTools::workspace_state` | `host.ToolHost.WorkspaceState` |

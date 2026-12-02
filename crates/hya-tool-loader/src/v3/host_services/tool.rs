@@ -6,7 +6,7 @@ use hya_tool::{
 };
 
 impl ToolScope {
-    fn active(&self) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+    pub(in crate::v3) fn active(&self) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
         // Count admission before testing expiry so terminal drain sees every
         // reverse call that can still access the tool context.
         let task = self.reverse_calls.token();
@@ -35,6 +35,69 @@ impl ToolScope {
         }
     }
 
+    async fn reserve_targets(
+        &self,
+        call: &Incoming,
+        targets: Vec<String>,
+        write: bool,
+    ) -> Result<Vec<String>> {
+        if self.extend.is_none() {
+            return Err(STATUS_FAILED_PRECONDITION.into());
+        }
+        if targets.is_empty() {
+            return Err(invalid("reservation requires targets"));
+        }
+        let workspace = ProjectScope::for_ctx(&self.ctx);
+        let mut canonical = Vec::with_capacity(targets.len());
+        let action = if write { Action::Edit } else { Action::Read };
+        for target in targets {
+            let target = if target.contains("://") {
+                target
+            } else {
+                let file = hya_tool::path::resolve_file(&self.ctx.workdir, &target);
+                let file = hya_tool::project_scope::resolve_path(&file)
+                    .map_err(|err| invalid(format!("{err:?}")))?;
+                self.interruptible(
+                    call,
+                    workspace.authorize(&self.ctx.permission, &file, |workspace| {
+                        workspace.outside_dir_pattern(&file)
+                    }),
+                )
+                .await?
+                .map_err(permission_error)?;
+                file.into_os_string()
+                    .into_string()
+                    .map_err(|_| invalid("target path must be UTF-8"))?
+            };
+            self.interruptible(
+                call,
+                self.ctx
+                    .permission
+                    .assert(action.clone(), Resource::Path(target.clone())),
+            )
+            .await?
+            .map_err(permission_error)?;
+            canonical.push(target);
+        }
+        self.extend_targets(call, canonical.clone(), write).await?;
+        Ok(canonical)
+    }
+
+    async fn extend_targets(
+        &self,
+        call: &Incoming,
+        targets: Vec<String>,
+        write: bool,
+    ) -> Result<()> {
+        let extend = self.extend.as_ref().ok_or(STATUS_FAILED_PRECONDITION)?;
+        self.interruptible(call, extend(targets, write))
+            .await?
+            .map_err(|err| match err {
+                ToolError::Cancelled => STATUS_CANCELLED.into(),
+                _ => error(STATUS_FAILED_PRECONDITION, err.to_string()),
+            })
+    }
+
     async fn nested<M, O>(
         &self,
         request: &mut Request<M>,
@@ -53,6 +116,7 @@ impl ToolScope {
                 "nested tool is outside the calling view",
             ));
         }
+        crate::v3::rpc::lock(&self.permit).take();
         let output = self
             .ctx
             .nested
@@ -178,6 +242,7 @@ impl tool_host::Handler<Incoming, Attachment> for Services {
         let scope = call.tool_scope()?;
         let _active = scope.active()?;
         let input = request.message;
+        crate::v3::rpc::lock(&scope.permit).take();
         let result = scope
             .ctx
             .nested
@@ -334,6 +399,12 @@ async fn apply(
                 feedback,
             })
         }
+        E::ReserveTargets(input) => {
+            let targets = scope
+                .reserve_targets(call, input.targets, input.write)
+                .await?;
+            O::TargetsReserved(h::ReservedTargets { targets })
+        }
         E::ReserveFiles(input) => {
             let reserve = scope.reserve.as_ref().ok_or(STATUS_FAILED_PRECONDITION)?;
             if input.paths.is_empty() {
@@ -344,17 +415,19 @@ async fn apply(
                 guards: Vec::new(),
             };
             let workspace = ProjectScope::for_ctx(ctx);
+            let mut secondary = Vec::new();
             for requested in input.paths {
                 let path = ctx.workdir.join(path(requested));
                 let canonical = hya_tool::project_scope::resolve_path(&path).map_err(|_| {
                     invalid(format!("unresolvable reservation path {}", path.display()))
                 })?;
-                let guard = reserve(&canonical).ok_or_else(|| {
-                    error(
+                let guard = reserve(&canonical);
+                if guard.is_none() && scope.extend.is_none() {
+                    return Err(error(
                         STATUS_PERMISSION_DENIED,
                         "path is outside the tool's write reservation",
-                    )
-                })?;
+                    ));
+                }
                 scope
                     .interruptible(
                         call,
@@ -374,8 +447,20 @@ async fn apply(
                     )
                     .await?
                     .map_err(permission_error)?;
+                if let Some(guard) = guard {
+                    reservation.guards.push(guard);
+                } else {
+                    secondary.push(
+                        canonical
+                            .to_str()
+                            .ok_or_else(|| invalid("target path must be UTF-8"))?
+                            .to_owned(),
+                    );
+                }
                 reservation.paths.push(canonical);
-                reservation.guards.push(guard);
+            }
+            if !secondary.is_empty() {
+                scope.extend_targets(call, secondary, true).await?;
             }
             let mut reservations = scope.effects.lock().await;
             scope.check_active()?;
@@ -498,10 +583,12 @@ async fn apply(
                 )
                 .await?
                 .map_err(permission_error)?;
-            let content = ctx
-                .handles()
-                .resolve_uri(ctx.session, &uri)
-                .await
+            if scope.extend.is_some() {
+                scope.extend_targets(call, vec![uri.clone()], false).await?;
+            }
+            let content = scope
+                .interruptible(call, ctx.handles().resolve_uri(ctx.session, &uri))
+                .await?
                 .map_err(|err| error(STATUS_NOT_FOUND, err.to_string()))?;
             O::UriContent(h::UriContent {
                 body: Some(text_attachment(reply, content.body)?),
@@ -529,6 +616,11 @@ async fn apply(
                 )
                 .await?
                 .map_err(permission_error)?;
+            if scope.extend.is_some() {
+                scope
+                    .extend_targets(call, vec![input.uri.clone()], true)
+                    .await?;
+            }
             let outcome = ctx
                 .handles()
                 .write_uri(ctx.session, &input.uri, &content)
@@ -557,6 +649,19 @@ async fn apply(
                         )
                         .await?
                         .map_err(permission_error)?;
+                    if scope.extend.is_some() {
+                        scope
+                            .extend_targets(
+                                call,
+                                vec![
+                                    path.to_str()
+                                        .ok_or_else(|| invalid("target path must be UTF-8"))?
+                                        .to_owned(),
+                                ],
+                                true,
+                            )
+                            .await?;
+                    }
                     let parent = path
                         .parent()
                         .ok_or_else(|| invalid("missing parent directory for local URI"))?;

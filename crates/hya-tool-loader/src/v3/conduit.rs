@@ -25,7 +25,7 @@ pub struct ConduitItem {
 /// The host endpoint of a generation-scoped ABI v3 conduit.
 /// Dropping the endpoint, including on unwind, closes it.
 pub struct Conduit {
-    id: ConduitHandle,
+    pub(super) id: ConduitHandle,
     owner: Arc<Conduits>,
     queue: Arc<ConduitQueue>,
 }
@@ -254,7 +254,7 @@ impl Conduits {
         self.insert(config, None)
     }
 
-    fn open(
+    pub(super) fn open(
         &self,
         config: ConduitConfig,
         runtime: &tokio::runtime::Handle,

@@ -565,6 +565,8 @@ message ToolRegistration {
   ToolResultPolicy result_policy = 2;
   bool ends_turn = 3;
   NoticesPolicy notices = 4;
+  bool conduit_completions = 5;
+  uint32 bundle_parallelism = 6;
 }
 
 message RosterEntry {
@@ -608,6 +610,7 @@ message ToolCompletion {
 // Return one outcome per operation. Batch transport status is separate from each tool outcome. The host commits results in its ordered transaction and emits post-commit receipts.
 service Tool {
   option (hya.native.v3.interface_id) = 108;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -616,11 +619,23 @@ service Tool {
   rpc CancelOperation(CancelOperationRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 2;
   }
+
+  rpc Effects(EffectsRequest) returns (EffectsResponse) {
+    option (hya.native.v3.method_id) = 3;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+
+  rpc CancelBatch(CancelBatchRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
+  }
 }
 
 message SubmitBatchRequest {
   uint64 handle = 1;
   repeated ToolBatchItem calls = 2;
+  // Nonzero selects terminal records on this lossless bundle-to-host conduit.
+  uint64 completion_conduit = 3;
 }
 
 message SubmitBatchResponse {
@@ -630,6 +645,50 @@ message SubmitBatchResponse {
 message CancelOperationRequest {
   uint64 handle = 1;
   string operation_id = 2;
+}
+
+enum ToolCompletionRecord {
+  TOOL_COMPLETION_RECORD_UNSPECIFIED = 0;
+  TOOL_COMPLETION_RECORD_TERMINAL = 1;
+}
+
+message CancelledCall {
+  string call_id = 1;
+  uint64 context_token = 2;
+}
+
+message CancelBatchRequest {
+  uint64 handle = 1;
+  uint64 completion_conduit = 2;
+  repeated CancelledCall calls = 3;
+}
+
+enum EffectClass {
+  EFFECT_CLASS_UNSPECIFIED = 0;
+  EFFECT_CLASS_READ_ONLY = 1;
+  EFFECT_CLASS_WORKSPACE_WRITE = 2;
+  EFFECT_CLASS_PROCESS_EXEC = 3;
+  EFFECT_CLASS_NETWORK_EXTERNAL = 4;
+  EFFECT_CLASS_SESSION_CONTROL = 5;
+  EFFECT_CLASS_IRREVERSIBLE = 6;
+}
+
+message EffectFootprint {
+  EffectClass effect_class = 1;
+  repeated string read_set = 2;
+  repeated string write_set = 3;
+  bool exclusive = 4;
+}
+
+message EffectsRequest {
+  uint64 handle = 1;
+  bytes workdir = 2;
+  repeated AttachmentRef arguments = 3;
+}
+
+message EffectsResponse {
+  // One footprint per argument in request order.
+  repeated EffectFootprint footprints = 1;
 }
 
 enum TokenAccounting {

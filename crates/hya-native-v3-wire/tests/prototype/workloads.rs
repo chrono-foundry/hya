@@ -459,7 +459,11 @@ fn tools_case(path: Path) -> Sample {
                         .collect();
                     (
                         host::ApplyEffectsRequest { effects },
-                        bundle::SubmitBatchRequest { handle: 1, calls },
+                        bundle::SubmitBatchRequest {
+                            handle: 1,
+                            calls,
+                            completion_conduit: 0,
+                        },
                         input,
                     )
                 })

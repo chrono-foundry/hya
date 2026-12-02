@@ -167,6 +167,7 @@ impl SessionEngine {
                     call: user_call.call,
                     name: user_call.name.as_str().to_string(),
                     input: user_call.input,
+                    raw_input: None,
                 })
                 .await;
             if cancel.is_cancelled() {

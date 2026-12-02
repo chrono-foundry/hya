@@ -2978,3 +2978,246 @@ async fn installed_permission_mode_reuses_the_startup_hook_dispatcher() {
     assert!(!approver.handles(HookPoint::EventObserve));
     f.loaded.shutdown().await;
 }
+
+async fn tool_batch_fixture(
+    prepared: &PreparedCatalog,
+    inputs: Vec<Value>,
+) -> anyhow::Result<(
+    LoadedV3,
+    Arc<SessionEngine>,
+    AgentSpec,
+    SessionId,
+    tempfile::TempDir,
+)> {
+    let mut step = inputs
+        .into_iter()
+        .map(|input| FakeStep::ToolCall {
+            name: "v3_probe".into(),
+            input,
+        })
+        .collect::<Vec<_>>();
+    step.push(FakeStep::Finish(hya_proto::FinishReason::ToolCalls));
+    let providers = Arc::new(
+        ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
+            step,
+            vec![FakeStep::Finish(hya_proto::FinishReason::Stop)],
+        ]))),
+    );
+    let dir = tempfile::tempdir()?;
+    let store = SessionStore::connect_memory().await?;
+    let agent = AgentSpec {
+        name: "build".into(),
+        model: "fake".into(),
+        workdir: dir.path().into(),
+        system_prompt: String::new(),
+        reasoning: None,
+    };
+    let host = Arc::new(AppHostRuntime::new(
+        store.clone(),
+        OwnerRunId::new(),
+        dir.path().join("config.toml"),
+        providers.clone(),
+        agent.clone(),
+        Default::default(),
+    ));
+    let bundle = &prepared.bundles()[0];
+    let (loaded, _, _) = super::load(bundle, &host)?;
+    let tools = hya_core::kernel::tools::standard_registry();
+    hya_tool_loader::register_v3_tools(&tools, bundle, &loaded).map_err(anyhow::Error::msg)?;
+    let catalog = BundleCatalog::from_verified_catalogs(&[prepared])?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        tools,
+        Arc::new(AgentCatalog::new(Arc::new(catalog))?),
+    ));
+    let permission = PermissionPlane::new(PermissionRules::new(vec![
+        Rule::new(Action::Tool, "*", Mode::Allow),
+        Rule::new(Action::Edit, "*", Mode::Allow),
+    ]))
+    .0;
+    let engine = Arc::new(SessionEngine::new(
+        store,
+        providers,
+        runtime,
+        permission,
+        EventBus::default(),
+    ));
+    host.attach_engine(&engine);
+    let mut policy = hya_engine::StreamGovernorPolicy {
+        session_tools: 128,
+        ..Default::default()
+    };
+    policy.depths[0].tools = 128;
+    engine.configure_stream_governor(policy)?;
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await?;
+    engine
+        .admit_user_prompt(session, "Run the tool step".into())
+        .await?;
+    Ok((loaded, engine, agent, session, dir))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_step_batches_2560_calls() -> anyhow::Result<()> {
+    const CALLS: usize = 2560;
+    let prepared = super::conformance::prepare_tool_batch();
+    let repetitions = if cfg!(debug_assertions) { 3 } else { 5 };
+    for repetition in 1..=repetitions {
+        let inputs = (0..CALLS).map(|index| json!({"n": index})).collect();
+        let (loaded, engine, agent, session, _dir) = tool_batch_fixture(&prepared, inputs).await?;
+        let started = std::time::Instant::now();
+        let finish = tokio::time::timeout(
+            Duration::from_secs(15),
+            engine.run_turn(session, &agent, CancellationToken::new()),
+        )
+        .await??;
+        let wall = started.elapsed();
+        assert_eq!(finish, hya_proto::FinishReason::Stop);
+        let events = engine.replay(session).await?;
+        let dispatch = events
+            .iter()
+            .rev()
+            .find(|row| matches!(row.event, hya_proto::Event::ToolCallRequested { .. }))
+            .unwrap()
+            .ts_millis;
+        let mut seen = vec![false; CALLS];
+        let mut last = dispatch;
+        for row in &events {
+            if let hya_proto::Event::ToolResult { output, .. } = &row.event {
+                let index = output["arg"]["n"].as_u64().unwrap() as usize;
+                assert!(!std::mem::replace(&mut seen[index], true));
+                last = row.ts_millis;
+            }
+        }
+        assert!(seen.into_iter().all(|done| done));
+        let metrics = loaded.client().tool_batch_metrics();
+        println!(
+            "v3_tool_step repetition={repetition} calls={CALLS} dispatch_to_last_ms={} wall_ms={} {metrics:?}",
+            last - dispatch,
+            wall.as_millis()
+        );
+        assert_eq!(metrics.effects, 20);
+        // A 2,560-call step should use fewer crossings than one native
+        // submission per default eight-call host scheduler wave.
+        assert!(metrics.submits <= (CALLS / 8) as u64, "{metrics:?}");
+        assert_eq!(metrics.submits, metrics.drains);
+        assert_eq!(metrics.argument_encodes, 0);
+        loaded.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
+    let prepared = super::conformance::prepare_tool_batch();
+    let (loaded, engine, agent, session, _dir) =
+        tool_batch_fixture(&prepared, vec![json!({"park": true}); 256]).await?;
+    let client = loaded.client();
+    let cancel = CancellationToken::new();
+    let run = engine.run_turn(session, &agent, cancel.clone());
+    let stop = async {
+        while client.tool_batch_metrics().submits == 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, stop) }).await?;
+    assert!(matches!(
+        result,
+        Ok(hya_proto::FinishReason::Cancelled) | Err(hya_engine::CoreError::Cancelled)
+    ));
+    let metrics = client.tool_batch_metrics();
+    assert!(metrics.submits > 0, "no batches submitted");
+    assert!(metrics.cancels > 0, "no batches cancelled");
+    assert!(metrics.drains > 0, "no terminal records drained");
+    let events = engine.replay(session).await?;
+    let mut pending = std::collections::HashSet::new();
+    let mut errors = 0;
+    for row in &events {
+        match &row.event {
+            hya_proto::Event::ToolCallRequested { call, .. } => assert!(pending.insert(*call)),
+            hya_proto::Event::ToolError { call, .. } => {
+                assert!(pending.remove(call), "unexpected terminal error for {call}");
+                errors += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(errors, 256);
+    assert!(pending.is_empty());
+    assert_eq!(engine.stream_governor_metrics()[0].tools.active, 0);
+    assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Result<()> {
+    let prepared = super::conformance::prepare_tool_batch();
+    let (loaded, engine, agent, session, dir) = tool_batch_fixture(
+        &prepared,
+        vec![
+            json!({"static": true, "n": 0}),
+            json!({"static": true, "n": 1}),
+        ],
+    )
+    .await?;
+    std::fs::write(dir.path().join("real.txt"), "original")?;
+    std::os::unix::fs::symlink("real.txt", dir.path().join("alias.txt"))?;
+    let finish = tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await??;
+    assert_eq!(finish, hya_proto::FinishReason::Stop);
+    let events = engine.replay(session).await?;
+    let conduits: Vec<_> = events
+        .iter()
+        .filter_map(|row| match &row.event {
+            hya_proto::Event::ToolResult { output, .. } => output["conduit"].as_u64(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conduits.len(), 2);
+    assert_ne!(conduits[0], conduits[1]);
+    loaded.shutdown().await;
+
+    let (loaded, engine, agent, session, dir) =
+        tool_batch_fixture(&prepared, vec![json!({"late": true})]).await?;
+    std::fs::write(dir.path().join("real.txt"), "original")?;
+    std::os::unix::fs::symlink("real.txt", dir.path().join("alias.txt"))?;
+    let finish = tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await??;
+    assert_eq!(finish, hya_proto::FinishReason::Stop);
+    let events = engine.replay(session).await?;
+    assert!(
+        events
+            .iter()
+            .any(|row| matches!(row.event, hya_proto::Event::FilesChanged { .. })),
+        "{:?}",
+        events
+            .iter()
+            .filter_map(|row| match &row.event {
+                hya_proto::Event::ToolError { message_text, .. } => Some(message_text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("real.txt"))?,
+        "written through secondary reservation"
+    );
+    assert_eq!(engine.stream_governor_metrics()[0].tools.active, 0);
+    loaded.shutdown().await;
+    Ok(())
+}

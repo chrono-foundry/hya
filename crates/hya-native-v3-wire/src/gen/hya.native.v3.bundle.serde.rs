@@ -1020,6 +1020,144 @@ impl<'de> serde::Deserialize<'de> for BeforeRoundResponse {
         deserializer.deserialize_struct("hya.native.v3.bundle.BeforeRoundResponse", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for CancelBatchRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.handle != 0 {
+            len += 1;
+        }
+        if self.completion_conduit != 0 {
+            len += 1;
+        }
+        if !self.calls.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.CancelBatchRequest", len)?;
+        if self.handle != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("handle", ToString::to_string(&self.handle).as_str())?;
+        }
+        if self.completion_conduit != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("completionConduit", ToString::to_string(&self.completion_conduit).as_str())?;
+        }
+        if !self.calls.is_empty() {
+            struct_ser.serialize_field("calls", &self.calls)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CancelBatchRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "handle",
+            "completion_conduit",
+            "completionConduit",
+            "calls",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Handle,
+            CompletionConduit,
+            Calls,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "handle" => Ok(GeneratedField::Handle),
+                            "completionConduit" | "completion_conduit" => Ok(GeneratedField::CompletionConduit),
+                            "calls" => Ok(GeneratedField::Calls),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CancelBatchRequest;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.CancelBatchRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CancelBatchRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut handle__ = None;
+                let mut completion_conduit__ = None;
+                let mut calls__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Handle => {
+                            if handle__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("handle"));
+                            }
+                            handle__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::CompletionConduit => {
+                            if completion_conduit__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("completionConduit"));
+                            }
+                            completion_conduit__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Calls => {
+                            if calls__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("calls"));
+                            }
+                            calls__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CancelBatchRequest {
+                    handle: handle__.unwrap_or_default(),
+                    completion_conduit: completion_conduit__.unwrap_or_default(),
+                    calls: calls__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.CancelBatchRequest", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for CancelOperationRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -1230,6 +1368,124 @@ impl<'de> serde::Deserialize<'de> for CancelSessionResponse {
             }
         }
         deserializer.deserialize_struct("hya.native.v3.bundle.CancelSessionResponse", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for CancelledCall {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.call_id.is_empty() {
+            len += 1;
+        }
+        if self.context_token != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.CancelledCall", len)?;
+        if !self.call_id.is_empty() {
+            struct_ser.serialize_field("callId", &self.call_id)?;
+        }
+        if self.context_token != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("contextToken", ToString::to_string(&self.context_token).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CancelledCall {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "call_id",
+            "callId",
+            "context_token",
+            "contextToken",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            CallId,
+            ContextToken,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "callId" | "call_id" => Ok(GeneratedField::CallId),
+                            "contextToken" | "context_token" => Ok(GeneratedField::ContextToken),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CancelledCall;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.CancelledCall")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CancelledCall, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut call_id__ = None;
+                let mut context_token__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::CallId => {
+                            if call_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("callId"));
+                            }
+                            call_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ContextToken => {
+                            if context_token__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("contextToken"));
+                            }
+                            context_token__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CancelledCall {
+                    call_id: call_id__.unwrap_or_default(),
+                    context_token: context_token__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.CancelledCall", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for ChatHistory {
@@ -2233,6 +2489,475 @@ impl<'de> serde::Deserialize<'de> for DeclaredHookInput {
             }
         }
         deserializer.deserialize_struct("hya.native.v3.bundle.DeclaredHookInput", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for EffectClass {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "EFFECT_CLASS_UNSPECIFIED",
+            Self::ReadOnly => "EFFECT_CLASS_READ_ONLY",
+            Self::WorkspaceWrite => "EFFECT_CLASS_WORKSPACE_WRITE",
+            Self::ProcessExec => "EFFECT_CLASS_PROCESS_EXEC",
+            Self::NetworkExternal => "EFFECT_CLASS_NETWORK_EXTERNAL",
+            Self::SessionControl => "EFFECT_CLASS_SESSION_CONTROL",
+            Self::Irreversible => "EFFECT_CLASS_IRREVERSIBLE",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for EffectClass {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "EFFECT_CLASS_UNSPECIFIED",
+            "EFFECT_CLASS_READ_ONLY",
+            "EFFECT_CLASS_WORKSPACE_WRITE",
+            "EFFECT_CLASS_PROCESS_EXEC",
+            "EFFECT_CLASS_NETWORK_EXTERNAL",
+            "EFFECT_CLASS_SESSION_CONTROL",
+            "EFFECT_CLASS_IRREVERSIBLE",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = EffectClass;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(fmt, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "EFFECT_CLASS_UNSPECIFIED" => Ok(EffectClass::Unspecified),
+                    "EFFECT_CLASS_READ_ONLY" => Ok(EffectClass::ReadOnly),
+                    "EFFECT_CLASS_WORKSPACE_WRITE" => Ok(EffectClass::WorkspaceWrite),
+                    "EFFECT_CLASS_PROCESS_EXEC" => Ok(EffectClass::ProcessExec),
+                    "EFFECT_CLASS_NETWORK_EXTERNAL" => Ok(EffectClass::NetworkExternal),
+                    "EFFECT_CLASS_SESSION_CONTROL" => Ok(EffectClass::SessionControl),
+                    "EFFECT_CLASS_IRREVERSIBLE" => Ok(EffectClass::Irreversible),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for EffectFootprint {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.effect_class != 0 {
+            len += 1;
+        }
+        if !self.read_set.is_empty() {
+            len += 1;
+        }
+        if !self.write_set.is_empty() {
+            len += 1;
+        }
+        if self.exclusive {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.EffectFootprint", len)?;
+        if self.effect_class != 0 {
+            let v = EffectClass::try_from(self.effect_class)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.effect_class)))?;
+            struct_ser.serialize_field("effectClass", &v)?;
+        }
+        if !self.read_set.is_empty() {
+            struct_ser.serialize_field("readSet", &self.read_set)?;
+        }
+        if !self.write_set.is_empty() {
+            struct_ser.serialize_field("writeSet", &self.write_set)?;
+        }
+        if self.exclusive {
+            struct_ser.serialize_field("exclusive", &self.exclusive)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for EffectFootprint {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "effect_class",
+            "effectClass",
+            "read_set",
+            "readSet",
+            "write_set",
+            "writeSet",
+            "exclusive",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            EffectClass,
+            ReadSet,
+            WriteSet,
+            Exclusive,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "effectClass" | "effect_class" => Ok(GeneratedField::EffectClass),
+                            "readSet" | "read_set" => Ok(GeneratedField::ReadSet),
+                            "writeSet" | "write_set" => Ok(GeneratedField::WriteSet),
+                            "exclusive" => Ok(GeneratedField::Exclusive),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = EffectFootprint;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.EffectFootprint")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<EffectFootprint, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut effect_class__ = None;
+                let mut read_set__ = None;
+                let mut write_set__ = None;
+                let mut exclusive__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::EffectClass => {
+                            if effect_class__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("effectClass"));
+                            }
+                            effect_class__ = Some(map_.next_value::<EffectClass>()? as i32);
+                        }
+                        GeneratedField::ReadSet => {
+                            if read_set__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("readSet"));
+                            }
+                            read_set__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::WriteSet => {
+                            if write_set__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("writeSet"));
+                            }
+                            write_set__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Exclusive => {
+                            if exclusive__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("exclusive"));
+                            }
+                            exclusive__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EffectFootprint {
+                    effect_class: effect_class__.unwrap_or_default(),
+                    read_set: read_set__.unwrap_or_default(),
+                    write_set: write_set__.unwrap_or_default(),
+                    exclusive: exclusive__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.EffectFootprint", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for EffectsRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.handle != 0 {
+            len += 1;
+        }
+        if !self.workdir.is_empty() {
+            len += 1;
+        }
+        if !self.arguments.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.EffectsRequest", len)?;
+        if self.handle != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("handle", ToString::to_string(&self.handle).as_str())?;
+        }
+        if !self.workdir.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("workdir", pbjson::private::base64::encode(&self.workdir).as_str())?;
+        }
+        if !self.arguments.is_empty() {
+            struct_ser.serialize_field("arguments", &self.arguments)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for EffectsRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "handle",
+            "workdir",
+            "arguments",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Handle,
+            Workdir,
+            Arguments,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "handle" => Ok(GeneratedField::Handle),
+                            "workdir" => Ok(GeneratedField::Workdir),
+                            "arguments" => Ok(GeneratedField::Arguments),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = EffectsRequest;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.EffectsRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<EffectsRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut handle__ = None;
+                let mut workdir__ = None;
+                let mut arguments__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Handle => {
+                            if handle__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("handle"));
+                            }
+                            handle__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Workdir => {
+                            if workdir__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workdir"));
+                            }
+                            workdir__ =
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Arguments => {
+                            if arguments__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("arguments"));
+                            }
+                            arguments__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EffectsRequest {
+                    handle: handle__.unwrap_or_default(),
+                    workdir: workdir__.unwrap_or_default(),
+                    arguments: arguments__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.EffectsRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for EffectsResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.footprints.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.EffectsResponse", len)?;
+        if !self.footprints.is_empty() {
+            struct_ser.serialize_field("footprints", &self.footprints)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for EffectsResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "footprints",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Footprints,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "footprints" => Ok(GeneratedField::Footprints),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = EffectsResponse;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.bundle.EffectsResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<EffectsResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut footprints__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Footprints => {
+                            if footprints__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("footprints"));
+                            }
+                            footprints__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EffectsResponse {
+                    footprints: footprints__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.bundle.EffectsResponse", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for Endpoint {
@@ -7581,6 +8306,9 @@ impl serde::Serialize for SubmitBatchRequest {
         if !self.calls.is_empty() {
             len += 1;
         }
+        if self.completion_conduit != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.SubmitBatchRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -7589,6 +8317,11 @@ impl serde::Serialize for SubmitBatchRequest {
         }
         if !self.calls.is_empty() {
             struct_ser.serialize_field("calls", &self.calls)?;
+        }
+        if self.completion_conduit != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("completionConduit", ToString::to_string(&self.completion_conduit).as_str())?;
         }
         struct_ser.end()
     }
@@ -7602,12 +8335,15 @@ impl<'de> serde::Deserialize<'de> for SubmitBatchRequest {
         const FIELDS: &[&str] = &[
             "handle",
             "calls",
+            "completion_conduit",
+            "completionConduit",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Handle,
             Calls,
+            CompletionConduit,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -7632,6 +8368,7 @@ impl<'de> serde::Deserialize<'de> for SubmitBatchRequest {
                         match value {
                             "handle" => Ok(GeneratedField::Handle),
                             "calls" => Ok(GeneratedField::Calls),
+                            "completionConduit" | "completion_conduit" => Ok(GeneratedField::CompletionConduit),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -7653,6 +8390,7 @@ impl<'de> serde::Deserialize<'de> for SubmitBatchRequest {
             {
                 let mut handle__ = None;
                 let mut calls__ = None;
+                let mut completion_conduit__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -7669,6 +8407,14 @@ impl<'de> serde::Deserialize<'de> for SubmitBatchRequest {
                             }
                             calls__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::CompletionConduit => {
+                            if completion_conduit__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("completionConduit"));
+                            }
+                            completion_conduit__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -7677,6 +8423,7 @@ impl<'de> serde::Deserialize<'de> for SubmitBatchRequest {
                 Ok(SubmitBatchRequest {
                     handle: handle__.unwrap_or_default(),
                     calls: calls__.unwrap_or_default(),
+                    completion_conduit: completion_conduit__.unwrap_or_default(),
                 })
             }
         }
@@ -8985,6 +9732,77 @@ impl<'de> serde::Deserialize<'de> for ToolCompletion {
         deserializer.deserialize_struct("hya.native.v3.bundle.ToolCompletion", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for ToolCompletionRecord {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "TOOL_COMPLETION_RECORD_UNSPECIFIED",
+            Self::Terminal => "TOOL_COMPLETION_RECORD_TERMINAL",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ToolCompletionRecord {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "TOOL_COMPLETION_RECORD_UNSPECIFIED",
+            "TOOL_COMPLETION_RECORD_TERMINAL",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ToolCompletionRecord;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(fmt, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "TOOL_COMPLETION_RECORD_UNSPECIFIED" => Ok(ToolCompletionRecord::Unspecified),
+                    "TOOL_COMPLETION_RECORD_TERMINAL" => Ok(ToolCompletionRecord::Terminal),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
 impl serde::Serialize for ToolOutputOverride {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -9118,6 +9936,12 @@ impl serde::Serialize for ToolRegistration {
         if self.notices != 0 {
             len += 1;
         }
+        if self.conduit_completions {
+            len += 1;
+        }
+        if self.bundle_parallelism != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.bundle.ToolRegistration", len)?;
         if let Some(v) = self.schema.as_ref() {
             struct_ser.serialize_field("schema", v)?;
@@ -9135,6 +9959,12 @@ impl serde::Serialize for ToolRegistration {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.notices)))?;
             struct_ser.serialize_field("notices", &v)?;
         }
+        if self.conduit_completions {
+            struct_ser.serialize_field("conduitCompletions", &self.conduit_completions)?;
+        }
+        if self.bundle_parallelism != 0 {
+            struct_ser.serialize_field("bundleParallelism", &self.bundle_parallelism)?;
+        }
         struct_ser.end()
     }
 }
@@ -9151,6 +9981,10 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
             "ends_turn",
             "endsTurn",
             "notices",
+            "conduit_completions",
+            "conduitCompletions",
+            "bundle_parallelism",
+            "bundleParallelism",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -9159,6 +9993,8 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
             ResultPolicy,
             EndsTurn,
             Notices,
+            ConduitCompletions,
+            BundleParallelism,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -9185,6 +10021,8 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
                             "resultPolicy" | "result_policy" => Ok(GeneratedField::ResultPolicy),
                             "endsTurn" | "ends_turn" => Ok(GeneratedField::EndsTurn),
                             "notices" => Ok(GeneratedField::Notices),
+                            "conduitCompletions" | "conduit_completions" => Ok(GeneratedField::ConduitCompletions),
+                            "bundleParallelism" | "bundle_parallelism" => Ok(GeneratedField::BundleParallelism),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -9208,6 +10046,8 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
                 let mut result_policy__ = None;
                 let mut ends_turn__ = None;
                 let mut notices__ = None;
+                let mut conduit_completions__ = None;
+                let mut bundle_parallelism__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Schema => {
@@ -9234,6 +10074,20 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
                             }
                             notices__ = Some(map_.next_value::<super::NoticesPolicy>()? as i32);
                         }
+                        GeneratedField::ConduitCompletions => {
+                            if conduit_completions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("conduitCompletions"));
+                            }
+                            conduit_completions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::BundleParallelism => {
+                            if bundle_parallelism__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bundleParallelism"));
+                            }
+                            bundle_parallelism__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -9244,6 +10098,8 @@ impl<'de> serde::Deserialize<'de> for ToolRegistration {
                     result_policy: result_policy__.unwrap_or_default(),
                     ends_turn: ends_turn__.unwrap_or_default(),
                     notices: notices__.unwrap_or_default(),
+                    conduit_completions: conduit_completions__.unwrap_or_default(),
+                    bundle_parallelism: bundle_parallelism__.unwrap_or_default(),
                 })
             }
         }
