@@ -46,6 +46,16 @@ identity: { id: test/host-peer, version: 1.0.0, publisher: test }
 runtime:
   kind: native
   abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 2, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 5, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
+  optional_interfaces:
+    - { interface_id: 11, min_revision: 1 }
   library: native/libhost-peer.so
   capabilities: [apis, hooks, services]
 resources:

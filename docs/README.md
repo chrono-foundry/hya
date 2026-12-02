@@ -51,7 +51,7 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Authoring Workflows & Evaluators](extend/authoring-workflows.md)** — Writing `*.hya.md` Stage DAGs, loop verifiers, per-stage model routing, and custom Goal/Loop judges.
 - **[Developing, Installing & Publishing Bundles (`.hyabundle`)](extend/bundles.md)** — Authoring static, JS/TS, and Native ABI v2 bundles, installing from registries/local files/mirrors/Git/`--claude`, and publishing to static registries.
 - **[`hyabundle` Specification](extend/hyabundle-spec.md)** — Canonical `schema_version: 2` `bundle.yaml` & descriptor schemas, 21 official profile packages, `overrides: hya/bare`, loading precedence, and independent bundle releases.
-- **[Open Static Registry Protocol v1](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
+- **[Open Static Registry Protocol](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
 - **[Native Bundle Runtime ABI v2](extend/native-abi.md)** — Writing compiled Rust `cdylib` bundles with `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, `NativeRegistrations`, and `ExtensionPlanes`.
 - **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.

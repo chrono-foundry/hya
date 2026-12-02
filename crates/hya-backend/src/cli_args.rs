@@ -512,6 +512,14 @@ pub(crate) enum Command {
     /// Reinstall or upgrade hya from published GitHub releases and synchronize
     /// installed native bundles.
     Update(hya_updater::release_install::ReleaseInstallArgs),
+    // The update-preflight command and its one-byte socket protocol must remain
+    // backward compatible with the installed executable across releases.
+    #[command(hide = true)]
+    UpdatePreflight {
+        socket: std::path::PathBuf,
+        #[command(flatten)]
+        args: hya_updater::release_install::ReleaseInstallArgs,
+    },
     /// Generate shell completion scripts for bash, zsh, fish, or PowerShell.
     Completions {
         /// Target shell.

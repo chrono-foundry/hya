@@ -1039,6 +1039,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
         ("hya-bundle", "chat_params.rs"),
         ("hya-bundle", "cli_validation.rs"),
         ("hya-bundle", "error.rs"),
+        ("hya-bundle", "native_v3.rs"),
         ("hya-bundle", "selection.rs"),
         ("hya-bundle", "hook.rs"),
         ("hya-bundle", "lib.rs"),

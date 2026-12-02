@@ -1086,7 +1086,7 @@ mod v3_coexistence {
             vec![
                 SourceFile::new(
                     "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, optional_interfaces: [{ interface_id: 6, min_revision: 2 }] }\n",
                 ),
                 SourceFile::new("libfixture.so", compile_v3_fixture(dir.path(), 0)),
             ],

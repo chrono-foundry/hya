@@ -332,7 +332,10 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
             status.code = HYA_V3_STATUS_FAILED_PRECONDITION;
         reply = (hya_v3_bytes_t){(const uint8_t *)"{}", 2};
 #else
-        if (!contains(header->request, "\"encoding\":\"ENCODING_PROTOBUF\"") ||
+        const char *selected = MODE == 21
+            ? "\"encoding\":\"ENCODING_PROTOJSON\""
+            : "\"encoding\":\"ENCODING_PROTOBUF\"";
+        if (!contains(header->request, selected) ||
 #if MODE == 13
             !contains(header->request, "\"granted\"") ||
 #else

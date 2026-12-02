@@ -49,7 +49,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         "native-package",
         vec![
             SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 2, library: libexample.so }\n".to_vec()),
-            SourceFile::new("libexample.so", crate::package::native_library_fixture(TARGET_TRIPLE)),
+            SourceFile::new("libexample.so", crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE)),
         ],
     );
     let dir = tempfile::tempdir().unwrap();
@@ -68,7 +68,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
     assert_eq!(artifact.abi_digest, abi_digest_v2_hex());
 
     let mutated = [SourceFile::new("libexample.so", {
-        let mut bytes = crate::package::native_library_fixture(TARGET_TRIPLE);
+        let mut bytes = crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE);
         bytes.push(1);
         bytes
     })];
@@ -163,48 +163,96 @@ fn mach_o_headers_require_a_matching_dylib_slice() {
 }
 
 #[cfg(unix)]
-mod v3 {
+#[tokio::test]
+async fn native_v3_packages_verify_requirements_without_loading_the_library() {
+    use hya_bundle::{BundleSource, SourceFile};
+    let dir = tempfile::tempdir().unwrap();
+    for revision in [1, 2] {
+        let source = BundleSource::new(
+            "native-v3",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    format!(
+                        "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/v3-demo, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: native, abi_version: 3, library: libfixture.so, encoding: protojson, required_interfaces: [{{ interface_id: 1, min_revision: {revision} }}] }}\n"
+                    ),
+                ),
+                // This has a valid object header but cannot be dlopened.
+                SourceFile::new(
+                    "libfixture.so",
+                    crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE),
+                ),
+            ],
+        );
+        let path = dir.path().join("v3.hyabundle");
+        std::fs::write(&path, crate::write_public_package(&source).unwrap()).unwrap();
+        let public = crate::stage_package(&path, dir.path())
+            .unwrap()
+            .inspect()
+            .unwrap();
+        let bundle = &public.prepared.bundles()[0];
+        let artifact = bundle.runtime().unwrap().native_artifact.as_ref().unwrap();
+        assert_eq!(artifact.abi_version, 3);
+        assert!(artifact.abi_digest.is_empty());
+        let checked = crate::admin::run_self_check(&public).await;
+        let verified = super::verify_native_artifact(bundle);
+        if revision == 1 {
+            assert_eq!(checked.unwrap(), crate::admin::SelfCheck::None);
+            verified.unwrap();
+        } else {
+            for diagnostic in [
+                checked.unwrap_err().to_string(),
+                verified.unwrap_err().to_string(),
+            ] {
+                assert!(
+                    diagnostic.contains("SessionStore revision 2"),
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod directory_handshake {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../hya-tool-loader/tests/fixtures/build_v3.rs"
     ));
 
     #[tokio::test]
-    async fn native_v3_packages_run_the_handshake_before_installation() {
-        use hya_bundle::{BundleSource, SourceFile};
+    async fn rejects_describe_requirements_that_differ_from_bundle_yaml() {
         let dir = tempfile::tempdir().unwrap();
-        for mode in [0, 15] {
-            let source = BundleSource::new(
-                "native-v3",
-                vec![
-                    SourceFile::new(
-                        "bundle.yaml",
-                        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
-                    ),
-                    SourceFile::new("libfixture.so", compile_v3_fixture(dir.path(), mode)),
-                ],
+        // This library requires SessionStore revision 1 and optionally uses CatalogReader revision 2.
+        let library = compile_v3_fixture(dir.path(), 3);
+        std::fs::write(dir.path().join("libfixture.so"), library).unwrap();
+        for declarations in [
+            "",
+            "  required_interfaces: [{ interface_id: 2, min_revision: 1 }]\n  optional_interfaces: [{ interface_id: 6, min_revision: 2 }]\n",
+        ] {
+            std::fs::write(
+                dir.path().join("bundle.yaml"),
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/v3-demo, version: 1.0.0, publisher: acme }}\nruntime:\n  kind: native\n  abi_version: 3\n  library: libfixture.so\n{declarations}"
+                ),
+            )
+            .unwrap();
+            let error = super::super::verify_directory(
+                dir.path(),
+                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                super::super::Scope::User,
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("interface requirements differ from bundle.yaml"),
+                "{error:#}"
             );
-            let path = dir.path().join("v3.hyabundle");
-            std::fs::write(&path, crate::write_public_package(&source).unwrap()).unwrap();
-            let public = crate::stage_package(&path, dir.path())
-                .unwrap()
-                .inspect()
-                .unwrap();
-            let bundle = &public.prepared.bundles()[0];
-            let artifact = bundle.runtime().unwrap().native_artifact.as_ref().unwrap();
-            assert_eq!(artifact.abi_version, 3);
-            assert!(artifact.abi_digest.is_empty());
-            super::super::verify_native_artifact(bundle).unwrap();
-            let checked = crate::admin::run_self_check(&public).await;
-            if mode == 0 {
-                assert_eq!(checked.unwrap(), crate::admin::SelfCheck::None);
-            } else {
-                let diagnostic = checked.unwrap_err().to_string();
-                assert!(
-                    diagnostic.contains("SessionStore revision 2"),
-                    "{diagnostic}"
-                );
-            }
         }
     }
 }

@@ -18,7 +18,10 @@ pub use v2_tools::{
 };
 #[cfg(unix)]
 pub use v3::conformance;
-pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};
+pub use v3::{
+    ABI_V3_REVISIONS, ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError,
+    check_bundle_v3_compatibility, is_v3_bundle, load_bundle_v3,
+};
 #[cfg(unix)]
 pub use v3::{
     Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,

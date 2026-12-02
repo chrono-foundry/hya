@@ -66,7 +66,12 @@ pub fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<Str
                 .chain(bundle.commands())
                 .chain(bundle.mcp())
                 .chain(bundle.hooks())
-                .chain(bundle.extensions())
+                .chain(
+                    bundle
+                        .extensions()
+                        .iter()
+                        .filter(|resource| !crate::native_v3::is_native_v3_metadata(resource)),
+                )
                 .map(|resource| resource.source_path.clone()),
         );
     }
@@ -418,6 +423,11 @@ fn verify_archive_against_prepared(
             .chain(bundle.hooks())
             .chain(bundle.extensions())
         {
+            if crate::native_v3::is_native_v3_metadata(resource)
+                && bundle.extensions().contains(resource)
+            {
+                continue;
+            }
             let Some(&raw_bytes) = by_path.get(resource.source_path.as_str()) else {
                 return Err(BundleError::UnsafePackage);
             };

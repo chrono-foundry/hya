@@ -140,7 +140,8 @@ jobs:
           mv dist-sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
           cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-kit --out dist \
             --runner "target/$TARGET/release/hya-abi-v3-conformance"
-          (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
+          cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-sdk --out dist
+          (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
           if [[ "$RELEASE_KIND" == "hya" ]]; then
             package_dir="hya-${VERSION}-${TARGET}"
             cargo run --locked -p xtask --target "$TARGET" -- stage-release \
@@ -179,6 +180,12 @@ jobs:
           sdk = json.load(open(sys.argv[2]))
           assert "hya_version" not in sdk, f"SDK manifest must not carry hya_version: {sdk}"
           assert binary.pop("hya_version") == sys.argv[3], "hya_version mismatch"
+          assert binary.pop("abi_major") == 3
+          interfaces = binary.pop("interfaces")
+          revisions = binary.pop("revisions")
+          assert interfaces["hya.native.v3.host.SessionStore"] == 1
+          assert revisions["hya.native.v3.host.SessionStore"] >= 1
+          assert interfaces.keys() == revisions.keys()
           assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
           PY
           test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
@@ -204,6 +211,10 @@ jobs:
             HYA_RELEASES_URL="file://$releases" \
             "$installed/bin/hya" update > "$scratch/update.txt"
           grep -F "hya $VERSION is already installed" "$scratch/update.txt"
+          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
+            XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
+            HYA_RELEASES_URL="file://$releases" \
+            "$installed/bin/hya" update --force
           mkdir "$scratch/conformance"
           tar -xzf dist/hya-abi-v3-kit-*.tar.gz -C "$scratch/conformance"
           (
@@ -317,7 +328,7 @@ jobs:
             for asset in "$directory"/hya-abi-sdk-*.tar.gz; do
               cp "$asset" "staging-sdk/$(basename "$asset")"
             done
-            for asset in "$directory"/hya-abi-v3-kit-*.tar.gz; do
+            for asset in "$directory"/hya-abi-v3-kit-*.tar.gz "$directory"/hya-abi-v3-sdk-*.tar.gz; do
               cp "$asset" "dist/$(basename "$asset")"
             done
             if [[ "$release_kind" == "hya" ]]; then
@@ -357,7 +368,7 @@ jobs:
             mv staging-sdk/hya-abi-sdk-*.tar.gz dist/
             mv staging-sdk/ABI-SDK-SHA256SUMS dist/
           else
-            grep '  \./hya-abi-v3-kit-' staging-sdk/ABI-SDK-SHA256SUMS > dist/ABI-SDK-SHA256SUMS
+            grep -E '  \./hya-abi-v3-(kit|sdk)-' staging-sdk/ABI-SDK-SHA256SUMS > dist/ABI-SDK-SHA256SUMS
           fi
           (cd dist && shasum -a 256 -c ABI-SDK-SHA256SUMS)
           if [[ "$release_kind" == "hya" ]]; then
@@ -397,7 +408,9 @@ jobs:
           shopt -s nullglob
           kits=(dist/hya-abi-v3-kit-*.tar.gz)
           test "${#kits[@]}" -eq 3
-          for archive in "${kits[@]}" dist/hya-abi-sdk-*.tar.gz; do
+          sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
+          test "${#sdks[@]}" -eq 3
+          for archive in "${kits[@]}" "${sdks[@]}" dist/hya-abi-sdk-*.tar.gz; do
             cosign sign-blob --yes --new-bundle-format --bundle "${archive}.sigstore.json" "$archive"
           done
       - name: Attest combined checksums

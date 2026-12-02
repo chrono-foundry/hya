@@ -115,7 +115,11 @@ runtime:
   command: [bun, run, "${BUNDLE_ROOT}/src/index.ts"]  # process mode argv
   timeout_ms: 30000             # Optional: 1000..=3600000
   # --- when kind: native ---
-  abi_version: 2                # Required: 2 (Lockstep Native ABI v2 via crates/hya-runtime-abi)
+  abi_version: 2                # Native ABI 2 (lockstep) or 3 (C wire boundary)
+  # For ABI v3:
+  # encoding: protobuf
+  # required_interfaces: [{ interface_id: 1, min_revision: 1 }]
+  # optional_interfaces: []
   crate_dir: native             # Source build directory (not packed as source files into .hyabundle)
   library: native/libacme_my_bundle.so  # Target dynamic library path inside packaged .hyabundle
   capabilities: [tools, hooks, rewriters, services, apis, schemas, drivers, providers]
@@ -551,7 +555,7 @@ Official native bundles target **Lockstep Native ABI v2** (`runtime.abi_version:
 | `hya_native_share_deadline_v2(cell: *const c_void)` | Yes | Shares the host's process-lifetime deadline cell with the dynamic library. |
 | `hya_native_register_v2(ctx, regs, error_out) -> i32` | Yes | Populates `NativeRegistrations` (`tools`, `rewriters`, `services`, `hooks`, `api_handlers`, `projection_reducers`, `uri_schema_handlers`, `hook_points`, `drivers`, `providers`) via `export_native_bundle_v2!`. |
 
-For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` internals, and a complete worked Rust example, see **[Native Bundle Runtime ABI v2](native-abi.md)**. Future third-party and closed-source native bundles may later target a compiler-independent C-ABI boundary removing lockstep `rustc` coupling.
+For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` internals, and a complete worked Rust example, see **[Native Bundle Runtime ABI v2](native-abi.md)**. ABI v3 provides a compiler-independent C wire boundary. See the [ABI v3 manifest and packaging example](bundles.md#native-abi-v3-manifest-and-packaging).
 
 ---
 
@@ -573,10 +577,34 @@ A package with a compiled `runtime.library` includes optional
 hex characters), `rustc` (compiler identity), and `library_sha256` (64
 lowercase hex characters covering the packed library bytes). Use a packer
 built for the same target and ABI as the library. Archive verification checks
-the library checksum and compares target, ABI version, and digest before
+the library checksum and compares target, ABI version, and the v2 digest before
 running the bundle self-check or protocol smoke. The runtime loader still
 checks the library's exported digest before registration. Packages without
 `native_artifact` continue to use the runtime check.
+
+An ABI v3 native artifact carries `abi_version: 3` and an empty
+`abi_digest`. Its `rustc` identifies the packer. The archive binds the
+library to `library_sha256` in both ABI majors.
+
+When the manifest declares v3 encoding or interface metadata, format 5
+records it in a prepared-only `extensions` resource with local ID
+`.hya-native-v3` and logical source path `.hya-native-v3.json`. It has no
+separate archive entry. Its JSON `content` contains optional `encoding`
+(`protobuf` or `protojson`) and optional `required_interfaces` and
+`optional_interfaces` arrays of `{interface_id: u32, min_revision: u32}`.
+The resource and bundle digests cover this content. Older format 5 packages
+can omit the resource. Public ABI v3 compatibility metadata belongs to
+Registry v2, whose [protocol](registry-protocol.md) specifies the deprecated
+Registry v1 sunset.
+
+To produce an archive that requires SessionStore revision 1, set
+`runtime.abi_version: 3`, `runtime.encoding: protobuf` and
+`required_interfaces: [{ interface_id: 1, min_revision: 1 }]` in the
+manifest, then run `hya bundle pack ./bundle ./bundle.hyabundle` and
+`hya bundle verify ./bundle.hyabundle`. Verification checks the target,
+library checksum, and required revisions before running any declared
+self-check. Directory verification and runtime loading perform the ABI v3
+handshake and compare Describe with the manifest declarations.
 
 ### 6.2 Packaging & Verification Commands
 

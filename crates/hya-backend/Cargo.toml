@@ -26,6 +26,7 @@ hya-engine = { workspace = true }
 hya-provider = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }
+hya-tool-loader = { workspace = true }
 hya-server = { workspace = true }
 hya-proto = { workspace = true }
 hya-app = { workspace = true }
@@ -48,7 +49,6 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
-hya-tool-loader = { workspace = true }
 hya-native-v3-wire = { path = "../hya-native-v3-wire" }
 sqlx = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }

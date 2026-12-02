@@ -18,6 +18,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir, digest};
 
+const V3: u32 = hya_tool_loader::ABI_VERSION_V3;
+const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
 
 /// User consent and SDK selection for one native build.
@@ -38,7 +40,7 @@ pub struct BuildOptions<'a> {
 ///
 /// # Errors
 /// The URL, ref, or optional subdirectory is malformed.
-pub fn git_recipe(spec: &str, abi_version: u32) -> anyhow::Result<RegistrySourceRecipe> {
+pub fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
     let mut url = Url::parse(
         spec.strip_prefix("git:")
             .context("expected git:<url>#<ref>")?,
@@ -63,8 +65,9 @@ pub fn git_recipe(spec: &str, abi_version: u32) -> anyhow::Result<RegistrySource
         commit: reference,
         subdir,
         crate_dir: String::new(),
-        abi_version,
+        abi_version: 0, // Direct Git builds derive the ABI from bundle.yaml.
         compatible_abi_sdk: None,
+        native_v3: Default::default(),
     })
 }
 
@@ -78,11 +81,7 @@ pub async fn build(
     options: &BuildOptions<'_>,
 ) -> anyhow::Result<Vec<u8>> {
     let target = options.target;
-    ensure!(
-        recipe.abi_version == target.abi_version,
-        "source recipe requires ABI version {}",
-        recipe.abi_version
-    );
+    check_source_abi(recipe.abi_version, &recipe.native_v3, target)?;
     let expected_digest = digest(&target.abi_digest)?;
     super::segment(&target.target)?;
     let url = Url::parse(&recipe.git_url)?;
@@ -131,7 +130,39 @@ pub async fn build(
             "fetched Git commit does not match the pinned recipe"
         );
     }
-    let sdk_source = SdkSource::resolve(recipe, registries, options).await?;
+    git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "checkout",
+        "--quiet",
+        "--detach",
+        "FETCH_HEAD",
+    ])?;
+    let bundle = if let Some(subdir) = &recipe.subdir {
+        inside(&root, subdir)?
+    } else {
+        root.clone()
+    };
+    let doc: Manifest = serde_norway::from_slice(&fs::read(inside(&bundle, "bundle.yaml")?)?)?;
+    let runtime = doc.runtime;
+    let major = runtime.abi_version;
+    ensure!(
+        runtime.kind == "native" && major != 0,
+        "expected native ABI in bundle.yaml"
+    );
+    ensure!(
+        recipe.abi_version == 0 || recipe.abi_version == major,
+        "bundle.yaml ABI does not match source recipe"
+    );
+    check_source_abi(major, &runtime.native_v3, target)?;
+    if recipe.abi_version == V3 {
+        ensure!(
+            recipe.native_v3 == runtime.native_v3,
+            "bundle.yaml interfaces and encoding differ from the source recipe"
+        );
+    }
+    let crates: &[&str] = if major == V3 { V3_CRATES } else { &CRATES };
+    let sdk_source = SdkSource::resolve(recipe, registries, options, major).await?;
     let summary = build_summary(recipe, commit.trim(), options, &sdk_source.origin());
     if options.yes {
         eprint!("{summary}");
@@ -186,7 +217,9 @@ pub async fn build(
         actual_version.trim()
     );
 
-    let sdk = sdk_source.acquire(options, &cache, checkout.path()).await?;
+    let sdk = sdk_source
+        .acquire(options, &cache, checkout.path(), major)
+        .await?;
     let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
         sdk
@@ -200,26 +233,6 @@ pub async fn build(
         copy.canonicalize()?
     };
 
-    git(&[
-        "-c",
-        "core.hooksPath=/dev/null",
-        "checkout",
-        "--quiet",
-        "--detach",
-        "FETCH_HEAD",
-    ])?;
-    let bundle = if let Some(subdir) = &recipe.subdir {
-        inside(&root, subdir)?
-    } else {
-        root.clone()
-    };
-    let doc: Manifest = serde_norway::from_slice(&fs::read(inside(&bundle, "bundle.yaml")?)?)?;
-    let runtime = doc.runtime;
-    ensure!(
-        runtime.kind == "native" && runtime.abi_version == target.abi_version,
-        "expected native ABI {} in bundle.yaml",
-        target.abi_version
-    );
     let crate_dir = if recipe.crate_dir.is_empty() {
         runtime.crate_dir.as_deref().unwrap_or(".")
     } else {
@@ -246,7 +259,7 @@ pub async fn build(
     )?;
     let compiler = Path::new(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
     let mut patches = Vec::new();
-    for name in CRATES {
+    for name in crates {
         let path = sdk.join("crates").join(name);
         let value = toml::Value::String(path.to_str().context("SDK path must be UTF-8")?.into());
         patches.extend([
@@ -293,7 +306,9 @@ pub async fn build(
             .arg(&manifest),
         "resolve source dependencies",
     )?;
-    check_lock(&sdk_lock, &fs::read(&lock)?)?;
+    if major != V3 {
+        check_lock(&sdk_lock, &fs::read(&lock)?)?;
+    }
 
     let tree = |command: &mut Command, manifest: &Path| {
         checked(
@@ -309,16 +324,9 @@ pub async fn build(
             "check native ABI dependency features",
         )
     };
-    let sdk_tree = tree(
-        tool("cargo")
-            .current_dir(&sdk)
-            .env("RUSTC", &compiler)
-            .env("CARGO_NET_OFFLINE", "true"),
-        &sdk.join("Cargo.toml"),
-    )?;
     let source_tree = tree(&mut cargo(), &manifest)?;
     let source_tree_text = std::str::from_utf8(&source_tree.stdout)?;
-    for name in CRATES {
+    for name in crates {
         let sdk_crate = sdk.join("crates").join(name);
         ensure!(
             source_tree_text.lines().any(|line| {
@@ -328,12 +336,21 @@ pub async fn build(
             "source build must use SDK crate {name}; declare it as a crates.io dependency or path to the ABI SDK"
         );
     }
-    let sdk_dependencies = abi_features(&sdk_tree.stdout);
-    let source_dependencies = abi_features(&source_tree.stdout);
-    ensure!(
-        sdk_dependencies == source_dependencies,
-        "source build changes native ABI dependency versions or features: expected {sdk_dependencies:?}, got {source_dependencies:?}"
-    );
+    if major != V3 {
+        let sdk_tree = tree(
+            tool("cargo")
+                .current_dir(&sdk)
+                .env("RUSTC", &compiler)
+                .env("CARGO_NET_OFFLINE", "true"),
+            &sdk.join("Cargo.toml"),
+        )?;
+        let sdk_dependencies = abi_features(&sdk_tree.stdout);
+        let source_dependencies = abi_features(&source_tree.stdout);
+        ensure!(
+            sdk_dependencies == source_dependencies,
+            "source build changes native ABI dependency versions or features: expected {sdk_dependencies:?}, got {source_dependencies:?}"
+        );
+    }
 
     let mut child = cargo()
         .args(["build", "--locked", "--release", "--target"])
@@ -398,12 +415,14 @@ pub async fn build(
     let library = libraries
         .first()
         .context("Cargo did not produce a cdylib")?;
-    check_library(library, expected_digest)?;
+    if major != V3 {
+        check_library(library, expected_digest)?;
+    }
     let source = source.with_file(runtime.library, fs::read(library)?);
     Ok(crate::package::write_public_package_for_abi(
         &source,
         &target.target,
-        target.abi_version,
+        major,
         &target.abi_digest,
         options.rustc,
     )?)
@@ -420,6 +439,30 @@ struct Runtime {
     abi_version: u32,
     library: String,
     crate_dir: Option<String>,
+    #[serde(default, flatten)]
+    native_v3: hya_bundle::NativeV3Metadata,
+}
+
+pub(super) fn check_source_abi(
+    major: u32,
+    metadata: &hya_bundle::NativeV3Metadata,
+    target: &ArtifactTarget,
+) -> anyhow::Result<()> {
+    if major == V3 {
+        ensure!(
+            target.allow_v3,
+            "host does not support ABI v3 source builds"
+        );
+        metadata.validate().map_err(anyhow::Error::msg)?;
+        metadata.check_host(hya_tool_loader::ABI_V3_REVISIONS)?;
+    } else {
+        ensure!(
+            major == 0 || major == target.abi_version,
+            "source recipe requires ABI version {major}"
+        );
+        ensure!(metadata.is_empty(), "interface metadata requires ABI v3");
+    }
+    Ok(())
 }
 
 fn inside(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
@@ -515,14 +558,18 @@ fn check_lock(seed: &[u8], resolved: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_sdk(path: &Path, options: &BuildOptions<'_>) -> anyhow::Result<()> {
+fn validate_sdk(path: &Path, options: &BuildOptions<'_>, major: u32) -> anyhow::Result<()> {
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
     ensure!(
-        info["abi_digest"] == options.target.abi_digest
-            && info["abi_version"] == options.target.abi_version
-            && info["target"] == options.target.target
-            && info["rustc"] == options.rustc,
+        info["target"] == options.target.target
+            && if major == V3 {
+                info["abi_major"] == V3
+            } else {
+                info["abi_digest"] == options.target.abi_digest
+                    && info["abi_version"] == options.target.abi_version
+                    && info["rustc"] == options.rustc
+            },
         "SDK manifest at {} does not match the host ABI",
         path.display()
     );
@@ -557,6 +604,7 @@ impl<'a> SdkSource<'a> {
         recipe: &RegistrySourceRecipe,
         registries: &'a [RegistryClient],
         options: &BuildOptions<'_>,
+        major: u32,
     ) -> anyhow::Result<Self> {
         if let Some(path) = options
             .abi_sdk_override
@@ -579,7 +627,11 @@ impl<'a> SdkSource<'a> {
             return Ok(Self::Archive(path.canonicalize()?));
         }
         for registry in registries {
-            let snapshot = registry.abi_snapshot(&options.target.abi_digest).await?;
+            let snapshot = if major == V3 {
+                None
+            } else {
+                registry.abi_snapshot(&options.target.abi_digest).await?
+            };
             if let Some(url) = snapshot
                 .as_ref()
                 .and_then(|item| item.abi_sdk_url.as_deref())
@@ -618,17 +670,18 @@ impl<'a> SdkSource<'a> {
         options: &BuildOptions<'_>,
         cache: &Path,
         checkout: &Path,
+        major: u32,
     ) -> anyhow::Result<PathBuf> {
         let sdk = checkout.join("sdk");
         match self {
             Self::Directory(path) => {
-                validate_sdk(&path, options)?;
+                validate_sdk(&path, options, major)?;
                 return Ok(path);
             }
             Self::Archive(path) => {
                 fs::create_dir(&sdk)?;
                 extract_sdk(&fs::read(path)?, &sdk)?;
-                validate_sdk(&sdk, options)?;
+                validate_sdk(&sdk, options, major)?;
             }
             Self::Registry {
                 registry,
@@ -662,7 +715,7 @@ impl<'a> SdkSource<'a> {
                 .await?;
                 fs::create_dir(&sdk)?;
                 extract_sdk(&bytes, &sdk)?;
-                validate_sdk(&sdk, options)?;
+                validate_sdk(&sdk, options, major)?;
                 check_sdk_digest(&fs::read(sdk.join("Cargo.lock.abi"))?, lock_sha, "lockfile")?;
                 if downloaded {
                     use std::io::Write as _;
@@ -854,6 +907,11 @@ impl super::SelectedBundle {
                 && recipe.commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "registry source recipe must pin a full Git commit"
         );
+        ensure!(
+            recipe.abi_version != 0
+                && (recipe.abi_version != V3 || self.manifest.schema_version == 2),
+            "ABI v3 source recipes require Registry v2"
+        );
         let bytes = build(recipe, std::slice::from_ref(&self.registry), options).await?;
         let catalog = hya_bundle::inspect_public_package(&bytes)?;
         let [bundle] = catalog.bundles() else {
@@ -896,11 +954,7 @@ mod tests {
             sdk_cache_dir(cache, &target.abi_digest, &official, &url),
             sdk_cache_dir(cache, &target.abi_digest, &community, &url)
         );
-        let recipe = git_recipe(
-            "git:https://example.org/source.git#main",
-            target.abi_version,
-        )
-        .unwrap();
+        let recipe = git_recipe("git:https://example.org/source.git#main").unwrap();
         let options = BuildOptions {
             target: &target,
             rustc: "rustc 1.99.0",

@@ -60,10 +60,37 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
 3. **What CI publishes (`.github/workflows/release.yml`):**
    - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
    - **ABI manifests:** Both tag types publish `abi-manifest-<target>.json` for each target.
-   - **Native ABI SDK & v3 Kit assets:** Every release publishes the standalone Native ABI v3 authoring kit `hya-abi-v3-kit-<target>.tar.gz` (`hya_bundle.h`, `proto/hya/native/v3/`, `conformance.c`, and the `hya-abi-v3-conformance` runner) plus its `.sigstore.json` bundle, recorded in `ABI-SDK-SHA256SUMS`. Independent ABI releases and host releases with a changed ABI also publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` and its `.sigstore.json` bundle in `ABI-SDK-SHA256SUMS`. Host releases compare the ABI digest with the matching independent ABI release and the previous host release; a match skips ABI v2 SDK republication and bundle dispatch while keeping the v3 kit entries in `ABI-SDK-SHA256SUMS`.
+   - **Native ABI SDK & v3 Kit assets:** Every release publishes the standalone Native ABI v3 authoring kit `hya-abi-v3-kit-<abi_semver>-<target>.tar.gz` (`hya_bundle.h`, `proto/hya/native/v3/`, `conformance.c`, and the `hya-abi-v3-conformance` runner) plus its `.sigstore.json` bundle, recorded in `ABI-SDK-SHA256SUMS`. Independent ABI releases and host releases with a changed ABI also publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` and its `.sigstore.json` bundle in `ABI-SDK-SHA256SUMS`. Host releases compare the ABI digest with the matching independent ABI release and the previous host release; a match skips ABI v2 SDK republication and bundle dispatch while keeping the v3 kit and Rust SDK entries in `ABI-SDK-SHA256SUMS`.
    - **Host checksums and attestations:** Host releases publish `SHA256SUMS`. CI generates GitHub build provenance attestations.
    - **Bundle repo notification:** On ABI SDK publication, `notify-bundles-abi` dispatches `hya-abi-changed` to `chrono-foundry/hya-bundles` when the dispatch token is configured, so official native bundles can rebuild against the published ABI.
    - *(The installer script itself is never attached to releases; `https://hya.ed-aisys.com/install.sh` serves `scripts/hya-install.sh` from `main`.)*
+
+### ABI v3 Rust SDK asset
+
+Every tagged release builds and publishes
+`hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz`, alongside the C kit.
+The Rust archive contains a standalone workspace with `hya-bundle-sdk`
+and `hya-native-v3-wire`, the toolchain file, `Cargo.lock.abi`, and an
+`abi-manifest.json` object with `abi_major: 3`, string `sdk_version` and
+string `target`. The SDK version comes from the `hya-bundle-sdk` package.
+CI includes the archive in `ABI-SDK-SHA256SUMS` and publishes a detached
+`<archive>.sigstore.json` alongside it.
+
+```sh
+cargo run --locked -p xtask -- package-abi-v3-sdk --out dist-sdk
+mkdir -p /tmp/hya-v3-sdk
+tar -xzf dist-sdk/hya-abi-v3-sdk-*.tar.gz -C /tmp/hya-v3-sdk
+cp /tmp/hya-v3-sdk/Cargo.lock.abi /tmp/hya-v3-sdk/Cargo.lock
+cargo build --locked --manifest-path /tmp/hya-v3-sdk/Cargo.toml
+```
+
+During coexistence, the legacy per-`abi_id` source SDK and
+`hya-abi-changed` dispatch keep their existing publication rules. Official
+bundle signatures continue to use
+`release-official-bundle.yml@refs/tags/*` in `chrono-foundry/hya-bundles`.
+Publish ABI v3 artifact metadata under Registry v2. Retain strict deprecated
+Registry v1 catalogs during the ABI v3 transition. Retire Registry v1 in
+the ABI v2 sunset release. [Registry deprecation and sunset](../extend/registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 ### Retracting a bad release tag cleanly
 

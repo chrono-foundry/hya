@@ -36,6 +36,18 @@ pub(super) fn resolve_runtime(
         });
     };
 
+    let metadata = native_v3_metadata(runtime);
+    if !metadata.is_empty() {
+        if !matches!(runtime.kind, SourceRuntimeKind::Native) || runtime.abi_version != Some(3) {
+            return Err(invalid(
+                "encoding and interface requirements require native ABI v3".into(),
+            ));
+        }
+        metadata
+            .validate()
+            .map_err(|detail| invalid(format!("runtime: {detail}")))?;
+    }
+
     match runtime.kind {
         SourceRuntimeKind::Static => {
             if runtime.mode.is_some()
@@ -273,5 +285,13 @@ pub(super) fn resolve_runtime(
                 native_library_resource,
             })
         }
+    }
+}
+
+pub(super) fn native_v3_metadata(runtime: &SourceRuntime) -> hya_bundle::NativeV3Metadata {
+    hya_bundle::NativeV3Metadata {
+        encoding: runtime.encoding,
+        required_interfaces: runtime.required_interfaces.clone(),
+        optional_interfaces: runtime.optional_interfaces.clone(),
     }
 }

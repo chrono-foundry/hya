@@ -32,6 +32,7 @@ pub(super) fn load(
     version: &str,
     providers: bool,
     rpc: HostRpc,
+    metadata: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let digest: [u8; 32] = Sha256::digest(payload).into();
     let actual = digest
@@ -48,7 +49,15 @@ pub(super) fn load(
     let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
     // SAFETY: v3 libraries export this symbol with the EntryFn signature.
     let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
-    load_entry(entry, bundle_id, version, providers, rpc, BOOTSTRAP_TIMEOUT)
+    load_entry(
+        entry,
+        bundle_id,
+        version,
+        providers,
+        rpc,
+        BOOTSTRAP_TIMEOUT,
+        metadata,
+    )
 }
 
 fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
@@ -104,6 +113,7 @@ fn load_entry(
     providers: bool,
     rpc: HostRpc,
     timeout: Duration,
+    metadata: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let (anchor, inbound, generation) = Anchor::open(bundle_id, host_log)?;
     let mut interfaces = rpc.interfaces;
@@ -127,6 +137,7 @@ fn load_entry(
             &interfaces,
             &mut quiesced,
             &anchor.get().conduits,
+            metadata,
         )
     };
     let negotiated = match negotiated {
@@ -341,6 +352,7 @@ unsafe fn handshake(
     host_interfaces: &[(&str, u32, u32)],
     quiesced: &mut bool,
     conduits: &super::conduit::Conduits,
+    metadata: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<Negotiated, V3Failure> {
     let mut output = ffi::BundleTable {
         abi_major: 0,
@@ -399,7 +411,44 @@ unsafe fn handshake(
                 ),
             ));
         }
+        let empty = hya_bundle::NativeV3Metadata::default();
+        let metadata = metadata.unwrap_or(&empty);
+        for (declared, described) in [
+            (&metadata.required_interfaces, &describe.requires),
+            (&metadata.optional_interfaces, &describe.optional),
+        ] {
+            if declared.len() != described.len()
+                || declared.iter().any(|entry| {
+                    dispatch::INTERFACES
+                        .iter()
+                        .find(|(_, id)| *id == entry.interface_id)
+                        .is_some_and(|(name, _)| {
+                            !described.iter().any(|item| {
+                                item.interface == *name && item.min_revision == entry.min_revision
+                            })
+                        })
+                })
+            {
+                return Err(manifest(
+                    "Describe",
+                    "interface requirements differ from bundle.yaml",
+                ));
+            }
+        }
         let mut request = negotiate(&describe, host_interfaces)?;
+        if let Some(encoding) = metadata.encoding {
+            let encoding = match encoding {
+                hya_bundle::NativeV3Encoding::Protobuf => wire::Encoding::Protobuf,
+                hya_bundle::NativeV3Encoding::Protojson => wire::Encoding::Protojson,
+            } as i32;
+            if !request.encodings.contains(&encoding) {
+                return Err(manifest(
+                    "Describe",
+                    "bundle does not offer its declared encoding",
+                ));
+            }
+            request.encoding = encoding;
+        }
         let mut names = HashSet::new();
         for declaration in &describe.conduits {
             if declaration.message_type != "hya.native.v3.stream.HookObservation" {

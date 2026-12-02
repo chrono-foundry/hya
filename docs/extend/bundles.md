@@ -21,7 +21,7 @@ For deeper references, see:
 - **[Native Bundle Runtime ABI v2](native-abi.md)** — `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, and native extension traits.
 - **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** — JS/TS JSON-RPC 2.0 protocol and all hook points.
 - **[TUI Extensions (`@hya/tui-sdk` v2)](tui-extensions.md)** — Dynamic panes, tool cards, slash commands, and sandbox permissions.
-- **[Open Static Registry Protocol v1](registry-protocol.md)** — Registry JSON schemas, Sigstore provenance, advisories, and offline mirrors.
+- **[Open Static Registry Protocol](registry-protocol.md)** — Registry JSON schemas, Sigstore provenance, advisories, and offline mirrors.
 - **[`hya-sdk` Reference & Client Integration](../protocol/sdk.md)** — Driving a Hya backend and invoking bundle `BundleApi` routes from Rust or HTTP/gRPC clients.
 
 ---
@@ -211,7 +211,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 ### 1.4 Developing a Native Rust bundle (`runtime.kind: native`)
 
-Native bundles compile to a Rust `cdylib` (`.so` on Linux, `.dylib` on macOS) speaking **Lockstep Native ABI v2** (`crates/hya-runtime-abi`). They have zero private hooks into Hya core and must never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; all host access flows through `Arc<dyn HostRuntime>`.
+Native bundles compile to a Rust `cdylib` (`.so` on Linux, `.dylib` on macOS). ABI v3 uses the compiler-independent C wire boundary and the `hya-bundle-sdk` crate. ABI v2 uses the lockstep `hya-runtime-abi` crate and `Arc<dyn HostRuntime>`. Both use the public ABI crates for host access.
 
 The deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider`, `hya-runtime-abi`, plus `rust-toolchain.toml`, `Cargo.lock.abi`, and `abi-manifest.json`) matches the host's exact compiler and cross-boundary dependency features. ABI-changing host releases and independent `abi-v<abi_version>` releases publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` alongside `abi-manifest-<target>.json`. Host releases with an unchanged ABI still publish the manifest, and the existing SDK remains compatible.
 
@@ -262,6 +262,47 @@ The deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider
          path: tools/weather.json
    ```
    Build with the compiler pinned in the SDK's `rust-toolchain.toml`, place the compiled library at `runtime.library`, and pack with a `hya` binary that reports the same full `abi_digest`.
+
+#### Native ABI v3 manifest and packaging
+
+Use the Rust v3 SDK from the host release, or generate it with
+`cargo run -p xtask -- package-abi-v3-sdk --out dist-sdk`. Compile your
+`cdylib` with `hya-bundle-sdk` from the SDK workspace and export
+`hya_v3_entry`. Add this runtime block to the bundle's Schema v2 manifest.
+
+```yaml
+runtime:
+  kind: native
+  abi_version: 3
+  encoding: protobuf
+  library: native/libacme_weather.so
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+  optional_interfaces:
+    - { interface_id: 8, min_revision: 2 }
+```
+
+`encoding` accepts `protobuf` or `protojson`. Each interface entry takes
+the positive `u32` fields `interface_id` and `min_revision`, and each
+ID appears at most once. The example requires SessionStore revision 1
+and uses DeadlineService revision 2 if present. Both lists default to empty.
+The bundle's runtime Describe response must agree with the declared lists
+and offer the specified encoding. See the host's interface table with
+`hya abi info --json`.
+
+```sh
+hya bundle pack ./weather ./weather.hyabundle
+hya bundle verify ./weather.hyabundle
+hya bundle install ./weather.hyabundle -y
+```
+
+Registry v2 selection and local install validate required interface
+revisions without opening the library. Directory verification opens the
+library to compare its Describe response with the manifest. Use
+`hya bundle verify --conformance <CDYLIB>` to execute the dedicated ABI
+conformance profile. Publish v3 artifacts only to Registry v2. The
+[registry sunset schedule](registry-protocol.md#registry-v1-deprecation-and-sunset)
+covers the deprecated v1 endpoints.
 
 #### Provider kinds (`capabilities: [providers]`)
 
@@ -350,7 +391,7 @@ hya bundle info ./acme-my-bundle-1.0.0.hyabundle
 - **Recommended archive filenames:**
   - Portable (Static / JS / TUI): `<publisher>-<name>-<version>.hyabundle`
   - Native (`runtime.kind: native`): `<publisher>-<name>-<version>-<target-triple>.hyabundle`
-- **Native ABI metadata:** When `runtime.library` is present, `hya bundle pack` validates the ELF64 / Mach-O binary header for the declared target and writes `runtime.native_artifact` (`target`, `abi_version`, `abi_digest`, `rustc`, `library_sha256`) into `.hya-prepared.json`. Always pack native bundles with a `hya` binary whose `hya abi info --json` matches the library's compiled ABI.
+- **Native ABI metadata:** When `runtime.library` is present, `hya bundle pack` validates the ELF64 / Mach-O binary header for the declared target and writes `runtime.native_artifact` (`target`, `abi_version`, `abi_digest`, `rustc`, `library_sha256`) into `.hya-prepared.json`. Pack for the library's target. ABI v2 also requires the packer's lockstep digest. ABI v3 uses an empty digest and includes any declared interface requirements in the prepared payload.
 
 ---
 
@@ -409,7 +450,10 @@ hya bundle install "git:https://github.com/acme/hya-weather.git#v1.0.0" --auto-t
 hya bundle install "git:file://$PWD/my-bundle?subdir=bundles/native#v1.2.3" -y
 ```
 
-Before running Cargo, Hya prints the resolved Git commit, required `rustc -V`, and ABI SDK source and asks for confirmation (skip with `-y`). Set `HYA_ABI_SDK_DIR` (extracted SDK directory) or `HYA_ABI_SDK_ARCHIVE` (local `.tar.gz` or `file://` URL) to supply the ABI SDK offline. Source builds install at `local` trust.
+Before running Cargo, Hya prints the resolved Git commit, required `rustc -V`, and ABI SDK source and asks for confirmation (skip with `-y`). Set `HYA_ABI_SDK_DIR` (extracted SDK directory) or `HYA_ABI_SDK_ARCHIVE` (local `.tar.gz` or `file://` URL) to supply the ABI SDK offline. For ABI v3, a registry recipe points to the Rust v3 SDK using
+`compatible_abi_sdk`. With direct Git installs, select that SDK through
+`HYA_ABI_SDK_DIR` or `HYA_ABI_SDK_ARCHIVE`. Source builds install at
+`local` trust.
 
 ### 3.4 Air-gapped / offline mirrors
 
@@ -490,8 +534,8 @@ A static registry serves plain JSON files and `.hyabundle` archives under one HT
 ```text
 https://packages.example.org/hya/
 ├── .well-known/
-│   └── hya-registry.json                # Discovery (protocol_version: 1)
-├── v1/
+│   └── hya-registry-v2.json                # Discovery (protocol_version: 2)
+├── v2/
 │   ├── index.json                       # Catalog index (ETag-cacheable)
 │   ├── bundles/
 │   │   └── acme/
@@ -506,26 +550,26 @@ https://packages.example.org/hya/
         └── acme-weather-1.0.0.hyabundle
 ```
 
-#### Example `/.well-known/hya-registry.json`
+#### Example `/.well-known/hya-registry-v2.json`
 
 ```json
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "name": "acme",
   "display_name": "Acme Hya Bundles",
-  "index_url": "v1/index.json",
-  "bundle_url_template": "v1/bundles/{publisher}/{name}.json",
-  "profile_url_template": "v1/profiles/{name}.json",
-  "abi_url_template": "v1/abi/{abi_digest}.json",
-  "advisories_url": "v1/advisories.json"
+  "index_url": "v2/index.json",
+  "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+  "profile_url_template": "v2/profiles/{name}.json",
+  "abi_url_template": "v2/abi/{abi_digest}.json",
+  "advisories_url": "v2/advisories.json"
 }
 ```
 
-#### Example `/v1/index.json`
+#### Example `/v2/index.json`
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "generated_at": "2026-11-30T12:00:00Z",
   "profiles": ["starter"],
   "bundles": [
@@ -547,13 +591,13 @@ https://packages.example.org/hya/
 }
 ```
 
-#### Example `/v1/bundles/acme/weather.json`
+#### Example `/v2/bundles/acme/weather.json`
 
-Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For native bundles, publish one artifact per supported Rust target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`) with `abi_version: 2` and the full 64-hex `abi_digest` from `hya abi info --json`, plus an optional `source` recipe for `--from-source` fallback:
+Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For native bundles, publish one artifact per supported Rust target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`) with `abi_major: 2` and the full 64-hex `abi_digest` from `hya abi info --json`, plus an optional `source` recipe for `--from-source` fallback:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "acme/weather",
   "publisher": "acme",
   "trust_tier": "local",
@@ -578,6 +622,8 @@ Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For nat
   ]
 }
 ```
+
+When publishing an ABI v3 artifact, use `abi_major: 3` with the manifest's `encoding`, `required_interfaces`, and `optional_interfaces`. A v3 artifact omits the lockstep digest. Publish both ABI variants in a single `artifacts` array when you support both.
 
 > **Prerequisite parity:** Every `requires` entry declared inside the `.hyabundle` manifest must also appear in the registry release's `requires` array so clients can resolve and verify the complete closure before installing.
 
@@ -605,4 +651,4 @@ hya bundle registry refresh acme
 hya bundle install --registry acme acme/weather@1.0.0 -y
 ```
 
-See the **[Open Static Registry Protocol v1](registry-protocol.md)** for the complete JSON schemas for `Discovery`, `Index`, `BundleManifest`, `Profile`, `AbiSnapshot`, `Advisories`, and Sigstore X.509 policy checks.
+See the **[Open Static Registry Protocol](registry-protocol.md)** for the complete JSON schemas for `Discovery`, `Index`, `BundleManifest`, `Profile`, `AbiSnapshot`, `Advisories`, and Sigstore X.509 policy checks.

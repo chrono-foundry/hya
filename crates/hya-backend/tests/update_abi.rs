@@ -34,17 +34,10 @@ fn succeeded(output: Output) {
     );
 }
 
-fn release(root: &Path, version: &str, digest: &str, restart_fails: bool) {
+fn release(root: &Path, version: &str, restart_fails: bool) {
     let target = hya_runtime_abi::TARGET_TRIPLE;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
-    let info = json!({
-        "target": target,
-        "abi_version": 2,
-        "abi_digest": digest,
-        "hya_version": version,
-        "rustc": hya_runtime_abi::RUSTC_VERSION,
-    });
     let restart = if restart_fails {
         "printf '%s' attempted > \"$HYA_TEST_RESTART_MARKER\"; exit 42"
     } else {
@@ -53,7 +46,7 @@ fn release(root: &Path, version: &str, digest: &str, restart_fails: bool) {
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json')\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  printf '%s\\n' '{info}';;\n*' server restart') {restart} ;;\n*) exit 1;;\nesac\n"
+            "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart') {restart} ;; *) exit 1;; esac;;\nesac\n"
         ),
     );
     executable(&package.join("lib/hya/bin/bun"), "#!/bin/sh\nexit 0\n");
@@ -196,6 +189,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .arg(&db)
             .current_dir(root)
             .env("HYA_TEST_RESTART_MARKER", &restart_marker)
+            .env("HYA_TEST_REAL_HYA", &hya_bin)
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("HYA_TARGET", hya_runtime_abi::TARGET_TRIPLE)
             .env("HYA_RELEASES_URL", release_url.as_str())
@@ -206,8 +200,25 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .env("XDG_CACHE_HOME", root.join("cache"));
         cmd
     };
-    let old = hya_runtime_abi::abi_digest_v2_hex();
-    let future = "1".repeat(64);
+    let update = |version: &str| {
+        hya()
+            .args([
+                "update",
+                "--version",
+                version,
+                "--registry",
+                registry_url.as_str(),
+                "--prefix",
+            ])
+            .arg(&prefix)
+            .output()
+            .unwrap()
+    };
+    release(&releases, "9.9.1", false);
+    succeeded(update("9.9.1"));
+
+    let old = "1".repeat(64);
+    let future = hya_runtime_abi::abi_digest_v2_hex();
     for name in ["first", "second"] {
         let path = root.join(format!("{name}.hyabundle"));
         write(&path, native_package(&format!("test/{name}"), &old));
@@ -229,26 +240,6 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
         .unwrap();
     let before = registry.snapshot().await.unwrap();
 
-    let update = |version: &str| {
-        hya()
-            .args([
-                "update",
-                "--version",
-                version,
-                "--registry",
-                registry_url.as_str(),
-                "--prefix",
-            ])
-            .arg(&prefix)
-            .output()
-            .unwrap()
-    };
-    release(&releases, "9.9.1", &old, false);
-    succeeded(update("9.9.1"));
-    assert_eq!(
-        registry.snapshot().await.unwrap().generation,
-        before.generation
-    );
     let executable = prefix.join("bin/hya");
     let original = fs::read(&executable).unwrap();
     let original_inode = fs::metadata(&executable).unwrap().ino();
@@ -258,7 +249,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     succeeded(same_release);
     assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
 
-    release(&releases, "9.9.2", &future, false);
+    release(&releases, "9.9.2", false);
     publish(
         &mirror,
         "first",
@@ -328,7 +319,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     };
     succeeded(daemon().arg("start").output().unwrap());
     let daemon = DaemonGuard(daemon());
-    release(&releases, "9.9.3", &future, true);
+    release(&releases, "9.9.3", true);
     let rejected = update("9.9.3");
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
@@ -370,6 +361,13 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             future
         );
     }
+    release(&releases, "9.9.4", false);
+    succeeded(update("9.9.4"));
+    assert_eq!(
+        registry.snapshot().await.unwrap().generation,
+        after.generation,
+        "activating a different release with the same ABI must skip native replacement"
+    );
     assert!(
         registry
             .disabled_bundle_ids()

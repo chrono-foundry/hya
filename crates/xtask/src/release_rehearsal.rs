@@ -567,6 +567,11 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         .file_name()
         .and_then(OsStr::to_str)
         .context("invalid ABI v3 kit name")?;
+    let sdk_v3 = crate::package_abi_sdk::package(root, &dist, true)?;
+    let sdk_v3_name = sdk_v3
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("invalid ABI v3 SDK name")?;
     let archive_name = format!("{package_name}.tar.gz");
     let archive = dist.join(&archive_name);
     run_checked(
@@ -589,7 +594,7 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     write_and_verify_checksums(
         &dist,
         "ABI-SDK-SHA256SUMS",
-        &[&sdk_archive, &target_manifest, kit_name],
+        &[&sdk_archive, &target_manifest, kit_name, sdk_v3_name],
     )?;
 
     verify_package_layout(&package_root, target)?;
@@ -862,6 +867,23 @@ fn smoke_packaged_release(
             .as_deref()
             == Some(version),
         "packaged binary ABI info reported wrong hya_version"
+    );
+    let fields = binary_abi
+        .as_object_mut()
+        .context("ABI info must be a JSON object")?;
+    let interfaces = fields
+        .remove("interfaces")
+        .context("ABI info is missing interfaces")?;
+    let revisions = fields
+        .remove("revisions")
+        .context("ABI info is missing revisions")?;
+    ensure!(
+        fields.remove("abi_major").and_then(|major| major.as_u64()) == Some(3)
+            && interfaces["hya.native.v3.host.SessionStore"].as_u64() == Some(1)
+            && revisions["hya.native.v3.host.SessionStore"]
+                .as_u64()
+                .is_some_and(|rev| rev >= 1),
+        "packaged binary did not advertise ABI v3 with SessionStore"
     );
     ensure!(
         binary_abi == sdk_abi,

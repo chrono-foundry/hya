@@ -111,7 +111,7 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
 | **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-runtime-abi`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
 | **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
-The official bundle repository owns official bundle implementation checks. This workspace uses local packages and fake providers to verify host contracts. See the **[Open Static Registry Protocol v1](../extend/registry-protocol.md)** for release verification.
+The official bundle repository owns official bundle implementation checks. This workspace uses local packages and fake providers to verify host contracts. See the **[Open Static Registry Protocol](../extend/registry-protocol.md)** for release verification.
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 

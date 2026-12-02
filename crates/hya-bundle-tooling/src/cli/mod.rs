@@ -455,7 +455,7 @@ async fn run_inner(
             yes,
         } => {
             let options = registry::InstallOptions {
-                policy: policy(false),
+                policy: NamespaceInstallPolicy::UpgradeNativeAbi,
                 scope: Scope::User,
                 require_official: false,
                 yes,

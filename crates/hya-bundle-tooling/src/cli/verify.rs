@@ -275,6 +275,7 @@ fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
         bundle.runtime().and_then(|runtime| runtime.abi_version),
     );
     if is_v3 {
+        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
         return Ok(());
     }
     let digest = abi_digest_v2_hex();

@@ -387,7 +387,23 @@ fn echo_clock(request: &Request, notice: i32) -> Response {
 }
 
 fn load_isolated(rpc: HostRpc) -> LoadedV3 {
-    load_entry(isolated_entry, ID, VERSION, false, rpc, BOOTSTRAP_TIMEOUT).unwrap()
+    load_entry(
+        isolated_entry,
+        ID,
+        VERSION,
+        false,
+        rpc,
+        BOOTSTRAP_TIMEOUT,
+        Some(&hya_bundle::NativeV3Metadata {
+            required_interfaces: control::INTERFACES
+                .iter()
+                .map(|&(_, id, revision)| requirement(id, revision))
+                .collect(),
+            optional_interfaces: vec![requirement(dispatch::INTERFACE_SESSION_STORE, 1)],
+            ..Default::default()
+        }),
+    )
+    .unwrap()
 }
 
 fn options(interface_id: u32, method_id: u32) -> CallOptions {
@@ -698,6 +714,7 @@ async fn dynamically_loaded_cpp_exception_is_reported_without_unwinding() {
         VERSION,
         false,
         HostRpc::default(),
+        None,
     )
     .unwrap();
     let client = loaded.client();

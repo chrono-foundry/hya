@@ -246,7 +246,7 @@ fn prepare_bundle(
         commands,
         mcp,
         hooks,
-        extensions,
+        mut extensions,
     } = prepare_resource_sets(
         &bundle_id,
         &files,
@@ -358,6 +358,15 @@ fn prepare_bundle(
     requires.dedup();
     let default_agent = manifest.default_agent.map(AgentName::new);
     validate_relations(&bundle_id, &requires, default_agent.as_ref(), &agents)?;
+    if let Some(runtime) = &manifest.runtime {
+        let metadata = extensions::native_v3_metadata(runtime);
+        if !metadata.is_empty() {
+            extensions.push(hya_bundle::prepare_native_v3_metadata(
+                &bundle_id, &metadata,
+            )?);
+            extensions.sort_by(hya_bundle::validation::resource_order);
+        }
+    }
     let mut bundle = Bundle {
         format_version: PREPARED_FORMAT_VERSION,
         check,

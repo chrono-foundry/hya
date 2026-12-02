@@ -55,6 +55,7 @@ fn load_peer(rpc: HostRpc) -> LoadedV3 {
         false,
         rpc,
         BOOTSTRAP_TIMEOUT,
+        Some(&fixture_metadata(13)),
     )
     .unwrap()
 }
@@ -559,6 +560,7 @@ async fn original_v3_prefix_delivers_legacy_frames_and_uses_opaque_cancel_token(
             })
         })),
         BOOTSTRAP_TIMEOUT,
+        Some(&fixture_metadata(14)),
     )
     .unwrap();
     let client = loaded.client();
@@ -589,6 +591,7 @@ async fn declined_finish_keeps_handles_available_to_a_late_native_release() {
             })
         })),
         BOOTSTRAP_TIMEOUT,
+        Some(&fixture_metadata(13)),
     )
     .unwrap();
     let client = loaded.client();

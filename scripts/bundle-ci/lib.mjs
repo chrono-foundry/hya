@@ -703,6 +703,7 @@ export function validateBundleStatic(bundleDir) {
       if (extensions.process !== undefined || (Array.isArray(extensions.libraries) && extensions.libraries.length > 0)) {
         errors.push(`${manifestFile}: cannot declare both \`runtime\` and legacy \`extensions.process\`/\`extensions.libraries\``);
       }
+      validateNativeInterfaces(rt, manifestFile, errors);
       if (rt.kind === "js") {
         if (rt.mode !== undefined && !ALLOWED_JS_MODES.has(rt.mode)) {
           errors.push(`${manifestFile}: runtime.mode must be managed, process, or claude`);
@@ -1782,6 +1783,36 @@ export async function inspectCdylibSymbols(libraryPath) {
   return { ok: true, symbols: [...symbols], error: null };
 }
 
+function validateNativeInterfaces(runtime, label, errors) {
+  const fields = ["encoding", "required_interfaces", "optional_interfaces"];
+  if (!fields.some((field) => runtime[field] !== undefined)) return;
+  if (runtime.kind !== "native" || runtime.abi_version !== 3) {
+    errors.push(`${label}: runtime encoding and interface requirements require native ABI v3`);
+    return;
+  }
+  if (runtime.encoding !== undefined && !["protobuf", "protojson"].includes(runtime.encoding)) {
+    errors.push(`${label}: runtime.encoding must be protobuf or protojson`);
+  }
+  const seen = new Set();
+  const positiveU32 = (value) => Number.isInteger(value) && value >= 1 && value <= 0xffffffff;
+  for (const field of fields.slice(1)) {
+    if (runtime[field] === undefined) continue;
+    if (!Array.isArray(runtime[field])) {
+      errors.push(`${label}: runtime.${field} must be an array`);
+      continue;
+    }
+    for (const entry of runtime[field]) {
+      if (!isRecord(entry) || !positiveU32(entry.interface_id) || !positiveU32(entry.min_revision)) {
+        errors.push(`${label}: runtime.${field} entries require positive u32 interface_id and min_revision`);
+      } else if (seen.has(entry.interface_id)) {
+        errors.push(`${label}: native ABI v3 interface ${entry.interface_id} is declared more than once`);
+      } else {
+        seen.add(entry.interface_id);
+      }
+    }
+  }
+}
+
 export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
   const absDir = resolve(bundleDir);
   const { type, nativeMeta } = classifyBundle(absDir, manifest);
@@ -1820,6 +1851,7 @@ export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
       mode: "cdylib",
       library: toPosix(relative(process.cwd(), libraryPath)) || libraryPath,
       symbols: requiredSymbols,
+      abi_major: abiVersion,
       errors,
     };
   }
@@ -1860,6 +1892,7 @@ export async function verifyNativeAbi(bundleDir, manifest, options = {}) {
     mode: "source",
     library: null,
     symbols: requiredSymbols,
+    abi_major: abiVersion,
     errors,
   };
 }

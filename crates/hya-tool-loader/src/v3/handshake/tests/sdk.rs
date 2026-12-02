@@ -19,6 +19,10 @@ async fn sdk_example_uses_real_tool_conduit() {
             interfaces: vec![("hya.native.v3.host.SessionStore", 1, 1)],
             dispatch: None,
         },
+        Some(&hya_bundle::NativeV3Metadata {
+            required_interfaces: vec![requirement(dispatch::INTERFACE_SESSION_STORE, 1)],
+            ..Default::default()
+        }),
     )
     .unwrap();
     let client = loaded.client();
