@@ -1,6 +1,7 @@
 //! Repository automation for a workspace checkout. Run
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
+mod abi_v3;
 mod boundary;
 mod gen_api;
 mod gen_native;
@@ -44,6 +45,7 @@ const TASKS: &[(&str, Task)] = &[
     ("gen-api", gen_api::run),
     ("gen-native", gen_native::run),
     ("check-native", gen_native::run_check),
+    ("check-abi-v3", abi_v3::run),
     ("gen-relay", gen_relay::run),
     ("gen-schemas", gen_schemas::run),
     ("gen-plugin", gen_plugin::run),

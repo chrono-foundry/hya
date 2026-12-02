@@ -101,6 +101,7 @@ GENERATED_PROTOCOL_DOCS = {
 
 # Cross-boundary Rust crates / plugin adapters where backend & frontend meet.
 CONTRACT_PREFIXES = (
+    "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/",
     "crates/hya-plugin/",
@@ -115,6 +116,7 @@ CONTRACT_PREFIXES = (
 # Specific files whose contents are checked across Rust (`xtask`) and Frontend.
 CONTRACT_EXACT_FILES = {
     "versions.toml",
+    "crates/hya-native-v3-wire/include/hya_bundle.h",
     "packages/hya-tui/frontend-version.ts",
     "packages/hya-tui/src/operations.json",
     "crates/xtask/src/gen_api.rs",

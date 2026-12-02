@@ -84,6 +84,14 @@ class ClassifyPathsTests(unittest.TestCase):
                 res = classify_paths([path])
                 self.assertEqual(res, ScopeResult(rust=True, frontend=True, docs=True))
 
+    def test_native_abi_v3_sources_trigger_rust_and_frontend(self) -> None:
+        for path in [
+            "proto/hya/native/v3/host.proto",
+            "crates/hya-native-v3-wire/include/hya_bundle.h",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(classify_paths([path]), ScopeResult(rust=True, frontend=True))
+
     def test_native_code_mode_triggers_rust_scope(self) -> None:
         res = classify_paths(["crates/hya-code-mode/src/lib.rs"])
         self.assertEqual(res, ScopeResult(rust=True))

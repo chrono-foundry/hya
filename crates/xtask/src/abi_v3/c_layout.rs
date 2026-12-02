@@ -1,15 +1,12 @@
-//! Compile both C and C++ against the Rust layout on the target.
-#![allow(missing_docs, clippy::unwrap_used)]
-
 use std::fmt::Write as _;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use anyhow::{Context, Result, ensure};
 use hya_native_v3_wire::ffi::*;
 
-#[test]
-fn c_and_cpp_match_rust_layout() {
+pub(super) fn check(include_dir: &Path, compiler: &str, lang: &str, std: &str) -> Result<()> {
     let mut source = String::from(
         "#include \"hya_bundle.h\"\n\
          #ifdef __cplusplus\n\
@@ -22,10 +19,10 @@ fn c_and_cpp_match_rust_layout() {
     );
     macro_rules! layout {
         ($rust:ty, $c:ident; $($field:ident),+ $(,)?) => {
-            writeln!(source, "ASSERT(sizeof({}) == {});", stringify!($c), size_of::<$rust>()).unwrap();
-            writeln!(source, "ASSERT(ALIGN({}) == {});", stringify!($c), align_of::<$rust>()).unwrap();
+            writeln!(source, "ASSERT(sizeof({}) == {});", stringify!($c), size_of::<$rust>())?;
+            writeln!(source, "ASSERT(ALIGN({}) == {});", stringify!($c), align_of::<$rust>())?;
             $(writeln!(source, "ASSERT(offsetof({}, {}) == {});",
-                stringify!($c), stringify!($field), offset_of!($rust, $field)).unwrap();)+
+                stringify!($c), stringify!($field), offset_of!($rust, $field))?;)+
         };
     }
     layout!(Bytes, hya_v3_bytes_t; ptr, len);
@@ -51,34 +48,48 @@ fn c_and_cpp_match_rust_layout() {
         ("BUNDLE_TABLE_V3_0_SIZE", BUNDLE_TABLE_V3_0_SIZE),
         ("CALL_HEADER_V3_0_SIZE", CALL_HEADER_V3_0_SIZE),
     ] {
-        writeln!(source, "ASSERT(HYA_V3_{name} == {expected});").unwrap();
+        writeln!(source, "ASSERT(HYA_V3_{name} == {expected});")?;
     }
-    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-    for (compiler, lang, std) in [("cc", "c", "c11"), ("c++", "c++", "c++17")] {
-        let mut child = Command::new(compiler)
-            .args([
-                "-x",
-                lang,
-                &format!("-std={std}"),
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-pedantic",
-                "-fsyntax-only",
-                "-I",
-            ])
-            .arg(&include_dir)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), source.as_bytes()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{compiler}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let mut child = Command::new(compiler)
+        .args([
+            "-x",
+            lang,
+            &format!("-std={std}"),
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsyntax-only",
+            "-I",
+        ])
+        .arg(include_dir)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start {compiler} for Native ABI v3 layout checks"))?;
+    std::io::Write::write_all(
+        &mut child.stdin.take().context("compiler stdin")?,
+        source.as_bytes(),
+    )?;
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "{compiler}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cxx_matches_rust_layout() -> Result<()> {
+    let root = crate::gen_api::workspace_root()?;
+    let header = root.join(crate::gen_native::HEADER);
+    check(
+        header.parent().context("C include directory")?,
+        "c++",
+        "c++",
+        "c++17",
+    )
 }

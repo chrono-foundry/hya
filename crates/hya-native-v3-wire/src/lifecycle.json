@@ -1,0 +1,348 @@
+{
+  "reserved_fields": {},
+  "interfaces": [
+    {
+      "name": "hya.native.v3.host.SessionStore",
+      "id": 1,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "SessionExists", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadEvents", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AppendEvents", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AppendExtensionEvent", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadProjection", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadExtensionState", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "SessionMetadata", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "RuntimeOwnerId", "id": 8, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "FindSessionsWithExtension", "id": 9, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "StageExtensionEvent", "id": 10, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AppendBatch", "id": 11, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ProjectChanges", "id": 12, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AllowedWorkspaceRoots", "id": 13, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.BundleStorage",
+      "id": 2,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "GetTransientState", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "SetTransientState", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "SubscribeTransientState", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "GetState", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "PutState", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AcquireClaim", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "RenewClaim", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReleaseClaim", "id": 8, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadClaim", "id": 9, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ListClaims", "id": 10, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.TurnRunner",
+      "id": 3,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "RunTurn", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "RunTurnWithAdmission", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "StopFencedSidecar", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "SpawnSessionAndRun", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CancelTurn", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "TurnStatus", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "UserText", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "DrainCause", "id": 8, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.ModelCaller",
+      "id": 4,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Complete", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Stream", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CompactWindow", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ResolveModelRoute", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ModelCatalog", "id": 5, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.EventBus",
+      "id": 5,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Subscribe", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "PublishExtension", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.CatalogReader",
+      "id": 6,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "GetAgent", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "GetBundle", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "BundleConfig", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "GlobalConfig", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ResolveScopeCatalog", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AgentCallOptions", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AuthorizeAgentRun", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AuthorizePermission", "id": 8, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.ExtensionRegistry",
+      "id": 7,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "HasBundle", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "InvokeBundleApi", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "HasHook", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "InvokeHook", "id": 4, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.DeadlineService",
+      "id": 8,
+      "revision": 2,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "GetWatermarks", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "TakeNotice", "id": 2, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "MarkNotified", "id": 3, "revision": 2, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.BackgroundJobs",
+      "id": 9,
+      "revision": 2,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Admit", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Cancel", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Drain", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Register", "id": 4, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "WaitForCancellation", "id": 5, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "Complete", "id": 6, "revision": 2, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.BusyLeases",
+      "id": 10,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Acquire", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Release", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.StreamGovernor",
+      "id": 11,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Configure", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.RewriteHost",
+      "id": 12,
+      "revision": 2,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "ReadTranscript", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "BeforeCompaction", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AfterCompaction", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Measure", "id": 4, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "Spill", "id": 5, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "Append", "id": 6, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "Complete", "id": 7, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "CompactWindow", "id": 8, "revision": 2, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.ToolHost",
+      "id": 13,
+      "revision": 2,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "ApplyEffects", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ListNested", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CallNested", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "WorkspaceState", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "RunAgent", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadSkill", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReadContext", "id": 7, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "StoreArtifact", "id": 8, "revision": 2, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.handshake.Handshake",
+      "id": 100,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Describe", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Negotiate", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Service",
+      "id": 101,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Start", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Stop", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Health", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CancelSession", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "WaitSessionIdle", "id": 5, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Hook",
+      "id": 102,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Intercept", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "InvokeDeclared", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "AwaitReadiness", "id": 3, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Driver",
+      "id": 103,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Run", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.BundleApi",
+      "id": 104,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Handle", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.UriHandler",
+      "id": 105,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Read", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Write", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Admission",
+      "id": 106,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Admit", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Reducer",
+      "id": 107,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Init", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Apply", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Read", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Release", "id": 4, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Tool",
+      "id": 108,
+      "revision": 2,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "SubmitBatch", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CancelOperation", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Effects", "id": 3, "revision": 2, "introduced_in": "0.55.0"},
+        {"name": "CancelBatch", "id": 4, "revision": 2, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.Rewriter",
+      "id": 109,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "BeforeRound", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "RewriteNow", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.PostWrite",
+      "id": 110,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Normalize", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.CommitObserver",
+      "id": 111,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Committed", "id": 1, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.provider.Protocol",
+      "id": 201,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Encode", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "OpenDecoder", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "DecodeRead", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReleaseDecoder", "id": 4, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "ReleaseEncoder", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CatalogRequest", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CatalogParse", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CompactRequest", "id": 8, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "CompactReply", "id": 9, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.provider.OAuth",
+      "id": 202,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Start", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Advance", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Release", "id": 3, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.provider.OAuthHost",
+      "id": 203,
+      "revision": 1,
+      "introduced_in": "0.55.0",
+      "methods": [
+        {"name": "Post", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "SaveCredential", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    }
+  ]
+}

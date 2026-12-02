@@ -45,6 +45,47 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
         assert_eq!(info["revisions"][interface], revision);
     }
 
+    let table = info["interface_table"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing ABI interface table"))?;
+    let ledger: hya_native_v3_wire::lifecycle::Ledger =
+        serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)?;
+    assert_eq!(table.len(), ledger.interfaces.len());
+    let host_minor = semver::Version::parse(hya_version::VERSION)?.minor;
+    for (row, interface) in table.iter().zip(&ledger.interfaces) {
+        assert_eq!(row["name"], interface.name);
+        assert_eq!(row["id"], interface.id);
+        assert_eq!(row["revision"], interface.revision);
+        assert_eq!(row["introduced_in"], interface.introduced_in);
+        assert_eq!(row["status"], interface.lifecycle().status(host_minor));
+        let methods = row["methods"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing ABI method rows"))?;
+        assert_eq!(methods.len(), interface.methods.len());
+        for (method, expected) in methods.iter().zip(&interface.methods) {
+            assert_eq!(method["name"], expected.name);
+            assert_eq!(method["id"], expected.id);
+            assert_eq!(method["revision"], expected.revision);
+            assert_eq!(method["introduced_in"], expected.introduced_in);
+            assert_eq!(
+                method["deprecated_in"],
+                serde_json::json!(expected.deprecated_in)
+            );
+            assert_eq!(
+                method["remove_after"],
+                serde_json::json!(expected.remove_after)
+            );
+            assert_eq!(
+                method["status"],
+                if interface.retired {
+                    "retired"
+                } else {
+                    expected.lifecycle().status(host_minor)
+                }
+            );
+        }
+    }
+
     let output = std::process::Command::new(&hya)
         .args(["abi", "info"])
         .output()?;
@@ -55,5 +96,16 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
             .lines()
             .any(|line| line == format!("abi_semver={}", hya_version::ABI_VERSION))
     );
+    assert!(stdout.contains("INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS"));
+    for interface in &ledger.interfaces {
+        assert!(stdout.lines().any(|line| line.ends_with(&interface.name)));
+        for method in &interface.methods {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.ends_with(&format!("   {}", method.name)))
+            );
+        }
+    }
     Ok(())
 }

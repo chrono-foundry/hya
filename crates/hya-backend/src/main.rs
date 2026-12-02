@@ -722,11 +722,102 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
             .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
         "abi_semver": hya_version::ABI_VERSION,
     });
+    let ledger: hya_native_v3_wire::lifecycle::Ledger =
+        serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)
+            .context("parse embedded Native ABI v3 lifecycle ledger")?;
+    let host_minor = semver::Version::parse(hya_version::VERSION)?.minor;
+    let row = |name: &str,
+               id,
+               revision,
+               lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
+               inherited_retirement| {
+        serde_json::json!({
+            "name": name,
+            "id": id,
+            "revision": revision,
+            "introduced_in": lifecycle.introduced_in,
+            "deprecated_in": lifecycle.deprecated_in,
+            "remove_after": lifecycle.remove_after,
+            "status": if inherited_retirement { "retired" } else { lifecycle.status(host_minor) },
+        })
+    };
+
     if json {
+        let table: Vec<_> = ledger
+            .interfaces
+            .iter()
+            .map(|interface| {
+                let mut entry = row(
+                    &interface.name,
+                    interface.id,
+                    interface.revision,
+                    interface.lifecycle(),
+                    false,
+                );
+                entry["methods"] = serde_json::Value::Array(
+                    interface
+                        .methods
+                        .iter()
+                        .map(|method| {
+                            row(
+                                &method.name,
+                                method.id,
+                                method.revision,
+                                method.lifecycle(),
+                                interface.retired,
+                            )
+                        })
+                        .collect(),
+                );
+                entry
+            })
+            .collect();
+        let mut info = info;
+        info["interface_table"] = serde_json::Value::Array(table);
         println!("{}", serde_json::to_string_pretty(&info)?);
-    } else if let Some(fields) = info.as_object() {
-        for (key, value) in fields {
-            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+    } else {
+        if let Some(fields) = info.as_object() {
+            for (key, value) in fields {
+                println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+            }
+        }
+        println!(
+            "\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD"
+        );
+        let print_row = |name: &str,
+                         id,
+                         revision,
+                         lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
+                         inherited_retirement| {
+            let status = if inherited_retirement {
+                "retired"
+            } else {
+                lifecycle.status(host_minor)
+            };
+            println!(
+                "{id:<4} {revision:<4} {:<11} {:<11} {:<13} {status:<11} {name}",
+                lifecycle.introduced_in,
+                lifecycle.deprecated_in.unwrap_or("-"),
+                lifecycle.remove_after.unwrap_or("-"),
+            );
+        };
+        for interface in &ledger.interfaces {
+            print_row(
+                &interface.name,
+                interface.id,
+                interface.revision,
+                interface.lifecycle(),
+                false,
+            );
+            for method in &interface.methods {
+                print_row(
+                    &format!("  {}", method.name),
+                    method.id,
+                    method.revision,
+                    method.lifecycle(),
+                    interface.retired,
+                );
+            }
         }
     }
     Ok(())

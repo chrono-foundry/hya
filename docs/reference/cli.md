@@ -568,7 +568,11 @@ hya abi info [--json]
 Reports the running host's `hya_version`, `target`, `abi_semver` (strings)
 and numeric `abi_major` (3). The JSON `interfaces` and `revisions` fields
 map qualified names to unsigned 32-bit interface IDs and revisions. Text
-output prints `key=value` lines with the maps encoded as JSON.
+output prints `key=value` lines with the maps encoded as JSON, followed by a
+table of interfaces and methods. JSON includes the same rows in
+`interface_table`, with introduction and deprecation releases and current
+status. See [Native ABI v3 compatibility and lifecycle](../extend/native-abi-compatibility.md)
+for the table schema and status definitions.
 
 ```sh
 hya abi info --json | jq '.interfaces["hya.native.v3.host.SessionStore"],

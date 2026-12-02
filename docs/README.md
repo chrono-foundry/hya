@@ -53,6 +53,7 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[`hyabundle` Specification](extend/hyabundle-spec.md)** — Canonical `schema_version: 2` `bundle.yaml` & descriptor schemas, 21 official profile packages, `overrides: hya/bare`, loading precedence, and independent bundle releases.
 - **[Open Static Registry Protocol](extend/registry-protocol.md)** — Bundle discovery, profiles, offline mirrors, and Sigstore provenance.
 - **[Native Runtime ABI v3](extend/native-abi.md)** — Build and install a Rust SDK example and use the C entry, versioned RPC interfaces and batched conduits.
+- **[Native ABI v3 compatibility and lifecycle](extend/native-abi-compatibility.md)** — Verify wire and C compatibility, track deprecations, and inspect the running host.
 - **[Native ABI v2 → v3 Migration Guide](extend/native-abi-migration.md)** — Port lockstep native bundles and publish v3 artifacts to Registry v2.
 - **[Historical Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 conformance kit](extend/native-v3-kit.md)** — Build a plain-C bundle and run the shared wire and ownership checks.

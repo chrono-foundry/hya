@@ -76,6 +76,7 @@ export default defineConfig({
           { label: 'hyabundle Specification', slug: 'extend/hyabundle-spec' },
           { label: 'Open Static Registry Protocol', slug: 'extend/registry-protocol' },
           { label: 'Native Runtime ABI v3', slug: 'extend/native-abi' },
+          { label: 'Native ABI v3 compatibility and lifecycle', slug: 'extend/native-abi-compatibility' },
           { label: 'Native ABI v2 → v3 Migration Guide', slug: 'extend/native-abi-migration' },
           { label: 'Historical Native ABI v2 Usage Inventory', slug: 'extend/abi-v2-inventory' },
           { label: 'Native ABI v3 conformance kit', slug: 'extend/native-v3-kit' },

@@ -496,9 +496,9 @@ live updates that can be lost.
 | Add a field to a C table or header | `abi_major` unchanged | Append at the end; `struct_size` grows; readers ignore missing tail fields |
 | Change a C signature, header field meaning, status semantics, conduit or slab semantics | `abi_major` 4 | Only these changes bump the major |
 
-The `check-abi-v3` gate (HT-18) enforces the table against the committed
-descriptor set. Until then the `.proto` files and the header are reviewed
-against it by hand.
+Run `cargo run -p xtask -- check-abi-v3` to check the protobuf descriptors
+and C header against their in-tree baselines and enforce the interface and
+method retirement window. See [Native ABI v3 compatibility and lifecycle](../extend/native-abi-compatibility.md).
 
 ### 2.6 Coexistence and cutover
 
