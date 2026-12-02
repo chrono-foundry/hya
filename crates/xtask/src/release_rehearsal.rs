@@ -500,11 +500,13 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
         "hya-tool-loader",
         "--bin",
         crate::package_abi_v3_kit::RUNNER,
+        "--example",
+        crate::package_abi_v3_kit::RUST_EXAMPLE,
         "--target",
     ]);
     runner.push(target.to_owned());
     run_checked(OsStr::new("cargo"), &runner, root, &[], &[])
-        .context("build Native ABI v3 conformance runner")?;
+        .context("build Native ABI v3 conformance runner and Rust fixture")?;
     Ok(())
 }
 
@@ -534,6 +536,9 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         root,
         &dist,
         &release_inputs.join(crate::package_abi_v3_kit::RUNNER),
+        &release_inputs
+            .join("examples")
+            .join(crate::package_abi_v3_kit::rust_fixture_name()),
     )?;
     let kit_name = kit
         .file_name()

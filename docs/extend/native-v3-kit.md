@@ -10,7 +10,9 @@ or another language with C ABI support.
 
 The packaged runner executes a shared conformance profile against a compiled
 library. The workspace runs that profile against both the C protojson peer
-and a Rust protobuf peer.
+and a Rust protobuf peer. Both prebuilt peers ship in the kit so the
+[compatibility matrix](native-abi-compatibility.md#run-the-binary-compatibility-matrix)
+can run them on later hosts.
 
 ## Usage
 
@@ -43,7 +45,13 @@ child process. Use libraries you trust.
 | `hya_bundle.h` | Native ABI major 3 entry symbol `hya_v3_entry`, host and bundle tables, status codes, attachment descriptors, and `hya_v3_conduit_*` operations. |
 | `proto/hya/native/v3/` | Native v3 protobuf schemas, stable interface and method IDs, interface revisions, and the descriptor lock. |
 | `conformance.c` | C11 implementation of the profile. It uses the adjacent header and the system C and POSIX threading libraries. |
-| `hya-abi-v3-conformance` | Target executable accepting one compiled library path. It prints `ABI v3 conformance passed` and exits zero on success. Failure prints a diagnostic and exits nonzero. |
+| `conformance-c.so` and `conformance-rust.so` | Target-specific prebuilt protojson and protobuf reference peers. On macOS the suffix is `.dylib`. |
+| `hya-abi-v3-conformance` | Target executable accepting `[--host-profile PROFILE] <CDYLIB>`. It prints `ABI v3 conformance passed` and exits zero on success. Failure prints a diagnostic and exits nonzero. See the [host profiles](native-abi-compatibility.md#interface-definitions). |
+
+Release tooling uses `cargo run -p xtask -- package-abi-v3-kit --out DIR --runner PATH --rust-fixture PATH`.
+The two paths identify the target-built runner and Rust reference library.
+The packager compiles the C reference library with `cc` and writes the kit to
+`DIR`.
 
 The filename uses the release's aggregate ABI SemVer. Check
 `HYA_V3_ABI_MAJOR` in the header and negotiate service interface revisions with
@@ -80,7 +88,7 @@ wait has a five-second deadline and the whole child run has a 15-second limit.
   `hya.native.v3.bundle.Service` (ID 101, handle `18446744073709551615`) and
   `hya.conformance.Stream` (ID 4096, revision 1). Register the tool schema
   named `conformance`. Handles are nonzero. `Negotiate` rejects a missing
-  SessionStore grant and accepts a revision 1 grant.
+  SessionStore grant and accepts a grant at or above the declared revision.
 - `Service.Start`, `Health`, `Stop`, `CancelSession`, and `WaitSessionIdle`
   use `bundle.proto`. Health is true after Start and false after Stop.
   Cancelling session `idle` returns `signalled: false`, and waiting on it
@@ -116,4 +124,9 @@ Use lossless ordered conduits, record kind 1, and session ID 1. The batch
 contains sequence `18446744073709551614` with bytes `ff 00 c0` in a slab
 range starting at offset 1, followed by sequence `18446744073709551615` with
 no payload. The runner checks the same allocation address before transfer
-and after drain in both directions.
+and after drain in both directions. Under the `v3.0-prefix` profile, methods
+3 and 4 return `UNIMPLEMENTED` when the host table lacks the batch slots.
+
+Reference peers that declare CatalogReader revision 2 as optional also expose
+method 7 on interface 4096. It takes `bundle.ExportRef` and returns `Empty`
+when that revision is granted or `UNIMPLEMENTED` otherwise.

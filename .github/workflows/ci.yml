@@ -40,7 +40,7 @@ env:
 
 # On-demand CI:
 # - `changes` classifies modified paths into `rust`, `frontend`, `build_bin`,
-#   `tui`, and `docs` scopes (asymmetric: backend changes keep `tui`
+#   `tui`, `docs`, and `abi_v3` scopes (asymmetric: backend changes keep `tui`
 #   integration; cross-boundary contract/adapter changes run both Rust and
 #   Frontend; pure `public/` and `docs/` edits run only `docs` and skip all
 #   code builds).
@@ -58,6 +58,7 @@ jobs:
       build_bin: ${{ steps.filter.outputs.build_bin }}
       tui: ${{ steps.filter.outputs.tui }}
       docs: ${{ steps.filter.outputs.docs }}
+      abi_v3: ${{ steps.filter.outputs.abi_v3 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +75,38 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           DISPATCH_SCOPE: ${{ inputs.scope || 'all' }}
         run: python3 .github/scripts/ci_changes.py
+
+  abi-v3-matrix:
+    needs: changes
+    if: ${{ needs.changes.outputs.abi_v3 == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned and MSRV Rust
+        run: |
+          pinned="$(awk -F '"' '/^channel =/{print $2; exit}' rust-toolchain.toml)"
+          rustup toolchain install "$pinned" 1.91.0 --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Fetch locked matrix dependencies
+        run: bash .github/scripts/abi-v3-matrix.sh --fetch-deps
+      - name: Seeded backward, restricted forward, and cross-compiler checks
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash .github/scripts/abi-v3-matrix.sh --cross-compiler
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: target/abi-v3-matrix/releases
+          key: abi-v3-kits-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: abi-v3-kits-x64-
+      - name: Published ABI v3 kit compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/abi-v3-release-matrix.py --target x86_64-unknown-linux-gnu
 
   lint:
     needs: changes
@@ -389,6 +422,7 @@ jobs:
     if: ${{ always() && !cancelled() }}
     needs:
       - changes
+      - abi-v3-matrix
       - lint
       - build-bin
       - test

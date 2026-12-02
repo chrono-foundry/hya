@@ -90,7 +90,25 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-native-v3-wire/include/hya_bundle.h",
         ]:
             with self.subTest(path=path):
-                self.assertEqual(classify_paths([path]), ScopeResult(rust=True, frontend=True))
+                self.assertEqual(classify_paths([path]), ScopeResult(rust=True, frontend=True, abi_v3=True))
+
+    def test_native_abi_matrix_paths(self) -> None:
+        for path in [
+            "crates/hya-tool-loader/src/v3/conduit/abi.rs",
+            "crates/hya-bundle-sdk/src/test_host/conduits.rs",
+            "crates/hya-native-v3-wire/src/ffi.rs",
+            "crates/hya-app/src/native_v3.rs",
+            ".github/scripts/abi-v3-matrix.sh",
+            ".github/scripts/abi-v3-release-matrix.py",
+            ".github/workflows/release.yml",
+            "crates/xtask/src/package_abi_v3_kit.rs",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+        ]:
+            with self.subTest(path=path):
+                self.assertTrue(classify_paths([path]).abi_v3)
+        self.assertFalse(classify_paths(["docs/extend/native-abi-compatibility.md"]).abi_v3)
+        self.assertFalse(classify_paths(["crates/hya-store/src/lib.rs"]).abi_v3)
 
     def test_native_code_mode_triggers_rust_scope(self) -> None:
         res = classify_paths(["crates/hya-code-mode/src/lib.rs"])

@@ -5,16 +5,32 @@ fn main() -> std::process::ExitCode {
     use std::ffi::OsStr;
     use std::path::Path;
 
-    use hya_tool_loader::conformance;
+    use hya_tool_loader::conformance::{self, HostProfile};
+
+    const USAGE: &str = "Usage: hya-abi-v3-conformance [--host-profile full|additive|v3.0-prefix|missing-required] <CDYLIB>";
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [path] if path == "--help" => {
-            println!("Usage: hya-abi-v3-conformance <CDYLIB>");
+            println!("{USAGE}");
             return std::process::ExitCode::SUCCESS;
         }
-        [worker, path] if worker == OsStr::new("--worker") => {
-            return match conformance::run_worker(Path::new(path)) {
+        [path] => conformance::verify(&["--worker"], Path::new(path)),
+        [flag, profile, path] if flag == "--host-profile" => {
+            let profile = profile.to_str().unwrap_or_default();
+            HostProfile::parse(profile)
+                .and_then(|_| conformance::verify(&["--worker", profile], Path::new(path)))
+        }
+        [worker, rest @ ..] if worker == OsStr::new("--worker") => {
+            let result = match rest {
+                [path] => conformance::run_worker(Path::new(path)),
+                [profile, path] => HostProfile::parse(profile.to_str().unwrap_or_default())
+                    .and_then(|profile| {
+                        conformance::run_worker_with_profile(Path::new(path), profile)
+                    }),
+                _ => Err(USAGE.into()),
+            };
+            return match result {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
@@ -22,8 +38,7 @@ fn main() -> std::process::ExitCode {
                 }
             };
         }
-        [path] => conformance::verify(&["--worker"], Path::new(path)),
-        _ => Err("usage: hya-abi-v3-conformance <CDYLIB>".into()),
+        _ => Err(USAGE.into()),
     };
     match result {
         Ok(()) => {

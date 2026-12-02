@@ -15,7 +15,7 @@ static const uint8_t conduit_bytes[] = {0xff, 0, 0xc0};
 enum fault {
     CLEAN, DOUBLE_COMPLETE, LATE_FRAME, OVER_CREDIT, DOUBLE_RELEASE,
     INVALID_RELEASE, UNDECLARED, UNGRANTED, FOREIGN_FREE, MISSING_TERMINAL,
-    BLOCKING_INVOKE, BORROWED_OUTPUT, NO_HANDLE_RELEASE, NONEMPTY_TERMINAL
+    BLOCKING_INVOKE, BORROWED_OUTPUT, NO_HANDLE_RELEASE, NONEMPTY_TERMINAL, MISSING_CALL
 };
 #ifndef CONFORMANCE_FAULT
 #define CONFORMANCE_FAULT CLEAN
@@ -95,17 +95,27 @@ static hya_v3_bytes_t field(hya_v3_bytes_t object, const char *key) {
     return (hya_v3_bytes_t){0};
 }
 
-static int granted_session_store(hya_v3_bytes_t request) {
+#define STRINGIFY_VALUE(n) #n
+#define STRINGIFY(n) STRINGIFY_VALUE(n)
+#ifndef CONFORMANCE_SESSION_MIN_REVISION
+#define CONFORMANCE_SESSION_MIN_REVISION 1
+#endif
+#define CATALOG_READER "hya.native.v3.host.CatalogReader"
+
+static int has_grant(hya_v3_bytes_t request, const char *name, const char *id, unsigned minimum) {
     hya_v3_bytes_t grants = field(request, "\"granted\"");
     if (!grants.len) return 0;
     struct json json = {grants.ptr, grants.ptr + grants.len};
     if (!take(&json, '[')) return 0;
     do {
         hya_v3_bytes_t grant = value(&json);
-        if (equal(field(grant, "\"interface\""), "\"" SESSION_STORE "\"") &&
-            equal(field(grant, "\"interfaceId\""), "1") &&
-            equal(field(grant, "\"revision\""), "1"))
-            return 1;
+        hya_v3_bytes_t revision = field(grant, "\"revision\"");
+        if (equal(field(grant, "\"interface\""), name) &&
+            equal(field(grant, "\"interfaceId\""), id) && revision.len && revision.len <= 10) {
+            char decimal[11] = {0};
+            memcpy(decimal, revision.ptr, revision.len);
+            if (strtoul(decimal, NULL, 10) >= minimum) return 1;
+        }
     } while (take(&json, ','));
     return 0;
 }
@@ -113,8 +123,8 @@ static int granted_session_store(hya_v3_bytes_t request) {
 static const char describe[] =
     "{\"bundleId\":\"test/conformance-c\",\"bundleVersion\":\"1.0.0\",\"sdk\":\"C11\","
     "\"encodings\":[\"ENCODING_PROTOJSON\"],\"concurrency\":\"CONCURRENCY_CONCURRENT\","
-    "\"requires\":[{\"interface\":\"" SESSION_STORE "\",\"minRevision\":1}],"
-    "\"optional\":[{\"interface\":\"hya.native.v3.host.CatalogReader\",\"minRevision\":1}],"
+    "\"requires\":[{\"interface\":\"" SESSION_STORE "\",\"minRevision\":" STRINGIFY(CONFORMANCE_SESSION_MIN_REVISION) "}],"
+    "\"optional\":[{\"interface\":\"" CATALOG_READER "\",\"minRevision\":2}],"
     "\"exports\":[{\"interface\":\"hya.native.v3.bundle.Service\",\"interfaceId\":101,"
         "\"revision\":1,\"handle\":" SERVICE_HANDLE "},"
         "{\"interface\":\"hya.conformance.Stream\",\"interfaceId\":4096,\"revision\":1,\"handle\":\"3\"}],"
@@ -145,6 +155,7 @@ struct peer {
     uint64_t next_reverse_id;
     int cancelled;
     int negotiated;
+    int catalog_available;
     int started;
     int worker_started;
     int finishing;
@@ -361,6 +372,9 @@ static void conduit_notify(void *opaque, hya_v3_handle_t id, uint32_t edge) {
 static uint32_t exercise_conduit(struct peer *peer, const hya_v3_call_header_t *header,
                                  char *response, size_t capacity) {
     const hya_v3_host_table_t *host = peer->host;
+    if (!HYA_V3_HAS_FIELD(host, hya_v3_host_table_t, conduit_drain_batch) ||
+        !host->conduit_open_batch || !host->conduit_push_batch || !host->conduit_drain_batch)
+        return HYA_V3_STATUS_UNIMPLEMENTED;
     hya_v3_handle_t id = 0;
     uint32_t status;
     if (header->method_id <= 4) {
@@ -444,8 +458,9 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
             code = HYA_V3_STATUS_OK;
             response = TEXT(describe);
         } else if (header->method_id == HYA_V3_HANDSHAKE_NEGOTIATE) {
-            peer->negotiated = granted_session_store(header->request) &&
+            peer->negotiated = has_grant(header->request, "\"" SESSION_STORE "\"", "1", CONFORMANCE_SESSION_MIN_REVISION) &&
                 equal(field(header->request, "\"encoding\""), "\"ENCODING_PROTOJSON\"");
+            peer->catalog_available = has_grant(header->request, "\"" CATALOG_READER "\"", "6", 2);
             code = peer->negotiated ? HYA_V3_STATUS_OK : HYA_V3_STATUS_FAILED_PRECONDITION;
         }
         break;
@@ -479,7 +494,7 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
     case HYA_V3_INTERFACE_TOOL:
     case STREAM_INTERFACE: {
         int stream = header->interface_id == STREAM_INTERFACE;
-        if (stream && header->method_id >= 2 && header->method_id <= 6) {
+        if (stream && header->method_id >= 2 && header->method_id <= 7) {
             if (!peer->started || (peer->released & (1U << 3))) {
                 code = HYA_V3_STATUS_FAILED_PRECONDITION;
             } else if (header->method_id == 2) {
@@ -493,6 +508,8 @@ static void invoke(void *opaque, const hya_v3_call_header_t *header,
                                     "\"expiresAtMillis\":\"-9223372036854775808\",\"futureField\":[true]}");
                     code = HYA_V3_STATUS_OK;
                 }
+            } else if (header->method_id == 7) {
+                code = peer->catalog_available ? HYA_V3_STATUS_OK : HYA_V3_STATUS_UNIMPLEMENTED;
             } else {
                 code = exercise_conduit(peer, header, conduit_reply, sizeof(conduit_reply));
                 if (code == HYA_V3_STATUS_OK && header->method_id <= 4)
@@ -617,7 +634,7 @@ uint32_t hya_v3_entry(const hya_v3_host_table_t *host, hya_v3_bundle_table_t *bu
     bundle->abi_major = HYA_V3_ABI_MAJOR;
     bundle->bootstrap_encoding = HYA_V3_ENCODING_PROTOJSON;
     bundle->ctx = peer;
-    bundle->call = call;
+    bundle->call = CONFORMANCE_FAULT == MISSING_CALL ? NULL : call;
     bundle->cancel = cancel_call;
     bundle->conduit_notify = conduit_notify;
 #define SET(field, fn) \

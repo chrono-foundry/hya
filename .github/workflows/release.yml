@@ -99,9 +99,9 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
           cargo build --locked -p xtask --target "$TARGET"
-      - name: Build target ABI v3 conformance runner
+      - name: Build target ABI v3 conformance runner and Rust fixture
         if: github.ref_type == 'tag'
-        run: cargo build --release --locked -p hya-tool-loader --bin hya-abi-v3-conformance --target "$TARGET"
+        run: cargo build --release --locked -p hya-tool-loader --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
       - name: Package release assets
         if: github.ref_type == 'tag'
         shell: bash
@@ -110,8 +110,11 @@ jobs:
           export COPYFILE_DISABLE=1
           rm -rf dist
           mkdir -p dist
+          suffix=so
+          if [[ "$TARGET" == *-apple-darwin ]]; then suffix=dylib; fi
           cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-kit --out dist \
-            --runner "target/$TARGET/release/hya-abi-v3-conformance"
+            --runner "target/$TARGET/release/hya-abi-v3-conformance" \
+            --rust-fixture "target/$TARGET/release/examples/libconformance_v3.$suffix"
           cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-sdk --out dist
           package_dir="hya-${VERSION}-${TARGET}"
           cargo run --locked -p xtask --target "$TARGET" -- stage-release \
@@ -229,7 +232,7 @@ jobs:
         with:
           name: release-assets-${{ matrix.target }}
           path: artifacts
-      - name: Compile and run the C fixture from the archive alone
+      - name: Test the C and Rust fixtures from the archive alone
         shell: bash
         run: |
           set -euo pipefail
@@ -238,6 +241,8 @@ jobs:
           cd "$scratch"
           cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
           ./hya-abi-v3-conformance ./conformance.so
+          ./hya-abi-v3-conformance ./conformance-c.*
+          ./hya-abi-v3-conformance ./conformance-rust.*
 
   release:
     name: publish GitHub release
