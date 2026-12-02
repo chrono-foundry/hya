@@ -17,7 +17,7 @@ use super::append_steer_notice;
 use crate::engine::{AgentSpec, SessionEngine};
 use crate::{CreateSession, EventBus};
 
-const BUNDLE: &str = "test/staged";
+pub(super) const BUNDLE: &str = "test/staged";
 
 /// Succeeds unless its input says `{"fail": true}`.
 struct ProbeTool;
@@ -45,10 +45,10 @@ impl Tool for ProbeTool {
 
 /// Stages one event per tool result; its callback records whether the event
 /// was already published, i.e. committed.
-struct StagingHook {
-    host: Arc<dyn HostRuntime>,
-    bus: EventBus,
-    callbacks: Arc<Mutex<Vec<bool>>>,
+pub(super) struct StagingHook {
+    pub(super) host: Arc<dyn HostRuntime>,
+    pub(super) bus: EventBus,
+    pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
 
 #[async_trait]
@@ -108,7 +108,10 @@ impl NativeHook for NoticesProbe {
     }
 }
 
-async fn engine(provider: impl Into<Arc<FakeProvider>>, rules: PermissionRules) -> SessionEngine {
+pub(super) async fn engine(
+    provider: impl Into<Arc<FakeProvider>>,
+    rules: PermissionRules,
+) -> SessionEngine {
     let tools = hya_tool::ToolRegistry::default();
     tools.register(Arc::new(ProbeTool)).unwrap();
     SessionEngine::new(
@@ -120,7 +123,10 @@ async fn engine(provider: impl Into<Arc<FakeProvider>>, rules: PermissionRules) 
     )
 }
 
-async fn root_session(engine: &SessionEngine, agent: &str) -> (hya_proto::SessionId, AgentSpec) {
+pub(super) async fn root_session(
+    engine: &SessionEngine,
+    agent: &str,
+) -> (hya_proto::SessionId, AgentSpec) {
     let agent = AgentSpec {
         name: AgentName::new(agent),
         model: ModelRef::new("fake"),
@@ -189,6 +195,7 @@ async fn staged_extension_events_commit_with_the_tool_result_and_run_callbacks_a
         "staged event must follow its tool result in the same batch: {log:#?}"
     );
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+    assert!(engine.staged_events.lock().unwrap().is_empty());
 }
 
 /// Records the guidance each call's context carries.
@@ -498,6 +505,7 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
         .collect();
     assert_eq!(staged, vec![json!(probe_call)], "{log:#?}");
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+    assert!(engine.staged_events.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]

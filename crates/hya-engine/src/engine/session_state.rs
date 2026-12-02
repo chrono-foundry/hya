@@ -393,6 +393,10 @@ impl SessionEngine {
         self.session_permissions.remove(&removed_sessions);
         super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
         super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);
+        self.tool_completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|session, _| !removed_sessions.contains(session));
         if deleted {
             self.notify_session_lifecycle(session, false).await;
         }

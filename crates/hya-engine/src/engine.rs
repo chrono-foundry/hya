@@ -38,6 +38,7 @@ mod stream_governor;
 mod stream_round;
 mod summary;
 mod text_complete;
+mod tool_completion;
 mod tool_error;
 mod turn;
 mod turn_end;
@@ -162,8 +163,9 @@ pub struct SessionEngine {
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
-    /// Extension events staged by after-hooks of the tool result in flight.
+    /// Extension events staged by each tool call in flight.
     staged_events: host_runtime::StagedEvents,
+    tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
     /// Runtime-owner claim used for durable stop/start records.
     runtime_owner: hya_proto::OwnerRunId,
@@ -206,6 +208,7 @@ impl Clone for SessionEngine {
             session_bundle_hooks: Arc::clone(&self.session_bundle_hooks),
             transient_state: Arc::clone(&self.transient_state),
             staged_events: Arc::clone(&self.staged_events),
+            tool_completion: Arc::clone(&self.tool_completion),
             sidecar_environment: self.sidecar_environment.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
@@ -267,6 +270,7 @@ impl SessionEngine {
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
+            tool_completion: Arc::default(),
             sidecar_environment: None,
             runtime_owner,
             turn_gate,
@@ -450,7 +454,7 @@ impl SessionEngine {
     /// ([`hya_runtime_abi::HostSessionStore::stage_extension_event`]).
     ///
     /// # Errors
-    /// Returns `InvalidInput` when `during` has no tool result in its after-hooks.
+    /// Returns `InvalidInput` when the current future has no active call in `during`.
     pub fn stage_extension_event(
         &self,
         during: SessionId,
@@ -469,20 +473,6 @@ impl SessionEngine {
             payload,
             on_commit,
         )
-    }
-
-    /// Accept staged events for `session`'s tool result, returning an RAII
-    /// guard that clears the slot on drop if not explicitly taken.
-    pub(crate) fn open_staged_events(&self, session: SessionId) -> StagedEventsGuard<'_> {
-        self.staged_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session, Vec::new());
-        StagedEventsGuard {
-            staged_events: &self.staged_events,
-            session,
-            taken: false,
-        }
     }
 
     /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
@@ -724,39 +714,6 @@ impl SessionEngine {
     #[must_use]
     pub fn permission_plane(&self) -> &PermissionPlane {
         &self.permission
-    }
-}
-
-/// RAII guard for a session's staged-event slot during `tool.execute.after`.
-///
-/// Dropping the guard without calling [`Self::take`] (e.g. when a turn future
-/// is cancelled mid-hook) automatically removes the slot and drops staged
-/// events and their `on_commit` callbacks.
-pub(crate) struct StagedEventsGuard<'a> {
-    staged_events: &'a host_runtime::StagedEvents,
-    session: SessionId,
-    taken: bool,
-}
-
-impl StagedEventsGuard<'_> {
-    pub(crate) fn take(mut self) -> Vec<host_runtime::StagedEvent> {
-        self.taken = true;
-        self.staged_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.session)
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for StagedEventsGuard<'_> {
-    fn drop(&mut self) {
-        if !self.taken {
-            self.staged_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.session);
-        }
     }
 }
 

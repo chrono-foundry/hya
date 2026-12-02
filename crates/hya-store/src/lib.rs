@@ -1270,30 +1270,41 @@ impl<'a> StoreTransaction<'a> {
     /// Resolves `tx.commit()` and releases the raw-transaction guard inside a spawned task so
     /// cancelling the caller's future never releases the guard while SQLite COMMIT is in flight.
     pub async fn commit(self) -> Result<(), StoreError> {
+        if self.guard.is_none() {
+            self.tx.commit().await?;
+            return Ok(());
+        }
+        self.commit_then(async {}).await
+    }
+
+    /// Submit this transaction and run `on_commit` after SQLite and the warm
+    /// cache reflect the commit. Once submitted, dropping the caller's future
+    /// leaves the commit and its callback running together.
+    ///
+    /// # Errors
+    /// Returns the commit error, or a protocol error if the task fails.
+    pub async fn commit_then<T: Send + 'static>(
+        self,
+        on_commit: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, StoreError> {
         let Self {
             tx,
             committed_events,
-            mut guard,
+            guard,
             ..
         } = self;
-        let Some(guard) = guard.take() else {
-            tx.commit().await?;
-            return Ok(());
-        };
         let handle = tokio::spawn(async move {
-            match tx.commit().await {
-                Ok(()) => {
-                    guard.finish_commit(&committed_events);
-                    Ok(())
-                }
-                Err(error) => {
-                    if guard.resolve_commit(&committed_events).await? {
-                        Ok(())
-                    } else {
-                        Err(StoreError::from(error))
+            match (tx.commit().await, guard) {
+                (Ok(()), Some(guard)) => guard.finish_commit(&committed_events),
+                (Ok(()), None) => {}
+                (Err(error), Some(guard)) => {
+                    if !guard.resolve_commit(&committed_events).await? {
+                        return Err(StoreError::from(error));
                     }
                 }
+                (Err(error), None) => return Err(StoreError::from(error)),
             }
+            Ok(on_commit.await)
         });
         handle.await.map_err(|err| {
             StoreError::from(sqlx::Error::Protocol(format!("commit task failed: {err}")))

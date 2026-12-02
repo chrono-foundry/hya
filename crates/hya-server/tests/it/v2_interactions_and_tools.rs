@@ -1460,3 +1460,109 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct NestedRead;
+
+#[async_trait]
+impl hya_tool::Tool for NestedRead {
+    fn name(&self) -> &str {
+        "nested_read"
+    }
+
+    fn schema(&self) -> hya_proto::ToolSchema {
+        hya_proto::ToolSchema {
+            name: self.name().into(),
+            description: "Read a file through the nested tool plane".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &hya_tool::ToolCtx,
+        input: Value,
+    ) -> Result<Value, hya_tool::ToolError> {
+        ctx.nested.call("read", input).await
+    }
+}
+
+#[tokio::test]
+async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
+    let dir = support::tempdir("nested-tool-parts");
+    let file = dir.join("nested.txt");
+    std::fs::write(&file, "nested read succeeded").unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "nested_read".into(),
+                input: json!({"path": file}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]);
+    let tools = support::hashline_tools();
+    tools.register(Arc::new(NestedRead)).unwrap();
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        support::test_runtime(tools),
+        PermissionPlane::new(PermissionRules::new(vec![
+            Rule::new(Action::Read, "/**", Mode::Allow),
+            Rule::new(Action::Tool, "nested_read", Mode::Allow),
+        ]))
+        .0,
+        EventBus::default(),
+    ));
+    let app = router(state_of(engine, dir.clone()));
+    let session = create_session(&app, &dir).await;
+    let saw_result = Arc::new(AtomicBool::new(false));
+    let collector = collect_sse(
+        &app,
+        &format!("/v2/sessions/{session}/events/stream"),
+        move |frame| {
+            let state = &frame["event"]["toolStateChanged"];
+            if state["state"] == "TOOL_EXECUTION_STATE_OK" {
+                saw_result.store(true, Ordering::SeqCst);
+            }
+            saw_result.load(Ordering::SeqCst) && frame["event"]["messageFinished"].is_object()
+        },
+    )
+    .await;
+    let turn = start_turn(&app, &session, json!({"prompt": {"text": "Read the file"}})).await;
+    assert_eq!(
+        wait_turn(&app, &session, &turn).await["state"],
+        "TURN_STATE_FINISHED"
+    );
+    let listed = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    let parts: Vec<_> = listed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["parts"].as_array())
+        .flatten()
+        .filter(|part| part["toolCall"].is_object())
+        .collect();
+    assert_eq!(parts.len(), 1);
+    assert!(
+        parts[0]["toolCall"]["outputJson"]
+            .as_str()
+            .unwrap()
+            .contains("nested read succeeded")
+    );
+    let part = id_str(&parts[0]["id"]);
+    let states: Vec<_> = payloads(&collector.await.unwrap())
+        .into_iter()
+        .filter_map(|(kind, data, _)| (kind == "toolStateChanged").then_some(data))
+        .collect();
+    assert!(
+        states
+            .iter()
+            .any(|state| state["state"] == "TOOL_EXECUTION_STATE_OK")
+    );
+    assert!(
+        states.iter().all(|state| state["part"] == part),
+        "{states:?}"
+    );
+}

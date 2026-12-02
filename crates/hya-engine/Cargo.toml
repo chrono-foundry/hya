@@ -34,6 +34,8 @@ time = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+hya-code-mode = { workspace = true }
+tempfile = "3"
 hya-api = { workspace = true }
 hya-sdk = { workspace = true }
 hya-bundle-prepare = { workspace = true }

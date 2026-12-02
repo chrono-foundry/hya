@@ -15,16 +15,17 @@ use async_trait::async_trait;
 use hya_proto::event::FileStamp;
 use hya_proto::{
     ActorClaim, AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
-    SessionKind, ToolSchema,
+    SessionKind, ToolCallId, ToolSchema,
 };
 use hya_provider::ReasoningEffort;
 use hya_tool::{
-    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource, ToolCtx,
-    ToolError, ToolPermission,
+    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
+    ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use super::tool_completion::ToolHookContext;
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
 use crate::TurnBinding;
 use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
@@ -47,6 +48,7 @@ pub(super) struct TurnNestedTools {
     pub(super) external_dirs: Arc<[PathBuf]>,
     pub(super) workspace: super::roots::SessionWorkspace,
     pub(super) activation_hooks: Option<Arc<HookChain>>,
+    pub(super) after_hooks: Option<Arc<HookChain>>,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
     /// Nested observations to commit with the calling tool's result.
@@ -69,6 +71,7 @@ impl TurnNestedTools {
 
 fn core_error(error: crate::error::CoreError) -> ToolError {
     match error {
+        crate::CoreError::Cancelled => ToolError::Cancelled,
         crate::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
             ToolError::Overloaded(error.to_string())
         }
@@ -114,7 +117,7 @@ impl NestedTools for TurnNestedTools {
             .stream_governor
             .check_leaf(&resolved, self.session, self.depth)
             .inspect_err(|_| self.overloaded.store(true, Ordering::Relaxed))?;
-        let call = self.base.operation.source_tool_call_id();
+        let call = ToolCallId::new();
         let permission = self
             .engine
             .tool_call_permission(
@@ -131,6 +134,7 @@ impl NestedTools for TurnNestedTools {
             authorize_tool_call(&resolved, &input, &permission, self.message, call, false).await?;
         let mut ctx = ToolCtx {
             permission: authorized,
+            operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
         let capture = Box::pin(file_snapshot::FileCapture::full(
@@ -139,7 +143,10 @@ impl NestedTools for TurnNestedTools {
             self.binding.workdir(),
         ))
         .await;
+        let input_for_after = self.after_hooks.as_ref().map(|_| input.clone());
         let mut input = input;
+        let staged_guard = self.engine.open_staged_events(self.session, call);
+        let started = std::time::Instant::now();
         let result = loop {
             self.engine
                 .validate_actor_claim(self.actor_claim.as_ref())
@@ -150,7 +157,7 @@ impl NestedTools for TurnNestedTools {
                 () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
                 result = permission.dispatch(generation, async {
                     let _permit = self.engine.stream_governor.leaf(&resolved, self.session, self.depth)?;
-                    resolved.tool.execute(&ctx, std::mem::take(&mut input)).await
+                    staged_guard.scope(resolved.tool.execute(&ctx, std::mem::take(&mut input))).await
                 }) => result,
             };
             if let Some(result) = result {
@@ -163,29 +170,115 @@ impl NestedTools for TurnNestedTools {
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
-        let (blobs, changed, stamps) = Box::pin(capture.finish(
-            &self.engine.store,
-            self.session,
-            self.message,
-            call,
-            result.as_ref().ok(),
-            (&self.engine.workspace_watches, self.binding.workdir()),
-        ))
-        .await
-        .map_err(core_error)?;
-        if let Some(changed) = changed {
+        let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut capture = Some(capture);
+        // File history still belongs to the outer transcript part.
+        let mut pre_capture = if self.after_hooks.is_none() {
+            Some(
+                Box::pin(
+                    capture
+                        .take()
+                        .unwrap_or_else(|| unreachable!("capture available"))
+                        .finish(
+                            &self.engine.store,
+                            self.session,
+                            self.message,
+                            self.base.operation.source_tool_call_id(),
+                            result.as_ref().ok(),
+                            (&self.engine.workspace_watches, self.binding.workdir()),
+                        ),
+                )
+                .await
+                .map_err(core_error)?,
+            )
+        } else {
+            None
+        };
+        let completion = self
+            .engine
+            .lock_tool_completion(self.session, &ctx.cancel)
+            .await
+            .map_err(core_error)?;
+        let notices = result
+            .as_ref()
+            .map_or(Notices::Allowed, |output| resolved.tool.notices(output));
+        let replacement = match (self.after_hooks.as_deref(), input_for_after) {
+            (Some(hooks), Some(input)) => {
+                ToolHookContext {
+                    session: self.session,
+                    message: self.message,
+                    call,
+                    tool: name,
+                }
+                .apply_tool_execute_after_hooks(
+                    hooks,
+                    &staged_guard,
+                    input,
+                    &result,
+                    time_ms,
+                    // The calling program can discard this output.
+                    false,
+                    &ctx.cancel,
+                )
+                .await
+            }
+            _ => None,
+        };
+        let (blobs, changed, stamps) = match pre_capture.take() {
+            Some(captured) => captured,
+            None => Box::pin(
+                capture
+                    .take()
+                    .unwrap_or_else(|| unreachable!("capture available"))
+                    .finish(
+                        &self.engine.store,
+                        self.session,
+                        self.message,
+                        self.base.operation.source_tool_call_id(),
+                        result.as_ref().ok(),
+                        (&self.engine.workspace_watches, self.binding.workdir()),
+                    ),
+            )
+            .await
+            .map_err(core_error)?,
+        };
+        let events: Vec<_> = changed.into_iter().collect();
+        let cancelled = ctx.cancel.is_cancelled()
+            || self
+                .activation_hooks
+                .as_ref()
+                .is_some_and(|hooks| !hooks.is_healthy());
+        let staged_eligible = result.is_ok() && notices == Notices::Allowed && !cancelled;
+        let result = if cancelled {
+            Err(ToolError::Cancelled)
+        } else {
+            replacement.unwrap_or(result)
+        };
+        let staged = if staged_eligible && result.is_ok() {
+            staged_guard.take()
+        } else {
+            drop(staged_guard);
+            Vec::new()
+        };
+        if !events.is_empty() || !staged.is_empty() {
             self.engine
                 .emit_tool_result_with_staged(
                     self.actor_claim.as_ref(),
                     self.session,
                     ToolResultBatch {
                         blobs,
-                        events: vec![changed],
+                        events,
                         staged: Vec::new(),
                     },
+                    staged,
+                    None,
+                    completion,
+                    &ctx.cancel,
                 )
                 .await
                 .map_err(core_error)?;
+        } else {
+            drop(completion);
         }
         self.stamps
             .lock()
@@ -514,6 +607,7 @@ mod tests {
                 grant_scope: hya_tool::GrantScope::Session(session),
             },
             activation_hooks: None,
+            after_hooks: None,
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),
             base: ToolCtx::new(

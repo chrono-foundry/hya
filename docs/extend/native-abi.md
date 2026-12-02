@@ -403,18 +403,38 @@ borrow before waiting or writing to the key.
 
 ### Staged extension events
 
-A `tool.execute.after` hook can stage an `Event::Extension` that commits in
-the same store transaction as the tool result it runs for. Use it when the
-event must exist only if the result does, such as an inbox acknowledgement for
-mail the hook shows in that result.
+A tool or its `tool.execute.after` hook can stage an `Event::Extension` to
+commit in the same transaction as its result. Use staging when an effect
+depends on delivering the result, such as acknowledging inbox items shown
+in it.
 
-| Interface | Contract | Current consumer |
-| --- | --- | --- |
-| `session_store().stage_extension_event(during: SessionId, target: SessionId, bundle: &str, kind: &str, payload: Value, on_commit: Option<Box<dyn FnOnce() + Send>>)` | Returns `Result<(), HostError>`. `during` is the session whose tool result is in its after-hooks; `target` is the log that receives the event. The event commits only when the tool succeeds and no `wait` acknowledgement owns the result; otherwise the host drops the event and `on_commit`. The host runs each `on_commit` after the commit, in staging order, before the next tool call. Returns `InvalidInput` when `during` has no tool result in its after-hooks, and `Unavailable` on a host without a turn path. | The unread-mail steer hook in `hya/agent-channels` stages `mail_consumed` for the team root and advances the host's mail watermark in `on_commit`. |
+| Interface | Contract |
+| --- | --- |
+| `session_store().stage_extension_event(during: SessionId, target: SessionId, bundle: &str, kind: &str, payload: Value, on_commit: Option<Box<dyn FnOnce() + Send>>)` | Returns `Result<(), HostError>`. `during` identifies the active call's session and `target` identifies the log receiving the event. The host binds the call ID while polling the tool and after-hook futures inline. A detached task or a mismatched `during` receives `InvalidInput`. A host without a turn path may return `Unavailable`. |
 
-For example, a hook stages `("acme/audit", "seen", json!({"call": call}))` for
-`input.session` and returns the result unchanged; the audit event is then
-appended in the same batch as the tool result, or not at all.
+For example, an after-hook can stage bundle `acme/audit`, kind `seen`, and
+payload `json!({"call": input.call})` with both session arguments set to
+`input.session`, then return the result unchanged. The host appends the
+tool result and the audit event in one batch. A cross-session target joins
+the same transaction under the existing bundle authorization rules.
+
+Each tool call, including each tool invoked from `code-mode__run`, has its
+own call ID and staging slot. A nested call can commit extension events
+and file history while its output goes back to JavaScript. The outer call
+owns the transcript part. Steer notices are eligible on the outer result
+because the program may discard a nested result. A nested result that
+withholds notices also discards its staged events and callbacks because it
+may already contain the data it acknowledges.
+
+Bodies can overlap. Each session completes after-hooks, result commit, and
+commit callbacks in sequence. Callbacks run once in staging order after the
+durable commit and before the next after-hook begins. Cancellation or an
+aborted future before commit submission discards the staged events and
+callbacks. The submitted commit task publishes the batch to the live bus and
+offers it to the bounded event observer queue before running its callbacks,
+even if the call future is dropped.
+A failed call, a failed commit, or replacement of a result that withheld
+notices also discards staging.
 
 ### Session trees
 
