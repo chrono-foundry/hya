@@ -29,6 +29,28 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 
 ---
 
+## Grouped approval keys
+
+These keys apply while a grouped permission prompt is visible and the
+composer is empty.
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | Allow for this step / turn / session |
+| `4` | Always allow when eligible |
+| `5` / `Esc` | Deny the group |
+| `6` | Review members individually |
+| `j` / `k` or Down / Up | Move the highlight |
+| `Enter` | Choose the highlighted action |
+| `Space` | Expand or collapse subjects |
+| `x` | Expand subjects or advance a page |
+| `PgUp` / `PgDn` | Scroll long patterns and subjects |
+
+`/approve <interaction id>` allows a group for the current step and
+`/deny <interaction id>` denies that group. See
+[Projects, Permissions & Safety](../guide/projects-and-permissions.md#review-grouped-approvals-and-manage-rules)
+for the grant and response contracts.
+
 ## Slash commands
 
 ### Sessions & Projects
@@ -67,7 +89,7 @@ in the active Project to save limited trust and refresh its catalog.
 | `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/agent [<id>]` | Open the **Agents View** (`Enter` switch, `m` set default model, `t` set default effort) or switch agent directly. |
 | `/permissions [<mode>]` | Open the mode picker or select a mode directly, for example `/permissions plan`. |
-| `/rules` | Open **Saved Rules** from `permissions.toml`. Filter by rule text, bucket, or scope. Press `d` then `Enter` to delete, or `r` to refresh. |
+| `/rules` | Open saved rules and active grants for the selected session. Filter with `/`, refresh with `r`, revoke a grant with `d`, or delete a saved rule with `d` then `Enter`. |
 | `/interactions` | List waiting permission or question prompts across sessions. |
 | `/pending` | Jump straight to the oldest waiting prompt in another session. |
 | `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Command-bar fallbacks for answering interaction prompts by ID. |

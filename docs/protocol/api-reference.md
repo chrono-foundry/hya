@@ -2138,7 +2138,7 @@ A single permission check awaiting approval.
 
 ### `SessionGrant`
 
-An active, process-local grant with session lifetime.
+An active, process-local grant issued by a session.
 
 | Field | Type | Description |
 |---|---|---|
@@ -2147,6 +2147,7 @@ An active, process-local grant with session lifetime.
 | `tool_or_effect` (3) | `string` |  |
 | `pattern` (4) | `string` |  |
 | `remaining_budget` (5) | `optional uint32` |  |
+| `scope` (6) | `ApprovalScope` |  |
 
 ### `ListSessionGrantsRequest`
 
@@ -3378,8 +3379,9 @@ Authentication state of a provider route.
 |---|---|---|
 | `SESSION_GRANT_CHANGE_UNSPECIFIED` | 0 |  |
 | `SESSION_GRANT_CHANGE_CREATED` | 1 |  |
-| `SESSION_GRANT_CHANGE_REVOKED` | 2 |  |
+| `SESSION_GRANT_CHANGE_REVOKED` | 2 | Explicitly revoked or expired at the end of its scope. |
 | `SESSION_GRANT_CHANGE_EXHAUSTED` | 3 |  |
+| `SESSION_GRANT_CHANGE_UPDATED` | 4 | The remaining budget decreased and the grant is still active. |
 
 ### `InteractionType`
 

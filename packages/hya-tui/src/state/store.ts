@@ -53,7 +53,7 @@ import { paneNodes, paneLeaves, defaultPaneLayout, normalizePaneFocus, type Pane
 import { builtinPreset, type TuiStructure } from "../config/presets"
 import type { McpViewState } from "./mcp"
 import { TranscriptOverlay, type OverlayEffect } from "./overlay"
-import { mergeInteractions } from "./prompts"
+import { mergeInteractions, type PromptMemberPage } from "./prompts"
 import { compactionText } from "./format"
 import { defaultMode, modeCycle, modeNotice, type ModeConfirm, type PermissionModeInfo } from "./modes"
 import type { ActivePicker, PickerState } from "./picker"
@@ -204,6 +204,7 @@ export interface AppState {
   /** Text of the `/status` view. */
   readonly statusText: string
   /** Highlighted option of the shown permission/question prompt, for the ask `id`. */
+  readonly promptMemberPage: PromptMemberPage | undefined
   readonly promptSelection: { id: string; index: number } | undefined
   /** The composer holds text (a prompt then leaves its keys to the input). */
   readonly draft: boolean
@@ -386,6 +387,7 @@ function initialState(): StateFields {
     secretEntry: undefined,
     todos: [],
     statusText: "",
+    promptMemberPage: undefined,
     promptSelection: undefined,
     draft: false,
     gitBranch: "",
@@ -842,6 +844,7 @@ export function createAppStore() {
       const selection = state.promptSelection
       return selection?.id === id ? selection.index : 0
     },
+    setPromptMemberPage(page: AppState["promptMemberPage"]): void { set("promptMemberPage", page) },
     setPromptIndex(id: string, index: number): void { set("promptSelection", { id, index }) },
     setDraft(value: boolean): void {
       if (value !== state.draft) set("draft", value)

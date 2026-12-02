@@ -243,7 +243,11 @@ impl SessionEngine {
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
         let runtime_owner = hya_proto::OwnerRunId::new();
-        let turn_gate = Arc::new(turn_gate::TurnGate::new(store.clone()));
+        let session_permissions = Arc::<permissions::SessionPermissions>::default();
+        let turn_gate = Arc::new(turn_gate::TurnGate::new(
+            store.clone(),
+            Arc::clone(&session_permissions.grants),
+        ));
         let artifacts = ArtifactPlane;
         Self {
             workspace_watches: Default::default(),
@@ -259,7 +263,7 @@ impl SessionEngine {
             catalog_refresh: None,
             scope_cache: Arc::new(scope_binding::ScopeCache::new()),
             permission,
-            session_permissions: Arc::default(),
+            session_permissions,
             interaction,
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),

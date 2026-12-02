@@ -348,6 +348,7 @@ fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
                 SessionGrantChangeKind::Created => pb::SessionGrantChange::Created,
                 SessionGrantChangeKind::Revoked => pb::SessionGrantChange::Revoked,
                 SessionGrantChangeKind::Exhausted => pb::SessionGrantChange::Exhausted,
+                SessionGrantChangeKind::Updated => pb::SessionGrantChange::Updated,
             };
             (
                 event.session.to_string(),

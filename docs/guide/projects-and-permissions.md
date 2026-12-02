@@ -139,13 +139,51 @@ matches the whole operation, and `*` matches any sequence of characters.
 See the [configuration reference](../reference/configuration.md#user-local-permissions-and-project-trust)
 for field types, file selection, and preset merging.
 
-## Answer prompts and manage saved rules
+## Review grouped approvals and manage rules
 
-In a permission prompt, press `1` for **Allow once**, `2` for **Always
-allow**, or `3` or `Esc` to deny. **Always allow** saves a concrete rule
-in the user-wide or Project `allow` list. Use `/rules` to inspect rules
-by text, bucket, and scope, `d` then `Enter` to delete one, or `r` to
-refresh.
+When pending calls share a normalized permission pattern and effect class, the
+TUI and WebUI ask about the group together. The prompt shows the tool, exact
+pattern, effect class, total call count and a short sample of distinct subjects.
+For example, a batch of `echo preview 1` and `echo preview 2` shares the
+`echo preview *` pattern. Press `Space` to open or collapse the member list,
+and `x` to open it or advance to the next page. Use `PgUp` and `PgDn` to
+inspect wrapped patterns and subjects. Leave the composer empty to
+use these keys or answer the prompt.
+
+| Key | Choice | Lifetime or action |
+| --- | --- | --- |
+| `1` | Allow for this step | The current batch of tool calls |
+| `2` | Allow for this turn | The current user turn, including later tool steps |
+| `3` | Allow for this session | The active session on the running daemon |
+| `4` | Always allow | A persisted allow rule in `permissions.toml`, when offered |
+| `5` | Deny group | Reject every waiting member of this group |
+| `6` | Review individually | Replace the group with individual prompts |
+
+Use `j`/`k` or the arrow keys to move, `Enter` to choose, and `Esc` to deny
+the group. The initial highlight is **Allow for this step**, including
+irreversible, external-directory, and external-network prompts. For an
+individual prompt, select **Allow once**, **Always allow** when offered, or
+**Deny**. The displayed digits reflect the choices available.
+
+Open `/rules` to see active grants issued by the current session alongside
+saved user and Project rules. A grant row shows its scope, normalized pattern,
+and remaining uses or **unlimited**. Select a grant and press `d` to revoke it
+immediately. Revocation takes effect for calls that have yet to start. Select
+a saved rule and press `d`, then `Enter` to confirm deletion. Use `/` to filter
+by rule or grant text, `r` to refresh, and `Esc` to leave the view.
+
+The grouped prompt pages `ListInteractionMembers` with `request` and
+`page`, then sends a `RespondInteraction` with a `permissionGroup` response.
+Its `decision` is `PERMISSION_GROUP_DECISION_ALLOW`, `PERMISSION_GROUP_DECISION_DENY_GROUP`,
+or `PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL`. Allow additionally supplies
+an `ApprovalScope`. `/rules` calls `ListSavedRules` and `ListSessionGrants`
+with the selected session for the grant query. `SessionGrant` carries an
+`id`, issuing `session`, `toolOrEffect`, `pattern`, `scope`, and optional
+`remainingBudget` (a `uint32`). Live `SessionGrantChanged` events report
+creation, budget updates, exhaustion, and revocation or expiry.
+`RevokeSessionGrant` takes a `session` and `grant` ID and returns `revoked`
+when it removes an active grant. See the [API reference](../protocol/api-reference.md#interactions)
+for the HTTP paths and gRPC message schemas.
 
 ```sh
 hya permissions add allow 'Bash(git status)' --project .

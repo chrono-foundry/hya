@@ -11,7 +11,7 @@ use hya_tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
 };
 
-/// A change to the active session grants of one session.
+/// A change to the active temporary grants of one session.
 #[derive(Clone, Debug)]
 pub struct SessionGrantChange {
     /// Session that issued the grant.
@@ -24,15 +24,17 @@ pub struct SessionGrantChange {
     pub kind: SessionGrantChangeKind,
 }
 
-/// Lifecycle transition of a session grant.
+/// Lifecycle transition of a temporary grant.
 #[derive(Clone, Copy, Debug)]
 pub enum SessionGrantChangeKind {
     /// A grant was issued.
     Created,
-    /// The grant was revoked or the issuing session was removed.
+    /// The grant was revoked, expired, or its issuing session was removed.
     Revoked,
     /// The last permitted execution charged the grant.
     Exhausted,
+    /// An execution charged one use and the grant still has budget.
+    Updated,
 }
 
 pub(super) struct ScopedGrants {
@@ -45,6 +47,40 @@ impl Default for ScopedGrants {
         Self {
             state: Mutex::default(),
             events: tokio::sync::broadcast::channel(256).0,
+        }
+    }
+}
+
+/// Owns the token used by step and turn grants to check their lifetime.
+pub(super) struct GrantLifetime {
+    token: Option<Arc<()>>,
+    ledger: Weak<ScopedGrants>,
+    session: SessionId,
+}
+
+impl GrantLifetime {
+    pub(super) fn weak(&self) -> Weak<()> {
+        let Some(token) = &self.token else {
+            unreachable!("grant token remains live until drop");
+        };
+        Arc::downgrade(token)
+    }
+}
+
+impl Drop for GrantLifetime {
+    fn drop(&mut self) {
+        if let Some(ledger) = self.ledger.upgrade() {
+            let mut state = ledger.state();
+            drop(self.token.take());
+            if let Some(grants) = state.grants.get_mut(&self.session) {
+                grants.retain(|entry| {
+                    let active = entry.active();
+                    if !active {
+                        ledger.publish(self.session, entry, SessionGrantChangeKind::Revoked);
+                    }
+                    active
+                });
+            }
         }
     }
 }
@@ -81,13 +117,17 @@ impl ScopedGrants {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn begin_step(&self, session: SessionId) -> Arc<()> {
-        let lifetime = Arc::new(());
-        let mut state = self.state();
-        state.steps.insert(session, Arc::downgrade(&lifetime));
-        if let Some(grants) = state.grants.get_mut(&session) {
-            grants.retain(Entry::active);
+    pub(super) fn lifetime(self: &Arc<Self>, session: SessionId) -> GrantLifetime {
+        GrantLifetime {
+            token: Some(Arc::new(())),
+            ledger: Arc::downgrade(self),
+            session,
         }
+    }
+
+    pub(super) fn begin_step(self: &Arc<Self>, session: SessionId) -> GrantLifetime {
+        let lifetime = self.lifetime(session);
+        self.state().steps.insert(session, lifetime.weak());
         lifetime
     }
 
@@ -121,7 +161,6 @@ impl ScopedGrants {
         }
         state.next_id += 1;
         let grants = state.grants.entry(session).or_default();
-        grants.retain(Entry::active);
         self.publish(session, &entry, SessionGrantChangeKind::Created);
         grants.push(entry);
         Some(id)
@@ -214,9 +253,12 @@ impl ScopedGrants {
                     if ids.contains(&entry.id) {
                         if let Some(budget) = &mut entry.grant.remaining_budget {
                             *budget -= 1;
-                            if *budget == 0 {
-                                self.publish(owner, entry, SessionGrantChangeKind::Exhausted);
-                            }
+                            let change = if *budget == 0 {
+                                SessionGrantChangeKind::Exhausted
+                            } else {
+                                SessionGrantChangeKind::Updated
+                            };
+                            self.publish(owner, entry, change);
                         }
                         if entry.grant.scope == ApprovalScope::Call {
                             return false;
@@ -229,14 +271,14 @@ impl ScopedGrants {
         true
     }
 
-    pub(super) fn revoke(&self, session: SessionId, id: GrantId, session_only: bool) -> bool {
+    pub(super) fn revoke(&self, session: SessionId, id: GrantId, include_call: bool) -> bool {
         let mut state = self.state();
         let Some(grants) = state.grants.get_mut(&session) else {
             return false;
         };
         let original = grants.len();
         grants.retain(|entry| {
-            if entry.id != id || session_only && entry.grant.scope != ApprovalScope::Session {
+            if entry.id != id || !include_call && entry.grant.scope == ApprovalScope::Call {
                 return true;
             }
             self.publish(session, entry, SessionGrantChangeKind::Revoked);
@@ -251,7 +293,7 @@ impl ScopedGrants {
             .get(&session)
             .into_iter()
             .flatten()
-            .filter(|entry| entry.grant.scope == ApprovalScope::Session && entry.active())
+            .filter(|entry| entry.grant.scope != ApprovalScope::Call && entry.active())
             .map(|entry| (entry.id, entry.grant.clone()))
             .collect()
     }
@@ -261,7 +303,7 @@ impl ScopedGrants {
     }
 
     fn publish(&self, session: SessionId, entry: &Entry, kind: SessionGrantChangeKind) {
-        if entry.grant.scope == ApprovalScope::Session {
+        if entry.grant.scope != ApprovalScope::Call {
             let _ = self.events.send(SessionGrantChange {
                 session,
                 id: entry.id,
@@ -333,7 +375,7 @@ mod tests {
 
     #[test]
     fn scope_expiry_and_budget_are_enforced_at_start() {
-        let ledger = ScopedGrants::default();
+        let ledger = Arc::new(ScopedGrants::default());
         let session = SessionId::new();
         let call = ToolCallId::new();
         let other = ToolCallId::new();
@@ -405,7 +447,7 @@ mod tests {
 
     #[test]
     fn child_shares_root_budget_only_inside_parent_scope() {
-        let ledger = ScopedGrants::default();
+        let ledger = Arc::new(ScopedGrants::default());
         let root = SessionId::new();
         let child = SessionId::new();
         let base = std::env::temp_dir();
@@ -436,7 +478,7 @@ mod tests {
 
         let step = issue(ApprovalScope::Step, None);
         assert_eq!(selected(child, &in_scope), None);
-        assert!(ledger.revoke(root, step, false));
+        assert!(ledger.revoke(root, step, true));
         for kind in [ApprovalScope::Turn, ApprovalScope::Session] {
             let inherited = issue(kind, None);
             assert_eq!(selected(child, &out_of_scope), None);

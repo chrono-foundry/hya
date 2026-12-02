@@ -5047,7 +5047,7 @@ pub struct ListInteractionMembersResponse {
     #[prost(message, optional, tag = "2")]
     pub page: ::core::option::Option<PageInfo>,
 }
-/// An active, process-local grant with session lifetime.
+/// An active, process-local grant issued by a session.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionGrant {
     #[prost(string, tag = "1")]
@@ -5060,6 +5060,8 @@ pub struct SessionGrant {
     pub pattern: ::prost::alloc::string::String,
     #[prost(uint32, optional, tag = "5")]
     pub remaining_budget: ::core::option::Option<u32>,
+    #[prost(enumeration = "ApprovalScope", tag = "6")]
+    pub scope: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionGrantsRequest {
@@ -7684,8 +7686,11 @@ pub struct SessionGrantChanged {
 pub enum SessionGrantChange {
     Unspecified = 0,
     Created = 1,
+    /// Explicitly revoked or expired at the end of its scope.
     Revoked = 2,
     Exhausted = 3,
+    /// The remaining budget decreased and the grant is still active.
+    Updated = 4,
 }
 impl SessionGrantChange {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7698,6 +7703,7 @@ impl SessionGrantChange {
             Self::Created => "SESSION_GRANT_CHANGE_CREATED",
             Self::Revoked => "SESSION_GRANT_CHANGE_REVOKED",
             Self::Exhausted => "SESSION_GRANT_CHANGE_EXHAUSTED",
+            Self::Updated => "SESSION_GRANT_CHANGE_UPDATED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7707,6 +7713,7 @@ impl SessionGrantChange {
             "SESSION_GRANT_CHANGE_CREATED" => Some(Self::Created),
             "SESSION_GRANT_CHANGE_REVOKED" => Some(Self::Revoked),
             "SESSION_GRANT_CHANGE_EXHAUSTED" => Some(Self::Exhausted),
+            "SESSION_GRANT_CHANGE_UPDATED" => Some(Self::Updated),
             _ => None,
         }
     }

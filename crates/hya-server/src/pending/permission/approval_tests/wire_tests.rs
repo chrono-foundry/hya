@@ -159,8 +159,17 @@ async fn next_notice(stream: &mut Frames) -> Payload {
     }
 }
 
+async fn interaction_notice(stream: &mut Frames) -> Payload {
+    loop {
+        let notice = next_notice(stream).await;
+        if !matches!(&notice, Payload::SessionGrantChanged(_)) {
+            return notice;
+        }
+    }
+}
+
 async fn ask(stream: &mut Frames) -> pb::Interaction {
-    let Payload::PermissionRequested(asked) = next_notice(stream).await else {
+    let Payload::PermissionRequested(asked) = interaction_notice(stream).await else {
         panic!("expected permission request");
     };
     let interaction = asked.interaction.unwrap();
@@ -169,7 +178,7 @@ async fn ask(stream: &mut Frames) -> pb::Interaction {
 }
 
 async fn resolution(stream: &mut Frames, id: &str) {
-    let Payload::InteractionResolved(resolved) = next_notice(stream).await else {
+    let Payload::InteractionResolved(resolved) = interaction_notice(stream).await else {
         panic!("expected interaction resolution");
     };
     assert_eq!(resolved.request, id);
@@ -198,6 +207,8 @@ async fn wire_case(
     let session_text = session.to_string();
     let (mut client, mut stream, stop, task) = connect(app, &session_text, grpc).await;
     let mut created = None;
+    let mut changes = std::collections::VecDeque::new();
+    let observe_lifecycle = scope == Session || matches!(scope, Step | Turn) && budget.is_none();
     let drive = async {
         let interaction = ask(&mut stream).await;
         let group = interaction.group.as_ref().unwrap();
@@ -237,7 +248,7 @@ async fn wire_case(
                 .respond(&interaction, group_reply(decision, scope, budget))
                 .await
         );
-        if scope == Session {
+        if observe_lifecycle {
             let mut resolved = false;
             while !resolved || created.is_none() {
                 match next_notice(&mut stream).await {
@@ -246,12 +257,16 @@ async fn wire_case(
                         resolved = true;
                     }
                     Payload::SessionGrantChanged(event) => {
-                        assert_eq!(event.change, pb::SessionGrantChange::Created as i32);
                         let grant = event.grant.unwrap();
                         assert_eq!(grant.session, session_text);
                         assert_eq!(grant.pattern, group.group_pattern);
-                        assert_eq!(grant.remaining_budget, budget);
-                        created = Some(grant.id);
+                        assert_eq!(grant.scope, scope as i32);
+                        if event.change == pb::SessionGrantChange::Created as i32 {
+                            assert_eq!(grant.remaining_budget, budget);
+                            created = Some(grant.id);
+                        } else {
+                            changes.push_back((event.change, grant));
+                        }
                     }
                     other => panic!("unexpected event {other:?}"),
                 }
@@ -326,26 +341,43 @@ async fn wire_case(
         }
     );
     if let Some(id) = created {
-        if budget == Some(2) {
+        let mut grant_change = async || {
+            if let Some(change) = changes.pop_front() {
+                return change;
+            }
             let Payload::SessionGrantChanged(event) = next_notice(&mut stream).await else {
-                panic!("expected grant exhaustion");
+                panic!("expected grant change");
             };
-            assert_eq!(event.change, pb::SessionGrantChange::Exhausted as i32);
-            let grant = event.grant.unwrap();
-            assert_eq!(grant.id, id);
-            assert_eq!(grant.remaining_budget, Some(0));
-        } else {
+            (event.change, event.grant.unwrap())
+        };
+        if let Some(budget) = budget {
+            for remaining in (budget - 2..budget).rev() {
+                let (change, grant) = grant_change().await;
+                let expected = if remaining == 0 {
+                    pb::SessionGrantChange::Exhausted
+                } else {
+                    pb::SessionGrantChange::Updated
+                };
+                assert_eq!(change, expected as i32);
+                assert_eq!(grant.id, id);
+                assert_eq!(grant.remaining_budget, Some(remaining));
+            }
+        }
+        if scope == Session && budget == Some(3) {
             let grants = client.grants(&session_text).await;
             assert_eq!(grants.len(), 1);
             assert_eq!(grants[0].id, id);
             assert_eq!(grants[0].remaining_budget, Some(1));
             assert!(!client.revoke(&SessionId::new().to_string(), &id).await);
             assert!(client.revoke(&session_text, &id).await);
-            let Payload::SessionGrantChanged(event) = next_notice(&mut stream).await else {
-                panic!("expected grant revocation");
-            };
-            assert_eq!(event.change, pb::SessionGrantChange::Revoked as i32);
-            assert_eq!(event.grant.unwrap(), grants[0]);
+            let (change, grant) = grant_change().await;
+            assert_eq!(change, pb::SessionGrantChange::Revoked as i32);
+            assert_eq!(grant, grants[0]);
+        } else if scope != Session {
+            let (change, grant) = grant_change().await;
+            assert_eq!(change, pb::SessionGrantChange::Revoked as i32);
+            assert_eq!(grant.id, id);
+            assert_eq!(grant.scope, scope as i32);
         }
         assert!(client.grants(&session_text).await.is_empty());
         assert!(!client.revoke(&session_text, &id).await);
@@ -360,7 +392,9 @@ async fn all_group_decisions(grpc: bool) {
         (Allow, Call, Some(1)),
         (Allow, Step, Some(1)),
         (Allow, Step, Some(2)),
+        (Allow, Step, None),
         (Allow, Turn, Some(2)),
+        (Allow, Turn, None),
         (Allow, Session, Some(2)),
         (Allow, Session, Some(3)),
         (Allow, Always, None),
@@ -801,8 +835,9 @@ async fn wire_revocation_reprompts_before_next_matching_dispatch() {
                         panic!("lost live frames");
                     };
                     match event.payload.unwrap() {
-                        Payload::SessionGrantChanged(change) => {
-                            assert_eq!(change.change, pb::SessionGrantChange::Created as i32);
+                        Payload::SessionGrantChanged(change)
+                            if change.change == pb::SessionGrantChange::Created as i32 =>
+                        {
                             grant_id = Some(change.grant.unwrap().id);
                         }
                         Payload::InteractionResolved(resolved) => {
@@ -839,11 +874,17 @@ async fn wire_revocation_reprompts_before_next_matching_dispatch() {
                 assert_eq!(live[0].id, id);
                 assert_eq!(live[0].remaining_budget, Some(1));
                 assert!(client.revoke(&session_text, &id).await);
-                let Payload::SessionGrantChanged(change) = next_notice(&mut stream).await else {
-                    panic!("expected in-flight revocation notice");
-                };
-                assert_eq!(change.change, pb::SessionGrantChange::Revoked as i32);
-                assert_eq!(change.grant.unwrap().id, id);
+                loop {
+                    let Payload::SessionGrantChanged(change) = next_notice(&mut stream).await
+                    else {
+                        panic!("expected in-flight grant change");
+                    };
+                    assert_eq!(change.grant.unwrap().id, id);
+                    if change.change == pb::SessionGrantChange::Revoked as i32 {
+                        break;
+                    }
+                    assert_eq!(change.change, pb::SessionGrantChange::Updated as i32);
+                }
 
                 barrier.notify_one();
                 let next = ask(&mut stream).await;

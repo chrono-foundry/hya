@@ -289,5 +289,11 @@ pub(super) fn session_grant(
         tool_or_effect: grant.tool_or_effect,
         pattern: grant.pattern,
         remaining_budget: grant.remaining_budget,
+        scope: match grant.scope {
+            hya_tool::permission_batch::ApprovalScope::Call => pb::ApprovalScope::Call,
+            hya_tool::permission_batch::ApprovalScope::Step => pb::ApprovalScope::Step,
+            hya_tool::permission_batch::ApprovalScope::Turn => pb::ApprovalScope::Turn,
+            hya_tool::permission_batch::ApprovalScope::Session => pb::ApprovalScope::Session,
+        } as i32,
     }
 }

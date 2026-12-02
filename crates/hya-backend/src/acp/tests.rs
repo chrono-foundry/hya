@@ -636,12 +636,12 @@ async fn refused_delete_keeps_the_open_session_and_active_turn() {
 }
 
 #[tokio::test]
-async fn acp_answers_rotated_file_approvals_once_per_id() {
+async fn acp_answers_individual_and_grouped_approvals_once_per_id() {
     let cwd = std::env::current_dir().unwrap();
     let (streams, mut opened) = mpsc::unbounded_channel();
     let (writes, _) = mpsc::unbounded_channel();
     let (replies, mut answered) = mpsc::unbounded_channel();
-    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let daemon = Arc::new(TabDaemon {
         info: Mutex::new(pb::SessionInfo {
             id: "s".into(),
@@ -673,7 +673,7 @@ async fn acp_answers_rotated_file_approvals_once_per_id() {
                     let completed = completed.clone();
                     async move {
                         tokio::time::sleep(Duration::from_millis(10)).await;
-                        let state = if completed.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+                        let state = if completed.load(std::sync::atomic::Ordering::SeqCst) {
                             pb::TurnState::Finished
                         } else {
                             pb::TurnState::Running
@@ -749,19 +749,49 @@ async fn acp_answers_rotated_file_approvals_once_per_id() {
         role: pb::Role::Assistant as i32,
         ..Default::default()
     }));
-    for index in 0..3 {
+    use pb::ApprovalScope::{Always, Session, Step, Turn};
+    let cases = [
+        ("allow", None, false),
+        ("allow", None, false),
+        ("allow", None, false),
+        ("allow_step", Some(Step), true),
+        ("allow_turn", Some(Turn), true),
+        ("allow_session", Some(Session), true),
+        ("allow_always", Some(Always), true),
+        ("deny_group", None, true),
+        ("allow_always", None, true),
+    ];
+    for (index, (selected, scope, grouped)) in cases.into_iter().enumerate() {
         let id = format!("perm_{index}");
         let call_id = format!("call_{index}");
         let payload = serde_json::from_value(
             json!({"callId":call_id,"always":[],"action":"edit","resource":format!("src/{index}")}),
         )
         .unwrap();
+        let always_eligible = index != cases.len() - 1;
         let interaction = pb::Interaction {
             id: id.clone(),
             session: "s".into(),
             r#type: pb::InteractionType::Permission as i32,
             payload: Some(payload),
             title: "edit".into(),
+            group: grouped.then(|| pb::PermissionGroupInfo {
+                group_pattern: "src/*.rs".into(),
+                effect_class: "workspace_write".into(),
+                member_count: 4,
+                sample_members: ["src/one.rs", "src/one.rs", "src/two.rs"]
+                    .map(|resource| pb::PermissionGroupMember {
+                        resource: resource.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                available_scopes: [Step, Turn, Session]
+                    .into_iter()
+                    .chain(always_eligible.then_some(Always))
+                    .map(|scope| scope as i32)
+                    .collect(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         for _ in 0..2 {
@@ -778,16 +808,46 @@ async fn acp_answers_rotated_file_approvals_once_per_id() {
             assert_ne!(message["id"], 3, "{message}");
         };
         assert_eq!(request["params"]["toolCall"]["toolCallId"], call_id);
-        assert_eq!(
-            request["params"]["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|option| option["optionId"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["allow", "deny"]
-        );
-        let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}});
+        let options: Vec<_> = request["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| {
+                (
+                    option["optionId"].as_str().unwrap(),
+                    option["kind"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        if grouped {
+            let mut expected = vec![
+                ("allow_step", "allow_once"),
+                ("allow_turn", "allow_once"),
+                ("allow_session", "allow_once"),
+            ];
+            if always_eligible {
+                expected.push(("allow_always", "allow_always"));
+            }
+            expected.push(("deny_group", "reject_once"));
+            assert_eq!(options, expected);
+            assert_eq!(
+                request["params"]["toolCall"]["title"],
+                "edit · 4 calls · src/*.rs · Subjects: src/one.rs, src/two.rs"
+            );
+            for (index, label) in [
+                "Allow for this step",
+                "Allow for this turn",
+                "Allow for this session",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(request["params"]["options"][index]["name"], label);
+            }
+        } else {
+            assert_eq!(options, [("allow", "allow_once"), ("deny", "reject_once")]);
+        }
+        let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":selected}}});
         editor
             .tx
             .unbounded_send(TransportFrame::Single(
@@ -799,15 +859,26 @@ async fn acp_answers_rotated_file_approvals_once_per_id() {
             .unwrap()
             .unwrap();
         assert_eq!(actual, id);
-        let Some(pb::respond_interaction_request::Response::Permission(permission)) =
-            reply.response
-        else {
-            panic!("expected permission reply")
+        use pb::respond_interaction_request::Response;
+        let expected = if grouped {
+            Response::PermissionGroup(pb::PermissionGroupResponse {
+                decision: if scope.is_some() {
+                    pb::PermissionGroupDecision::Allow
+                } else {
+                    pb::PermissionGroupDecision::DenyGroup
+                } as i32,
+                scope: scope.map_or(0, |scope| scope as i32),
+                budget: None,
+            })
+        } else {
+            Response::Permission(pb::PermissionResponse {
+                allowed: true,
+                persist: false,
+            })
         };
-        assert!(permission.allowed);
-        assert!(!permission.persist);
+        assert_eq!(reply.response, Some(expected));
     }
-    completed.store(3, std::sync::atomic::Ordering::SeqCst);
+    completed.store(true, std::sync::atomic::Ordering::SeqCst);
     loop {
         let message = next(&mut editor).await;
         assert_ne!(message["method"], "session/request_permission");

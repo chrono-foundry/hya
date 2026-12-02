@@ -26934,6 +26934,9 @@ impl serde::Serialize for SessionGrant {
         if self.remaining_budget.is_some() {
             len += 1;
         }
+        if self.scope != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SessionGrant", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -26949,6 +26952,11 @@ impl serde::Serialize for SessionGrant {
         }
         if let Some(v) = self.remaining_budget.as_ref() {
             struct_ser.serialize_field("remainingBudget", v)?;
+        }
+        if self.scope != 0 {
+            let v = ApprovalScope::try_from(self.scope)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.scope)))?;
+            struct_ser.serialize_field("scope", &v)?;
         }
         struct_ser.end()
     }
@@ -26967,6 +26975,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
             "pattern",
             "remaining_budget",
             "remainingBudget",
+            "scope",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -26976,6 +26985,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
             ToolOrEffect,
             Pattern,
             RemainingBudget,
+            Scope,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -27002,6 +27012,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
                             "toolOrEffect" | "tool_or_effect" => Ok(GeneratedField::ToolOrEffect),
                             "pattern" => Ok(GeneratedField::Pattern),
                             "remainingBudget" | "remaining_budget" => Ok(GeneratedField::RemainingBudget),
+                            "scope" => Ok(GeneratedField::Scope),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -27026,6 +27037,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
                 let mut tool_or_effect__ = None;
                 let mut pattern__ = None;
                 let mut remaining_budget__ = None;
+                let mut scope__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -27060,6 +27072,12 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::Scope => {
+                            if scope__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scope"));
+                            }
+                            scope__ = Some(map_.next_value::<ApprovalScope>()? as i32);
+                        }
                     }
                 }
                 Ok(SessionGrant {
@@ -27068,6 +27086,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrant {
                     tool_or_effect: tool_or_effect__.unwrap_or_default(),
                     pattern: pattern__.unwrap_or_default(),
                     remaining_budget: remaining_budget__,
+                    scope: scope__.unwrap_or_default(),
                 })
             }
         }
@@ -27085,6 +27104,7 @@ impl serde::Serialize for SessionGrantChange {
             Self::Created => "SESSION_GRANT_CHANGE_CREATED",
             Self::Revoked => "SESSION_GRANT_CHANGE_REVOKED",
             Self::Exhausted => "SESSION_GRANT_CHANGE_EXHAUSTED",
+            Self::Updated => "SESSION_GRANT_CHANGE_UPDATED",
         };
         serializer.serialize_str(variant)
     }
@@ -27100,6 +27120,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrantChange {
             "SESSION_GRANT_CHANGE_CREATED",
             "SESSION_GRANT_CHANGE_REVOKED",
             "SESSION_GRANT_CHANGE_EXHAUSTED",
+            "SESSION_GRANT_CHANGE_UPDATED",
         ];
 
         struct GeneratedVisitor;
@@ -27144,6 +27165,7 @@ impl<'de> serde::Deserialize<'de> for SessionGrantChange {
                     "SESSION_GRANT_CHANGE_CREATED" => Ok(SessionGrantChange::Created),
                     "SESSION_GRANT_CHANGE_REVOKED" => Ok(SessionGrantChange::Revoked),
                     "SESSION_GRANT_CHANGE_EXHAUSTED" => Ok(SessionGrantChange::Exhausted),
+                    "SESSION_GRANT_CHANGE_UPDATED" => Ok(SessionGrantChange::Updated),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }

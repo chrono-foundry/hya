@@ -105,7 +105,7 @@ export const catalogCommands: CommandSpec[] = [
   },
   {
     name: "/rules",
-    description: "Open the Saved Rules view: saved permission decisions, delete",
+    description: "Inspect saved permission rules and revoke active grants",
     run: ({ actions }) => { actions.openRules() },
   },
 ]

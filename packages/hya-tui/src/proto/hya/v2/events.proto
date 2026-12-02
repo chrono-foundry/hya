@@ -492,8 +492,11 @@ message CompactionApplied {
 enum SessionGrantChange {
   SESSION_GRANT_CHANGE_UNSPECIFIED = 0;
   SESSION_GRANT_CHANGE_CREATED = 1;
+  // Explicitly revoked or expired at the end of its scope.
   SESSION_GRANT_CHANGE_REVOKED = 2;
   SESSION_GRANT_CHANGE_EXHAUSTED = 3;
+  // The remaining budget decreased and the grant is still active.
+  SESSION_GRANT_CHANGE_UPDATED = 4;
 }
 
 message SessionGrantChanged {

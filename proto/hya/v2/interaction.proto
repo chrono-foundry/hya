@@ -263,13 +263,14 @@ message ListInteractionMembersResponse {
   PageInfo page = 2;
 }
 
-// An active, process-local grant with session lifetime.
+// An active, process-local grant issued by a session.
 message SessionGrant {
   string id = 1;
   string session = 2;
   string tool_or_effect = 3;
   string pattern = 4;
   optional uint32 remaining_budget = 5;
+  ApprovalScope scope = 6;
 }
 
 message ListSessionGrantsRequest {

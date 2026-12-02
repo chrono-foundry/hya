@@ -16,6 +16,7 @@ export interface UiHandles {
   paneBounds?: Map<string, () => Rect>
   invalidateLayout?: () => void
   transcript?: TranscriptScroller
+  pageApprovalDetails?: (direction: -1 | 1) => boolean
   /** Scroll actions of read-only workspace panes, keyed by stable pane id. */
   panes?: Map<string, DiffScroller>
   /** Scroll actions of mounted subagent viewers, keyed by their pane id; the selector drives them. */

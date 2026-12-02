@@ -69,7 +69,7 @@ pub(super) struct ToolState {
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
     step: PreparedStep,
-    step_lifetime: Option<Arc<()>>,
+    step_lifetime: Option<super::super::scoped_grants::GrantLifetime>,
 }
 
 #[derive(Default)]

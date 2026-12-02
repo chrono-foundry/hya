@@ -234,6 +234,7 @@ export interface SessionGrant {
   toolOrEffect: string
   pattern?: string
   remainingBudget?: number
+  scope?: ApprovalScope
 }
 
 export interface ModelSummary {
@@ -563,7 +564,7 @@ export interface StreamEvent {
   permissionRequested?: { interaction?: Interaction }
   questionRequested?: { interaction?: Interaction }
   interactionResolved?: { request?: string }
-  sessionGrantChanged?: { grant?: SessionGrant; change?: "SESSION_GRANT_CHANGE_CREATED" | "SESSION_GRANT_CHANGE_REVOKED" | "SESSION_GRANT_CHANGE_EXHAUSTED" }
+  sessionGrantChanged?: { grant?: SessionGrant; change?: "SESSION_GRANT_CHANGE_CREATED" | "SESSION_GRANT_CHANGE_REVOKED" | "SESSION_GRANT_CHANGE_EXHAUSTED" | "SESSION_GRANT_CHANGE_UPDATED" }
   /** Session metadata changed; `permissionMode` is set (root session only) when the tree's mode changed. `busy` (live-only, seq 0) mirrors `SessionInfo.busy` and is carried on root sessions' global-stream frames only (`docs/protocol/README.md` "Session list push"). */
   sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }
   /** A root session was created (also a fork); global-stream only, durable (`docs/protocol/README.md` "Session list push"). */
@@ -1163,6 +1164,14 @@ export class HyaClient {
     return this.listAll("/v2/permissions/rules", "rules", `&directory=${encodeURIComponent(this.directory)}`)
   }
 
+  async listSessionGrants(session: string): Promise<SessionGrant[]> {
+    return this.listAll("/v2/permissions/grants", "grants", `&session=${encodeURIComponent(session)}`)
+  }
+
+  async revokeSessionGrant(session: string, id: string, signal?: AbortSignal): Promise<{ revoked?: boolean }> {
+    return this.request("DELETE", `/v2/permissions/grants/${encodeURIComponent(id)}?session=${encodeURIComponent(session)}`, undefined, signal)
+  }
+
   /** `DeleteSavedRule` (`DELETE /v2/permissions/rules/{rule}`). */
   async deleteSavedRule(id: string, signal?: AbortSignal): Promise<void> {
     await this.request("DELETE", `/v2/permissions/rules/${encodeURIComponent(id)}?directory=${encodeURIComponent(this.directory)}`, undefined, signal)
@@ -1330,6 +1339,11 @@ export class HyaClient {
   /** `RespondInteraction` with one response kind (state/prompts.ts `respondBody`). */
   async respondInteraction(id: string, body: RespondBody): Promise<{ applied?: boolean }> {
     return this.request("POST", `/v2/interactions/${encodeURIComponent(id)}/respond`, body)
+  }
+
+  async listInteractionMembers(id: string, limit: number, cursor?: string): Promise<{ members?: PermissionGroupMember[]; page?: PageInfo }> {
+    const at = cursor ? `&page.cursor=${encodeURIComponent(cursor)}` : ""
+    return this.request("GET", `/v2/interactions/${encodeURIComponent(id)}/members?page.limit=${limit}${at}`)
   }
 
   async respondPermission(id: string, allowed: boolean): Promise<unknown> {

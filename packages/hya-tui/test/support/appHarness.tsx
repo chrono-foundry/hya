@@ -767,6 +767,7 @@ export class FakeBackend {
     }
 
     // Saved rules
+    if (method === "GET" && pathname === "/v2/permissions/grants") return jsonResponse({ grants: [] })
     if (method === "GET" && pathname === "/v2/permissions/rules") return jsonResponse({ rules: this.savedRules })
     const ruleMatch = /^\/v2\/permissions\/rules\/([^/]+)$/.exec(pathname)
     if (method === "DELETE" && ruleMatch) {

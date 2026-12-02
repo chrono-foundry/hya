@@ -19,11 +19,17 @@
  *
  * Pure TypeScript (no Solid).
  */
-import type { Interaction, MessageInfo, SessionInfo, StreamEvent } from "../client"
+import type { ApprovalScope, PermissionGroupMember, Interaction, MessageInfo, SessionInfo, StreamEvent } from "../client"
 import type { KeyLike } from "../keys/bindings"
 import { toolCard, type ToolLine } from "./tools"
 
+type GroupResponse =
+  | { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope }
+  | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" }
+  | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
+
 export type PromptChoice =
+  | { kind: "group"; response: GroupResponse }
   | { kind: "allowOnce" }
   | { kind: "allowAlways" }
   | { kind: "deny" }
@@ -34,6 +40,7 @@ export type PromptChoice =
 
 export interface PromptOption {
   label: string
+  digit?: number
   /** Muted text after the label (what "Always allow" covers). */
   detail?: string
   choice: PromptChoice
@@ -59,6 +66,7 @@ export interface PromptView {
   child: boolean
   /** Details of the waiting call (permission), clipped to `promptBodyLines`. */
   body: ToolLine[]
+  group?: { pattern: string; effect: string; count: number; subjectsLabel: string }
   options: PromptOption[]
   /** 0-based position in the queue and its length (`1 of N`). */
   position: number
@@ -78,9 +86,11 @@ export interface PromptContext {
 export type PromptKeyResult =
   | { type: "none" }
   | { type: "move"; index: number }
+  | { type: "subjects"; action: "toggle" | "next" }
   | { type: "choose"; choice: PromptChoice }
 
 export type RespondBody =
+  | { permissionGroup: GroupResponse }
   | { permission: { allowed: boolean; persist: boolean } }
   | { question: { answer: string } }
   | { question: { rejected: true } }
@@ -270,6 +280,32 @@ function askedQuestion(title: string, messages: readonly MessageInfo[]): { heade
   return undefined
 }
 
+export interface PromptMemberPage {
+  id: string
+  members: PermissionGroupMember[]
+  offset: number
+  next?: string
+  loading: boolean
+}
+
+function groupSubjects(members: readonly PermissionGroupMember[]): ToolLine[] {
+  const subjects = new Set<string>()
+  for (const member of members) {
+    const path = member.action === "external_directory" ? str(member.input?.path) : undefined
+    const subject = path || member.resource
+    if (subject) subjects.add(subject)
+  }
+  return [...subjects].map((text) => ({ text, tone: "fg" }))
+}
+
+const groupDeny: PromptChoice = { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } }
+const groupScopes = [
+  ["APPROVAL_SCOPE_STEP", "Allow for this step"],
+  ["APPROVAL_SCOPE_TURN", "Allow for this turn"],
+  ["APPROVAL_SCOPE_SESSION", "Allow for this session"],
+  ["APPROVAL_SCOPE_ALWAYS", "Always allow"],
+] as const
+
 type PromptBase = Omit<PromptView, "kind" | "title" | "headline" | "body" | "options">
 
 function permissionView(interaction: Interaction, base: PromptBase): PromptView {
@@ -279,6 +315,30 @@ function permissionView(interaction: Interaction, base: PromptBase): PromptView 
   const tool = str(payload.tool)
   const always = (Array.isArray(payload.always) ? payload.always : []).filter((item): item is string => typeof item === "string" && item !== "")
   const title = interaction.title || [action, resource].filter(Boolean).join(" ") || "permission"
+  const group = interaction.group
+  if (group) {
+    const first = group.sampleMembers?.[0]
+    const count = group.memberCount
+    const options: PromptOption[] = []
+    groupScopes.forEach(([scope, label], index) => {
+      if (group.availableScopes.includes(scope)) options.push({
+        digit: index + 1, label, choice: { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_ALLOW", scope } },
+      })
+    })
+    options.push(
+      { digit: 5, label: "Deny group", choice: groupDeny },
+      { digit: 6, label: "Review individually", choice: { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" } } },
+    )
+    return {
+      ...base,
+      kind: "permission",
+      title,
+      headline: `${tool || first?.tool || first?.action || action} · ${count} ${count === 1 ? "call" : "calls"}`,
+      group: { pattern: group.groupPattern ?? "", effect: group.effectClass, count, subjectsLabel: "Sample subjects" },
+      body: groupSubjects(group.sampleMembers ?? []),
+      options,
+    }
+  }
   let body: ToolLine[] = []
   let summary: string | undefined
   if (tool) {
@@ -348,27 +408,35 @@ export function promptKey(view: PromptView, { index, draft }: { index: number; d
     if (view.kind === "question" && isEnter(key) && !text.startsWith("/")) return { type: "choose", choice: { kind: "answer", answer: text } }
     return { type: "none" }
   }
+  if (view.group) {
+    if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }
+    if (key.sequence === "x") return { type: "subjects", action: "next" }
+  }
   const count = view.options.length
   const digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
   if (digit !== undefined) {
-    const option = view.options[digit - 1]
+    const option = view.group ? view.options.find((row) => row.digit === digit) : view.options[digit - 1]
+    if (view.group && !option && digit <= 6) return { type: "move", index }
     return option ? { type: "choose", choice: option.choice } : { type: "none" }
   }
-  if (key.name === "up" || key.name === "down") {
-    const step = key.name === "up" ? -1 : 1
+  const up = key.name === "up" || (view.group && key.sequence === "k")
+  const down = key.name === "down" || (view.group && key.sequence === "j")
+  if (up || down) {
+    const step = up ? -1 : 1
     return { type: "move", index: (((index + step) % count) + count) % count }
   }
   if (isEnter(key)) {
     const option = view.options[Math.min(Math.max(0, index), count - 1)]
     return option ? { type: "choose", choice: option.choice } : { type: "none" }
   }
-  if (key.name === "escape") return { type: "choose", choice: view.kind === "question" ? { kind: "reject" } : { kind: "deny" } }
+  if (key.name === "escape") return { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } }
   return { type: "none" }
 }
 
 /** The `RespondInteraction` body of a choice; `undefined` for "Other…" (nothing is sent yet). */
 export function respondBody(choice: PromptChoice): RespondBody | undefined {
   switch (choice.kind) {
+    case "group": return { permissionGroup: choice.response }
     case "allowOnce": return { permission: { allowed: true, persist: false } }
     case "allowAlways": return { permission: { allowed: true, persist: true } }
     case "deny": return { permission: { allowed: false, persist: false } }
@@ -379,10 +447,24 @@ export function respondBody(choice: PromptChoice): RespondBody | undefined {
 }
 
 /** The prompt shown now: the oldest ask of the open session's tree, or `undefined`. */
-export function currentPrompt(state: PromptContext & { interactions: readonly Interaction[] }): { interaction: Interaction; view: PromptView } | undefined {
+export function currentPrompt(state: PromptContext & {
+  interactions: readonly Interaction[]
+  promptMemberPage?: PromptMemberPage
+}): { interaction: Interaction; view: PromptView } | undefined {
   const queue = promptQueue(state.interactions, state)
   const interaction = queue[0]
-  return interaction ? { interaction, view: promptView(interaction, state, 0, queue.length) } : undefined
+  if (!interaction) return undefined
+  const view = promptView(interaction, state, 0, queue.length)
+  const page = state.promptMemberPage
+  if (view.group && page?.id === interaction.id) {
+    if (page.members.length) view.body = groupSubjects(page.members)
+    const first = page.offset + 1
+    const last = page.offset + page.members.length
+    view.group.subjectsLabel = page.loading
+      ? "Loading subjects…"
+      : first === last ? `Member ${first} of ${view.group.count}` : `Members ${first}–${last} of ${view.group.count}`
+  }
+  return { interaction, view }
 }
 
 /**

@@ -7,7 +7,7 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { createSignal, For, onCleanup, Show } from "solid-js"
 import { useApp } from "../app/context"
 import { pickerWindow } from "../state/picker"
-import { ruleHeaderLine, ruleLine, rulesViewHint, shownRules, type RulesBusy, type RulesNotice, type RulesViewState } from "../state/rules"
+import { grantLine, ruleHeaderLine, ruleLine, rulesRowId, rulesViewHint, shownRules, type RulesBusy, type RulesNotice, type RulesViewState } from "../state/rules"
 import { colors } from "../theme"
 import { keyboardOwner } from "../state/focus"
 import { useSpinner } from "./Spinner"
@@ -41,13 +41,13 @@ export function RulesView() {
         const rows = () => shownRules(open(), store.state.savedRules)
         const shown = () => {
           const all = rows()
-          const at = Math.max(0, all.findIndex((row) => row.id === open().rule))
+          const at = Math.max(0, all.findIndex((row) => rulesRowId(row) === open().rule))
           const visible = Math.max(3, size().height - 10)
           const window = pickerWindow(all.length, at, visible)
           return all.slice(window.start, window.end)
         }
-        const empty = () => open().filter ? "No rule matches the filter" : "No saved permission rules"
-        const confirmed = () => rows().find((row) => row.id === open().confirm)
+        const empty = () => open().filter ? "No rule or grant matches the filter" : "No permission rules or active grants"
+        const confirmed = () => store.state.savedRules.find((row) => row.id === open().confirm)
         return (
           <box
             position="absolute"
@@ -63,16 +63,16 @@ export function RulesView() {
             flexDirection="column"
             paddingX={1}
           >
-            <text height={1} wrapMode="none" fg={colors.fg}>{`${rows().length} saved rule${rows().length === 1 ? "" : "s"}`}</text>
+            <text height={1} wrapMode="none" fg={colors.fg}>{`${store.state.savedRules.length} saved rules · ${open().grants?.length ?? 0} active grants`}</text>
             <text height={1} wrapMode="none" fg={colors.muted}>{`  ${ruleHeaderLine(lineWidth())}`}</text>
             <box flexGrow={1} flexDirection="column">
               <For each={shown()}>
                 {(row) => {
-                  const on = () => row.id === open().rule
+                  const on = () => rulesRowId(row) === open().rule
                   return (
                     <text height={1} wrapMode="none">
                       <span style={{ fg: colors.focus }}>{on() ? "▸ " : "  "}</span>
-                      <span style={{ fg: on() ? colors.focus : colors.fg }}>{ruleLine(row, lineWidth(), store.state.projects)}</span>
+                      <span style={{ fg: on() ? colors.focus : colors.fg }}>{"session" in row ? grantLine(row) : ruleLine(row, lineWidth(), store.state.projects)}</span>
                     </text>
                   )
                 }}

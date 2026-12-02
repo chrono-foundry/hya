@@ -78,6 +78,21 @@ The input box at the bottom does more than plain text:
 
 ---
 
+## Approving grouped tool calls
+
+A grouped approval displays the tool, normalized pattern, effect, and call
+count above the composer. With the composer empty, press `Space` to expand
+the subjects and `x` to page forward. Use `PgUp` and `PgDn` to scroll long
+patterns and subjects while the choices stay visible. For example, review a
+batch of reads and press `1` to approve matching reads for the current step.
+Use `2` for the turn, `3` for the session, `4` for a saved rule when offered,
+`5` or `Esc` to deny the group, or `6` to review calls individually.
+`j`/`k` and the arrow keys move the highlight, and `Enter` selects it. These
+keys work in both the terminal and the WebUI.
+
+For grant lifetimes and the request contract, see
+[Projects, Permissions & Safety](projects-and-permissions.md#review-grouped-approvals-and-manage-rules).
+
 ## Rewinding mistakes (`/undo`, `/redo`, `/fork`)
 
 - **`/undo`** steps back one prompt: it removes your last message and Hya's reply, **restores every file Hya edited, created, or deleted** during that turn, and puts your prompt back into the input box so you can reword it. Run `/undo` again to step back further.
@@ -101,7 +116,7 @@ Instead of editing YAML files by hand, you can manage almost everything inside H
 | `/mcp` | **MCP Servers** | Check connected MCP servers, inspect their tools, connect/disconnect (`c` / `x`), or complete OAuth login (`a`) |
 | `/bundles` | **Bundles** | Install (`.hyabundle`), enable/disable (`e`), trust (`t`), or refresh (`r`) installed and project bundles |
 | `/skills` | **Skills** | Browse every discovered `SKILL.md` and press `u` to use it in the prompt |
-| `/rules` | **Saved Rules** | Review user and Project rules from `permissions.toml`. Press `d` then `Enter` to delete a rule. |
+| `/rules` | **Saved Rules** | Inspect saved rules and active grants. Press `d` to revoke a grant, or `d` then `Enter` to delete a saved rule. |
 
 ---
 

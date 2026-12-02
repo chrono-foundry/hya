@@ -9,6 +9,80 @@ const ALLOW_ALWAYS: &str = "always";
 const REJECT_ONCE: &str = "deny";
 const ANSWER: &str = "answer";
 
+const GROUP_ALLOW: [(&str, &str, pb::ApprovalScope); 4] = [
+    ("allow_step", "Allow for this step", pb::ApprovalScope::Step),
+    ("allow_turn", "Allow for this turn", pb::ApprovalScope::Turn),
+    (
+        "allow_session",
+        "Allow for this session",
+        pb::ApprovalScope::Session,
+    ),
+    ("allow_always", "Always allow", pb::ApprovalScope::Always),
+];
+
+fn group_options(group: &pb::PermissionGroupInfo) -> Vec<acp::PermissionOption> {
+    GROUP_ALLOW
+        .iter()
+        .filter(|&&(_, _, scope)| group.available_scopes.contains(&(scope as i32)))
+        .map(|&(id, label, scope)| {
+            let kind = if scope == pb::ApprovalScope::Always {
+                acp::PermissionOptionKind::AllowAlways
+            } else {
+                acp::PermissionOptionKind::AllowOnce
+            };
+            acp::PermissionOption::new(id, label, kind)
+        })
+        .chain(std::iter::once(acp::PermissionOption::new(
+            "deny_group",
+            "Deny group",
+            acp::PermissionOptionKind::RejectOnce,
+        )))
+        .collect()
+}
+
+fn group_response(group: &pb::PermissionGroupInfo, selected: &str) -> pb::PermissionGroupResponse {
+    let scope = GROUP_ALLOW.iter().find_map(|&(id, _, scope)| {
+        (selected == id && group.available_scopes.contains(&(scope as i32))).then_some(scope)
+    });
+    pb::PermissionGroupResponse {
+        decision: if scope.is_some() {
+            pb::PermissionGroupDecision::Allow
+        } else {
+            pb::PermissionGroupDecision::DenyGroup
+        } as i32,
+        scope: scope.map_or(0, |scope| scope as i32),
+        budget: None,
+    }
+}
+
+fn group_title(title: &str, group: &pb::PermissionGroupInfo) -> String {
+    let mut subjects = Vec::new();
+    for member in &group.sample_members {
+        let path = (member.action == "external_directory")
+            .then(|| serde_json::to_value(&member.input).ok())
+            .flatten()
+            .and_then(|input| {
+                input["path"]
+                    .as_str()
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+            });
+        let subject = path.unwrap_or_else(|| member.resource.clone());
+        if !subject.is_empty() && !subjects.contains(&subject) {
+            subjects.push(subject);
+        }
+    }
+    let pattern = format!(
+        "{title} · {} calls · {}",
+        group.member_count, group.group_pattern
+    );
+    if subjects.is_empty() {
+        pattern
+    } else {
+        format!("{pattern} · Subjects: {}", subjects.join(", "))
+    }
+}
+
 pub(super) async fn answer(
     session: &Session,
     client: Editor,
@@ -18,6 +92,11 @@ pub(super) async fn answer(
     use pb::respond_interaction_request::Response;
     let response = if ask.r#type == pb::InteractionType::Permission as i32 {
         let payload = serde_json::to_value(&ask.payload).unwrap_or_default();
+        let title = if let Some(group) = &ask.group {
+            group_title(&ask.title, group)
+        } else {
+            ask.title.clone()
+        };
         let call = acp::ToolCallUpdate::new(
             payload["callId"].as_str().unwrap_or(&ask.id).to_owned(),
             updates::ask_fields(
@@ -26,26 +105,31 @@ pub(super) async fn answer(
                 payload["tool"].as_str().unwrap_or_default(),
                 payload.get("input"),
             )
-            .title(ask.title),
+            .title(title),
         );
-        let mut options = vec![acp::PermissionOption::new(
-            ALLOW_ONCE,
-            "Allow once",
-            acp::PermissionOptionKind::AllowOnce,
-        )];
-        // Only asks that name patterns to remember can be allowed for good.
-        if payload["always"].as_array().is_some_and(|a| !a.is_empty()) {
+        let options = if let Some(group) = &ask.group {
+            group_options(group)
+        } else {
+            let mut options = vec![acp::PermissionOption::new(
+                ALLOW_ONCE,
+                "Allow once",
+                acp::PermissionOptionKind::AllowOnce,
+            )];
+            // Only asks that name patterns to remember can be allowed for good.
+            if payload["always"].as_array().is_some_and(|a| !a.is_empty()) {
+                options.push(acp::PermissionOption::new(
+                    ALLOW_ALWAYS,
+                    "Always allow",
+                    acp::PermissionOptionKind::AllowAlways,
+                ));
+            }
             options.push(acp::PermissionOption::new(
-                ALLOW_ALWAYS,
-                "Always allow",
-                acp::PermissionOptionKind::AllowAlways,
+                REJECT_ONCE,
+                "Reject once",
+                acp::PermissionOptionKind::RejectOnce,
             ));
-        }
-        options.push(acp::PermissionOption::new(
-            REJECT_ONCE,
-            "Reject once",
-            acp::PermissionOptionKind::RejectOnce,
-        ));
+            options
+        };
         let request = acp::RequestPermissionRequest::new(session.id.clone(), call, options);
         let selected = match client
             .send_request(request)
@@ -56,10 +140,14 @@ pub(super) async fn answer(
             Ok(acp::RequestPermissionOutcome::Selected(selected)) => selected.option_id.0,
             _ => REJECT_ONCE.into(),
         };
-        Response::Permission(pb::PermissionResponse {
-            allowed: matches!(selected.as_ref(), ALLOW_ONCE | ALLOW_ALWAYS),
-            persist: selected.as_ref() == ALLOW_ALWAYS,
-        })
+        if let Some(group) = &ask.group {
+            Response::PermissionGroup(group_response(group, &selected))
+        } else {
+            Response::Permission(pb::PermissionResponse {
+                allowed: matches!(selected.as_ref(), ALLOW_ONCE | ALLOW_ALWAYS),
+                persist: selected.as_ref() == ALLOW_ALWAYS,
+            })
+        }
     } else if elicitation {
         let answer = client
             .send_request(question(&session.id, &ask))
@@ -83,7 +171,13 @@ pub(super) async fn answer(
             answer: String::new(),
         })
     };
-    match session.sdk.respond_interaction(&ask.id, response).await {
+    let result = match response {
+        Response::PermissionGroup(response) => {
+            session.sdk.respond_permission_group(&ask, response).await
+        }
+        response => session.sdk.respond_interaction(&ask.id, response).await,
+    };
+    match result {
         Ok(_) => Ok(()),
         Err(hya_sdk::SdkError::Api { code, .. }) if code == "not_found" => Ok(()),
         Err(e) => Err(api(e)),
@@ -118,6 +212,25 @@ fn question(session: &str, ask: &pb::Interaction) -> acp::CreateElicitationReque
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_directory_group_title_shows_concrete_paths_and_falls_back_to_glob()
+    -> anyhow::Result<()> {
+        let group = serde_json::from_value(serde_json::json!({
+            "groupPattern": "/outside/*",
+            "memberCount": 3,
+            "sampleMembers": [
+                {"action": "external_directory", "resource": "/outside/*", "input": {"path": "/outside/first"}},
+                {"action": "external_directory", "resource": "/outside/*", "input": {"path": "/outside/second"}},
+                {"action": "external_directory", "resource": "/outside/*"}
+            ]
+        }))?;
+        assert_eq!(
+            group_title("read", &group),
+            "read · 3 calls · /outside/* · Subjects: /outside/first, /outside/second, /outside/*"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_multiple_choice_question_is_an_enum_form() {

@@ -28,7 +28,7 @@ pub(super) struct SessionPermissions {
     modes: RwLock<HashMap<SessionId, RecordedMode>>,
     changes: AtomicU64,
     sessions: Mutex<HashMap<SessionId, SessionPolicyCell>>,
-    pub(super) grants: super::scoped_grants::ScopedGrants,
+    pub(super) grants: Arc<super::scoped_grants::ScopedGrants>,
     step_approvals: RwLock<Option<mpsc::UnboundedSender<StepApprovalBatch>>>,
 }
 
@@ -839,20 +839,20 @@ impl SessionEngine {
 
     /// Revoke one grant issued by this session.
     pub fn revoke_scoped_grant(&self, session: SessionId, id: GrantId) -> bool {
-        self.session_permissions.grants.revoke(session, id, false)
-    }
-
-    /// Revoke an active session-lifetime grant issued by this session.
-    pub fn revoke_session_grant(&self, session: SessionId, id: GrantId) -> bool {
         self.session_permissions.grants.revoke(session, id, true)
     }
 
-    /// List active session-lifetime grants issued by this session.
+    /// Revoke an active step, turn, or session grant issued by this session.
+    pub fn revoke_session_grant(&self, session: SessionId, id: GrantId) -> bool {
+        self.session_permissions.grants.revoke(session, id, false)
+    }
+
+    /// List active step, turn, and session grants issued by this session.
     pub fn list_session_grants(&self, session: SessionId) -> Vec<(GrantId, ScopedGrant)> {
         self.session_permissions.grants.list(session)
     }
 
-    /// Subscribe to session-lifetime grant changes.
+    /// Subscribe to temporary grant changes.
     pub fn subscribe_session_grants(
         &self,
     ) -> tokio::sync::broadcast::Receiver<super::SessionGrantChange> {
