@@ -1,8 +1,6 @@
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
 use hya_provider::router::{BatchEventStream, ResolvedRoute};
-use hya_provider::{
-    Capabilities, CompletionRequest, ProviderError, ProviderRouter, router::CompletionRequestView,
-};
+use hya_provider::{Capabilities, ProviderError, ProviderRouter, router::CompletionRequestView};
 use hya_tool::{AgentDef, ResolvedTool};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -296,16 +294,13 @@ impl SessionEngine {
     /// candidate whose attempt opened the stream), for usage attribution.
     async fn stream_with_model_fallback(
         &self,
-        routes: &mut TurnRoutes,
-        request: &mut CompletionRequest,
-        session: SessionId,
-        message: MessageId,
+        input: &mut hooks::OpenRequest<'_>,
         lineage: RequestLineage<'_>,
     ) -> Result<(BatchEventStream, ModelRef), ProviderError> {
         // Candidate order for this turn. An unconfigured plane yields exactly
         // one candidate — the preferred model — reproducing today's direct
         // router call; each configured chain starts with its own key.
-        let preferred = request.model.clone();
+        let preferred = input.request.model.clone();
         let candidates: &[ModelRef] = match self.model_fallback_chain(&preferred) {
             Some(chain) => chain,
             None => std::slice::from_ref(&preferred),
@@ -315,10 +310,7 @@ impl SessionEngine {
         let mut last_failure = None;
         for (index, candidate) in candidates.iter().enumerate() {
             tried.push(candidate.clone());
-            match self
-                .stream_model_candidate(routes, request, candidate, session, message)
-                .await
-            {
+            match self.stream_model_candidate(input, candidate).await {
                 Ok(stream) => return Ok((stream, candidate.clone())),
                 Err(error) => {
                     let next = candidates.get(index + 1).filter(|_| {
@@ -341,21 +333,21 @@ impl SessionEngine {
         let Some((mut failed, mut error)) = last_failure else {
             // Unreachable: every iteration returns `Ok`, advances to an
             // existing successor, or records the failure and stops.
-            return Err(ProviderError::UnknownModel(request.model.to_string()));
+            return Err(ProviderError::UnknownModel(input.request.model.to_string()));
         };
-        let Some(hooks) = self.active_hook_dispatcher(session) else {
+        let Some(hooks) = self.active_hook_dispatcher(input.session) else {
             return Err(error);
         };
         while tried.len() < MODEL_FALLBACK_MAX_ATTEMPTS {
             let root_session = self
-                .request_root_session(session, lineage.root_session_cache)
+                .request_root_session(input.session, lineage.root_session_cache)
                 .await;
             let outcome = hooks
                 .model_fallback(NativeModelFallbackInput {
-                    session,
+                    session: input.session,
                     root_session,
                     agent: Some(AgentName::new(lineage.agent)),
-                    message,
+                    message: input.message,
                     model: failed.clone(),
                     error_class: ModelFailureClass::of(&error).as_str().to_string(),
                     error_message: error.to_string(),
@@ -380,10 +372,7 @@ impl SessionEngine {
                 "pre-stream provider failure; model.fallback hook chose the next model"
             );
             tried.push(model.clone());
-            match self
-                .stream_model_candidate(routes, request, &model, session, message)
-                .await
-            {
+            match self.stream_model_candidate(input, &model).await {
                 Ok(stream) => return Ok((stream, model)),
                 Err(next_error) => {
                     failed = model;
@@ -395,25 +384,15 @@ impl SessionEngine {
     }
 
     fn check_request_context(
-        &self,
         route: &ResolvedRoute,
         view: &CompletionRequestView<'_>,
+        estimate: &mut crate::kernel::request::RequestTokenEstimate,
     ) -> Result<(), ProviderError> {
         let request = view.request();
         let capabilities = route.capabilities();
-        let accounting = self
-            .token_accounting
-            .with_tool_images(route.sends_tool_images());
-        let tokens = {
-            let _timer =
-                hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
-            accounting.estimate_request(
-                &request.messages,
-                request.system.as_deref(),
-                &request.tools,
-                route.reasoning_replay_policy(),
-            )
-        };
+        let tokens = estimate.estimate(request, rewrite_host::resolved_window(route));
+        use hya_proto::bench::phase;
+        phase::count(phase::ADMITTED_INPUT_TOKENS, tokens as u64);
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
             return Err(ProviderError::Incompatible(format!(
@@ -431,20 +410,20 @@ impl SessionEngine {
     /// reasoning variant.
     async fn stream_model_candidate(
         &self,
-        routes: &mut TurnRoutes,
-        request: &mut CompletionRequest,
+        input: &mut hooks::OpenRequest<'_>,
         model: &ModelRef,
-        session: SessionId,
-        message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
         let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
-        let reasoning = messages::reasoning_for_model(model, request.reasoning);
-        let attempt = CompletionRequestView::new(request, model, reasoning);
-        let route = routes
+        let reasoning = messages::reasoning_for_model(model, input.request.reasoning);
+        let attempt = CompletionRequestView::new(input.request, model, reasoning);
+        let route = input
+            .routes
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
-        self.check_request_context(&route, &attempt)?;
-        route.stream_view(attempt, session, message).await
+        Self::check_request_context(&route, &attempt, input.tokens)?;
+        route
+            .stream_view(attempt, input.session, input.message)
+            .await
     }
 
     /// Open one explicitly routed stream, starting at admission's candidate.
@@ -454,10 +433,7 @@ impl SessionEngine {
     /// Returns the stream with the selected candidate's index.
     async fn stream_with_explicit_route(
         &self,
-        routes: &mut TurnRoutes,
-        request: &mut CompletionRequest,
-        session: SessionId,
-        message: MessageId,
+        input: &mut hooks::OpenRequest<'_>,
         route: &ExplicitTurnRoute,
         pinned: Option<usize>,
     ) -> Result<(BatchEventStream, usize), ProviderError> {
@@ -466,12 +442,17 @@ impl SessionEngine {
         for index in pinned.unwrap_or(route.route().selected_index)..candidates.len() {
             let candidate = &candidates[index];
             route.begin_attempt(index);
-            let attempt =
-                CompletionRequestView::new(request, &candidate.model, Some(candidate.reasoning));
-            let result = match routes.resolve(attempt.model()) {
+            let attempt = CompletionRequestView::new(
+                input.request,
+                &candidate.model,
+                Some(candidate.reasoning),
+            );
+            let result = match input.routes.resolve(attempt.model()) {
                 Some(resolved) => {
-                    self.check_request_context(&resolved, &attempt)?;
-                    resolved.stream_view(attempt, session, message).await
+                    Self::check_request_context(&resolved, &attempt, input.tokens)?;
+                    resolved
+                        .stream_view(attempt, input.session, input.message)
+                        .await
                 }
                 None => Err(ProviderError::UnknownModel(attempt.model().to_string())),
             };

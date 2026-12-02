@@ -82,7 +82,9 @@ impl ModelFailureClass {
 }
 
 pub(crate) mod chat_params;
-pub use chat_params::{ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState};
+pub use chat_params::{
+    ChatParamsContext, ChatParamsHook, ChatParamsScalarPatch, ChatParamsScope, ChatParamsState,
+};
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

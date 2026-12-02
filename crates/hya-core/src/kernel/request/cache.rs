@@ -3,7 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use hya_proto::MessageId;
+use hya_proto::context_tokens::TokenAccounting;
 use hya_store::TranscriptChange;
+
+use crate::kernel::rewrite::token_cache::{MessageMemo, RoundTokenCache, TranscriptTokens};
+
+use super::canonical::HashCheckpoint;
 
 use super::*;
 
@@ -16,7 +21,9 @@ pub struct RenderedTranscriptCache {
     notices: HashMap<MessageId, Notice>,
     seq: Option<u64>,
     attachment_count: usize,
-    evicted: HashSet<PartId>,
+    evicted: HashMap<MessageId, HashSet<PartId>>,
+    tokens: RoundTokenCache,
+    hash: HashCheckpoint,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +68,8 @@ impl RenderedTranscriptCache {
     ) -> &[Message] {
         let _timer = PhaseTimer::new(hya_proto::bench::phase::MSGS_REBUILD);
         if changes.is_none() {
+            self.tokens = RoundTokenCache::default();
+            self.hash = HashCheckpoint::default();
             self.messages.clear();
             self.notices.clear();
             self.evicted.clear();
@@ -120,6 +129,7 @@ impl RenderedTranscriptCache {
         let mut assistant_part = None;
 
         let mut next = 0;
+        let mut dirty = self.messages.len();
         for row in rows {
             let mut as_user = false;
             if row.role == Role::System {
@@ -155,6 +165,7 @@ impl RenderedTranscriptCache {
             if let Some(offset) = cached {
                 if offset != 0 {
                     self.messages[next..=next + offset].rotate_right(1);
+                    dirty = dirty.min(next);
                 }
                 let cached = &mut self.messages[next];
                 if let Message::Assistant {
@@ -168,46 +179,125 @@ impl RenderedTranscriptCache {
                     ..
                 } = cached
                 {
+                    let served = row.served_model().unwrap_or(model);
+                    let last = row.usage.as_ref().map(|usage| usage.last_round);
+                    let step_start = last_step_start(row, active);
+                    if cached_agent != agent
+                        || cached_model != served
+                        || *finish != row.finish
+                        || *tokens != row.tokens
+                        || *last_round != last
+                        || *start != step_start
+                    {
+                        dirty = dirty.min(next);
+                    }
                     if cached_agent != agent {
                         cached_agent.clone_from(agent);
                     }
-                    let served = row.served_model().unwrap_or(model);
                     if cached_model != served {
                         cached_model.clone_from(served);
                     }
                     *finish = row.finish;
                     *tokens = row.tokens;
-                    *last_round = row.usage.as_ref().map(|usage| usage.last_round);
-                    *start = last_step_start(row, active);
-                    update_parts(
+                    *last_round = last;
+                    *start = step_start;
+                    let memo = self.tokens.messages.entry(row.id).or_default();
+                    if update_parts(
                         cached_parts,
                         sent_parts(row),
                         changed_rows.get(&row.id),
                         deleted.contains(&row.id),
                         check_evictions,
-                        &mut self.evicted,
-                    );
+                        self.evicted.entry(row.id).or_default(),
+                        memo,
+                    ) {
+                        memo.update(cached);
+                        dirty = dirty.min(next);
+                    }
                 } else if changed_rows.contains_key(&row.id)
                     || (new_attachments && !row.files.is_empty())
                     || (row.role == Role::System
                         && as_user != matches!(cached, Message::User { .. }))
                 {
                     *cached = render_message(row, agent, model, attachments, active, as_user);
+                    let mut memo = MessageMemo::default();
+                    memo.update(cached);
+                    self.tokens.messages.insert(row.id, memo);
+                    dirty = dirty.min(next);
                 }
             } else {
                 if row.role == Role::Assistant {
                     self.evicted
+                        .entry(row.id)
+                        .or_default()
                         .extend(sent_parts(row).iter().filter_map(evicted_id));
                 }
-                self.messages.insert(
-                    next,
-                    render_message(row, agent, model, attachments, active, as_user),
-                );
+                let message = render_message(row, agent, model, attachments, active, as_user);
+                let mut memo = MessageMemo::default();
+                memo.update(&message);
+                self.tokens.messages.insert(row.id, memo);
+                self.messages.insert(next, message);
+                dirty = dirty.min(next);
             }
             next += 1;
         }
-        self.messages.truncate(next);
+        for removed in self.messages.drain(next..) {
+            self.tokens.messages.remove(&removed.id());
+            self.evicted.remove(&removed.id());
+            dirty = dirty.min(next);
+        }
+        if dirty < next || dirty == next && self.tokens.len() > next {
+            self.tokens.update(&self.messages, dirty);
+            self.hash.invalidate_from(dirty);
+        }
         &self.messages
+    }
+
+    pub(crate) fn token_totals(&self) -> TranscriptTokens {
+        self.tokens.totals()
+    }
+
+    /// Prepare admission estimates for one composed request and all of its candidates.
+    /// Pass the length of the unchanged history prefix, or `None` when a hook
+    /// replaced the history. Supply cached overhead only for unchanged instructions and tools.
+    pub fn request_tokens(
+        &self,
+        request: &CompletionRequest,
+        unchanged_messages: Option<usize>,
+        overhead: Option<usize>,
+    ) -> RequestTokenEstimate {
+        let totals = unchanged_messages.map(|cut| self.tokens.with_suffix(&request.messages, cut));
+        let overhead = overhead.unwrap_or_else(|| {
+            let _timer = PhaseTimer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
+            TokenAccounting::default().estimate_request(
+                &[],
+                request.system.as_deref(),
+                &request.tools,
+                hya_proto::context::ReasoningReplayPolicy::None,
+            )
+        });
+        RequestTokenEstimate::new(totals, overhead)
+    }
+
+    /// Hash the composed request, reusing the prefix ahead of the active assistant.
+    /// `unchanged_messages` is the length of the leading slice retained from the
+    /// rendered transcript. Change `prompt_revision` when tool schemas change,
+    /// or pass `None` for request-local schemas.
+    pub fn request_sha256(
+        &mut self,
+        request: &CompletionRequest,
+        prompt_revision: Option<u64>,
+        unchanged_messages: usize,
+    ) -> Result<String, CoreError> {
+        let _timer = PhaseTimer::new(hya_proto::bench::phase::REQUEST_HASH);
+        let cut = self
+            .tokens
+            .stable_prefix()
+            .unwrap_or(request.messages.len())
+            .min(unchanged_messages);
+        self.hash
+            .hash(request, prompt_revision, cut)
+            .map_err(|error| CoreError::Invalid(format!("request content: {error}")))
     }
 
     /// Read the current history for compaction preflight.
@@ -226,7 +316,7 @@ impl RenderedTranscriptCache {
     }
 }
 
-fn part_id(part: &Part) -> PartId {
+pub(crate) fn part_id(part: &Part) -> PartId {
     match part {
         Part::Text { id, .. }
         | Part::Reasoning { id, .. }
@@ -253,7 +343,9 @@ fn update_parts(
     deleted: bool,
     check_evictions: bool,
     evicted: &mut HashSet<PartId>,
-) {
+    memo: &mut MessageMemo,
+) -> bool {
+    let mut updated = false;
     // In the append-only case the cached prefix is already in order. A
     // deletion or folded prefix can shift surviving entries to the left.
     if deleted
@@ -276,19 +368,26 @@ fn update_parts(
                 keep += 1;
                 true
             } else {
+                let id = part_id(part);
+                memo.forget_part(id);
+                evicted.remove(&id);
                 false
             }
         });
+        memo.truncate(0);
+        updated = true;
     }
     for id in changed.into_iter().flatten() {
-        if let Some(index) = projected.iter().rposition(|part| part.id() == *id) {
-            if let Some(old) = cached.get_mut(index) {
-                *old = map_part(&projected[index]);
-            }
+        if let Some(index) = projected.iter().rposition(|part| part.id() == *id)
+            && let Some(old) = cached.get_mut(index)
+        {
+            *old = map_part(&projected[index]);
+            memo.replace_part(index, *id);
+            updated = true;
         }
     }
     if check_evictions {
-        for (old, part) in cached.iter_mut().zip(projected) {
+        for (index, (old, part)) in cached.iter_mut().zip(projected).enumerate() {
             if let PartProjection::Tool {
                 id,
                 eviction_notice,
@@ -305,18 +404,25 @@ fn update_parts(
                         && output.as_str() != Some(notice)
                     {
                         *old = map_part(part);
+                        memo.replace_part(index, *id);
+                        updated = true;
                     }
                 } else if had_notice {
                     evicted.remove(id);
                     *old = map_part(part);
+                    memo.replace_part(index, *id);
+                    updated = true;
                 }
             }
         }
     }
     for part in &projected[cached.len()..] {
         evicted.extend(evicted_id(part));
+        memo.replace_part(cached.len(), part.id());
         cached.push(map_part(part));
+        updated = true;
     }
+    updated
 }
 
 #[cfg(test)]

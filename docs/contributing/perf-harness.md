@@ -28,11 +28,22 @@ binary if needed. Capture stdout separately for each run.
 | E2a closed-loop SQLite writer | `cargo test --release -p hya-store --test it perf_writer_closed -- --ignored --nocapture` |
 | E2b SQLite writer overload | `cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture` |
 | E3 round-robin projection reads | `cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture` |
-| E4 request preparation | `cargo test --release -p hya-core --test perf_request perf_request_passes -- --ignored --nocapture` |
+| E4 cold request preparation | `cargo test --release -p hya-core --test perf_request perf_request_passes -- --ignored --nocapture` |
+| E4 warm request preparation | `cargo test --release -p hya-core --test perf_request perf_request_incremental_passes -- --ignored --nocapture` |
 | E5a SSE frame decoder | `cargo test --release -p hya-provider --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
 | E5b SSE loopback transport | `cargo test --release -p hya-provider --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
 | E6 event hub | `cargo test --release -p hya-server --lib hub_cost_per_event -- --ignored --nocapture` |
 | E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
+
+The warm E4 check appends 10 KB to an active assistant after stocking the
+render, token and digest caches with 0.64, 1.31 or 2.41 MB of projected text.
+It times rendering, borrowed candidate setup, provider encode plus JSON
+serialization, token estimation, and canonical hashing. `pass=sum` is total
+elapsed time per sample, including wire preparation. `context_bytes` describes
+the seeded text and `wire_bytes` describes the encoded request after the delta.
+The fixture keeps the large history in earlier messages so the hash can reuse
+that prefix. A change inside a large active assistant requires hashing that
+whole message because its canonical metadata precedes the parts.
 
 The paired E4 setup check uses 0.64, 1.31, and 2.41 MB of projected text with
 a fixed 10 KB assistant delta. It compares full rendering plus an owned

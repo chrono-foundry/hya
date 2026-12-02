@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use rewrite::Initiator;
-pub use rewrite::{RoundTokenCache, before_round, before_round_cached, rewrite_now};
+pub use rewrite::{before_round, before_round_cached, rewrite_now};
 pub use round::{CompleteText, DeadlineCut, Failure, Round, ToolCall};
 pub use view::View;
 
@@ -297,6 +297,11 @@ pub trait Harness: ToolGate {
         &mut self,
         request: &mut CompletionRequest,
     ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
+    /// Persist the digest of the composed request in the step's view.
+    fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError> {
+        request::request_sha256(request)
+    }
+
     /// Reclaim buffers after the last attempt and the kernel's request accounting.
     fn reclaim_request(&mut self, _request: CompletionRequest) {}
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
@@ -535,7 +540,7 @@ pub async fn drive(
         let mut req = harness.request(&view).await?;
         let view_ref = ViewRef {
             cut: view.cut(),
-            request_sha256: request::request_sha256(&req)?,
+            request_sha256: harness.request_sha256(&req)?,
         };
         let visible = request::compacted_messages(&projection);
         let marker = visible

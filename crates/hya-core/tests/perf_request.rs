@@ -306,3 +306,230 @@ fn perf_request_passes() {
         );
     }
 }
+
+#[test]
+#[ignore = "release E4 warm request passes"]
+fn perf_request_incremental_passes() {
+    use hya_core::kernel::request::RenderedTranscriptCache;
+    use hya_proto::bench::phase;
+    use hya_proto::{MessageId, PartId};
+    use hya_provider::router::CompletionRequestView;
+    use hya_store::TranscriptChange;
+    use hya_tool::rewrite::ModelWindow;
+
+    let reps: usize = std::env::var("PERF_REPS").map_or(21, |v| v.parse().unwrap());
+    assert!(reps > 0);
+    let agent = AgentName::new("hya-bare");
+    let model = ModelRef::new("deepseek/deepseek-chat");
+    let attachments = AttachmentData::new();
+    let session: SessionId = "hysec_00000000000000000000".parse().unwrap();
+    let window = ModelWindow {
+        max_context: 1_000_000,
+        usage_reporting: false,
+        reasoning_replay: ReasoningReplayPolicy::ReasoningContent,
+        sends_tool_images: false,
+    };
+
+    for (kb, context_bytes) in [(512, 640_000), (1024, 1_310_000), (2048, 2_410_000)] {
+        let events = synthetic_context(kb, &agent, &model);
+        let base_bytes: usize = events
+            .iter()
+            .map(|event| match event {
+                Event::TextDelta { delta, .. } | Event::ReasoningDelta { delta, .. } => delta.len(),
+                Event::ToolResult { output, .. } => output["content"].as_str().unwrap().len(),
+                _ => 0,
+            })
+            .sum();
+        let mut before = Projection::default();
+        let mut push = |event| apply_request_event(&mut before, event);
+        for event in events {
+            push(event);
+        }
+        let user = MessageId::new();
+        let prompt = PartId::new();
+        push(Event::MessageStarted {
+            session,
+            message: user,
+            role: Role::User,
+            agent: None,
+            model: None,
+        });
+        push(Event::TextStart {
+            session,
+            message: user,
+            part: prompt,
+        });
+        let active_text = "ready";
+        push(Event::TextDelta {
+            session,
+            message: user,
+            part: prompt,
+            delta: "a".repeat(context_bytes - base_bytes - active_text.len()),
+        });
+        let message = MessageId::new();
+        push(Event::MessageStarted {
+            session,
+            message,
+            role: Role::Assistant,
+            agent: Some(agent.clone()),
+            model: Some(model.clone()),
+        });
+        push(Event::StepStarted {
+            session,
+            message,
+            step: 0,
+            view: None,
+        });
+        let ready = PartId::new();
+        push(Event::TextStart {
+            session,
+            message,
+            part: ready,
+        });
+        push(Event::TextDelta {
+            session,
+            message,
+            part: ready,
+            delta: active_text.into(),
+        });
+        let part = PartId::new();
+        let tail = [
+            Event::StepStarted {
+                session,
+                message,
+                step: 1,
+                view: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: "x".repeat(10_000),
+            },
+        ];
+        let changes: Vec<_> = tail
+            .iter()
+            .filter_map(TranscriptChange::from_event)
+            .collect();
+        let mut after = before.clone();
+        for event in tail {
+            apply_request_event(&mut after, event);
+        }
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(&agent, &before, &model, &attachments, None);
+        let seed = request_with_messages("system", Vec::new(), &model, cache.take_messages(), None);
+        cache
+            .request_sha256(&seed, Some(0), seed.messages.len())
+            .unwrap();
+        cache.reclaim_messages(seed.messages);
+
+        let expected = request_with_messages(
+            "system",
+            Vec::new(),
+            &model,
+            projection_to_messages(&agent, &after, &model, &attachments),
+            None,
+        );
+        let golden_hash = request_sha256(&expected).unwrap();
+        let golden_count = TokenAccounting::default().estimate_request(
+            &expected.messages,
+            expected.system.as_deref(),
+            &expected.tools,
+            window.reasoning_replay,
+        );
+        let overhead = TokenAccounting::default().estimate_request(
+            &[],
+            expected.system.as_deref(),
+            &expected.tools,
+            window.reasoning_replay,
+        );
+        let mut rows: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(reps));
+        let mut wire_bytes = 0;
+        phase::set_enabled(true);
+        for i in 0..=reps {
+            let token_before = phase::snapshot()[phase::TOKEN_ESTIMATE].1;
+            let start = Instant::now();
+            cache.update(&agent, &after, &model, &attachments, Some(&changes));
+            let rendered = Instant::now();
+            let mut request =
+                request_with_messages("system", Vec::new(), &model, cache.take_messages(), None);
+            let cut = request.messages.len();
+            let digest = cache.request_sha256(&request, Some(0), cut).unwrap();
+            let hashed = Instant::now();
+            let attempt = CompletionRequestView::new(&mut request, &model, None);
+            std::hint::black_box((attempt.model(), attempt.request()));
+            let candidate = Instant::now();
+            let tokens = cache
+                .request_tokens(attempt.request(), Some(cut), Some(overhead))
+                .estimate(attempt.request(), window);
+            let counted = Instant::now();
+            let body = OpenAiChatProtocol.encode(attempt.request()).unwrap();
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let encoded = Instant::now();
+            let token_elapsed = std::time::Duration::from_nanos(
+                phase::snapshot()[phase::TOKEN_ESTIMATE].1 - token_before,
+            );
+            let render_and_count = (rendered - start) + (counted - candidate);
+            wire_bytes = bytes.len();
+
+            assert_eq!(tokens, golden_count);
+            assert_eq!(digest, golden_hash);
+            std::hint::black_box(&bytes);
+            if i > 0 {
+                for (row, elapsed) in rows.iter_mut().zip([
+                    render_and_count.saturating_sub(token_elapsed),
+                    candidate - hashed,
+                    encoded - counted,
+                    token_elapsed,
+                    hashed - rendered,
+                    encoded - start,
+                ]) {
+                    row.push(elapsed.as_secs_f64() * 1e6);
+                }
+            }
+            cache.reclaim_messages(request.messages);
+            before.last_seq = after.last_seq + 1;
+            after.last_seq = before.last_seq + 3;
+            cache.update(
+                &agent,
+                &before,
+                &model,
+                &attachments,
+                Some(&[TranscriptChange::PartDeleted(message, part)]),
+            );
+        }
+        phase::set_enabled(false);
+        for (pass, row) in [
+            "render",
+            "candidate",
+            "encode_and_serialize",
+            "token_estimate",
+            "sha256",
+            "sum",
+        ]
+        .into_iter()
+        .zip(&mut rows)
+        {
+            row.sort_by(f64::total_cmp);
+            println!(
+                "E4 context_bytes={context_bytes} delta_bytes=10000 wire_bytes={wire_bytes} pass={pass} n={reps} median_us={:.1} min_us={:.1} max_us={:.1}",
+                row[reps / 2],
+                row[0],
+                row[reps - 1],
+            );
+        }
+    }
+}
+
+fn apply_request_event(projection: &mut Projection, event: Event) {
+    projection.apply(&Envelope {
+        seq: EventSeq(projection.last_seq + 1),
+        ts_millis: 0,
+        event,
+    });
+}

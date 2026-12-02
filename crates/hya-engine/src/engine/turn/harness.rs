@@ -32,7 +32,7 @@ use crate::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
     activation_hook_for, replace_activation_hooks,
 };
-use crate::kernel::request::RenderedTranscriptCache;
+use crate::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use crate::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
 use crate::runtime_registry::CompiledResourceView;
@@ -321,7 +321,8 @@ impl SessionEngine {
             depth,
             recorded_digests,
             prompt,
-            token_cache: kernel::RoundTokenCache::default(),
+            request_tokens: RequestTokenEstimate::default(),
+            prompt_revision: 0,
             transcript: RenderedTranscriptCache::default(),
             transcript_changes: self.store.track_transcript(session),
             request_edits: ChatParamsEdits::default(),
@@ -397,7 +398,8 @@ struct EngineHarness<'a> {
     /// Prompt digests last recorded in `TurnBindingRecorded`.
     recorded_digests: (String, String),
     prompt: RoundPrompt,
-    token_cache: kernel::RoundTokenCache,
+    request_tokens: RequestTokenEstimate,
+    prompt_revision: u64,
     transcript: RenderedTranscriptCache,
     transcript_changes: hya_store::TranscriptChanges,
     request_edits: ChatParamsEdits,
@@ -533,6 +535,7 @@ impl EngineHarness<'_> {
             &tools,
             self.binding.tools(),
         );
+        self.prompt_revision += 1;
         self.prompt = RoundPrompt::new(
             generation,
             self.model.clone(),
@@ -803,14 +806,9 @@ impl Harness for EngineHarness<'_> {
             models: Some(&models),
             hooks: Some(engine),
         };
-        kernel::before_round_cached(
-            cx,
-            &engine.rewriters,
-            self.transcript.messages(),
-            &mut self.token_cache,
-        )
-        .await
-        .map_err(|error| errors.into_error(error))
+        kernel::before_round_cached(cx, &engine.rewriters, &self.transcript)
+            .await
+            .map_err(|error| errors.into_error(error))
     }
 
     async fn request(&mut self, view: &View<'_>) -> Result<CompletionRequest, CoreError> {
@@ -878,14 +876,48 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await;
         }
+        let same_prompt = !self.request_edits.untracked
+            && self.request_edits.tools.is_none()
+            && request.system.as_deref() == Some(self.prompt.system.as_str());
+        self.request_tokens = self.transcript.request_tokens(
+            &request,
+            self.request_edits
+                .unchanged_messages(request.messages.len()),
+            same_prompt.then_some(self.prompt.overhead_tokens),
+        );
         Ok(request)
+    }
+
+    fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError> {
+        let edits = &self.request_edits;
+        self.transcript.request_sha256(
+            request,
+            (!edits.untracked && edits.tools.is_none()).then_some(self.prompt_revision),
+            edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+        )
     }
 
     fn reclaim_request(&mut self, request: CompletionRequest) {
         let mut edits = std::mem::take(&mut self.request_edits);
         self.prompt.tools = edits.tools.take();
-        self.transcript
-            .reclaim_messages(edits.restore_messages(request.messages));
+        if edits.untracked {
+            // A process hook may have edited the lent buffers in place.
+            self.transcript = RenderedTranscriptCache::default();
+            if self.prompt.tools.is_none() {
+                self.prompt_revision += 1;
+                self.prompt.overhead_tokens = self.engine.token_accounting.estimate_request(
+                    &[],
+                    Some(&self.prompt.system),
+                    &request.tools,
+                    hya_proto::context::ReasoningReplayPolicy::None,
+                );
+            }
+        } else {
+            self.transcript
+                .reclaim_messages(edits.restore_messages(request.messages));
+        }
         self.offered = request.tools;
     }
 
@@ -946,6 +978,7 @@ impl Harness for EngineHarness<'_> {
         let mut input = OpenRequest {
             routes: &mut self.routes,
             request,
+            tokens: &mut self.request_tokens,
             session,
             message,
         };
@@ -957,24 +990,13 @@ impl Harness for EngineHarness<'_> {
             }
             if let Some(model) = &self.serving_model {
                 return Ok((
-                    engine
-                        .stream_model_candidate(
-                            input.routes,
-                            input.request,
-                            model,
-                            session,
-                            message,
-                        )
-                        .await?,
+                    engine.stream_model_candidate(&mut input, model).await?,
                     model.clone(),
                 ));
             }
             Ok(engine
                 .stream_with_model_fallback(
-                    input.routes,
-                    input.request,
-                    session,
-                    message,
+                    &mut input,
                     RequestLineage {
                         agent: self.stable_id.as_str(),
                         root_session_cache: &mut self.root_session_cache,

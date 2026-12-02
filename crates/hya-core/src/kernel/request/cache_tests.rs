@@ -1,8 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use hya_proto::context::ReasoningReplayPolicy;
+use hya_proto::context_tokens::TokenAccountingMode;
 use hya_proto::event::{CompactionStrategy, StepCut};
 use hya_proto::{AgentName, Envelope, Event, EventSeq, SessionId, ToolCallId, ToolName};
+use hya_proto::{TokenUsage, ToolSchema, UsagePurpose};
+use hya_tool::rewrite::ModelWindow;
 use serde_json::json;
 
 struct History {
@@ -76,6 +80,11 @@ impl History {
 
     fn tool(&mut self, message: MessageId) -> PartId {
         let part = PartId::new();
+        self.tool_result(message, part, json!({"content": "data"}));
+        part
+    }
+
+    fn tool_result(&mut self, message: MessageId, part: PartId, output: Value) {
         let call = ToolCallId::new();
         self.push(Event::ToolCallRequested {
             session: self.session,
@@ -91,11 +100,10 @@ impl History {
             message,
             part,
             call,
-            output: json!({"content": "data"}),
+            output,
             time_ms: 1,
             authorization: None,
         });
-        part
     }
 
     fn check(&mut self) -> &[Message] {
@@ -110,12 +118,20 @@ impl History {
             self.cache.seq().map(|_| self.tail.as_slice()),
         );
         // Exercise the same buffer handoff as a live round.
-        let request = self.cache.take_messages();
+        let messages = self.cache.take_messages();
         assert_eq!(
-            serde_json::to_vec(&request).unwrap(),
+            serde_json::to_vec(&messages).unwrap(),
             serde_json::to_vec(&expected).unwrap()
         );
-        self.cache.reclaim_messages(request);
+        let request = request_with_messages("system", Vec::new(), &self.model, messages, None);
+        let golden = request_with_messages("system", Vec::new(), &self.model, expected, None);
+        let cut = request.messages.len();
+        assert_eq!(
+            self.cache.request_sha256(&request, Some(0), cut).unwrap(),
+            super::super::request_sha256(&golden).unwrap(),
+        );
+        assert_token_parity(&self.cache, &request, Some(cut));
+        self.cache.reclaim_messages(request.messages);
         self.tail.clear();
         self.cache.messages()
     }
@@ -274,5 +290,221 @@ fn fallback_model_refreshes_only_history_without_a_served_model() {
     );
     assert!(
         matches!(&messages[1], Message::Assistant { model, .. } if model.as_str() == "served/model")
+    );
+}
+
+fn assert_token_parity(
+    cache: &RenderedTranscriptCache,
+    request: &CompletionRequest,
+    unchanged: Option<usize>,
+) {
+    let mut estimate = cache.request_tokens(request, unchanged, None);
+    for (i, policy) in [
+        ReasoningReplayPolicy::SignedCurrentTurn,
+        ReasoningReplayPolicy::ReasoningContent,
+        ReasoningReplayPolicy::ProviderData,
+        ReasoningReplayPolicy::GoogleThought,
+        ReasoningReplayPolicy::None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for images in [true, false, true] {
+            let window = ModelWindow {
+                max_context: 100_000 + i as u32,
+                usage_reporting: images,
+                reasoning_replay: policy,
+                sends_tool_images: images,
+            };
+            for mode in [
+                TokenAccountingMode::Estimate,
+                TokenAccountingMode::Auto,
+                TokenAccountingMode::Provider,
+            ] {
+                let reference = TokenAccounting::new(mode).with_tool_images(images);
+                let expected = reference.estimate_request(
+                    &request.messages,
+                    request.system.as_deref(),
+                    &request.tools,
+                    policy,
+                );
+                assert_eq!(estimate.estimate(request, window), expected);
+                if unchanged == Some(request.messages.len())
+                    && let Some(pressure) = cache.token_totals().pressure(window, mode)
+                {
+                    let measured = reference
+                        .tokens_in_use_with_reasoning_policy(
+                            &request.messages,
+                            window.usage_reporting,
+                            policy,
+                        )
+                        .tokens;
+                    let expected_pressure = if mode == TokenAccountingMode::Auto {
+                        measured.max(
+                            reference.estimate_with_reasoning_policy(&request.messages, policy),
+                        )
+                    } else {
+                        measured
+                    };
+                    assert_eq!(pressure, expected_pressure);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn golden_signed_reasoning_and_usage_anchor_follow_the_current_turn() {
+    let mut h = History::new();
+    let user = h.message(Role::User, None);
+    h.text(user, "first prompt");
+    let assistant = h.message(Role::Assistant, None);
+    h.step(assistant, 0);
+    let part = PartId::new();
+    h.push(Event::ReasoningStart {
+        session: h.session,
+        message: assistant,
+        part,
+        reason: None,
+    });
+    h.push(Event::ReasoningDelta {
+        session: h.session,
+        message: assistant,
+        part,
+        delta: "thinking through the request".repeat(8),
+    });
+    h.push(Event::ReasoningEnd {
+        session: h.session,
+        message: assistant,
+        part,
+        provider_data: Some(json!({"type": "thinking", "signature": "opaque"})),
+    });
+    h.check();
+    for (step, input) in [50, 5_000, 2].into_iter().enumerate() {
+        h.push(Event::UsageRecorded {
+            session: h.session,
+            message: Some(assistant),
+            step: Some(step as u32),
+            model: h.model.clone(),
+            purpose: UsagePurpose::Turn,
+            tokens: TokenUsage {
+                input,
+                cache_read: 10,
+                cache_write: 5,
+                ..Default::default()
+            },
+        });
+        h.check();
+    }
+    let notice = h.message(Role::System, None);
+    h.text(notice, "HEADLESS RUN — clock: 60s");
+    h.check();
+    let next = h.message(Role::User, None);
+    h.text(next, "new user boundary");
+    h.check();
+    let next_assistant = h.message(Role::Assistant, None);
+    h.text(next_assistant, "after the reporting assistant");
+    h.check();
+}
+
+#[test]
+fn golden_image_budget_moves_with_the_last_step_and_replayed_ids() {
+    let mut h = History::new();
+    let assistant = h.message(Role::Assistant, None);
+    h.step(assistant, 0);
+    let part = PartId::new();
+    h.tool_result(
+        assistant,
+        part,
+        json!({
+            "output": "images",
+            "attachments": [
+                {"mime":"image/png","url":"X".repeat(2 * 1024 * 1024)},
+                {"mime":"image/gif","url":"Y"}
+            ],
+            "metadata":{"attachmentsTruncated":true}
+        }),
+    );
+    h.check();
+    h.step(assistant, 1);
+    h.tool_result(
+        assistant,
+        PartId::new(),
+        json!({
+            "output":"new image", "attachments":[{"mime":"image/png","url":"Z"}]
+        }),
+    );
+    h.check();
+    let next = h.message(Role::Assistant, None);
+    h.step(next, 0);
+    h.tool_result(
+        next,
+        part,
+        json!({"output": "an imported call reusing an ID"}),
+    );
+    h.check();
+    let window = ModelWindow {
+        max_context: 100_000,
+        usage_reporting: false,
+        reasoning_replay: ReasoningReplayPolicy::None,
+        sends_tool_images: true,
+    };
+    let totals = h.cache.token_totals();
+    assert!(
+        totals
+            .pressure(window, TokenAccountingMode::Estimate)
+            .is_none()
+    );
+    assert!(
+        totals
+            .pressure(
+                ModelWindow {
+                    sends_tool_images: false,
+                    ..window
+                },
+                TokenAccountingMode::Estimate
+            )
+            .is_some()
+    );
+}
+
+#[test]
+fn golden_request_edits_invalidate_only_known_prefixes() {
+    let mut h = History::new();
+    let user = h.message(Role::User, None);
+    h.text(user, "stable user history");
+    let assistant = h.message(Role::Assistant, None);
+    h.text(assistant, "trailing assistant");
+    h.check();
+    let messages = h.cache.take_messages();
+    let mut request = request_with_messages("system", Vec::new(), &h.model, messages, None);
+    let original = super::super::request_sha256(&request).unwrap();
+    request.max_output_tokens = Some(1);
+    assert_eq!(
+        h.cache.request_sha256(&request, Some(0), 2).unwrap(),
+        original
+    );
+    let last = request.messages.pop().unwrap();
+    request.messages.push(Message::System {
+        id: last.id(),
+        content: "chat params edited the last message".into(),
+    });
+    assert_token_parity(&h.cache, &request, Some(1));
+    assert_eq!(
+        h.cache.request_sha256(&request, Some(0), 1).unwrap(),
+        super::super::request_sha256(&request).unwrap()
+    );
+    request.system = Some("hook instructions".into());
+    request.tools.push(ToolSchema {
+        name: "hook_tool".into(),
+        description: "patched schemas".into(),
+        input_schema: json!({"type":"object"}),
+        output_schema: None,
+    });
+    request.messages.clear();
+    assert_token_parity(&h.cache, &request, None);
+    assert_eq!(
+        h.cache.request_sha256(&request, None, 0).unwrap(),
+        super::super::request_sha256(&request).unwrap()
     );
 }

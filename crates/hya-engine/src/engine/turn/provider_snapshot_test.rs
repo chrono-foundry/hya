@@ -82,10 +82,13 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     };
     let (stream, _) = engine
         .stream_with_model_fallback(
-            &mut super::TurnRoutes::new(engine.provider_router()),
-            &mut request,
-            SessionId::new(),
-            MessageId::new(),
+            &mut super::hooks::OpenRequest {
+                routes: &mut super::TurnRoutes::new(engine.provider_router()),
+                request: &mut request,
+                tokens: &mut Default::default(),
+                session: SessionId::new(),
+                message: MessageId::new(),
+            },
             RequestLineage {
                 agent: "hya-main",
                 root_session_cache: &mut None,

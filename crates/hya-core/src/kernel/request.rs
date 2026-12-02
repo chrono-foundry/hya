@@ -13,7 +13,9 @@ use crate::CoreError;
 
 mod cache;
 mod canonical;
+pub use super::rewrite::token_cache::RequestTokenEstimate;
 pub use cache::RenderedTranscriptCache;
+pub(crate) use cache::part_id;
 
 /// Prompt image data by blob hash (`data:` URLs), loaded from the session's
 /// blob table for the messages a request sends.

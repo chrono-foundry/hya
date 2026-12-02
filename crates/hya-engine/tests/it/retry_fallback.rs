@@ -525,6 +525,7 @@ struct ScriptedModelProvider {
     outcomes: Mutex<VecDeque<FallbackOutcome>>,
     attempts: Arc<Mutex<Vec<String>>>,
     request_reasoning: Arc<Mutex<Vec<Option<ReasoningEffort>>>>,
+    request_hashes: Arc<Mutex<Vec<String>>>,
 }
 
 impl ScriptedModelProvider {
@@ -539,6 +540,7 @@ impl ScriptedModelProvider {
             outcomes: Mutex::new(outcomes.into()),
             attempts,
             request_reasoning: Arc::new(Mutex::new(Vec::new())),
+            request_hashes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -568,6 +570,10 @@ impl Provider for ScriptedModelProvider {
         assert_eq!(req.model.as_str(), self.claimed_model);
         self.attempts.lock().unwrap().push(req.model.to_string());
         self.request_reasoning.lock().unwrap().push(req.reasoning);
+        self.request_hashes
+            .lock()
+            .unwrap()
+            .push(kernel::request::request_sha256(&req).unwrap());
         let outcome = self
             .outcomes
             .lock()
@@ -728,22 +734,23 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     // 1. Transport failure advances to beta; next turn restarts at recovered alpha.
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let spare_attempts = Arc::new(Mutex::new(Vec::new()));
-    let fx = fallback_fixture(
+    let alpha = ScriptedModelProvider::new(
+        "alpha",
         vec![
-            ScriptedModelProvider::new(
-                "alpha",
-                vec![
-                    FallbackOutcome::PreStreamFailure(ProviderError::Transport("reset".into())),
-                    FallbackOutcome::Complete("PRIMARY_RECOVERED"),
-                ],
-                attempts.clone(),
-            ),
-            ScriptedModelProvider::new(
-                "beta",
-                vec![FallbackOutcome::Complete("BETA_LANDED")],
-                spare_attempts.clone(),
-            ),
+            FallbackOutcome::PreStreamFailure(ProviderError::Transport("reset".into())),
+            FallbackOutcome::Complete("PRIMARY_RECOVERED"),
         ],
+        attempts.clone(),
+    );
+    let beta = ScriptedModelProvider::new(
+        "beta",
+        vec![FallbackOutcome::Complete("BETA_LANDED")],
+        spare_attempts.clone(),
+    );
+    let alpha_hashes = alpha.request_hashes.clone();
+    let beta_hashes = beta.request_hashes.clone();
+    let fx = fallback_fixture(
+        vec![alpha, beta],
         Some(chain("alpha", &["beta"])),
         "alpha",
         None,
@@ -775,6 +782,25 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     );
     assert_eq!(attempts.lock().unwrap().len(), 2);
     assert_eq!(spare_attempts.lock().unwrap().len(), 1);
+
+    let recorded: Vec<_> = fx
+        .engine
+        .store()
+        .replay(fx.session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|envelope| match envelope.event {
+            Event::StepStarted {
+                view: Some(view), ..
+            } => Some(view.request_sha256),
+            _ => None,
+        })
+        .collect();
+    let alpha_hashes = alpha_hashes.lock().unwrap().clone();
+    let beta_hashes = beta_hashes.lock().unwrap().clone();
+    assert_eq!(alpha_hashes[0], beta_hashes[0]);
+    assert_eq!(recorded, [beta_hashes[0].clone(), alpha_hashes[1].clone()]);
 
     // 2. UnknownModel advances to next routed candidate.
     let rescued_attempts = Arc::new(Mutex::new(Vec::new()));
