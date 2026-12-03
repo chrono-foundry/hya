@@ -209,7 +209,7 @@ impl ProviderAccounts {
 /// One saved account of a provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedAccount {
-    /// Account id, unique within the provider and never reused.
+    /// Account id, unique within the provider: one more than the highest saved id.
     pub id: u32,
     /// Whether requests to the provider use this account.
     pub active: bool,
@@ -955,7 +955,7 @@ mod tests {
             ]
         );
 
-        // Removing the active account activates the lowest remaining id; ids are not reused.
+        // Removing the active account activates the lowest remaining id.
         assert_eq!(
             store.remove_account("chatgpt", 2).unwrap(),
             Some(oauth("bob", "b1"))
