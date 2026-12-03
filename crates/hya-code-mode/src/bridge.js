@@ -1,4 +1,4 @@
-(enqueue, emit, args, schemas, names, agentRun) => {
+(enqueue, emit, search, args, schemas, names, agentRun) => {
   const { parse, stringify } = JSON;
   const ScriptError = Error;
   const HostPromise = Promise;
@@ -26,11 +26,25 @@
   }
   const catalog = new Map(schemas.map((schema) => [schema.name, schema]));
   const describeTool = catalog.get.bind(catalog);
+  const searchTools = (query, options) => {
+    const { limit = 8, namespace } = options ?? {};
+    if (typeof query !== "string" || query.trim() === "") {
+      throw new TypeError("searchTools needs a non-empty query string");
+    }
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new TypeError("searchTools limit must be a positive integer");
+    }
+    if (namespace !== undefined && typeof namespace !== "string") {
+      throw new TypeError("searchTools namespace must be a string");
+    }
+    return parse(search(query, limit, namespace));
+  };
   Object.assign(globalThis, {
     args,
     tools,
     ALL_TOOLS: schemas.map(({ name, description }) => ({ name, description })),
     describeTool,
+    searchTools,
     models: { classify: invoke("classify", "models.classify") },
     text: (value) => emit(false, display(value)),
     console: { log: (...values) => emit(true, values.map(display).join(" ")) },

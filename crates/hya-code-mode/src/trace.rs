@@ -6,7 +6,9 @@ use hya_tool::ToolError;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{input::Options, tool_identifier};
+use hya_tool::declaration::identifier as tool_identifier;
+
+use crate::input::Options;
 
 const MAX_RESULT_CHARS: usize = 4799;
 

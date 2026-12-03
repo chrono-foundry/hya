@@ -7,16 +7,19 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{
     operator::UnaryOperator,
     scope::{ScopeFlags, ScopeId},
 };
 use serde_json::Value;
 
-use crate::{agent, judge, tool_identifier};
+use hya_tool::declaration::identifier as tool_identifier;
+
+use crate::{agent, judge};
 
 const SCRIPT_PREFIX: &str = "(async function() {";
+const SCRIPT_SUFFIX: &str = "\n})()";
 const UNAVAILABLE: &[&str] = &[
     "require",
     "import",
@@ -34,7 +37,7 @@ const UNAVAILABLE: &[&str] = &[
 ];
 
 pub(crate) fn wrap_script(script: &str) -> String {
-    format!("{SCRIPT_PREFIX}{script}\n}})()")
+    format!("{SCRIPT_PREFIX}{script}{SCRIPT_SUFFIX}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,15 +100,22 @@ impl<'a> Source<'a> {
     }
 }
 
+/// A script that passed the check: the tools it may call and its JavaScript,
+/// the TypeScript source with type-only syntax blanked in place.
+pub(crate) struct Checked {
+    pub(crate) schemas: Vec<ToolSchema>,
+    pub(crate) javascript: String,
+}
+
 pub(crate) fn check(
     script: &str,
     load_schemas: impl FnOnce() -> Vec<ToolSchema>,
     agent_run: bool,
-) -> Result<Vec<ToolSchema>, Vec<Diagnostic>> {
+) -> Result<Checked, Vec<Diagnostic>> {
     let wrapped = wrap_script(script);
     let source = Source::new(script);
     let allocator = Allocator::default();
-    let parser = Parser::new(&allocator, &wrapped, SourceType::script())
+    let parser = Parser::new(&allocator, &wrapped, SourceType::ts().with_script(true))
         .with_options(ParseOptions {
             parse_regular_expression: true,
             ..ParseOptions::default()
@@ -120,7 +130,7 @@ pub(crate) fn check(
             .errors;
     }
     if !errors.is_empty() {
-        return Err(errors
+        let mut diagnostics = errors
             .into_iter()
             .map(|error| {
                 let offset = error
@@ -130,7 +140,10 @@ pub(crate) fn check(
                     .map(|label| label.offset());
                 source.at(offset, error.to_string())
             })
-            .collect());
+            .collect::<Vec<_>>();
+        // The TypeScript checks can report one error once per enclosing scope.
+        diagnostics.dedup();
+        return Err(diagnostics);
     }
 
     // The entire source must be inside the async function body.
@@ -144,6 +157,12 @@ pub(crate) fn check(
             source.at(None, "Expected an async function body".into()),
         ]);
     }
+    let erased = crate::erase::erase(&program, &wrapped).map_err(|refused| {
+        refused
+            .into_iter()
+            .map(|(offset, message)| source.at(Some(offset as usize), message))
+            .collect::<Vec<_>>()
+    })?;
     let schemas = load_schemas();
     let tools = schemas
         .iter()
@@ -152,6 +171,7 @@ pub(crate) fn check(
     let mut visitor = Checker {
         source,
         tools,
+        index: crate::search::Index::new(&schemas),
         agent_run,
         scopes: Vec::new(),
         stack: Vec::new(),
@@ -164,7 +184,11 @@ pub(crate) fn check(
     visitor.next_scope = 0;
     visitor.visit_program(&program);
     if visitor.found.is_empty() {
-        Ok(schemas)
+        let javascript = erased[SCRIPT_PREFIX.len()..erased.len() - SCRIPT_SUFFIX.len()].to_owned();
+        Ok(Checked {
+            schemas,
+            javascript,
+        })
     } else {
         visitor
             .found
@@ -203,6 +227,7 @@ pub(crate) fn render(script: &str, diagnostics: &[Diagnostic]) -> String {
 struct Checker<'a> {
     source: Source<'a>,
     tools: Vec<(String, &'a Value)>,
+    index: crate::search::Index,
     agent_run: bool,
     scopes: Vec<HashSet<String>>,
     stack: Vec<(usize, bool)>,
@@ -340,6 +365,9 @@ impl<'a> Visit<'a> for Checker<'_> {
         self.leave_scope();
     }
 
+    // Types are erased before the script runs, so names in them reach nothing.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
     fn visit_unary_expression(&mut self, expr: &UnaryExpression<'a>) {
         if expr.operator != UnaryOperator::Typeof
             || !matches!(
@@ -365,6 +393,14 @@ impl<'a> Visit<'a> for Checker<'_> {
         }
     }
 
+    // TypeScript parses these anywhere and leaves the error to the module system.
+    fn visit_module_declaration(&mut self, decl: &ModuleDeclaration<'a>) {
+        if !self.collect {
+            let name = if decl.is_import() { "import" } else { "export" };
+            self.unavailable(name, decl.span());
+        }
+    }
+
     fn visit_import_expression(&mut self, expr: &ImportExpression<'a>) {
         if !self.collect {
             self.unavailable("import", expr.span);
@@ -378,16 +414,28 @@ impl<'a> Visit<'a> for Checker<'_> {
             && self.tool_schema(member).is_none()
         {
             let name = member.property.name.as_str();
+            // Related tools by search first, then near spellings.
             let mut nearest = self
+                .index
+                .search(name, 3, None)
+                .into_iter()
+                .map(|at| self.tools[at].0.as_str())
+                .collect::<Vec<_>>();
+            let mut spelled = self
                 .tools
                 .iter()
-                .map(|(candidate, _)| (distance(name, candidate), candidate))
+                .map(|(candidate, _)| (distance(name, candidate), candidate.as_str()))
                 .collect::<Vec<_>>();
-            nearest.sort_by_key(|(distance, _)| *distance);
+            spelled.sort_by_key(|(distance, _)| *distance);
+            for (_, candidate) in spelled {
+                if !nearest.contains(&candidate) {
+                    nearest.push(candidate);
+                }
+            }
             let suggestions = nearest
                 .into_iter()
                 .take(3)
-                .map(|(_, candidate)| format!("tools.{candidate}"))
+                .map(|candidate| format!("tools.{candidate}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             let suggestions = if suggestions.is_empty() {
