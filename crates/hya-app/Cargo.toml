@@ -16,7 +16,6 @@ arc-swap = "1.7"
 hya-bundle-trust = { workspace = true }
 hya-paths.workspace = true
 hya-bundle = { workspace = true }
-hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
 hya-core = { workspace = true }
 hya-code-mode = { workspace = true }

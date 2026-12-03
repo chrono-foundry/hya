@@ -84,11 +84,6 @@ pub use router::ProviderRouter;
 pub use secrecy::{ExposeSecret, SecretString};
 pub use wire::invalid_tool_arguments;
 
-/// SHA-256 of the normalized source files that define the provider types crossing the
-/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`, `compat.rs`),
-/// computed at build time; a contract change changes the ABI digest.
-pub const NATIVE_ABI_DIGEST: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/native_abi_digest.rs"));
-
 /// Check the provider ID format used by provider management.
 ///
 /// Accepts 1 to 64 ASCII letters, digits, hyphens, or underscores.

@@ -1,7 +1,7 @@
 //! Repository automation for a workspace checkout. Run
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
-mod abi_lock;
+mod abi_v3;
 mod boundary;
 mod gen_api;
 mod gen_native;
@@ -11,8 +11,8 @@ mod gen_schemas;
 mod lifecycle_bench;
 mod load_driver;
 mod matrix_check;
-mod package_abi_sdk;
 mod package_abi_v3_kit;
+mod package_abi_v3_sdk;
 mod package_bundle;
 mod perf_gate;
 mod profiles;
@@ -31,10 +31,7 @@ const TASKS: &[(&str, Task)] = &[
     ("load-driver", load_driver::run),
     ("perf-gate", perf_gate::run),
     ("matrix-check", matrix_check::run),
-    ("check-abi", abi_lock::run_check),
-    ("update-abi-lock", abi_lock::run_update),
-    ("package-abi-sdk", package_abi_sdk::run),
-    ("package-abi-v3-sdk", package_abi_sdk::run_v3),
+    ("package-abi-v3-sdk", package_abi_v3_sdk::run),
     ("package-abi-v3-kit", package_abi_v3_kit::run),
     ("package-bundle", package_bundle::run),
     ("generate-profiles", profiles::run),
@@ -48,6 +45,7 @@ const TASKS: &[(&str, Task)] = &[
     ("gen-api", gen_api::run),
     ("gen-native", gen_native::run),
     ("check-native", gen_native::run_check),
+    ("check-abi-v3", abi_v3::run),
     ("gen-relay", gen_relay::run),
     ("gen-schemas", gen_schemas::run),
     ("gen-plugin", gen_plugin::run),

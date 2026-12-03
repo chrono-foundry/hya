@@ -332,7 +332,7 @@ mod native_tests {
         let _ = std::fs::remove_dir_all(&root);
         let source = root.join("source");
         std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::write(source.join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nnamespace: multi-agent\nruntime:\n  kind: native\n  abi_version: 2\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n").unwrap();
+        std::fs::write(source.join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nnamespace: multi-agent\nruntime:\n  kind: native\n  abi_version: 3\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n").unwrap();
         std::fs::write(source.join("tools/task.json"), r#"{"schema_version":1,"name":"task","description":"Run a delegated task.","permission":"task"}"#).unwrap();
         let library = root.join(format!(
             "libhya_multi_agent{}",
@@ -373,7 +373,7 @@ mod native_tests {
         std::fs::create_dir_all(source.join("native/src")).unwrap();
         std::fs::write(
             source.join("bundle.yaml"),
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 1\n  crate_dir: native\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: webfetch, path: tools/webfetch.json }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: webfetch, path: tools/webfetch.json }\n",
         )
         .unwrap();
         std::fs::write(

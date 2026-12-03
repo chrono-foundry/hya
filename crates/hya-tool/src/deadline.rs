@@ -4,8 +4,6 @@
 //! is a fact of the process, not of a session: [`install`] once at start,
 //! [`current`] anywhere. The remaining time is split into stages that decide
 //! which harness notices the agents get and how long a tool call may block.
-//! A native tool bundle links its own copy of this crate; the loader hands it
-//! the host's cell (`hya_runtime_abi::share_deadline_v2`).
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -75,11 +73,9 @@ impl Told {
     };
 }
 
-/// One process's run deadline and unbudgeted job registry; a native bundle's
-/// copy of this crate reads the host's through [`adopt`].
-#[doc(hidden)]
+/// One process's run deadline and unbudgeted job registry.
 #[derive(Default)]
-pub struct ProcessDeadline {
+struct ProcessDeadline {
     deadline: OnceLock<RunDeadline>,
     unbudgeted: BackgroundJobs,
     override_count: AtomicUsize,
@@ -87,14 +83,12 @@ pub struct ProcessDeadline {
 }
 
 static DEADLINE: LazyLock<ProcessDeadline> = LazyLock::new(ProcessDeadline::default);
-/// In a native bundle's copy of this crate: the host's [`DEADLINE`].
-static HOST: OnceLock<&'static ProcessDeadline> = OnceLock::new();
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn os_thread_id() -> usize {
     // SAFETY: `pthread_self` has no preconditions and returns the calling OS
-    // thread's identifier, which matches across native cdylib boundaries.
+    // thread's identifier.
     unsafe { libc::pthread_self() as usize }
 }
 
@@ -123,8 +117,7 @@ pub fn install(budget: Duration) {
 /// Scoped override of the active [`RunDeadline`] for the calling OS thread.
 ///
 /// While this guard is alive, [`current`] returns this deadline on the calling
-/// OS thread — including inside first-party native tool bundles polled on that
-/// thread via `share_deadline_v1` — without mutating the process-wide deadline
+/// OS thread, without mutating the process-wide deadline
 /// cell. Dropping the guard restores any previous override on the calling
 /// thread.
 ///
@@ -241,29 +234,12 @@ pub struct BackgroundJobGuard {
     _completion: oneshot::Sender<()>,
 }
 
-/// This copy's cell, for the loader to hand to a bundle.
-#[doc(hidden)]
-#[must_use]
-pub fn cell() -> &'static ProcessDeadline {
-    &DEADLINE
-}
-
-/// Read the host's cell from now on (in a bundle's copy, once at load).
-///
-/// # Panics
-///
-/// Panics when this copy already adopted a host cell.
-#[doc(hidden)]
-pub fn adopt(host: &'static ProcessDeadline) {
-    assert!(HOST.set(host).is_ok(), "host deadline adopted twice");
-}
-
 fn clamp_secs(value: f64, low: f64, high: f64) -> Duration {
     Duration::from_secs_f64(value.clamp(low, high))
 }
 
 fn host() -> &'static ProcessDeadline {
-    HOST.get().copied().unwrap_or_else(cell)
+    &DEADLINE
 }
 
 /// Admit a shell before spawning it. Keep the guard until its cleanup completes.
@@ -402,25 +378,6 @@ impl RunDeadline {
     pub fn reasoning_grace(&self) -> Duration {
         clamp_secs(0.03 * self.budget.as_secs_f64(), 15.0, 30.0)
             .min(self.remaining().saturating_sub(self.grace()) / 2)
-    }
-
-    /// Maximum time a single step may spend only reasoning.
-    #[must_use]
-    pub fn reasoning_step_cap(&self) -> Duration {
-        clamp_secs(0.30 * self.remaining().as_secs_f64(), 90.0, 420.0).max(self.reasoning_grace())
-    }
-
-    /// Wait from the first reasoning delta until a stage or the per-step cap.
-    #[must_use]
-    pub fn next_reasoning_cut(&self, session: SessionId) -> Option<(Duration, Option<Stage>)> {
-        let (delay, stage) = self.next_checkpoint(session)?;
-        let stage_wait = delay.max(self.reasoning_grace());
-        let cap = self.reasoning_step_cap();
-        Some(if stage_wait <= cap {
-            (stage_wait, Some(stage))
-        } else {
-            (cap, None)
-        })
     }
 
     /// The stage now.
@@ -719,26 +676,6 @@ mod tests {
             deadline.notice(Stage::Final, Some("report")),
             "HEADLESS RUN — FINAL 40s: call `report` now with what you have."
         );
-    }
-
-    /// D5: the next checkpoint follows what the session was told, and
-    /// nothing follows a Final notice.
-    #[tokio::test(start_paused = true)]
-    async fn reasoning_step_cap_leaves_the_next_stage_due() {
-        let deadline = started(900, 0);
-        let session = session();
-        assert_eq!(
-            deadline.next_reasoning_cut(session),
-            Some((Duration::from_secs(270), None))
-        );
-        tokio::time::advance(Duration::from_secs(585)).await;
-        assert_eq!(deadline.take_notice(session), Some(Stage::WrapUp));
-        assert_eq!(
-            deadline.next_reasoning_cut(session),
-            Some((Duration::from_millis(94_500), None))
-        );
-        deadline.mark_notified(session, Stage::Final);
-        assert_eq!(deadline.next_reasoning_cut(session), None);
     }
 
     #[test]

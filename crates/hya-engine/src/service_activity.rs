@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use hya_proto::SessionId;
-use hya_runtime_abi::HostError;
+use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
 use crate::{EventBus, SessionActivity, SessionActivityObserver};

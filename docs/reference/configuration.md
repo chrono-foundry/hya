@@ -332,13 +332,11 @@ the sweep and the mode revision it evaluated are current.
 
 The Rust host exposes `SessionEngine::configure_stream_governor(StreamGovernorPolicy)`
 and `stream_governor_metrics()`. Policy replacement affects new admissions
-and preserves running permits. A stream waiting on a legacy hook appears in the queue until both permits
-are ready. The snapshot reports admitted, queued, rejected,
+and preserves running permits. The snapshot reports admitted, queued, rejected,
 and timed-out counts, active permits and queue depth, and cumulative and
 maximum completed wait time in microseconds, per resource and depth. An explicit `streams` value selects host-owned stream admission and takes
 precedence over the [ABI v3 startup policy](../extend/native-v3-hooks.md#stream-governor).
-When neither policy is selected, native ABI v2 stream-permit hooks still
-participate in admission.
+Without either override, the host uses its default stream policy.
 
 ### `mcp.<server>`
 

@@ -4,7 +4,7 @@ Status: accepted (HT-12.1, `CHR-148`). Implementation: HT-12.2 to HT-18.
 
 This record fixes the design of Native ABI v3, the boundary between the Hya
 host and compiled native bundles. It replaces the lockstep Rust ABI v2
-described in [Native Runtime ABI v2](../extend/native-abi.md). The decisions
+described in the [Native ABI v2 usage inventory](../extend/abi-v2-inventory.md). The decisions
 rest on two inputs: the code-verified
 [ABI v2 usage inventory](../extend/abi-v2-inventory.md) (HT-12.3) and the
 measured load profile in the [CHR-97 bottleneck report](../contributing/perf-baselines/report.md)
@@ -496,9 +496,9 @@ live updates that can be lost.
 | Add a field to a C table or header | `abi_major` unchanged | Append at the end; `struct_size` grows; readers ignore missing tail fields |
 | Change a C signature, header field meaning, status semantics, conduit or slab semantics | `abi_major` 4 | Only these changes bump the major |
 
-The `check-abi-v3` gate (HT-18) enforces the table against the committed
-descriptor set. Until then the `.proto` files and the header are reviewed
-against it by hand.
+Run `cargo run -p xtask -- check-abi-v3` to check the protobuf descriptors
+and C header against their in-tree baselines and enforce the interface and
+method retirement window. See [Native ABI v3 compatibility and lifecycle](../extend/native-abi-compatibility.md).
 
 ### 2.6 Coexistence and cutover
 
@@ -508,7 +508,7 @@ against it by hand.
 | HT-7.3 (`CHR-129`) | The single `2.0.0` → `2.1.0` bump (`versions.toml`, `ABI_SEMVER`, `update-abi-lock`, `hya-bundles` rebuild); ABI v2 then frozen at `2.1.0` through HT-17 (R1) | — | v1 |
 | HT-13 to HT-16 | `2.0.0` until HT-7.3 lands, frozen `2.1.0` after; lock untouched by these milestones; loader unchanged | C layer (HT-13), services (HT-14), conduits (HT-15), SDK (HT-16); manifest `abi_version: 3` routes to the v3 loader | HT-16.3 adds v2 (`/.well-known/hya-registry-v2.json`, `/v2/**`) and marks v1 `deprecated` in docs and CLI warnings |
 | HT-17 | Frozen `2.1.0`; still loadable for third-party bundles | 19 official native bundles ported at `0.2.0`; `default` profile on v2 Registry after HT-17.4 | v1 byte-compatible for `0.53.0`–`0.55.x` clients, with ABI v2 artifacts (`0.1.0` bundles, ABI `2.1.0`) |
-| HT-18 | Removed from the host | Only native ABI | v1 sunset per HT-18 |
+| HT-18 | Removed from the host | Only native ABI | official static v1 files sunset with HT-19.2 |
 
 HT-13 runs in Wave 3 and HT-7.3 in Wave 5, so v3 work can land on either
 side of the bump. R1 holds either way: only HT-7.3 changes

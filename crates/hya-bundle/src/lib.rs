@@ -64,3 +64,23 @@ pub mod validation {
 pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: hya_bundle_trust::TrustTier) -> bool {
     bundle.tool_plane() == crate::BundleToolPlane::Full && tier.allows_full_tool_plane()
 }
+
+/// Require an explicit, supported ABI major when preparing, installing or
+/// activating a native bundle. Registry inventory can still decode older rows.
+///
+/// # Errors
+/// The major is omitted, retired, or unsupported.
+pub fn require_native_abi(bundle_id: &str, major: Option<u32>) -> Result<(), BundleError> {
+    let detail = match major {
+        Some(3) => return Ok(()),
+        Some(major @ (1 | 2)) => format!(
+            "native ABI {major} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/extend/native-abi-migration.md"
+        ),
+        Some(major) => format!("unsupported runtime.abi_version {major}; expected 3"),
+        None => "native runtime requires explicit runtime.abi_version: 3; see docs/extend/native-abi-migration.md".into(),
+    };
+    Err(BundleError::InvalidManifest {
+        source_name: bundle_id.to_owned(),
+        detail,
+    })
+}

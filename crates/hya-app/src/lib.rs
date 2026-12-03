@@ -30,7 +30,6 @@ mod host_runtime;
 mod installed_bundle_refresh;
 /// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
-mod native_bundles;
 #[cfg(unix)]
 mod native_v3;
 /// Interactive OAuth login and access-token refresh.
@@ -74,13 +73,13 @@ pub use installed_bundle_refresh::{InstalledBundleRefresh, bundle_registry_path}
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{
-    BUILTIN_DEFAULT_AGENT_ID, BuiltSessionEngine, DEV_SKIP_MISSING_BUNDLES_ENV, HARNESS_AGENT_BASE,
-    HyaRuntime, OfflineNotice, RuntimeConfig, RuntimeFlags, RuntimeOptions, RuntimeStoreOpenError,
-    RuntimeTaskOwner, ServerEngine, ServerRuntime, agent_base_for_runtime, agent_base_with_model,
-    agent_for_runtime, agent_with_model, agent_with_model_pure, bare_tool_registry,
-    build_session_engine, build_session_engine_pure, build_session_engine_without_project_plugins,
-    builtin_agent_catalog, builtin_selection, builtin_selection_for, discover_context_files,
-    host_info, installed_agent_catalog, offline_router, offline_runtime, open_runtime_store,
+    BUILTIN_DEFAULT_AGENT_ID, BuiltSessionEngine, HARNESS_AGENT_BASE, HyaRuntime, OfflineNotice,
+    RuntimeConfig, RuntimeFlags, RuntimeOptions, RuntimeStoreOpenError, RuntimeTaskOwner,
+    ServerEngine, ServerRuntime, agent_base_for_runtime, agent_base_with_model, agent_for_runtime,
+    agent_with_model, agent_with_model_pure, bare_tool_registry, build_session_engine,
+    build_session_engine_pure, build_session_engine_without_project_plugins, builtin_agent_catalog,
+    builtin_selection, builtin_selection_for, discover_context_files, host_info,
+    installed_agent_catalog, offline_router, offline_runtime, open_runtime_store,
     open_runtime_store_or_memory, open_store, open_store_or_memory, resolve_headless_agent_name,
     resolve_runtime, today, with_built_session_engine,
 };

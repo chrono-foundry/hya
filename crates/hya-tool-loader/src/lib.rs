@@ -1,21 +1,12 @@
-//! Host-side loading of native bundles.
-//! ABI v2 uses [`load_native_bundle`] to register tools under its
-//! `resources.tools` descriptors. ABI v3 uses [`load_bundle_v3`] to
-//! negotiate wire registrations.
+//! Host-side loading of native v3 bundles.
 
 mod library;
-mod v2;
-mod v2_tools;
+mod minimal_host;
+mod tool_descriptors;
 mod v3;
 
-pub use hya_runtime_abi::{
-    AbiError, HostRuntime, NativeAbiV2, NativePluginContext, NativeRegistrations,
-};
-pub use library::PREBUILT_BUNDLES_DIR_ENV;
-pub use v2::{MinimalHostRuntime, load_v2, load_v2_from_path, noop_host_runtime};
-pub use v2_tools::{
-    LoadError, load_installed_native_bundle, load_native_bundle, tool_effect_selector,
-};
+pub use minimal_host::{MinimalHostRuntime, noop_host_runtime};
+pub use tool_descriptors::tool_effect_selector;
 #[cfg(unix)]
 pub use v3::conformance;
 pub use v3::{

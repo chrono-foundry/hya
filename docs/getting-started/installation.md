@@ -54,7 +54,7 @@ curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
 | `providers` | Anthropic, Google, OpenAI, and Grok providers |
 | `tui` | Basic TUI components and the agents, skills, and commands presets |
 
-The registry's distribution profile, such as `/v1/profiles/default.json`, names the bundles to install. The installer populates the registry. Use `hya bundle enable`, `hya bundle disable`, or `bundles.builtin` in `config.yaml` to choose which installed bundles run.
+The registry's distribution profile, such as `/v2/profiles/default.json`, names the bundles to install. The installer populates the registry. Use `hya bundle enable`, `hya bundle disable`, or `bundles.builtin` in `config.yaml` to choose which installed bundles run.
 
 If installing a profile fails, the verified core remains in place. Run the retry command printed by the installer once the registry is reachable. Use `--force` if you rerun the installer for a core version that is already installed.
 
@@ -146,7 +146,10 @@ When you run `hya` inside Ubuntu, WSL 2 forwards ports automatically—just open
 
 ## Update Hya
 
-Whenever a new release comes out, run:
+For the first ABI v3-only release, follow the one-time [upgrade steps for Hya
+0.55.x](../extend/native-abi-migration.md#upgrade-an-installed-host-and-its-bundles).
+
+For subsequent releases, run:
 
 ```sh
 hya update

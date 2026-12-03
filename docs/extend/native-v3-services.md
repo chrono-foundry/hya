@@ -56,6 +56,7 @@ Run these commands from the repository root after editing the schema.
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
 cargo run -p xtask -- gen-native
+CARGO_NET_OFFLINE=true cargo run -p xtask -- check-abi-v3
 cargo run -p xtask -- check-native
 cargo test -p xtask -p hya-native-v3-wire -p hya-tool-loader
 ```
@@ -70,7 +71,9 @@ by regenerating into a temporary directory. It also uses the lock from
 committed, pass an independent baseline, for example
 `cargo run -p xtask -- check-native --baseline origin/main`.
 `--baseline` accepts a descriptor file or a Git ref containing the lock.
-CI uses the pull request base or the commit before a push.
+CI runs the offline `check-abi-v3` gate against the in-tree protobuf and
+C baselines, then runs `check-native` for generated-file drift. See
+[Native ABI v3 compatibility and lifecycle](native-abi-compatibility.md).
 
 ## Interface definitions
 

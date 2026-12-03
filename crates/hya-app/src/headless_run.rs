@@ -10,8 +10,8 @@
 use anyhow::Context as _;
 use hya_engine::{AdmittedTurn, AgentSpec, CoreError, SessionEngine};
 use hya_proto::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
-use hya_runtime_abi::{HeadlessRunPhase, TurnStart};
 use hya_tool::deadline::{RunDeadline, Stage};
+use hya_tool::host_runtime::{HeadlessRunPhase, TurnStart};
 use tokio_util::sync::CancellationToken;
 
 /// Notice turns in a row that may end with the same pending work and no tool

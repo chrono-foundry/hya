@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Verify one or more Hya bundle source directories:
 //   1. Static v2-only manifest, descriptor, path-safety, secret-hygiene, and native dependency checks
-//   2. Native ABI v2 and v3 exported symbol checks when compiled cdylibs exist or in `--strict` mode
+//   2. Native ABI v3 entry checks when compiled cdylibs exist or in `--strict` mode
 //   3. Declared `check.command` self-check execution
 //   4. Black-box JSON-RPC 2.0 protocol smoke test for JS process bundles
 //   5. Optional deterministic `.hyabundle` packaging & verification (`--pack-cmd`)

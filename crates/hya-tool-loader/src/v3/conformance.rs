@@ -31,6 +31,48 @@ const RAW_JSON: &[u8] =
 const CONDUIT_BYTES: &[u8] = b"\xff\0\xc0";
 const HANDLE: u64 = u64::MAX;
 
+/// Host capabilities exposed to a conformance peer.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostProfile {
+    /// The original conformance host, offering SessionStore revision 1.
+    #[default]
+    Full,
+    /// A wider offer with SessionStore and CatalogReader at revision 2.
+    Additive,
+    /// The original sized prefix, without counted reverse RPCs or batch conduits.
+    V3_0Prefix,
+    /// A host without the required SessionStore interface.
+    MissingRequired,
+}
+
+impl HostProfile {
+    /// Parse a standalone runner profile name.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "full" => Ok(Self::Full),
+            "additive" => Ok(Self::Additive),
+            "v3.0-prefix" => Ok(Self::V3_0Prefix),
+            "missing-required" => Ok(Self::MissingRequired),
+            _ => Err(format!("unknown conformance host profile {name:?}")),
+        }
+    }
+
+    fn interfaces(self) -> &'static [(&'static str, u32, u32)] {
+        match self {
+            Self::Full => &[(SESSION_STORE, INTERFACE_SESSION_STORE, 1)],
+            Self::V3_0Prefix => &[
+                (SESSION_STORE, INTERFACE_SESSION_STORE, 1),
+                (CATALOG_READER, INTERFACE_CATALOG_READER, 1),
+            ],
+            Self::Additive => &[
+                (SESSION_STORE, INTERFACE_SESSION_STORE, 2),
+                (CATALOG_READER, INTERFACE_CATALOG_READER, 2),
+            ],
+            Self::MissingRequired => &[],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Message, serde::Serialize, serde::Deserialize)]
 struct StreamItems {
     #[prost(uint32, repeated, tag = "1")]
@@ -60,6 +102,7 @@ fn decode<M: WireMessage>(encoding: u32, message: &[u8]) -> Result<M, String> {
 }
 
 const SESSION_STORE: &str = "hya.native.v3.host.SessionStore";
+const CATALOG_READER: &str = "hya.native.v3.host.CatalogReader";
 const SERVICE_NAME: &str = "hya.native.v3.bundle.Service";
 const STREAM_NAME: &str = "hya.conformance.Stream";
 /// Maximum wall-clock duration of a conformance run.
@@ -181,7 +224,7 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 impl Host {
-    fn allocate() -> *mut Self {
+    fn allocate(profile: HostProfile) -> *mut Self {
         let (anchor, inbound, _) = Anchor::open("test/conformance-host", ignore_log).unwrap();
         anchor.get().allocating.store(true, Ordering::Release);
         inbound.controls.scopes.lock().unwrap().insert(
@@ -236,6 +279,17 @@ impl Host {
         // SAFETY: host is initialized and has no aliases until it is passed to entry.
         unsafe {
             (*host).table.ctx = host.cast();
+        }
+        if profile == HostProfile::V3_0Prefix {
+            // Leave no callable tail slots, even for a peer that forgets to check the size.
+            let table = unsafe { &mut (*host).table };
+            table.struct_size = HOST_TABLE_V3_0_SIZE as u32;
+            table.release_batch_bufs = None;
+            table.invoke = None;
+            table.cancel_call = None;
+            table.conduit_open_batch = None;
+            table.conduit_push_batch = None;
+            table.conduit_drain_batch = None;
         }
         host
     }
@@ -692,6 +746,11 @@ fn tool(handle: u64, operation: &str) -> wire::bundle::SubmitBatchRequest {
 
 /// Run the ABI probes inside the supervised worker process.
 pub fn run_worker(path: &Path) -> Result<(), String> {
+    run_worker_with_profile(path, HostProfile::Full)
+}
+
+/// Run the supervised worker with an explicit capability offer.
+pub fn run_worker_with_profile(path: &Path, profile: HostProfile) -> Result<(), String> {
     let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     // Pin as the production loader does. Native code can register TLS and atexit handlers.
     let lib = unsafe {
@@ -710,7 +769,7 @@ pub fn run_worker(path: &Path) -> Result<(), String> {
         return Err("missing hya_v3_entry".into());
     }
     let entry = unsafe { std::mem::transmute::<*mut c_void, EntryFn>(symbol) };
-    let host_ptr = Host::allocate();
+    let host_ptr = Host::allocate(profile);
     // SAFETY: keep this allocation pinned until all callbacks quiesce.
     let host = unsafe { &*host_ptr };
     let mut wrong_major = host.table;
@@ -765,7 +824,13 @@ pub fn run_worker(path: &Path) -> Result<(), String> {
 
     let result = std::panic::catch_unwind(|| {
         assert_eq!(table.abi_major, ABI_MAJOR);
-        assert_eq!(table.struct_size as usize, size_of::<BundleTable>());
+        let required = offset_of!(BundleTable, cancel_call) + size_of::<Option<CancelCallFn>>();
+        if !(required..=size_of::<BundleTable>()).contains(&(table.struct_size as usize)) {
+            return Err(format!(
+                "bundle table has invalid size {}",
+                table.struct_size
+            ));
+        }
         assert!(matches!(
             table.bootstrap_encoding,
             ENCODING_PROTOJSON | ENCODING_PROTOBUF
@@ -776,9 +841,10 @@ pub fn run_worker(path: &Path) -> Result<(), String> {
                 && table.cancel_call.is_some()
                 && table.grant.is_some()
                 && table.release_handles.is_some()
-                && table.finish.is_some()
+                && table.finish.is_some(),
+            "bundle table is missing a required conformance callback"
         );
-        exercise(host)
+        exercise(host, profile)
     });
     let finished = cleanup(host, !matches!(result, Ok(Ok(()))));
     let diagnostic = host.check();
@@ -788,13 +854,17 @@ pub fn run_worker(path: &Path) -> Result<(), String> {
         unsafe { Box::from_raw(host_ptr) }.anchor.reclaim();
     }
     diagnostic?;
-    match result {
-        Err(panic) => std::panic::resume_unwind(panic),
-        Ok(result) => result?,
-    }
-    assert_eq!(finished, Some(STATUS_OK), "bundle finish failed");
-    assert!(empty, "unreleased host slab handles");
-    Ok(())
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(
+        finished,
+        Some(STATUS_OK),
+        "bundle finish failed (probe result: {result:?})"
+    );
+    assert!(
+        empty,
+        "unreleased host slab handles (probe result: {result:?})"
+    );
+    result
 }
 
 fn finish_table(table: &BundleTable) -> Option<u32> {
@@ -868,7 +938,7 @@ fn cleanup(host: &'static Host, failed: bool) -> Option<u32> {
     finished
 }
 
-fn exercise(host: &'static Host) -> Result<(), String> {
+fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
     use wire::handshake::DescribeResponse;
     let bootstrap = host.encoding(INTERFACE_HANDSHAKE);
     let description = host
@@ -881,11 +951,7 @@ fn exercise(host: &'static Host) -> Result<(), String> {
         .terminal(STATUS_OK)?;
     let desc: DescribeResponse = decode(bootstrap, &description.bytes)?;
     assert!(!desc.bundle_id.is_empty() && !desc.bundle_version.is_empty());
-    assert!(
-        desc.requires
-            .iter()
-            .any(|r| r.interface == SESSION_STORE && r.min_revision == 1)
-    );
+    assert!(desc.requires.iter().any(|r| r.interface == SESSION_STORE));
     let declared = desc
         .requires
         .iter()
@@ -922,9 +988,12 @@ fn exercise(host: &'static Host) -> Result<(), String> {
     assert_ne!(tool_handle, 0);
     assert_eq!(service, HANDLE);
     host.service_handle.set(service).unwrap();
-    let negotiation =
-        super::platform::negotiate(&desc, &[(SESSION_STORE, INTERFACE_SESSION_STORE, 1)])
-            .map_err(|error| error.to_string())?;
+    let negotiation = super::platform::negotiate(&desc, profile.interfaces())
+        .map_err(|error| error.to_string())?;
+    let catalog_available = negotiation
+        .granted
+        .iter()
+        .any(|grant| grant.interface == CATALOG_READER);
     let mut missing_grant = negotiation.clone();
     missing_grant.granted.clear();
     host.start(
@@ -1018,7 +1087,35 @@ fn exercise(host: &'static Host) -> Result<(), String> {
     pending.terminal(STATUS_CANCELLED)?;
 
     exercise_fence(host)?;
-    exercise_conduits(host, stream)?;
+    if profile == HostProfile::V3_0Prefix {
+        for method in [3, 4] {
+            host.start(
+                STREAM,
+                method,
+                wire::bundle::ExportRef { handle: stream },
+                false,
+            )
+            .terminal(STATUS_UNIMPLEMENTED)?;
+        }
+    } else {
+        exercise_conduits(host, stream)?;
+    }
+
+    // Revision 2 of the fixture's optional CatalogReader dependency enables its
+    // optional RPC. The original C peer only declares revision 1.
+    if desc
+        .optional
+        .iter()
+        .any(|item| item.interface == CATALOG_READER && item.min_revision == 2)
+    {
+        let expected = if catalog_available {
+            STATUS_OK
+        } else {
+            STATUS_UNIMPLEMENTED
+        };
+        host.start(STREAM, 7, wire::bundle::ExportRef { handle: stream }, false)
+            .terminal(expected)?;
+    }
 
     let start_stream = || host.start(STREAM, 1, wire::bundle::ExportRef { handle: stream }, true);
     let first = start_stream();

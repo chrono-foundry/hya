@@ -50,10 +50,10 @@ The paired E4 setup check uses 0.64, 1.31, and 2.41 MB of projected text with
 a fixed 10 KB assistant delta. It compares full rendering plus an owned
 candidate with incremental rendering plus a borrowed candidate. It runs with
 hooks disabled and with the default profile’s actual `hya/workspace-files`
-native chat-params hook. Supply an ABI-compatible workspace-files library.
+native chat-params hook. Supply the ABI v3 workspace-files package.
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" HYA_BENCH_WORKSPACE_LIB=/path/to/libhya_workspace_files.so \
+CARGO_TARGET_DIR="$PWD/target" HYA_BENCH_WORKSPACE_PACKAGE=/path/to/hya-workspace-files.hyabundle \
   cargo test --release -p hya-app --lib e4_request_setup -- --ignored --nocapture
 ```
 

@@ -5,7 +5,7 @@ use crate::engine::read_in_code_tests::engine;
 use crate::hooks::{HookEntry, HookPoint};
 use hya_api::v2 as pb;
 use hya_proto::{MessageId, PartId};
-use hya_runtime_abi::NativeHook;
+use hya_tool::host_runtime::NativeHook;
 use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};

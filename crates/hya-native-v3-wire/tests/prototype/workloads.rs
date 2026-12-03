@@ -6,11 +6,8 @@ use std::{
 };
 
 use hya_native_v3_wire::wire::{bundle, host, provider, stream};
-use hya_runtime_abi::{
-    ExtensionEventContext, ProjectionReducer, hya_proto as v2,
-    hya_provider::{CompletionRequest, Protocol},
-    hya_tool,
-};
+use hya_proto as v2;
+use hya_provider::{CompletionRequest, Protocol};
 
 use super::{MEDIA_JSON, control, control_with, operations::*, transport::*, wire};
 
@@ -568,21 +565,23 @@ fn reducer_case(path: Path) -> Sample {
     let expected = (1..=EVENTS as u64).sum::<u64>();
     match path {
         Path::Direct => {
-            let reducer = black_box(&DirectReducer as &dyn ProjectionReducer);
+            let reducer = black_box(&DirectReducer);
             let events: Vec<_> = (1..=EVENTS as u64)
-                .map(|seq| ExtensionEventContext {
-                    session: SESSION.parse().unwrap(),
+                .map(|seq| v2::Envelope {
                     seq: v2::EventSeq(seq),
                     ts_millis: 0,
-                    bundle: "bench".into(),
-                    kind: "increment".into(),
-                    payload: seq.into(),
+                    event: v2::Event::Extension {
+                        session: SESSION.parse().unwrap(),
+                        bundle: "bench".into(),
+                        kind: "increment".into(),
+                        payload: seq.into(),
+                    },
                 })
                 .collect();
-            let mut state = reducer.initial_state();
+            let mut state = serde_json::Value::from(0);
             let ((), mut sample) = measure(|| {
                 for event in &events {
-                    reducer.apply(&mut state, event).unwrap();
+                    reducer.apply(&mut state, event);
                 }
             });
             assert_eq!(state.as_u64(), Some(expected));

@@ -13,13 +13,13 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }
 hya-paths.workspace = true
 semver = "1"
 tempfile = "3"
 agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_session_fork"] }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
-hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
 hya-api = { workspace = true }
 hya-engine = { workspace = true }
@@ -49,7 +49,6 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
-hya-native-v3-wire = { path = "../hya-native-v3-wire" }
 sqlx = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 sevenz-rust2 = { workspace = true, features = ["compress"] }

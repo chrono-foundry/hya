@@ -11,4 +11,4 @@ resources:
     path: tools/send.json
   - id: list_channel
     path: tools/list_channel.json
-runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }
+runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }

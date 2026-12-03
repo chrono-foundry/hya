@@ -400,7 +400,7 @@ async fn cmd_driver(
     let (report, stop) = headless
         .run(async move |headless| {
             let cancel = CancellationToken::new();
-            let request = hya_runtime_abi::DriverRequest {
+            let request = hya_tool::host_runtime::DriverRequest {
                 session: headless.session,
                 agent: Some(headless.agent.name.clone()),
                 model: Some(headless.agent.model.clone()),
@@ -695,7 +695,7 @@ async fn cmd_bundle_api(
     print_api_report(bundle, api, reply.body)
 }
 
-fn finish_driver_report(report: &hya_runtime_abi::DriverReport) {
+fn finish_driver_report(report: &hya_tool::host_runtime::DriverReport) {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
     let _ = std::io::stdout().flush();
@@ -705,38 +705,119 @@ fn finish_driver_report(report: &hya_runtime_abi::DriverReport) {
 }
 
 fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
-    let report: hya_runtime_abi::DriverReport = serde_json::from_value(body)
+    let report: hya_tool::host_runtime::DriverReport = serde_json::from_value(body)
         .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
     finish_driver_report(&report);
     Ok(())
 }
 
 fn print_abi_info(json: bool) -> anyhow::Result<()> {
-    use hya_runtime_abi::{
-        ABI_SEMVER, ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_contract_digest_v2_hex,
-        abi_digest_v2_hex, abi_id_v2,
-    };
-
     let info = serde_json::json!({
         "hya_version": hya_version::VERSION,
-        "target": TARGET_TRIPLE,
-        "rustc": RUSTC_VERSION,
-        "abi_version": ABI_VERSION_V2,
+        "target": hya_version::TARGET,
         "abi_major": hya_tool_loader::ABI_VERSION_V3,
         "interfaces": hya_tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
         "revisions": hya_tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
-        "abi_semver": ABI_SEMVER,
-        "abi_contract_digest": abi_contract_digest_v2_hex(),
-        "abi_digest": abi_digest_v2_hex(),
-        "abi_id": abi_id_v2(),
+        "abi_semver": hya_version::ABI_VERSION,
     });
+    let ledger: hya_native_v3_wire::lifecycle::Ledger =
+        serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)
+            .context("parse embedded Native ABI v3 lifecycle ledger")?;
+    let host_minor = semver::Version::parse(hya_version::VERSION)?.minor;
+    let row = |name: &str,
+               id,
+               revision,
+               lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
+               inherited_retirement| {
+        serde_json::json!({
+            "name": name,
+            "id": id,
+            "revision": revision,
+            "introduced_in": lifecycle.introduced_in,
+            "deprecated_in": lifecycle.deprecated_in,
+            "remove_after": lifecycle.remove_after,
+            "status": if inherited_retirement { "retired" } else { lifecycle.status(host_minor) },
+        })
+    };
+
     if json {
+        let table: Vec<_> = ledger
+            .interfaces
+            .iter()
+            .map(|interface| {
+                let mut entry = row(
+                    &interface.name,
+                    interface.id,
+                    interface.revision,
+                    interface.lifecycle(),
+                    false,
+                );
+                entry["methods"] = serde_json::Value::Array(
+                    interface
+                        .methods
+                        .iter()
+                        .map(|method| {
+                            row(
+                                &method.name,
+                                method.id,
+                                method.revision,
+                                method.lifecycle(),
+                                interface.retired,
+                            )
+                        })
+                        .collect(),
+                );
+                entry
+            })
+            .collect();
+        let mut info = info;
+        info["interface_table"] = serde_json::Value::Array(table);
         println!("{}", serde_json::to_string_pretty(&info)?);
-    } else if let Some(fields) = info.as_object() {
-        for (key, value) in fields {
-            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+    } else {
+        if let Some(fields) = info.as_object() {
+            for (key, value) in fields {
+                println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+            }
+        }
+        println!(
+            "\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD"
+        );
+        let print_row = |name: &str,
+                         id,
+                         revision,
+                         lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
+                         inherited_retirement| {
+            let status = if inherited_retirement {
+                "retired"
+            } else {
+                lifecycle.status(host_minor)
+            };
+            println!(
+                "{id:<4} {revision:<4} {:<11} {:<11} {:<13} {status:<11} {name}",
+                lifecycle.introduced_in,
+                lifecycle.deprecated_in.unwrap_or("-"),
+                lifecycle.remove_after.unwrap_or("-"),
+            );
+        };
+        for interface in &ledger.interfaces {
+            print_row(
+                &interface.name,
+                interface.id,
+                interface.revision,
+                interface.lifecycle(),
+                false,
+            );
+            for method in &interface.methods {
+                print_row(
+                    &format!("  {}", method.name),
+                    method.id,
+                    method.revision,
+                    method.lifecycle(),
+                    interface.retired,
+                );
+            }
         }
     }
     Ok(())
@@ -1431,7 +1512,7 @@ mod tests {
             .await
             .unwrap();
         engine
-            .headless_run_lines(root, hya_runtime_abi::HeadlessRunPhase::Start)
+            .headless_run_lines(root, hya_tool::host_runtime::HeadlessRunPhase::Start)
             .await;
         engine.notify_runtime_restored().await.unwrap();
         let child = engine
@@ -1450,7 +1531,7 @@ mod tests {
             let admitted = engine
                 .admit_turn(
                     session,
-                    hya_runtime_abi::TurnStart::Always,
+                    hya_tool::host_runtime::TurnStart::Always,
                     &CancellationToken::new(),
                     async {
                         engine

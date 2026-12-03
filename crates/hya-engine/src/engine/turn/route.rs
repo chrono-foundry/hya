@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use hya_proto::ModelRef;
 use hya_provider::{ProviderError, ReasoningEffort};
-use hya_runtime_abi::{TurnRouteFailureClass, TurnRouteOutcome};
+use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 
 use crate::error::CoreError;
 

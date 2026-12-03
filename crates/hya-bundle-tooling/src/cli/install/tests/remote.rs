@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     cli::{BundleCommand, run},
-    registry::{ArtifactTarget, RegistryError},
+    registry::ArtifactTarget,
 };
 
 use super::sigstore_fixture::{signed_advisories, signed_fixture};
@@ -64,10 +64,10 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     }
     let mut files = Vec::new();
     let runtime = if native {
-        manifest.push_str("runtime: { kind: native, abi_version: 2, library: libfixture.so }\n");
+        manifest.push_str("runtime: { kind: native, abi_version: 3, library: libfixture.so }\n");
         files.push(SourceFile::new(
             "libfixture.so",
-            crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE),
+            crate::package::native_library_fixture(hya_version::TARGET),
         ));
         "native"
     } else {
@@ -85,8 +85,7 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     if native {
         let target = ArtifactTarget::current().unwrap();
         artifact["target"] = json!(target.target);
-        artifact["abi_version"] = json!(target.abi_version);
-        artifact["abi_digest"] = json!(target.abi_digest);
+        artifact["abi_major"] = json!(3);
     }
     json!({
         "version": version, "published_at": "2026-01-01T00:00:00Z", "requires": requires,
@@ -148,7 +147,7 @@ async fn serve_file(
 }
 
 #[cfg(unix)]
-async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
+async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
     let v3 = crate::write_public_package(&BundleSource::new("v3-demo", vec![
         SourceFile::new(
             "bundle.yaml",
@@ -159,15 +158,15 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
     let path = "v2/artifacts/v3-demo-abi3.hyabundle";
     // Deliberately leave the v3 artifact absent: its requirements must reject it
     // during resolution, even when no compatible fallback exists.
-    let mut dual = release(root, "v3-demo", "1.0.0", &[], true);
-    let fallback_sha = dual["artifacts"][0]["sha256"].as_str().unwrap().to_owned();
-    dual["artifacts"].as_array_mut().unwrap().push(json!({
-        "target": target.target, "abi_major": 3, "filename": "v3-demo-abi3.hyabundle",
-        "download_url": path, "sha256": hex::encode(Sha256::digest(&v3)), "size_bytes": v3.len(),
-        "encoding": "protobuf", "required_interfaces": [{ "interface_id": 1, "min_revision": 2 }],
-        "future_artifact_field": true
-    }));
-    dual["artifacts"][0]["abi_digest"] = json!("0".repeat(64));
+    let mut dual = json!({
+        "version": "1.0.0", "runtime_kind": "native", "published_at": "", "requires": [],
+        "artifacts": [{
+            "target": target.target, "abi_major": 3, "filename": "v3-demo-abi3.hyabundle",
+            "download_url": path, "sha256": hex::encode(Sha256::digest(&v3)), "size_bytes": v3.len(),
+            "encoding": "protobuf", "required_interfaces": [{ "interface_id": 1, "min_revision": 2 }],
+            "future_artifact_field": true
+        }]
+    });
     let discovery_path = root.join(".well-known/hya-registry-v2.json");
     let discovery = json!({
         "protocol_version": 2, "name": "test", "index_url": "v2/index.json",
@@ -198,16 +197,6 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
             .iter()
             .any(|row| row.bundle_id == "acme/v3-demo")
     );
-    dual["artifacts"][0]["abi_digest"] = json!(target.abi_digest);
-    publish(&dual);
-    cli(&["install", "acme/v3-demo", "-y"]).await.unwrap();
-    let installed = records()
-        .await
-        .into_iter()
-        .find(|row| row.bundle_id == "acme/v3-demo")
-        .unwrap();
-    assert_eq!(installed.version, "1.0.0");
-    assert_eq!(hex::encode(installed.source_digest), fallback_sha);
     let compatible = crate::write_public_package(&BundleSource::new("v3-demo", vec![
         SourceFile::new(
             "bundle.yaml",
@@ -217,11 +206,11 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
     ])).unwrap();
     let sha = hex::encode(Sha256::digest(&compatible));
     write(&root.join(path), &compatible);
-    dual["artifacts"][1]["sha256"] = json!(sha);
-    dual["artifacts"][1]["size_bytes"] = json!(compatible.len());
-    dual["artifacts"][1]["required_interfaces"][0]["min_revision"] = json!(1);
+    dual["artifacts"][0]["sha256"] = json!(sha);
+    dual["artifacts"][0]["size_bytes"] = json!(compatible.len());
+    dual["artifacts"][0]["required_interfaces"][0]["min_revision"] = json!(1);
     publish(&dual);
-    cli(&["upgrade", "acme/v3-demo", "-y"]).await.unwrap();
+    cli(&["install", "acme/v3-demo", "-y"]).await.unwrap();
     assert!(
         records()
             .await
@@ -419,31 +408,8 @@ async fn remote_registry_cli_lifecycle() {
     cli(&["registry", "remove", "secondary"]).await.unwrap();
 
     let target = ArtifactTarget::current().unwrap();
-    let mut native = release(&root, "native", "1.0.0", &[], true);
-    let mut matching = native.clone();
-    native["artifacts"][0]["abi_digest"] = json!("0".repeat(64));
-    native["source"] = json!({
-        "git_url": "https://example.com/native", "commit": "abc", "crate_dir": ".",
-        "abi_version": target.abi_version
-    });
-    matching["artifacts"]
-        .as_array_mut()
-        .unwrap()
-        .insert(0, native["artifacts"][0].clone());
-    bundle(&root, "native", &[native], "local");
-    let err = cli(&["install", "acme/native", "-y"]).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref(),
-        Some(RegistryError::NoMatchingNativeArtifact {
-            has_source_recipe: true,
-            ..
-        })
-    ));
-    bundle(&root, "native", &[matching], "local");
-    cli(&["install", "acme/native", "-y"]).await.unwrap();
-
     #[cfg(unix)]
-    Box::pin(check_native_fallback(&root, &target)).await;
+    Box::pin(check_native_v3(&root, &ArtifactTarget::current().unwrap())).await;
 
     let mut cyclic = release(&root, "cyclic", "1.0.0", &[], false);
     cyclic["requires"] = json!(["acme/cyclic"]);
@@ -662,7 +628,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
                 "-p",
                 "xtask",
                 "--",
-                "package-abi-sdk",
+                "package-abi-v3-sdk",
                 "--out",
             ])
             .arg(&sdk)
@@ -685,7 +651,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
             .env(CHILD, "1")
             .env("RUST_MIN_STACK", "8388608")
             .env("CARGO_NET_OFFLINE", "true")
-            .env("RUSTUP_TOOLCHAIN", hya_runtime_abi::RUSTC_VERSION.split_whitespace().nth(1).unwrap())
+            .env("RUSTUP_TOOLCHAIN", hya_version::RUSTC.split_whitespace().nth(1).unwrap())
             .env("HYA_ABI_SDK_ARCHIVE", archive)
             .env_remove("HYA_ABI_SDK_DIR")
             .env("HYA_NATIVE_BUILD_TARGET_DIR", scratch.path().join("target"))
@@ -745,16 +711,26 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-runtime-abi = "=0.0.0"
+hya-bundle-sdk = "=0.1.0"
 "#,
     );
     write(
         &repo.join("src/lib.rs"),
-        "hya_runtime_abi::export_native_bundle_v2!(|_ctx, _out| { Ok::<(), String>(()) });",
+        r#"
+use hya_bundle_sdk::{BundleAuthor, Router, wire::handshake::DescribeResponse};
+
+struct Fixture;
+impl BundleAuthor for Fixture {
+    fn new() -> Self { Self }
+    fn describe(&self) -> DescribeResponse { DescribeResponse::default() }
+    fn route(_: &mut Router<Self>) {}
+}
+hya_bundle_sdk::export_native_bundle_v3!(Fixture, id = "acme/source-fixture", version = "1.0.0");
+"#,
     );
     let identity = |name: &str| {
         format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nruntime: {{ kind: native, abi_version: 2, library: libfixture.so }}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nruntime: {{ kind: native, abi_version: 3, library: libfixture.so }}\n"
         )
     };
     write(&repo.join("bundle.yaml"), identity("source-fixture"));
@@ -772,15 +748,24 @@ hya-runtime-abi = "=0.0.0"
         "source fixture",
     ]);
     let commit = git(&["rev-parse", "HEAD"]);
-    bundle(
-        &registry,
-        "source-fixture",
-        &[json!({
-            "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
-            "runtime_kind": "native", "artifacts": [],
-            "source": { "git_url": git_url.as_str(), "commit": commit, "crate_dir": ".", "abi_version": 2 }
-        })],
-        "local",
+    write_json(
+        &registry.join(".well-known/hya-registry-v2.json"),
+        &json!({
+            "protocol_version": 2, "name": "source-fixture", "index_url": "v2/index.json",
+            "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+            "profile_url_template": "v2/profiles/{name}.json",
+        }),
+    );
+    write_json(
+        &registry.join("v2/bundles/acme/source-fixture.json"),
+        &json!({
+            "schema_version": 2, "id": "acme/source-fixture", "publisher": "acme", "trust_tier": "local",
+            "versions": [{
+                "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
+                "runtime_kind": "native", "artifacts": [],
+                "source": { "git_url": git_url.as_str(), "commit": commit, "crate_dir": ".", "abi_version": 3 }
+            }]
+        }),
     );
     let args = [
         "install",
@@ -831,8 +816,9 @@ hya-runtime-abi = "=0.0.0"
             .native_artifact
             .as_ref()
             .unwrap();
-        assert_eq!(artifact.abi_digest, hya_runtime_abi::abi_digest_v2_hex());
-        assert_eq!(artifact.target, hya_runtime_abi::TARGET_TRIPLE);
+        assert!(artifact.abi_digest.is_empty());
+        assert_eq!(artifact.abi_version, 3);
+        assert_eq!(artifact.target, hya_version::TARGET);
     }
     server.abort();
 }

@@ -5,6 +5,7 @@
 pub mod bundle_runtime;
 pub mod ffi;
 pub mod handles;
+pub mod lifecycle;
 pub mod panic;
 pub mod rpc;
 

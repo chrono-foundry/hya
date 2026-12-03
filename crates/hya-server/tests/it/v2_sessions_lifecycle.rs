@@ -244,7 +244,7 @@ async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
 
 #[tokio::test]
 async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
-    use hya_runtime_abi::{HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_tool::host_runtime::{HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome};
 
     struct VetoHook {
         veto_prefix: &'static str,
@@ -261,7 +261,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         async fn tool_execute_before(
             &self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+        ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
             if input.input["command"].as_str() == Some("bad-input") {
                 return Ok(NativeToolBeforeOutcome::Continue { input: json!({}) });
             }
@@ -854,7 +854,7 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
 
 #[tokio::test]
 async fn temp_chat_watches_are_excluded_during_reaping() {
-    use hya_runtime_abi::{
+    use hya_tool::host_runtime::{
         HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
     };
 

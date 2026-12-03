@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use hya_proto::{ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::BundleClaimRequest;
+use hya_tool::host_runtime::BundleClaimRequest;
 use hya_tool::{PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;
 
@@ -446,39 +446,41 @@ impl Drop for PermitDrop {
 }
 
 #[async_trait]
-impl hya_runtime_abi::NativeHook for DepthProbe {
+impl hya_tool::host_runtime::NativeHook for DepthProbe {
     fn id(&self) -> &str {
         "depth-probe"
     }
 
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::ToolVisibility,
-            hya_runtime_abi::HookPoint::ModelStreamPermit,
+            hya_tool::host_runtime::HookPoint::ToolVisibility,
+            hya_tool::host_runtime::HookPoint::ModelStreamPermit,
         ]
     }
 
     async fn tool_visibility(
         &self,
-        input: hya_runtime_abi::ToolVisibilityInput,
-    ) -> Result<hya_runtime_abi::ToolVisibilityOutcome, hya_runtime_abi::HostError> {
+        input: hya_tool::host_runtime::ToolVisibilityInput,
+    ) -> Result<hya_tool::host_runtime::ToolVisibilityOutcome, hya_tool::host_runtime::HostError>
+    {
         self.0
             .lock()
             .unwrap()
             .push(format!("visibility depth {}", input.depth));
-        Ok(hya_runtime_abi::ToolVisibilityOutcome::Preserve)
+        Ok(hya_tool::host_runtime::ToolVisibilityOutcome::Preserve)
     }
 
     async fn model_stream_permit(
         &self,
-        input: hya_runtime_abi::NativeStreamPermitInput,
-    ) -> Result<Option<hya_runtime_abi::NativeStreamPermit>, hya_runtime_abi::HostError> {
+        input: hya_tool::host_runtime::NativeStreamPermitInput,
+    ) -> Result<Option<hya_tool::host_runtime::NativeStreamPermit>, hya_tool::host_runtime::HostError>
+    {
         self.0.lock().unwrap().push(format!(
             "permit depth {} root {}",
             input.depth,
             input.root == input.session
         ));
-        Ok(Some(hya_runtime_abi::NativeStreamPermit(Box::new(
+        Ok(Some(hya_tool::host_runtime::NativeStreamPermit(Box::new(
             PermitDrop(Arc::clone(&self.0)),
         ))))
     }

@@ -1,4 +1,4 @@
-//! App-layer [`hya_runtime_abi::HostRuntime`] implementation injected into
+//! App-layer [`hya_tool::host_runtime::HostRuntime`] implementation injected into
 //! ABI v2 native bundles (`hya/coding-extras`, `hya/hashline`, `hya/goal`, `hya/loop`, etc.).
 
 use std::collections::BTreeSet;
@@ -21,7 +21,8 @@ use hya_proto::{
     SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
-use hya_runtime_abi::{
+use hya_store::SessionStore;
+use hya_tool::host_runtime::{
     AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
     BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
     ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
@@ -31,7 +32,6 @@ use hya_runtime_abi::{
     ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
     TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
-use hya_store::SessionStore;
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -97,15 +97,6 @@ impl AppHostRuntime {
                 self.fenced_sidecars.close_session(*session).await;
             }
         }
-    }
-
-    /// Record the hook points `bundle_id` declares (local names).
-    pub(crate) fn declare_hook_points(&self, bundle_id: &str, points: &[String]) {
-        let mut declared = self
-            .declared_hooks
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        declared.extend(points.iter().map(|point| format!("{bundle_id}:{point}")));
     }
 
     #[cfg(unix)]
@@ -459,12 +450,14 @@ impl AppHostRuntime {
                     });
                 }
                 DrivenTurnEnd::SidecarLost => {
-                    return Err(HostError::Unavailable(hya_runtime_abi::SIDECAR_LOST.into()));
+                    return Err(HostError::Unavailable(
+                        hya_tool::host_runtime::SIDECAR_LOST.into(),
+                    ));
                 }
                 DrivenTurnEnd::SidecarLostStopFailed(stop_error) => {
                     return Err(HostError::Unavailable(format!(
                         "{}; sidecar did not stop: {stop_error}",
-                        hya_runtime_abi::SIDECAR_LOST
+                        hya_tool::host_runtime::SIDECAR_LOST
                     )));
                 }
                 DrivenTurnEnd::Finished(_) => {}

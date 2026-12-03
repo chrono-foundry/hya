@@ -19,8 +19,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::HostError;
-use crate::host::{
+use super::error::HostError;
+use super::host::{
     AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HostBundleStorage,
     HostCatalogReader, HostEventBus, HostExtensionRegistry, HostModelCaller, HostRuntime,
@@ -693,15 +693,15 @@ impl HostRuntime for ScopedHostRuntime {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::*;
-    use crate::host::{
+    use super::super::host::{
         BundleCatalogSummary, ExtensionEntry, ExtensionKind, ModelCallRequest, ModelCallResponse,
         ModelStreamChunk, ModelWindowInfo, ScopeCatalogSnapshot, SessionListFilter,
         SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
     };
+    use super::*;
+    use crate::{AgentDef, SkillCatalogEntry};
     use hya_proto::bundle::{Bundle, PreparedAgent};
     use hya_proto::{AgentName, EventSeq, ModelRef};
-    use hya_tool::{AgentDef, SkillCatalogEntry};
     use serde_json::json;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -970,8 +970,10 @@ mod tests {
         async fn model_window(&self, _: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
             Ok(None)
         }
-        async fn model_catalog(&self) -> Result<crate::host::ModelCatalogSnapshot, HostError> {
-            Ok(crate::host::ModelCatalogSnapshot {
+        async fn model_catalog(
+            &self,
+        ) -> Result<super::super::host::ModelCatalogSnapshot, HostError> {
+            Ok(super::super::host::ModelCatalogSnapshot {
                 default_model: ModelRef::new("hya/offline"),
                 providers: vec!["hya".into()],
                 models: Vec::new(),
@@ -1040,8 +1042,8 @@ mod tests {
         }
         async fn authorize_permission(
             &self,
-            _: hya_tool::Action,
-            _: hya_tool::Resource,
+            _: crate::Action,
+            _: crate::Resource,
             _: Option<&str>,
             _: bool,
         ) -> Result<(), HostError> {
@@ -1062,8 +1064,8 @@ mod tests {
         }
         async fn invoke_bundle_api(
             &self,
-            call: crate::host::BundleApiInvocation,
-        ) -> Result<crate::host::BundleApiResult, HostError> {
+            call: super::super::host::BundleApiInvocation,
+        ) -> Result<super::super::host::BundleApiResult, HostError> {
             if call.path == "/prepare" {
                 let session = call.session.unwrap_or_default();
                 let prepared = Event::Extension {
@@ -1079,7 +1081,7 @@ mod tests {
                     kind: "spoof".into(),
                     payload: json!({}),
                 };
-                return Ok(crate::host::BundleApiResult {
+                return Ok(super::super::host::BundleApiResult {
                     status: 200,
                     body: json!({ "events": [prepared, spoof] }),
                 });
@@ -1562,8 +1564,8 @@ mod tests {
             scoped
                 .catalog_reader()
                 .authorize_permission(
-                    hya_tool::Action::custom("lsp"),
-                    hya_tool::Resource::Path("/workspace/alpha".into()),
+                    crate::Action::custom("lsp"),
+                    crate::Resource::Path("/workspace/alpha".into()),
                     Some("lsp"),
                     true,
                 )

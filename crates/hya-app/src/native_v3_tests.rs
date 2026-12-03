@@ -18,10 +18,10 @@ use hya_native_v3_wire::{
 use hya_proto::{AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::{
+use hya_store::SessionStore;
+use hya_tool::host_runtime::{
     HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
 };
-use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
 
@@ -131,7 +131,7 @@ impl Fixture {
             agent,
             Arc::new(CategoryRegistry::default()),
         ));
-        host.declare_hook_points(ID, &["probe".into()]);
+        host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_core::kernel::tools::standard_registry(),
@@ -1585,7 +1585,7 @@ async fn fence_release_and_session_close_stop_kept_sidecars() {
 async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow::Result<()> {
     use hya_engine::{ApiMethod, BundleApiCall};
     use hya_proto::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
-    use hya_runtime_abi::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
+    use hya_tool::host_runtime::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
     use hya_tool::{
         Decision, InteractionPlane, PostWriteOutcome, QuestionAnswer, Tool, ToolCtx, ToolError,
         ToolPermission,
@@ -2438,7 +2438,7 @@ async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
 #[tokio::test]
 async fn v3_deferred_admission_wakes_and_headless_intercept_cancels() {
     use hya_engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput};
-    use hya_runtime_abi::NativeTurnAdmitInput;
+    use hya_tool::host_runtime::NativeTurnAdmitInput;
     let f = Fixture::new(vec![], None).await;
     let chain = hya_engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),

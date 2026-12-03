@@ -29,7 +29,6 @@ hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
 hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
 hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
-hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }

@@ -4,7 +4,7 @@ This inventory records the Native ABI v2 dependencies of the official bundles at
 `hya-bundles @ 75cae0f` and the two native fixtures at `hya @ 9bca45bf`.
 Use it to size the ABI v3 boundary and its rollout (HT-12–HT-18), assign bundle
 migration work (HT-17), and identify behavior to preserve through the cutover.
-For v2 authoring and loader behavior, see [Native Runtime ABI v2](native-abi.md).
+ABI v2 has retired. See the [migration guide](native-abi-migration.md) and [Native Runtime ABI v3](native-abi.md) for the current authoring contract.
 
 ## Inspecting the inventory
 

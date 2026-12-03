@@ -113,19 +113,19 @@ impl Registry {
         self.by_owner.is_empty()
     }
 
-    pub(crate) fn signature(&self, mut v2: String) -> String {
+    pub(crate) fn signature(&self, mut signature: String) -> String {
         if !self.is_empty() {
             use std::fmt::Write;
             for (bundle, reducer) in &self.by_owner {
                 let observed: BTreeSet<_> = reducer.observed_bundles().iter().collect();
                 let _ = write!(
-                    v2,
+                    signature,
                     "\nv3:{bundle:?}@{}:{observed:?}",
                     reducer.schema_version()
                 );
             }
         }
-        v2
+        signature
     }
 
     pub(crate) fn route<'a>(
@@ -254,10 +254,7 @@ impl States {
         }
         let mut view = Projection::clone(projection);
         for (owner, state) in &self.generations {
-            view.extensions.insert(
-                owner.clone(),
-                serde_json::from_str(state.snapshot()?.get())?,
-            );
+            view.restore_extension_snapshot(owner, state.snapshot()?.as_ref())?;
         }
         Ok(Arc::new(view))
     }

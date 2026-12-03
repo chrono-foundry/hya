@@ -11,6 +11,10 @@ fn main() {
         .expect("run rustc -V");
     let rustc = String::from_utf8(rustc.stdout).expect("rustc -V prints UTF-8");
     println!("cargo:rustc-env=HYA_RUSTC={}", rustc.trim());
+    println!(
+        "cargo:rustc-env=HYA_TARGET_TRIPLE={}",
+        env::var("TARGET").expect("cargo sets TARGET")
+    );
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let versions_path = manifest_dir.join("../../versions.toml");
     println!("cargo:rerun-if-changed={}", versions_path.display());

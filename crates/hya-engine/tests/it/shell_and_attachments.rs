@@ -24,8 +24,8 @@ use hya_provider::{
     ProviderRouter, RouteCredential,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::{HostError, SHELL_COMMAND};
 use hya_store::SessionStore;
+use hya_tool::host_runtime::{HostError, SHELL_COMMAND};
 use hya_tool::{
     Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
     PermissionRules, PermissionTarget, Rule,
@@ -83,14 +83,14 @@ impl NativeHook for OversizedDirectResultHook {
     fn id(&self) -> &str {
         "OversizedDirectResultHook"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     async fn tool_execute_after(
         &self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         if let NativeToolResult::Ok { output, .. } = &input.result
             && let Some(path) = output["metadata"]["outputPath"].as_str()
         {
@@ -554,14 +554,14 @@ impl NativeHook for ShellBeforeHook {
     fn id(&self) -> &str {
         "ShellBeforeHook"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::ToolExecuteBefore]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::ToolExecuteBefore]
     }
 
     async fn tool_execute_before(
         &self,
         input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
         if self.veto {
             return Ok(NativeToolBeforeOutcome::Veto {
                 reason: "not this one".into(),
@@ -1108,7 +1108,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct ReplaceArtifact {
-        host: Arc<dyn hya_runtime_abi::HostRuntime>,
+        host: Arc<dyn hya_tool::host_runtime::HostRuntime>,
         start: Arc<AtomicU64>,
         callback_ran: Arc<AtomicBool>,
     }

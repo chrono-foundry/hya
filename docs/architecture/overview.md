@@ -69,7 +69,7 @@ flowchart TB
         Server["hya-server<br/>Single-Port /v2 HTTP+SSE+WS & V2Grpc"]
         App["hya-app<br/>Config v2 · Auth · CatalogScope · HostRuntime"]
         Engine["hya-engine on hya-core::kernel<br/>Single-Agent Turns · Extension Host"]
-        Bundles["Installed and Project Bundles<br/>ABI v2 Native cdylibs · Static · TUI v2"]
+        Bundles["Installed and Project Bundles<br/>ABI v3 Native cdylibs · Static · TUI v2"]
         Planes["hya-provider · hya-tool · hya-mcp · hya-plugin"]
         Store[("hya-store (SQLite WAL v2)<br/>event_log · bundle_state · bundle_claim")]
 

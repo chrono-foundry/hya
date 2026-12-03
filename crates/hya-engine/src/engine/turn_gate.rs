@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hya_proto::{FinishCause, FinishReason, MessageId, SessionId};
-use hya_runtime_abi::TurnStart;
 use hya_store::{ProjectionPinGuard, SessionStore};
+use hya_tool::host_runtime::TurnStart;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 

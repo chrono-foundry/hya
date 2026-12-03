@@ -134,11 +134,11 @@ by `hya/workflow`) and channel templates (`channels/<id>.yaml`, read by
 **First-party bundle (Preset)**:
 One of the twenty-one official packages in the `default` profile published from
 `chrono-foundry/hya-bundles` (`FIRST_PARTY_BUNDLES`), installed into the user
-registry and loaded through the same Native ABI v2 and `@hya/tui-sdk` v2 path
+registry and loaded through the same Native ABI v3 and `@hya/tui-sdk` v2 path
 as any third-party bundle. No core code branches on its id except the reads of
 `hya/core-skills` and `hya/core-commands`, left to a follow-up.
 `example/mini-agents` shows the point: built
-against `hya-runtime-abi` and `@hya/tui-sdk` alone, it replaces
+against `hya-bundle-sdk` and `@hya/tui-sdk` alone, it replaces
 `hya/multi-agent`'s `task` under `--bare`.
 
 **Known bundle**:

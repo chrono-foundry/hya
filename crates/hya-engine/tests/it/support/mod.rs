@@ -566,14 +566,14 @@ impl NativeHook for MaskFirstResult {
     fn id(&self) -> &str {
         "MaskFirstResult"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     async fn tool_execute_after(
         &self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         if let NativeToolResult::Ok { output, .. } = &input.result
             && let Some(path) = output["metadata"]["outputPath"].as_str()
         {

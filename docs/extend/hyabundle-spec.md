@@ -23,7 +23,7 @@ For a step-by-step developing, installing, and publishing walkthrough, see **[De
 | --- | --- | --- | --- | --- |
 | **Static Bundle** | `static` *(default)* | No executable code; declarative manifests and assets only | Agents, Skills, Commands, Workflows, Channel policies, remote/local MCP config, standalone TUI bundles | Zero extra processes, zero native library overhead |
 | **JS Bundle** | `js` | Out-of-process JS/TS interpreter (Bun) speaking **stdio NDJSON JSON-RPC 2.0 (Plugin Protocol v1)**; natively compatible with **Claude Code Plugins** | Ecosystem & user plugins: custom tools, hooks, model routers, HTTP APIs, permission modes, TUI extensions, imported Claude plugins | Separate OS subprocess; crashes or timeouts cannot destabilize the Hya host |
-| **Native Bundle** | `native` | Platform dynamic library (`.so` / `.dylib`) using the v3 C ABI. ABI v2 lockstep Rust libraries are supported during the transition. | Tools, rewriters, services, drivers, providers, reducers, and BundleApi handlers | In-process library with negotiated v3 interface revisions or a verified v2 ABI digest |
+| **Native Bundle** | `native` | Platform dynamic library (`.so` / `.dylib`) using the v3 C ABI. | Tools, rewriters, services, drivers, providers, reducers, and BundleApi handlers | In-process library with negotiated v3 interface revisions |
 
 ### 1.2 Core Invariants
 
@@ -115,7 +115,7 @@ runtime:
   command: [bun, run, "${BUNDLE_ROOT}/src/index.ts"]  # process mode argv
   timeout_ms: 30000             # Optional: 1000..=3600000
   # --- when kind: native ---
-  abi_version: 3                # Native ABI 3 (C wire boundary) or 2 (lockstep)
+  abi_version: 3                # Native ABI 3 (C wire boundary)
   # For ABI v3:
   # encoding: protobuf
   # required_interfaces: [{ interface_id: 1, min_revision: 1 }]
@@ -210,7 +210,7 @@ By default an `api` route runs on a headless in-memory store. With `database: tr
 - A `value: session` argument names an existing Session: a Session-scope endpoint runs for it instead of a new one (``Error: <command> Session `<id>` was not found`` when it does not exist). It stays in `args` as the typed string.
 - `routed_refuse` lists what the owning server cannot take, in order. When the call would be routed and an entry's `arg` is given (a flag set, a string or integer present, a list non-empty) or its global `flag` (`pure`, `yolo`) is set, `hya` prints ``hya <command>: database <db> is in use by hya server pid <pid> at <url>, and <reason>; stop it (`hya server stop --db <db>`) or pass another --db`` and exits 75 before creating any session. In process the entries do not apply.
 
-With `database: read` the route only reads `--db`: `hya` never claims it or goes through its server, so the command works while either holds it. When `--db` names an existing file, `hya` opens it read-only to find the Project of the working directory (defaulting to the working directory alone). For native ABI v2 bundles, `hya` invokes the bundle's Global `NativeBundleApiHandler` directly with a lightweight read-only `HostCatalogReader`—without starting the `SessionEngine`, native services, provider libraries, or Code Mode—while honoring `config.toml` `bundles.builtin` and writing no config file. A Global endpoint sees the Project's roots through `resolve_scope_catalog(None, Some(cwd))`, whose `diagnostics` list the installed bundles that could not be read (`installed bundle <id>: <error>`) and the project bundles that failed to load (`project bundle <dir>: <error>`). `hya workflow list|info` (`hya/workflow`) prints them as `warning:` lines.
+With `database: read` the route only reads `--db`: `hya` never claims it or goes through its server, so the command works while either holds it. When `--db` names an existing file, `hya` opens it read-only to find the Project of the working directory (defaulting to the working directory alone). For native ABI v3 bundles, `hya` invokes the bundle's Global route with scoped read-only host access—without starting the `SessionEngine`, native services, provider libraries, or Code Mode—while honoring `config.toml` `bundles.builtin` and writing no config file. A Global endpoint sees the Project's roots through `resolve_scope_catalog(None, Some(cwd))`, whose `diagnostics` list the installed bundles that could not be read (`installed bundle <id>: <error>`) and the project bundles that failed to load (`project bundle <dir>: <error>`). `hya workflow list|info` (`hya/workflow`) prints them as `warning:` lines.
 
 ```yaml
 cli:
@@ -444,7 +444,7 @@ points (`goal.evaluate`, `loop.verifier`, `loop.planner`, and
 | `js` | Exported function loaded by `hya-plugin-bun` (`<path>#<export>`) |
 | `rpc` | Standalone JSON-RPC 2.0 process method (`hook/<event>`) |
 | `command` | Shell command hook executed by `hya-plugin-claude` (Claude Code compatibility) |
-| `native` | Native library hook handler. ABI v3 declares interests in `Describe`. ABI v2 uses `NativeRegistrations::hooks`. |
+| `native` | Native library hook handler. ABI v3 declares interests in `Describe`. |
 
 ### 4.3 MCP Server Descriptor (`mcp/<server-id>.json`)
 
@@ -554,12 +554,11 @@ corresponding `runtime.capabilities`. Host APIs are available via scoped
 in-process RPC and batched conduits. See [Native Runtime ABI v3](native-abi.md)
 for the header, exact schemas and a complete example.
 
-`runtime.abi_version: 2` selects the lockstep loader. It checks the
-32-byte ABI digest and registers through `hya_native_register_v2` with a
-scoped `HostRuntime`. Its compiler and dependency feature set must match
-the ABI SDK. Native bundles in both ABI majors use mediated host interfaces
-and must keep private runtime crates out of their dependency tree. See the
-[migration guide](native-abi-migration.md) for upgrades.
+Native bundles must set `runtime.abi_version: 3`. Preparing, installing and
+activating retired ABI 1 or 2 bundles returns a migration diagnostic.
+Existing installed records can be listed, removed or upgraded in place.
+[Native ABI migration](native-abi-migration.md)
+
 
 ---
 
@@ -577,18 +576,10 @@ and must keep private runtime crates out of their dependency tree. See the
 
 A package with a compiled `runtime.library` includes optional
 `runtime.native_artifact` in `.hya-prepared.json`. It records the packer's
-`target` (Cargo triple), `abi_version` (integer), `abi_digest` (64 lowercase
-hex characters), `rustc` (compiler identity), and `library_sha256` (64
-lowercase hex characters covering the packed library bytes). Use a packer
-built for the same target and ABI as the library. Archive verification checks
-the library checksum and compares target, ABI version, and the v2 digest before
-running the bundle self-check or protocol smoke. The runtime loader still
-checks the library's exported digest before registration. Packages without
-`native_artifact` continue to use the runtime check.
-
-An ABI v3 native artifact carries `abi_version: 3` and an empty
-`abi_digest`. Its `rustc` identifies the packer. The archive binds the
-library to `library_sha256` in both ABI majors.
+`target` (Cargo triple), `abi_version` (3), an empty `abi_digest`,
+`rustc` (packer compiler identity), and `library_sha256` (64 lowercase
+hex characters over the library bytes). Verification checks the library
+checksum and target. Activation negotiates the declared ABI v3 interfaces.
 
 When the manifest declares v3 encoding or interface metadata, format 5
 records it in a prepared-only `extensions` resource with local ID
@@ -647,7 +638,7 @@ overrides `HYA_BUILTIN_BUNDLES` and `config.toml` `bundles.builtin`.
 
 `runtime.native_artifact` in `.hya-prepared.json` records `target`,
 `abi_version`, `abi_digest`, `rustc`, and `library_sha256`. The loader checks
-v3 negotiation at load or the v2 library's actual ABI digest at registration. Only a bundle with
+v3 negotiation at load. Only a bundle with
 verified `TrustTier::Official` can activate `tool_plane: full`. See the
 [registry protocol](registry-protocol.md) for the exact fields and policy.
 

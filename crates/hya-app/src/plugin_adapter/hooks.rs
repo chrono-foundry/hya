@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use hya_engine::{HookPoint, NativeHook};
 use hya_proto::{Envelope, ModelRef, SessionId};
-use hya_runtime_abi::{
+use hya_tool::host_runtime::{
     HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
     NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,

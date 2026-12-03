@@ -3877,12 +3877,12 @@ impl NativeHook for HookProbe {
     fn id(&self) -> &str {
         "HookProbe"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::EventObserve,
-            hya_runtime_abi::HookPoint::ChatParams,
-            hya_runtime_abi::HookPoint::ToolExecuteBefore,
-            hya_runtime_abi::HookPoint::ToolExecuteAfter,
+            hya_tool::host_runtime::HookPoint::EventObserve,
+            hya_tool::host_runtime::HookPoint::ChatParams,
+            hya_tool::host_runtime::HookPoint::ToolExecuteBefore,
+            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
         ]
     }
 
@@ -3899,7 +3899,7 @@ impl NativeHook for HookProbe {
     async fn chat_params(
         &self,
         mut i: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_runtime_abi::HostError> {
+    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
         if let Some(t) = self.temperature {
             i.params["temperature"] = json!(t);
         }
@@ -3908,7 +3908,7 @@ impl NativeHook for HookProbe {
     async fn tool_execute_before(
         &self,
         i: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
         if let Some(c) = &self.fail_before {
             c.fetch_add(1, Ordering::SeqCst);
             self.healthy.store(false, Ordering::SeqCst);
@@ -3918,7 +3918,7 @@ impl NativeHook for HookProbe {
     async fn tool_execute_after(
         &self,
         i: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         if let Some(c) = &self.fail_after {
             c.fetch_add(1, Ordering::SeqCst);
             self.healthy.store(false, Ordering::SeqCst);
@@ -4340,12 +4340,17 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let s_a = create_root_session(&eng_a, "hya-main", "session-model", dir.path()).await;
     let cancel_a = CancellationToken::new();
     let turn_a = eng_a
-        .admit_turn(s_a, hya_runtime_abi::TurnStart::Always, &cancel_a, async {
-            eng_a
-                .admit_user_prompt(s_a, "loss after ACK".into())
-                .await
-                .map(Some)
-        })
+        .admit_turn(
+            s_a,
+            hya_tool::host_runtime::TurnStart::Always,
+            &cancel_a,
+            async {
+                eng_a
+                    .admit_user_prompt(s_a, "loss after ACK".into())
+                    .await
+                    .map(Some)
+            },
+        )
         .await
         .unwrap()
         .unwrap();

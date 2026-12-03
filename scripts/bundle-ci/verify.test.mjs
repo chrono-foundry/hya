@@ -368,13 +368,13 @@ resources:
     });
   });
 
-  test("enforces ABI v2 red-line crate dependencies and rejects ABI v1 symbols", () => {
+  test("enforces ABI v3 host-only crate dependencies and rejects ABI v1 symbols", () => {
     expect(
       extractCargoDependencies(`
 [package]
 name = "demo"
 [dependencies]
-hya-runtime-abi = { workspace = true }
+hya-bundle-sdk = { workspace = true }
 hya-store = { workspace = true }
 db = { package = "sqlx", version = "0.8" }
 [target.'cfg(unix)'.dependencies]
@@ -382,7 +382,7 @@ axum = "0.7"
 [dev-dependencies]
 hya-engine = { workspace = true }
 `),
-    ).toEqual(["hya-runtime-abi", "hya-store", "sqlx", "axum"]);
+    ).toEqual(["hya-bundle-sdk", "hya-store", "sqlx", "axum"]);
 
     withTempDir((dir) => {
       writeFiles(dir, {
@@ -394,7 +394,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities: [tools]
 `,
@@ -402,7 +402,7 @@ runtime:
 name = "acme-bad-native"
 version = "0.0.0"
 [dependencies]
-hya-runtime-abi = { workspace = true }
+hya-bundle-sdk = { workspace = true }
 hya-engine = { workspace = true }
 tonic = "0.13"
 `,
@@ -455,7 +455,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities: [${capabilities}]
 `;
@@ -464,9 +464,9 @@ runtime:
 name = "acme-provider-demo"
 version = "0.0.0"
 [dependencies]
-hya-runtime-abi = { workspace = true }
+hya-bundle-sdk = { workspace = true }
 `,
-      "native/src/lib.rs": `hya_runtime_abi::export_native_bundle_v2!(|_out| {});\n`,
+      "native/src/lib.rs": `hya_bundle_sdk::export_native_bundle_v3!(Fixture, id = "acme/fixture", version = "1.0.0");\n`,
     };
     withTempDir((dir) => {
       writeFiles(dir, { "bundle.yaml": manifest("providers"), ...native });
@@ -717,7 +717,7 @@ identity:
   publisher: acme
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
   crate_dir: native
   capabilities: [tools]
 `,
@@ -725,9 +725,9 @@ runtime:
 name = "acme-ok-native"
 version = "0.0.0"
 [dependencies]
-hya-runtime-abi = { workspace = true }
+hya-bundle-sdk = { workspace = true }
 `,
-        "bundles/ok-native/native/src/lib.rs": `hya_runtime_abi::export_native_bundle_v2!(|_out| {});\n`,
+        "bundles/ok-native/native/src/lib.rs": `hya_bundle_sdk::export_native_bundle_v3!(Fixture, id = "acme/fixture", version = "1.0.0");\n`,
       });
       const verifyScript = join(import.meta.dir, "verify.mjs");
       const rootRun = spawnSync(

@@ -1022,20 +1022,22 @@ mod tests {
     struct PendingHook(tokio::sync::Notify);
 
     #[async_trait::async_trait]
-    impl hya_runtime_abi::NativeHook for PendingHook {
+    impl hya_tool::host_runtime::NativeHook for PendingHook {
         fn id(&self) -> &str {
             "pending-permit"
         }
 
-        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-            &[hya_runtime_abi::HookPoint::ModelStreamPermit]
+        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+            &[hya_tool::host_runtime::HookPoint::ModelStreamPermit]
         }
 
         async fn model_stream_permit(
             &self,
-            _: hya_runtime_abi::NativeStreamPermitInput,
-        ) -> Result<Option<hya_runtime_abi::NativeStreamPermit>, hya_runtime_abi::HostError>
-        {
+            _: hya_tool::host_runtime::NativeStreamPermitInput,
+        ) -> Result<
+            Option<hya_tool::host_runtime::NativeStreamPermit>,
+            hya_tool::host_runtime::HostError,
+        > {
             self.0.notify_one();
             std::future::pending().await
         }

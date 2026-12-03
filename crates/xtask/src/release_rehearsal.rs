@@ -326,7 +326,6 @@ fn validate_release_metadata(root: &Path, version: &str, target: &str) -> Result
     );
     validate_lockfile_versions(root, &read_text(root, "Cargo.lock")?, version)?;
     validate_newest_changelog(&read_text(root, "CHANGELOG.md")?, "CHANGELOG.md", version)?;
-    crate::abi_lock::check(root)?;
     let readme = read_text(root, "README.md")?;
     ensure!(
         readme.contains(&format!("`{version}`")),
@@ -362,7 +361,11 @@ fn validate_lockfile_versions(root: &Path, lockfile: &str, version: &str) -> Res
         let package_version = lockfile_field(package, "version")
             .with_context(|| format!("Cargo.lock package {name} has no version"))?;
         if name == "hya-bundle-sdk" {
-            let sdk_version = crate::abi_lock::bundle_sdk_version(root)?;
+            let sdk: toml::Value =
+                toml::from_str(&read_text(root, "crates/hya-bundle-sdk/Cargo.toml")?)?;
+            let sdk_version = sdk["package"]["version"]
+                .as_str()
+                .context("missing Rust SDK version")?;
             ensure!(
                 package_version == sdk_version,
                 "Cargo.lock SDK version disagrees with its manifest"
@@ -473,15 +476,6 @@ fn is_release_tag(tag: &str) -> bool {
     !version.contains('+') && is_semver(version)
 }
 
-/// Check whether a Git tag matches the independent `abi-vx.x.x` / `abi-vx.x.x-<suffix>` pattern.
-#[cfg(test)]
-fn is_abi_release_tag(tag: &str) -> bool {
-    let Some(version) = tag.strip_prefix("abi-v") else {
-        return false;
-    };
-    !version.contains('+') && is_semver(version)
-}
-
 /// Run the locked target release builds.
 fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
     let args = vec![
@@ -506,11 +500,13 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
         "hya-tool-loader",
         "--bin",
         crate::package_abi_v3_kit::RUNNER,
+        "--example",
+        crate::package_abi_v3_kit::RUST_EXAMPLE,
         "--target",
     ]);
     runner.push(target.to_owned());
     run_checked(OsStr::new("cargo"), &runner, root, &[], &[])
-        .context("build Native ABI v3 conformance runner")?;
+        .context("build Native ABI v3 conformance runner and Rust fixture")?;
     Ok(())
 }
 
@@ -536,38 +532,19 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     let release_inputs = Path::new(target_dir).join(target).join("release");
     release_staging::stage(root, &release_inputs, &package_root, bun)
         .context("stage the release package")?;
-    let mut sdk = arg_list(&["run", "--locked", "-p", "xtask", "--target"]);
-    sdk.extend([
-        target.to_owned(),
-        "--".into(),
-        "package-abi-sdk".into(),
-        "--out".into(),
-        dist.display().to_string(),
-    ]);
-    run_checked(OsStr::new("cargo"), &sdk, root, &[], &[]).context("package ABI SDK")?;
-    let manifest = dist.join("abi-manifest.json");
-    let info: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-    let abi_id = info["abi_id"]
-        .as_str()
-        .context("SDK manifest has no ABI id")?;
-    let target_manifest = format!("abi-manifest-{target}.json");
-    fs::rename(&manifest, dist.join(&target_manifest))?;
-    let sdk_archive = format!("hya-abi-sdk-{abi_id}-{target}.tar.gz");
-    fs::rename(
-        dist.join(format!("hya-abi-sdk-{abi_id}.tar.gz")),
-        dist.join(&sdk_archive),
-    )?;
-
     let kit = crate::package_abi_v3_kit::package(
         root,
         &dist,
         &release_inputs.join(crate::package_abi_v3_kit::RUNNER),
+        &release_inputs
+            .join("examples")
+            .join(crate::package_abi_v3_kit::rust_fixture_name()),
     )?;
     let kit_name = kit
         .file_name()
         .and_then(OsStr::to_str)
         .context("invalid ABI v3 kit name")?;
-    let sdk_v3 = crate::package_abi_sdk::package(root, &dist, true)?;
+    let sdk_v3 = crate::package_abi_v3_sdk::package(root, &dist)?;
     let sdk_v3_name = sdk_v3
         .file_name()
         .and_then(OsStr::to_str)
@@ -590,11 +567,33 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     )
     .context("create release tar.gz archive")?;
 
+    let target_manifest = format!("abi-manifest-{target}.json");
+    let binary = package_root.join("bin/hya");
+    let output = run_checked(
+        binary.as_os_str(),
+        &arg_list(&["abi", "info", "--json"]),
+        root,
+        &[],
+        &[],
+    )?;
+    let mut manifest: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        manifest
+            .remove("hya_version")
+            .as_ref()
+            .and_then(|v| v.as_str())
+            == Some(version)
+    );
+    fs::write(
+        dist.join(&target_manifest),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
     write_and_verify_checksums(&dist, "SHA256SUMS", &[&archive_name, kit_name])?;
     write_and_verify_checksums(
         &dist,
         "ABI-SDK-SHA256SUMS",
-        &[&sdk_archive, &target_manifest, kit_name, sdk_v3_name],
+        &[&target_manifest, kit_name, sdk_v3_name],
     )?;
 
     verify_package_layout(&package_root, target)?;
@@ -618,7 +617,13 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     verify_package_layout(&extracted, target)?;
     crate::package_abi_v3_kit::smoke(&kit, &extracted.join("bin/hya"))?;
     verify_archive_listing(root, &archive, &package_name, &scratch)?;
-    smoke_packaged_release(&extracted, &scratch, version, &dist.join(target_manifest))?;
+    smoke_packaged_release(
+        &extracted,
+        &scratch,
+        version,
+        target,
+        &dist.join(target_manifest),
+    )?;
     verify_tui_imports_resolve(&extracted, &scratch)?;
     smoke_release_installer(root, &dist, &archive_name, target, version, &scratch)?;
     Ok(())
@@ -800,6 +805,7 @@ fn smoke_packaged_release(
     package_root: &Path,
     scratch: &ScratchDirectory,
     version: &str,
+    target: &str,
     abi_manifest: &Path,
 ) -> Result<()> {
     let backend = package_root.join("bin/hya");
@@ -853,11 +859,11 @@ fn smoke_packaged_release(
     .context("read the packaged binary ABI manifest")?;
     let mut binary_abi: serde_json::Value =
         serde_json::from_slice(&abi.stdout).context("decode packaged binary ABI info")?;
-    let sdk_abi: serde_json::Value =
-        serde_json::from_slice(&fs::read(abi_manifest)?).context("decode ABI SDK manifest")?;
+    let release_abi: serde_json::Value =
+        serde_json::from_slice(&fs::read(abi_manifest)?).context("decode release ABI manifest")?;
     ensure!(
-        sdk_abi.get("hya_version").is_none(),
-        "ABI SDK manifest must not embed host hya_version"
+        release_abi.get("hya_version").is_none(),
+        "release ABI manifest must not embed host hya_version"
     );
     ensure!(
         binary_abi
@@ -868,26 +874,19 @@ fn smoke_packaged_release(
             == Some(version),
         "packaged binary ABI info reported wrong hya_version"
     );
-    let fields = binary_abi
-        .as_object_mut()
-        .context("ABI info must be a JSON object")?;
-    let interfaces = fields
-        .remove("interfaces")
-        .context("ABI info is missing interfaces")?;
-    let revisions = fields
-        .remove("revisions")
-        .context("ABI info is missing revisions")?;
     ensure!(
-        fields.remove("abi_major").and_then(|major| major.as_u64()) == Some(3)
-            && interfaces["hya.native.v3.host.SessionStore"].as_u64() == Some(1)
-            && revisions["hya.native.v3.host.SessionStore"]
+        binary_abi["abi_major"] == 3
+            && binary_abi["abi_semver"] == hya_version::ABI_VERSION
+            && binary_abi["target"] == target
+            && binary_abi["interfaces"]["hya.native.v3.host.SessionStore"] == 1
+            && binary_abi["revisions"]["hya.native.v3.host.SessionStore"]
                 .as_u64()
                 .is_some_and(|rev| rev >= 1),
-        "packaged binary did not advertise ABI v3 with SessionStore"
+        "packaged binary did not advertise ABI v3 with SessionStore for {target}"
     );
     ensure!(
-        binary_abi == sdk_abi,
-        "packaged binary and ABI SDK disagree: binary={binary_abi}, sdk={sdk_abi}"
+        binary_abi == release_abi,
+        "packaged binary and release manifest disagree: binary={binary_abi}, release={release_abi}"
     );
 
     let bun = package_root.join(PACKAGED_BUN);
@@ -1523,18 +1522,6 @@ mod tests {
         ] {
             assert!(!is_release_tag(invalid), "expected invalid tag `{invalid}`");
         }
-        for valid in ["abi-v2.0.0", "abi-v2.1.0-rc.1"] {
-            assert!(
-                is_abi_release_tag(valid),
-                "expected valid ABI tag `{valid}`"
-            );
-        }
-        for invalid in ["v2.0.0", "abi-2.0.0", "abi/v2.0.0", "abi-v2.0.0+meta"] {
-            assert!(
-                !is_abi_release_tag(invalid),
-                "expected invalid ABI tag `{invalid}`"
-            );
-        }
     }
 
     /// The pinned Bun must be able to read every packaged program's lockfile.
@@ -1589,7 +1576,21 @@ mod tests {
         let component = read_text(&root, "crates/hya-core/Cargo.toml")?;
         assert!(component.contains("version = \"0.0.0\""));
         assert!(component.contains("version-reference = \"hya\""));
-        crate::abi_lock::validate_versions_and_manifests(&root)?;
+        let versions: toml::Value = toml::from_str(&read_text(&root, "versions.toml")?)?;
+        assert_eq!(
+            versions["abi_version"].as_str(),
+            Some(hya_version::ABI_VERSION)
+        );
+        assert_eq!(semver::Version::parse(hya_version::ABI_VERSION)?.major, 3);
+        for crate_name in ["hya-proto", "hya-provider", "hya-tool"] {
+            let path = format!("crates/{crate_name}/Cargo.toml");
+            let manifest: toml::Value = toml::from_str(&read_text(&root, &path)?)?;
+            assert_eq!(
+                manifest["package"]["metadata"]["hya"]["version-reference"].as_str(),
+                Some("hya"),
+                "{path}"
+            );
+        }
 
         let source = read_text(&root, "packages/hya-tui/frontend-version.ts")?;
         ensure!(

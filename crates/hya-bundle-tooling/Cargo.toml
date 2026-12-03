@@ -24,7 +24,6 @@ hya-engine = { workspace = true }
 hya-paths = { workspace = true }
 hya-plugin-claude = { workspace = true }
 hya-proto = { workspace = true }
-hya-runtime-abi = { workspace = true }
 hya-server = { workspace = true }
 hya-tool-loader.workspace = true
 hya-version = { workspace = true }

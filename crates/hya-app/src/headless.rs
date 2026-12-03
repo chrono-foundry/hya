@@ -3,7 +3,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use hya_runtime_abi::{DriverReport, DriverRequest, HostError, NativeDriver, ScopedHostRuntime};
+use hya_tool::host_runtime::{
+    DriverReport, DriverRequest, HostError, NativeDriver, ScopedHostRuntime,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::BuiltSessionEngine;
@@ -55,7 +57,7 @@ mod tests {
     use async_trait::async_trait;
     use hya_proto::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
-    use hya_runtime_abi::{BundleClaimRequest, HostRuntime};
+    use hya_tool::host_runtime::{BundleClaimRequest, HostRuntime};
     use serde_json::json;
 
     struct ProbingDriver;

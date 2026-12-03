@@ -1563,7 +1563,6 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
- "hya-runtime-abi",
  "hya-server",
  "hya-store",
  "hya-tool",
@@ -1620,7 +1619,6 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "hya-relay",
- "hya-runtime-abi",
  "hya-sdk",
  "hya-server",
  "hya-store",
@@ -1713,7 +1711,6 @@ dependencies = [
  "hya-paths",
  "hya-plugin-claude",
  "hya-proto",
- "hya-runtime-abi",
  "hya-server",
  "hya-tool",
  "hya-tool-loader",
@@ -1822,7 +1819,6 @@ dependencies = [
  "hashlink",
  "hya-proto",
  "hya-provider",
- "hya-runtime-abi",
  "hya-store",
  "hya-tool",
  "image",
@@ -1882,7 +1878,6 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
- "hya-runtime-abi",
  "hya-sdk",
  "hya-store",
  "hya-tool",
@@ -1957,7 +1952,9 @@ name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "hya-runtime-abi",
+ "hya-proto",
+ "hya-provider",
+ "hya-tool",
  "libc",
  "pbjson",
  "prost",
@@ -2010,7 +2007,6 @@ dependencies = [
  "rand_core 0.9.5",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 1.0.69",
  "time",
  "uuid",
@@ -2036,7 +2032,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
@@ -2093,22 +2088,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-runtime-abi"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-proto",
- "hya-provider",
- "hya-tool",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "hya-sdk"
 version = "0.0.0"
 dependencies = [
@@ -2156,7 +2135,6 @@ dependencies = [
  "hya-provider",
  "hya-provider-test-support",
  "hya-relay",
- "hya-runtime-abi",
  "hya-sdk",
  "hya-store",
  "hya-tool",
@@ -2234,7 +2212,6 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
- "hya-runtime-abi",
  "hya-store",
  "hya-tool",
  "hya-version",
@@ -6261,10 +6238,10 @@ dependencies = [
  "hya-bundle",
  "hya-bundle-tooling",
  "hya-engine",
+ "hya-native-v3-wire",
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
- "hya-runtime-abi",
  "hya-server",
  "hya-store",
  "hya-tool",
@@ -6276,6 +6253,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
+ "regex",
  "reqwest 0.12.28",
  "semver",
  "serde",

@@ -41,6 +41,7 @@ class ScopeResult:
     rust: bool = False
     frontend: bool = False
     docs: bool = False
+    abi_v3: bool = False
 
     @property
     def build_bin(self) -> bool:
@@ -57,10 +58,11 @@ class ScopeResult:
             "build_bin": self.build_bin,
             "tui": self.tui,
             "docs": self.docs,
+            "abi_v3": self.abi_v3,
         }
 
 
-ALL_SCOPES = ScopeResult(rust=True, frontend=True, docs=True)
+ALL_SCOPES = ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)
 
 # Files that trigger EVERY CI scope (workflow/classifier changes).
 FULL_CI_FILES = {
@@ -101,6 +103,7 @@ GENERATED_PROTOCOL_DOCS = {
 
 # Cross-boundary Rust crates / plugin adapters where backend & frontend meet.
 CONTRACT_PREFIXES = (
+    "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/",
     "crates/hya-plugin/",
@@ -115,10 +118,32 @@ CONTRACT_PREFIXES = (
 # Specific files whose contents are checked across Rust (`xtask`) and Frontend.
 CONTRACT_EXACT_FILES = {
     "versions.toml",
+    "crates/hya-native-v3-wire/include/hya_bundle.h",
     "packages/hya-tui/frontend-version.ts",
     "packages/hya-tui/src/operations.json",
     "crates/xtask/src/gen_api.rs",
     "crates/xtask/src/gen_plugin.rs",
+}
+
+ABI_V3_PREFIXES = (
+    "proto/hya/native/v3/",
+    "crates/hya-native-v3-wire/",
+    "crates/hya-tool-loader/",
+    "crates/hya-bundle-sdk/",
+    "crates/hya-app/src/native_v3",
+    "crates/hya-bundle/src/native_v3",
+)
+
+ABI_V3_FILES = {
+    ".github/scripts/abi-v3-matrix.sh",
+    ".github/scripts/abi-v3-release-matrix.py",
+    ".github/workflows/release.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "versions.toml",
+    "crates/xtask/src/package_abi_v3_kit.rs",
+    "crates/xtask/src/release_rehearsal.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep
@@ -136,7 +161,6 @@ RUST_ONLY_EXACT_FILES = {
     "CHANGELOG.md",
     "Cargo.lock",
     "Cargo.toml",
-    "abi-contract.lock",
     "clippy.toml",
     "install.sh",
     "rust-toolchain.toml",
@@ -160,6 +184,7 @@ def classify_paths(paths: list[str]) -> ScopeResult:
     rust = False
     frontend = False
     docs = False
+    abi_v3 = False
 
     for raw in paths:
         path = normalize_path(raw)
@@ -169,6 +194,9 @@ def classify_paths(paths: list[str]) -> ScopeResult:
         # 1. CI self-changes -> run everything.
         if path in FULL_CI_FILES:
             return ALL_SCOPES
+
+        if path in ABI_V3_FILES or path.startswith(ABI_V3_PREFIXES):
+            abi_v3 = True
 
         # 2. Classifier unit tests run inside `changes` itself; no extra job needed.
         if path == ".github/scripts/test_ci_changes.py":
@@ -226,13 +254,13 @@ def classify_paths(paths: list[str]) -> ScopeResult:
         rust = True
         frontend = True
 
-    return ScopeResult(rust=rust, frontend=frontend, docs=docs)
+    return ScopeResult(rust=rust, frontend=frontend, docs=docs, abi_v3=abi_v3)
 
 
 def scope_from_dispatch(scope: str) -> ScopeResult | None:
     mapping = {
         "all": ALL_SCOPES,
-        "rust": ScopeResult(rust=True),
+        "rust": ScopeResult(rust=True, abi_v3=True),
         "frontend": ScopeResult(frontend=True),
         "docs": ScopeResult(docs=True),
         "web": ScopeResult(docs=True),

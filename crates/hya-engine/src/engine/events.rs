@@ -7,8 +7,8 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use hya_proto::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
-use hya_runtime_abi::NativeService;
 use hya_store::StoreHealth;
+use hya_tool::host_runtime::NativeService;
 
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
@@ -622,7 +622,7 @@ mod tests {
     use super::*;
     use crate::engine::read_in_code_tests::engine;
     use crate::hooks::{HookEntry, HookPoint};
-    use hya_runtime_abi::NativeHook;
+    use hya_tool::host_runtime::NativeHook;
     use std::future::{Future, poll_fn};
     use std::sync::Mutex;
     use std::task::Poll;
@@ -802,7 +802,7 @@ mod tests {
     #[tokio::test]
     async fn observer_hands_off_scope_lease_to_native_service() {
         use hya_proto::{MessageId, Role};
-        use hya_runtime_abi::{HostError, HostRuntime, ServiceHealth};
+        use hya_tool::host_runtime::{HostError, HostRuntime, ServiceHealth};
         use tokio_util::sync::CancellationToken;
 
         #[derive(Default)]

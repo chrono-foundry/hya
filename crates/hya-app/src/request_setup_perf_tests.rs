@@ -149,7 +149,7 @@ fn fixture(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "serial release E4; requires HYA_BENCH_WORKSPACE_LIB"]
 async fn e4_request_setup() {
-    let (chain, workspace_session, _engine, _dir) = super::workspace_chat_params().await;
+    let (chain, workspace_session, _engine, _dir, _loaded) = super::workspace_chat_params().await;
     let model = ModelRef::new("measure/primary");
     let candidate = ModelRef::new("measure/fallback");
     let attachments = AttachmentData::new();

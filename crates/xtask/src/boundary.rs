@@ -304,16 +304,20 @@ fn source_files(root: &Path, scan: &Scan) -> anyhow::Result<Vec<PathBuf>> {
     let excluded: Vec<PathBuf> = scan.exclude.iter().map(|e| root.join(e)).collect();
     let mut files = Vec::new();
     for scan_root in &scan.roots {
-        let dir = root.join(scan_root);
+        let entry = root.join(scan_root);
         let include = |path: &Path| {
             let source = path
                 .extension()
-                .is_some_and(|ext| ["rs", "ts", "tsx", "proto"].iter().any(|e| ext == *e));
+                .is_some_and(|ext| ["rs", "ts", "tsx", "proto", "h"].iter().any(|e| ext == *e));
             source
                 && !excluded.iter().any(|e| path.starts_with(e))
                 && !is_test_or_generated(path.strip_prefix(root).unwrap_or(path))
         };
-        files.extend(walk(&dir, &include)?);
+        if entry.is_file() {
+            files.extend(include(&entry).then_some(entry));
+        } else {
+            files.extend(walk(&entry, &include)?);
+        }
     }
     files.sort();
     files.dedup();

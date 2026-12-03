@@ -185,9 +185,6 @@ pub enum BundleCommand {
         /// Rust target triple.
         #[arg(long)]
         target: String,
-        /// Native ABI digest (defaults to the running host's digest).
-        #[arg(long)]
-        abi_digest: Option<String>,
         /// Output directory.
         #[arg(long)]
         out: PathBuf,
@@ -467,16 +464,11 @@ async fn run_inner(
         BundleCommand::Mirror {
             profile,
             target,
-            abi_digest,
             out,
             registry,
         } => {
             let mut selection = crate::registry::ArtifactTarget::current()?;
             selection.target = target;
-            if let Some(abi_digest) = abi_digest {
-                selection.abi_digest = abi_digest;
-                selection.allow_v3 = false;
-            }
             let clients = crate::registry::RegistryConfig::load()?.clients(registry.as_deref())?;
             crate::registry::mirror_profile(&clients, &profile, &selection, &out).await
         }

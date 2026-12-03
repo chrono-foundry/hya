@@ -237,30 +237,20 @@ After verifying the first call, the interceptor can reply with
 `path` inside `docs` under the bound working directory. Hya still runs the
 normal tool permission checks for every call.
 
-Native ABI v2 bundles can declare the matcher in the descriptor referenced by
-`bundle.yaml` under `resources.hooks`, for example
-`{ id: tool.execute.after, path: hooks/after.yaml }`. The descriptor can
-select the registered native hook by its `NativeHook::id()`.
-
-```yaml
-hooks:
-  - event: tool.execute.after
-    mode: intercept
-    matcher: "* && notices == true"
-    handler: { kind: native, target: review-notice }
-```
+Native ABI v3 bundles declare the hook point, delivery mode, and tool
+matcher in their `Describe` registrations. See
+[Native ABI v3 hooks](native-v3-hooks.md).
 
 #### Tool hook interface
 
 | Field | Type | Contract |
 | --- | --- | --- |
-| `name` | `"tool.execute.before" \| "tool.execute.after"` | Hook point. Native descriptors use `event` for this field. |
+| `name` | `"tool.execute.before" \| "tool.execute.after"` | Hook point. |
 | `mode` | Optional `"intercept" \| "observe"` | Defaults to `intercept`. |
 | `matcher` | Optional string | Omitted and null values default to `*`. One name set can contain case-sensitive names or `*` globs separated by `\|`. Join the set and predicates with `&&`. Predicates also work on their own. |
 | `cache_grants` | Optional boolean | Process and Bun before interceptors can set this to `true` to serialize cache misses and reuse a returned grant. Defaults to false. |
 | `registration_id` | Optional string | Uniquely identifies an individual handler within the point. The Bun adapter assigns one to each handler. |
 | `parallel` | Optional boolean | Defaults to false for process after interceptors. Set to true for an interceptor that can overlap other calls in the same session. |
-| `handler` | `{ kind: "native", target: string }` | Native descriptor field. `target` is the registered hook ID. |
 
 `effect == <class>` accepts `read_only`, `workspace_write`, `process_exec`,
 `network_external`, `session_control`, and `irreversible`. Before hooks
@@ -299,8 +289,6 @@ later calls matching its registration, tool name, effect and canonical
 directory scope. Omitting `directory` covers that tool and effect throughout
 the turn. The host accepts a directory scope only if it also covers the call
 that produced the grant. Other interceptors and permission checks still run.
-Native ABI v2 callbacks retain their existing return types and stream-permit
-compatibility shim.
 
 ### Chat parameters
 
@@ -358,20 +346,7 @@ A throwing handler's edits are discarded. When multiple Bun extensions share
 a child, the child registers the widest requested scope and supplies each
 extension with its own view.
 
-Native ABI v2 hooks receive the same scoped fields in `input.params` and
-default to `params_only`, including the workspace references hook.
-An installed bundle can opt into `last_message` or `full_history` by setting
-`chat_params_scope` in the JSON or YAML descriptor referenced by its
-`resources.hooks` entry with `id: chat.params`. For example, in that descriptor:
-
-```yaml
-schema_version: 1
-chat_params_scope: last_message
-hooks:
-  - event: chat.params
-    handler: { kind: native, target: adjust-prompt }
-```
-
-The scope applies to the bundle's native ABI v2 chat-params hooks. A native
-hook may return a sparse patch or edit and return `input.params`. The host
-skips decoding any unchanged history fields in the returned object.
+Native ABI v3 chat-params hooks declare their interest in `Describe` and
+receive a scoped request over the hook RPC. See
+[Native ABI v3 hooks and stream admission](native-v3-hooks.md) for
+the wire contract.

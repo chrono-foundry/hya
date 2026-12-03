@@ -558,15 +558,15 @@ pub struct PublishedBundleApis {
 }
 
 /// [`BundleApiProvider`] forwarding routed requests to native ABI v2
-/// [`hya_runtime_abi::NativeBundleApiHandler`] instances.
+/// [`hya_tool::host_runtime::NativeBundleApiHandler`] instances.
 pub struct NativeBundleApiProvider {
-    handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
+    handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
 }
 
 impl NativeBundleApiProvider {
     /// Wrap a set of native API handlers.
     #[must_use]
-    pub fn new(handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>) -> Self {
+    pub fn new(handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>) -> Self {
         Self { handlers }
     }
 }
@@ -590,7 +590,7 @@ impl BundleApiProvider for NativeBundleApiProvider {
             ApiScope::Global
         };
         let reply = handler
-            .handle(hya_runtime_abi::NativeBundleApiRequest {
+            .handle(hya_tool::host_runtime::NativeBundleApiRequest {
                 api: request.api,
                 method: request.method,
                 scope,
@@ -609,7 +609,7 @@ impl BundleApiProvider for NativeBundleApiProvider {
     }
 }
 
-/// Convert native [`hya_runtime_abi::NativeBundleApiHandler`] declarations into
+/// Convert native [`hya_tool::host_runtime::NativeBundleApiHandler`] declarations into
 /// publishable [`SourceApi`]s and a [`NativeBundleApiProvider`].
 ///
 /// # Errors
@@ -617,7 +617,7 @@ impl BundleApiProvider for NativeBundleApiProvider {
 /// or duplicate `(method, scope, path)` / endpoint ids are encountered.
 pub fn source_apis_from_native_handlers(
     bundle_id: &str,
-    handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
+    handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
 ) -> Result<(Vec<SourceApi>, Arc<dyn BundleApiProvider>), CoreError> {
     let mut apis = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -668,7 +668,7 @@ impl SourceApis {
     /// invalid or duplicated.
     pub fn from_native_handlers(
         bundle_id: &str,
-        handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
+        handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
     ) -> Result<Self, CoreError> {
         let (apis, provider) = source_apis_from_native_handlers(bundle_id, handlers)?;
         Ok(Self {

@@ -177,37 +177,23 @@ fn register_installed(
     installed: &[PreparedCatalog],
 ) -> anyhow::Result<()> {
     for bundle in installed.iter().flat_map(|catalog| catalog.bundles()) {
-        if !bundle.runtime().is_some_and(|runtime| {
-            runtime.kind == PreparedRuntimeKind::Native
-                && matches!(
-                    runtime.abi_version,
-                    Some(2 | hya_tool_loader::ABI_VERSION_V3)
-                )
-                && runtime
-                    .capabilities
-                    .contains(&PreparedNativeCapability::Providers)
-        }) {
+        let Some(runtime) = bundle
+            .runtime()
+            .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+        else {
+            continue;
+        };
+        hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
+        if !runtime
+            .capabilities
+            .contains(&PreparedNativeCapability::Providers)
+        {
             continue;
         }
-        if hya_tool_loader::is_v3_bundle(bundle) {
-            #[cfg(unix)]
-            crate::native_v3::model_provider::register(kinds, bundle)?;
-            #[cfg(not(unix))]
-            hya_tool_loader::load_bundle_v3(bundle)?;
-            continue;
-        }
-        let id = bundle.identity().id.as_str();
-        // Only the provider kinds are kept; the engine registers the bundle's
-        // tools when it loads the bundle again (the library is cached).
-        let regs = hya_tool_loader::load_installed_native_bundle(
-            &hya_tool::ToolRegistry::default(),
-            bundle,
-            hya_tool_loader::noop_host_runtime(),
-        )
-        .map_err(anyhow::Error::msg)?;
-        for entry in regs.providers {
-            kinds.register(id, entry)?;
-        }
+        #[cfg(unix)]
+        crate::native_v3::model_provider::register(kinds, bundle)?;
+        #[cfg(not(unix))]
+        hya_tool_loader::load_bundle_v3(bundle)?;
     }
     Ok(())
 }
@@ -221,7 +207,7 @@ mod tests {
 
     fn installed(capabilities: &str) -> PreparedCatalog {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 2\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
+            "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
         );
         hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             "provider-demo",

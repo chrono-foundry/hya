@@ -42,7 +42,7 @@ Use the standard tool registry, an in-test tool, or a local native/JS fixture (`
 
 ## 3. Running process E2E tests (`crates/hya-e2e`)
 
-Build the host, migration binary, and native mini-agents fixture in one Cargo invocation to share the lockstep ABI. Track P drives the real host with `FakeLlm`:
+Build the host, migration binary, and native mini-agents fixture. Track P drives the real host with `FakeLlm`:
 
 ```sh
 cargo build --locked -p hya-backend -p hya-migration -p hya-mini-agents-example --bins --lib
@@ -108,7 +108,7 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
 | **`public/**` & `docs/**`** (GitHub Pages landing page + non-generated Starlight docs) | `docs` (`.github/scripts/check_web.py` fast-fail on `public/` JS/CSS/anchors + Astro tests, typecheck, assembled `dist-pages` build & link check) |
 | **Pure Bun/TUI frontend** (`packages/**` excluding manifests/generated contract) | `frontend`, `build-bin`, `tui` (skips Rust `lint`, `test`, `e2e`) |
 | **Pure Rust internals** (`crates/**`, etc.) | `lint`, `test`, `build-bin`, `e2e`, `tui` (keeps real backend ↔ TUI integration) |
-| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-runtime-abi`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
+| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-native-v3-wire`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
 | **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
 The official bundle repository owns official bundle implementation checks. This workspace uses local packages and fake providers to verify host contracts. See the **[Open Static Registry Protocol](../extend/registry-protocol.md)** for release verification.

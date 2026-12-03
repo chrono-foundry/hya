@@ -28,8 +28,8 @@ use hya_provider::{
     ProviderRouter,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::TurnStart;
 use hya_store::{OwnerRunId, SessionStore, StoreError};
+use hya_tool::host_runtime::TurnStart;
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
@@ -354,17 +354,17 @@ impl hya_engine::NativeHook for BoundaryHooks {
     fn id(&self) -> &str {
         "BoundaryHooks"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[
-            hya_runtime_abi::HookPoint::SessionStart,
-            hya_runtime_abi::HookPoint::ToolExecuteAfter,
+            hya_tool::host_runtime::HookPoint::SessionStart,
+            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
         ]
     }
 
     async fn session_start(
         &self,
         _: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
         if let Some((entered, release)) = &self.bind_pause {
             entered.notify_one();
             release.notified().await;
@@ -374,7 +374,7 @@ impl hya_engine::NativeHook for BoundaryHooks {
     async fn tool_execute_after(
         &self,
         _: hya_engine::hooks::NativeToolAfterInput,
-    ) -> Result<hya_engine::hooks::NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+    ) -> Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         self.after_calls.fetch_add(1, Ordering::SeqCst);
         Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
             result: hya_engine::hooks::NativeToolResult::Ok {
@@ -1767,17 +1767,17 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
 struct HoldingStop;
 
 #[async_trait]
-impl hya_runtime_abi::NativeHook for HoldingStop {
+impl hya_tool::host_runtime::NativeHook for HoldingStop {
     fn id(&self) -> &str {
         "holding-stop"
     }
-    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
-        &[hya_runtime_abi::HookPoint::TurnStop]
+    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+        &[hya_tool::host_runtime::HookPoint::TurnStop]
     }
     async fn turn_stop(
         &self,
-        _input: hya_runtime_abi::NativeTurnStopInput,
-    ) -> Result<bool, hya_runtime_abi::HostError> {
+        _input: hya_tool::host_runtime::NativeTurnStopInput,
+    ) -> Result<bool, hya_tool::host_runtime::HostError> {
         Ok(true)
     }
 }

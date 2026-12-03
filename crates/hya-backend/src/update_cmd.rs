@@ -204,17 +204,12 @@ async fn prepare_native(
             let bundle = &loaded.prepared.bundles()[0];
             bundle.runtime().is_some_and(|runtime| {
                 runtime.kind == PreparedRuntimeKind::Native
-                    && runtime.native_artifact.as_ref().is_none_or(|artifact| {
-                        artifact.target != target.target
-                            || if hya_tool_loader::is_v3_bundle(bundle) {
-                                artifact.abi_version != hya_tool_loader::ABI_VERSION_V3
-                                    || hya_tool_loader::check_bundle_v3_compatibility(bundle)
-                                        .is_err()
-                            } else {
-                                artifact.abi_version != target.abi_version
-                                    || artifact.abi_digest != target.abi_digest
-                            }
-                    })
+                    && (runtime.abi_version != Some(hya_tool_loader::ABI_VERSION_V3)
+                        || runtime.native_artifact.as_ref().is_none_or(|artifact| {
+                            artifact.target != target.target
+                                || artifact.abi_version != hya_tool_loader::ABI_VERSION_V3
+                                || hya_tool_loader::check_bundle_v3_compatibility(bundle).is_err()
+                        }))
             })
         })
         .collect();
@@ -223,7 +218,7 @@ async fn prepare_native(
     }
     let options = BuildOptions {
         target: &target,
-        rustc: hya_runtime_abi::RUSTC_VERSION,
+        rustc: hya_version::RUSTC,
         yes: args.yes,
         auto_toolchain: args.auto_toolchain,
         abi_sdk_override: None,
@@ -252,8 +247,7 @@ async fn prepare_native(
     }
     anyhow::ensure!(
         incompatible.is_empty(),
-        "native bundles incompatible with ABI {} on {}:\n{}\nSelect a registry with compatible artifacts, retry with --from-source for available recipes, or remove the incompatible bundles.",
-        target.abi_digest,
+        "native bundles incompatible with ABI v3 on {}:\n{}\nSelect a registry with compatible artifacts, retry with --from-source for available recipes, or remove the incompatible bundles.",
         target.target,
         incompatible.join("\n")
     );

@@ -965,7 +965,7 @@ impl RuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(schemes);
     }
 
-    /// Register ABI v2 native [`NativeBundleApiHandler`](hya_runtime_abi::NativeBundleApiHandler)
+    /// Register ABI v2 native [`NativeBundleApiHandler`](hya_tool::host_runtime::NativeBundleApiHandler)
     /// implementations for `bundle_id`. They survive catalog refreshes and are
     /// exposed whenever `bundle_id` is present in the active scope catalog.
     ///
@@ -974,7 +974,7 @@ impl RuntimeRegistry {
     pub fn register_native_bundle_apis(
         &self,
         bundle_id: &str,
-        handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
+        handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
     ) -> Result<(), crate::BundleApiError> {
         let apis = crate::bundle_apis::SourceApis::from_native_handlers(bundle_id, handlers)?;
         self.register_native_api_source(bundle_id, apis);

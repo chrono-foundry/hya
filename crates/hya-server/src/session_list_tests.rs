@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hya_engine::TurnLease;
 use hya_proto::{Envelope, Event, EventSeq, SessionKind};
-use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 

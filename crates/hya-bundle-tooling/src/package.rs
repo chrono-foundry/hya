@@ -15,7 +15,7 @@ use hya_bundle::{
 };
 use hya_bundle_prepare::package_closure_with_prepared;
 use hya_proto::bundle::PreparedNativeArtifact;
-use hya_runtime_abi::{ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_digest_v2_hex};
+use hya_version::{RUSTC, TARGET};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 use sha2::{Digest, Sha256};
 
@@ -294,20 +294,12 @@ impl Drop for StagedPackage {
 /// Returns a typed preparation error when the source is invalid, or
 /// [`BundleError::Io`] when the archive cannot be encoded.
 pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
-    write_public_package_for_abi(
-        source,
-        TARGET_TRIPLE,
-        ABI_VERSION_V2,
-        &abi_digest_v2_hex(),
-        RUSTC_VERSION,
-    )
+    write_public_package_for_target(source, TARGET, RUSTC)
 }
 
-pub(crate) fn write_public_package_for_abi(
+pub(crate) fn write_public_package_for_target(
     source: &BundleSource,
     target: &str,
-    abi_version: u32,
-    abi_digest: &str,
     rustc: &str,
 ) -> Result<Vec<u8>, BundleError> {
     let (prepared, closure) = package_closure_with_prepared(source)?;
@@ -317,18 +309,13 @@ pub(crate) fn write_public_package_for_abi(
     let prepared = if let Some(runtime) = bundle.runtime()
         && let Some(library) = runtime.library.as_deref()
     {
-        let (abi_version, abi_digest) = if hya_tool_loader::is_v3_bundle(bundle) {
-            (hya_tool_loader::ABI_VERSION_V3, "")
-        } else {
-            (abi_version, abi_digest)
-        };
         let bytes = library_bytes(library, &closure)?;
         validate_native_library_bytes(bytes, target)
             .map_err(|error| io_error(Path::new(library), error))?;
         prepared.with_native_artifact(PreparedNativeArtifact {
             target: target.to_owned(),
-            abi_version,
-            abi_digest: abi_digest.to_owned(),
+            abi_version: hya_tool_loader::ABI_VERSION_V3,
+            abi_digest: String::new(),
             rustc: rustc.to_owned(),
             library_sha256: hex::encode(Sha256::digest(bytes)),
         })?
@@ -353,6 +340,10 @@ pub(crate) fn validate_packaged_native(
     let Some(runtime) = bundle.runtime() else {
         return Ok(());
     };
+    if runtime.kind != hya_bundle::PreparedRuntimeKind::Native {
+        return Ok(());
+    }
+    hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
     let Some(library) = runtime.library.as_deref() else {
         return Ok(());
     };
@@ -362,11 +353,7 @@ pub(crate) fn validate_packaged_native(
         .as_ref()
         .ok_or_else(|| invalid("native library is missing artifact metadata"))?;
     let v3 = hya_tool_loader::ABI_VERSION_V3;
-    if (runtime.abi_version == Some(v3) || artifact.abi_version == v3)
-        && (runtime.abi_version != Some(v3)
-            || artifact.abi_version != v3
-            || !artifact.abi_digest.is_empty())
-    {
+    if artifact.abi_version != v3 || !artifact.abi_digest.is_empty() {
         return Err(invalid(
             "ABI v3 artifact requires an ABI v3 runtime and an empty ABI digest",
         ));

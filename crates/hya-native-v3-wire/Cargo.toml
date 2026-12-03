@@ -21,7 +21,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-hya-runtime-abi.workspace = true
+hya-proto.workspace = true
+hya-provider = { workspace = true, default-features = false }
+hya-tool.workspace = true
 libc.workspace = true
 prost-types.workspace = true
 tempfile = "3"

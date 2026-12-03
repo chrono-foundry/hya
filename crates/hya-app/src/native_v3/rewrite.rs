@@ -646,7 +646,7 @@ impl PostWriteNormalizer for Normalizer {
         let run = async move {
             let operation = CancellationToken::new();
             if cancel.is_cancelled() || timeout.is_zero() {
-                return Err(hya_runtime_abi::HostError::Cancelled);
+                return Err(hya_tool::host_runtime::HostError::Cancelled);
             }
             let call = peer.call(post_write::NORMALIZE, request, None, Some(&operation));
             tokio::pin!(call);
@@ -659,7 +659,7 @@ impl PostWriteNormalizer for Normalizer {
                 () = tokio::time::sleep(timeout) => {
                     operation.cancel();
                     call.await?;
-                    Err(hya_runtime_abi::HostError::Cancelled)
+                    Err(hya_tool::host_runtime::HostError::Cancelled)
                 }
                 result = &mut call => result,
             }
@@ -672,9 +672,11 @@ impl PostWriteNormalizer for Normalizer {
                 })
                 .await
                 .unwrap_or_else(|error| {
-                    Err(hya_runtime_abi::HostError::Internal(error.to_string()))
+                    Err(hya_tool::host_runtime::HostError::Internal(
+                        error.to_string(),
+                    ))
                 }),
-            Some((_, None)) => Err(hya_runtime_abi::HostError::PermissionDenied(
+            Some((_, None)) => Err(hya_tool::host_runtime::HostError::PermissionDenied(
                 "post-write path is outside the live reservation".into(),
             )),
             None => run.await,

@@ -14,10 +14,10 @@ use hya_bundle::{
     PreparedCatalog, PreparedRuntimeKind,
 };
 use hya_proto::{AgentName, SessionId};
-use hya_runtime_abi::{
+use hya_tool::host_runtime::{
     BundleCatalogSummary, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    NativeBundleApiReply, NativeBundleApiRequest, ScopeCatalogSnapshot,
+    NativeBundleApiReply, ScopeCatalogSnapshot,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
@@ -202,7 +202,7 @@ async fn invoke_offline_bundle_api(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
-    allow_v2: bool,
+    read_only: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
     // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
@@ -219,13 +219,13 @@ async fn invoke_offline_bundle_api(
         .find(|bundle| bundle.identity().id == bundle_id)
         .with_context(|| format!("bundle `{bundle_id}` is not active"))?;
 
-    let is_native_v3 = hya_tool_loader::is_v3_bundle(target_bundle);
-    let is_native_v2 = target_bundle
+    let Some(runtime) = target_bundle
         .runtime()
-        .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(2));
-    if !(is_native_v3 || allow_v2 && is_native_v2) {
+        .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+    else {
         return Ok(None);
-    }
+    };
+    hya_bundle::require_native_abi(bundle_id, runtime.abi_version)?;
 
     let snapshot =
         build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
@@ -235,58 +235,18 @@ async fn invoke_offline_bundle_api(
         snapshot,
     });
 
-    if is_native_v3 {
-        #[cfg(unix)]
-        {
-            let loaded = crate::native_v3::load_read_only(target_bundle, host_runtime)?;
-            let result = invoke_v3_global(target_bundle, &loaded, api_id, body, !allow_v2).await;
-            loaded.shutdown().await;
-            return result;
-        }
-        #[cfg(not(unix))]
-        {
-            hya_tool_loader::load_bundle_v3(target_bundle)?;
-            unreachable!("the loader requires Unix");
-        }
+    #[cfg(unix)]
+    {
+        let loaded = crate::native_v3::load_read_only(target_bundle, host_runtime)?;
+        let result = invoke_v3_global(target_bundle, &loaded, api_id, body, !read_only).await;
+        loaded.shutdown().await;
+        result
     }
-    let regs = hya_tool_loader::load_installed_native_bundle(
-        &hya_tool::ToolRegistry::default(),
-        target_bundle,
-        Arc::clone(&host_runtime),
-    )?;
-
-    let (handler, endpoint) = regs
-        .api_handlers
-        .into_iter()
-        .find_map(|handler| {
-            let endpoint = handler
-                .endpoints()
-                .iter()
-                .find(|ep| ep.id == api_id)
-                .cloned()?;
-            Some((handler, endpoint))
-        })
-        .with_context(|| format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`"))?;
-
-    anyhow::ensure!(
-        endpoint.scope == ApiScope::Global,
-        "read-only CLI route `{bundle_id}` `{api_id}` must be Global-scoped"
-    );
-
-    let reply = handler
-        .handle(NativeBundleApiRequest {
-            api: endpoint.id,
-            method: endpoint.method,
-            scope: endpoint.scope,
-            path: endpoint.path,
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body,
-            session: None,
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("{bundle_id} {api_id}: {error}"))?;
-    Ok(Some(reply))
+    #[cfg(not(unix))]
+    {
+        hya_tool_loader::load_bundle_v3(target_bundle)?;
+        unreachable!("the loader requires Unix");
+    }
 }
 
 #[cfg(unix)]
@@ -638,7 +598,7 @@ mod tests {
 
         // The installed manifest supplies the `goal` command.
         let replacement_goal = prepare(
-            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { name: goal, driver: custom-goal }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { name: goal, driver: custom-goal }\n",
         );
         let active =
             resolve_active_bundles_from(&selection, vec![replacement_goal], BTreeSet::new());
@@ -666,7 +626,7 @@ mod tests {
 
         // A third-party bundle can contribute a workflow command.
         let override_workflow = prepare(
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/my-workflow, version: 1.0.0, publisher: acme }\noverrides: hya/workflow\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [apis] }\ncli:\n  - { name: workflow, api: custom_wf }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/my-workflow, version: 1.0.0, publisher: acme }\noverrides: hya/workflow\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [apis] }\ncli:\n  - { name: workflow, api: custom_wf }\n",
         );
         let active =
             resolve_active_bundles_from(&selection, vec![override_workflow], BTreeSet::new());

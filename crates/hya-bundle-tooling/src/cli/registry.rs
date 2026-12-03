@@ -195,7 +195,7 @@ fn build_options<'a>(
 ) -> BuildOptions<'a> {
     BuildOptions {
         target,
-        rustc: hya_runtime_abi::RUSTC_VERSION,
+        rustc: hya_version::RUSTC,
         yes: options.yes,
         auto_toolchain,
         abi_sdk_override: None,
@@ -334,6 +334,16 @@ pub(super) async fn upgrade(
                 eprintln!("{error}");
                 continue;
             }
+            Err(error)
+                if id.is_none()
+                    && matches!(
+                        error.downcast_ref(),
+                        Some(RegistryError::RetiredNativeArtifact(_))
+                    ) =>
+            {
+                eprintln!("{error}");
+                continue;
+            }
             result => result?,
         };
         let version: Version = version.version.parse()?;
@@ -342,14 +352,14 @@ pub(super) async fn upgrade(
         }
         let installed_version = record.version.parse()?;
         let abi_upgrade = if version == installed_version
-            && let Some(major @ (2 | 3)) = artifact.major()
+            && let Some(3) = artifact.major()
         {
             let prepared = hya_bundle::PreparedCatalog::decode(
                 &record.prepared_bytes,
                 &record.prepared_digest,
             )?;
             hya_app::bundle_registry::native_abi_major(&prepared.bundles()[0])
-                .is_some_and(|installed| installed != major)
+                .is_some_and(|installed| matches!(installed, 1 | 2))
         } else {
             false
         };

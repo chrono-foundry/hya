@@ -16,7 +16,8 @@ use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
     ProjectChanges, ProjectId, Projection, SessionId, now_millis,
 };
-use hya_runtime_abi::{
+use hya_store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
+use hya_tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
     BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
@@ -24,7 +25,6 @@ use hya_runtime_abi::{
     ModelCallResponse, ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta,
     TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
-use hya_store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -1249,7 +1249,7 @@ mod tests {
             .unwrap();
         let a_last = first[0].seq;
         let owner = OwnerRunId::new();
-        let request = |session: SessionId| hya_runtime_abi::BundleClaimRequest {
+        let request = |session: SessionId| hya_tool::host_runtime::BundleClaimRequest {
             bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
             resource_key: session.to_string(),
             owner_id: owner.as_uuid().to_string(),
@@ -1352,89 +1352,6 @@ mod tests {
             finish_cause(Some("no such cause")),
             hya_proto::FinishCause::Other
         );
-    }
-
-    /// Counts the events it folds, by owning bundle.
-    struct CountingReducer {
-        bundle: &'static str,
-        observed: &'static [&'static str],
-    }
-
-    impl hya_runtime_abi::ProjectionReducer for CountingReducer {
-        fn bundle_id(&self) -> &str {
-            self.bundle
-        }
-
-        fn initial_state(&self) -> Value {
-            serde_json::json!({})
-        }
-
-        fn apply(
-            &self,
-            state: &mut Value,
-            event: &hya_runtime_abi::ExtensionEventContext,
-        ) -> Result<(), HostError> {
-            let count = state[&event.bundle].as_u64().unwrap_or(0);
-            state[&event.bundle] = (count + 1).into();
-            Ok(())
-        }
-
-        fn observed_bundles(&self) -> &[&str] {
-            self.observed
-        }
-    }
-
-    #[tokio::test]
-    async fn observed_reducers_fold_other_bundles_events_into_their_own_state() {
-        let owner = || -> Arc<dyn hya_runtime_abi::ProjectionReducer> {
-            Arc::new(CountingReducer {
-                bundle: "t/owner",
-                observed: &[],
-            })
-        };
-        let observer = || -> Arc<dyn hya_runtime_abi::ProjectionReducer> {
-            Arc::new(CountingReducer {
-                bundle: "t/observer",
-                observed: &["t/owner", "t/absent"],
-            })
-        };
-        // One call, and two calls in either order, fold the same state.
-        for calls in [
-            vec![vec![owner(), observer()]],
-            vec![vec![owner()], vec![observer()]],
-            vec![vec![observer()], vec![owner()]],
-        ] {
-            let engine = test_engine(SessionStore::connect_memory().await.unwrap());
-            for reducers in calls {
-                engine
-                    .register_native_projection_reducers(reducers)
-                    .unwrap();
-            }
-            let session = SessionId::new();
-            let store = engine.host_runtime();
-            let store = store.session_store();
-            store
-                .append_events(
-                    session,
-                    None,
-                    vec![
-                        ping(session, "t/owner"),
-                        ping(session, "t/absent"),
-                        ping(session, "t/observer"),
-                    ],
-                )
-                .await
-                .unwrap();
-            let projection = store.read_projection(session).await.unwrap();
-            assert_eq!(
-                projection.extensions["t/owner"],
-                serde_json::json!({"t/owner": 1})
-            );
-            assert_eq!(
-                projection.extensions["t/observer"],
-                serde_json::json!({"t/owner": 1, "t/absent": 1, "t/observer": 1})
-            );
-        }
     }
 
     #[tokio::test]

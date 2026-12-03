@@ -39,33 +39,20 @@ cargo build-core
 ./target/debug/hya --bundles workflow,tui,provider-openai
 ```
 
-CI runs `cargo run -p xtask -- check-abi` to check the Native ABI v2 contract against `abi-contract.lock`. For an intentional contract change, advance the ABI version and run `cargo run -p xtask -- update-abi-lock`, then commit the refreshed lockfile. See the [release guide](release.md#1-where-versions-live).
-
-If your local branch changes the Native ABI v2 digest, generate a matching four-crate ABI SDK archive and build your native bundle against it in the bundle repository:
+Run `cargo run -p xtask -- check-native` to verify the Native ABI v3 wire
+contract. Use the Rust SDK to build native bundles.
 
 ```sh
-cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk
+cargo run --locked -p xtask -- package-abi-v3-sdk --out dist-sdk
 ```
 
-See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**, and **[Open Static Registry Protocol](../extend/registry-protocol.md)**.
+See [Developing, Installing & Publishing Bundles](../extend/bundles.md) and
+[Native Bundle Runtime ABI v3](../extend/native-abi.md).
 
 - **Core binary only (`--bare`):**
   ```sh
   cargo build-core
   ./target/debug/hya --bare --model hya/offline exec "hello"
-  ```
-- **Reuse prebuilt same-ABI libraries from another worktree or directory (`HYA_PREBUILT_BUNDLES_DIR`):**
-  ```sh
-  # Fresh local Cargo outputs in `target/debug/` still take priority;
-  # unbuilt bundles fall back to the `:`-separated directories below.
-  # Every loaded library still passes `hya_native_abi_v2` digest checks.
-  HYA_PREBUILT_BUNDLES_DIR=/path/to/prebuilt-bundles \
-    ./target/debug/hya --bundles full
-  ```
-- **Dev-only opt-in to skip missing native libraries (`HYA_DEV_SKIP_MISSING_BUNDLES=1`):**
-  Default startup is **strictly fail-closed** when an enabled native bundle library is missing. In non-installed Cargo dev layouts (never honored when running from `<prefix>/bin/hya`), setting `HYA_DEV_SKIP_MISSING_BUNDLES=1` logs a warning and skips missing native bundles individually while still failing hard on ABI mismatches or registration errors:
-  ```sh
-  HYA_DEV_SKIP_MISSING_BUNDLES=1 ./target/debug/hya --model hya/offline exec "hello"
   ```
 - **Dev build profiles (`[profile.dev]` vs `--profile dev-full`):**
   The workspace `[profile.dev]` uses slim debuginfo (`debug = "line-tables-only"`, `split-debuginfo = "unpacked"`, `debug = 0` for third-party dependencies and build-overrides, with `opt-level = 2` for `sha2`, `base64`, `sevenz-rust2`, and `lzma-rust2`) for fast links and small `target/` footprints while preserving full Rust backtraces. When you need full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full`:
@@ -80,8 +67,6 @@ See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[
 | Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`). |
 | Global flag `--bundles <SPEC>` | Supported on runtime-composing `hya` commands whose `FlagCaps` allow bundle selection, and propagated to auto-started daemons. Install the official `default` profile, then select from installed bundles using names, presets (`static`/`presets`, `tui`, `providers`), and negation (`-<name>`). Use `--bare` for zero bundles. See the [CLI reference](../reference/cli.md#built-in-bundle-selection---bundles) for prerequisite closure and precedence. |
 | `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.toml` `bundles.builtin`. |
-| `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated directories searched after fresh local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before staged `.hyabundle` packages. Subject to lockstep `abi_digest_v2()` verification. |
-| `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` or `true` (non-installed Cargo dev layouts only; ignored in `<prefix>/bin/`). Skips `AbiError::DisabledOrMissing` per engine native bundle with a `WARN` log. |
 
 ---
 
@@ -90,7 +75,7 @@ See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[
 1. **No panics and complete doc comments in library crates (`unwrap_used`, `expect_used`, and `missing_docs` denied):** Workspace lints forbid `.unwrap()`, `.expect()`, and undocumented public items in library code. Return typed errors (`StoreError`, `CoreError`, `ToolError`, `ProviderError`, `HostError`) instead of crashing the daemon. Binaries and tests may allow `unwrap_used`/`expect_used` locally where appropriate.
 2. **Preserve single-source event sourcing:** Never invent a second mutable read model in the server or TUI that can drift from `event_log`. Append durable events in `hya-store` and fold them through `hya_proto::Projection` (and bundle `ProjectionReducer`s).
 3. **Respect ring and core/bundle boundaries:** Core crates (`crates/`) must stay free of bundle domain identifiers and outer-ring dependencies (enforced by `cargo run -p xtask -- boundary-check` and `cargo test -p xtask` via `crates/xtask/boundary.toml`). Keep `hya-proto` free of async runtimes, SQLite, or HTTP libraries, and keep `hya-updater` and `hya-relay` free of runtime crates (`hya-engine`, `hya-app`, `hya-server`).
-4. **Reuse core planes & `HostRuntime`:** Route core permissions, user prompts, skills, and URI handles through `hya-tool`'s core planes (`PermissionPlane`, `InteractionPlane`, `SkillPlane`, `HandleRouter` / `UriSchemaPlane`, and `ExtensionPlanes`), and route all native bundle storage, session, turn, model, event, and API operations exclusively through `Arc<dyn HostRuntime>` (`crates/hya-runtime-abi`). Never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic` inside a native `cdylib` bundle.
+4. **Reuse core planes & `HostRuntime`:** Route core permissions, user prompts, skills, and URI handles through `hya-tool`'s core planes (`PermissionPlane`, `InteractionPlane`, `SkillPlane`, `HandleRouter` / `UriSchemaPlane`, and `ExtensionPlanes`), and route all native bundle storage, session, turn, model, event, and API operations through scoped v3 reverse RPCs. Never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic` inside a native `cdylib` bundle.
 5. **One interactive frontend (`packages/hya-tui`):** Never add a second terminal UI or move UI rendering into `hya-server`. Both the terminal TUI and browser WebUI share `packages/hya-tui`, `packages/hya-tui-web` remains a generic PTY host, and core shortcuts must stay browser-safe (never bind a core action *only* to `Ctrl/Cmd+W`, `T`, `N`, `L`, `Tab`, or `Ctrl+Tab`, which browsers intercept).
 
 ---

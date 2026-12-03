@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use hya_proto::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_runtime_abi::{
+use hya_tool::host_runtime::{
     HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
 };
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError};
@@ -385,8 +385,10 @@ impl NativeHook for PagerRewriter {
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
         let result = match input.result {
-            hya_runtime_abi::NativeToolResult::Ok { time_ms, .. } if input.tool == "pager" => {
-                hya_runtime_abi::NativeToolResult::Ok {
+            hya_tool::host_runtime::NativeToolResult::Ok { time_ms, .. }
+                if input.tool == "pager" =>
+            {
+                hya_tool::host_runtime::NativeToolResult::Ok {
                     output: json!({"output": "rewritten"}),
                     time_ms,
                 }
@@ -599,7 +601,7 @@ async fn unchanged_project_rounds_skip_scope_discovery_and_binding() {
 
 #[tokio::test]
 async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
-    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_tool::host_runtime::{NativeToolBeforeInput, NativeToolBeforeOutcome};
     use hya_tool::{Action, Decision, PermissionPolicy, PermissionRuleSpec, Resource};
 
     struct RewritePath {
@@ -1136,7 +1138,7 @@ async fn bundled_mcp_saves_and_reports_the_public_selector() {
 
 #[tokio::test]
 async fn edit_before_hook_sees_prior_inline_todo() {
-    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_tool::host_runtime::{NativeToolBeforeInput, NativeToolBeforeOutcome};
     struct SeeTodos {
         engine: SessionEngine,
         seen: Arc<Mutex<Vec<String>>>,

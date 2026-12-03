@@ -15,6 +15,7 @@ use hya_native_v3_wire::{
 use prost::Message;
 
 const SESSION_STORE: &str = "hya.native.v3.host.SessionStore";
+const CATALOG_READER: &str = "hya.native.v3.host.CatalogReader";
 const STREAM: u32 = 4096;
 const CONDUIT_BYTES: &[u8] = b"\xff\0\xc0";
 
@@ -23,14 +24,14 @@ static HOST: AtomicUsize = AtomicUsize::new(0);
 static RELEASED: AtomicU8 = AtomicU8::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static NEGOTIATED: AtomicBool = AtomicBool::new(false);
+static CATALOG_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static READABLE: std::sync::Mutex<Handle> = std::sync::Mutex::new(0);
 static READY: std::sync::Condvar = std::sync::Condvar::new();
 
-fn host() -> &'static HostTable {
-    // SAFETY: entry lends this table through finish.
-    unsafe { &*(HOST.load(SeqCst) as *const HostTable) }
+fn host() -> *const HostTable {
+    HOST.load(SeqCst) as *const HostTable
 }
 
 fn describe() -> DescribeResponse {
@@ -43,6 +44,11 @@ fn describe() -> DescribeResponse {
         requires: vec![InterfaceRequirement {
             interface: SESSION_STORE.into(),
             min_revision: 1,
+            ..Default::default()
+        }],
+        optional: vec![InterfaceRequirement {
+            interface: CATALOG_READER.into(),
+            min_revision: 2,
             ..Default::default()
         }],
         exports: [
@@ -108,9 +114,17 @@ async fn dispatch(mut request: Request<'_>) -> Result<Response, StatusCode> {
                 && negotiation.granted.iter().any(|grant| {
                     grant.interface == SESSION_STORE
                         && grant.interface_id == INTERFACE_SESSION_STORE
-                        && grant.revision == 1
+                        && grant.revision >= 1
                 });
             NEGOTIATED.store(granted, SeqCst);
+            CATALOG_AVAILABLE.store(
+                negotiation.granted.iter().any(|grant| {
+                    grant.interface == CATALOG_READER
+                        && grant.interface_id == INTERFACE_CATALOG_READER
+                        && grant.revision >= 2
+                }),
+                SeqCst,
+            );
             if !granted {
                 return Err(STATUS_FAILED_PRECONDITION);
             }
@@ -234,6 +248,13 @@ async fn dispatch(mut request: Request<'_>) -> Result<Response, StatusCode> {
             close_conduit(request.method, parse::<wire::ConduitRef>(&request)?.id)?;
             vec![]
         }
+        (STREAM, 7) => {
+            check_handle(parse::<ExportRef>(&request)?.handle, 3, 3)?;
+            if !CATALOG_AVAILABLE.load(SeqCst) {
+                return Err(STATUS_UNIMPLEMENTED);
+            }
+            vec![]
+        }
         _ => return Err(STATUS_UNIMPLEMENTED),
     };
     Ok(Response::ok(response))
@@ -245,6 +266,23 @@ fn check(code: StatusCode) -> Result<(), StatusCode> {
 
 fn open_conduit(method: u32, token: Handle) -> Result<wire::ConduitRef, StatusCode> {
     let host = host();
+    let batch_end = core::mem::offset_of!(HostTable, conduit_drain_batch)
+        + size_of::<Option<ConduitDrainBatchFn>>();
+    // SAFETY: entry lends the prefix through finish.
+    if (unsafe { (*host).struct_size } as usize) < batch_end {
+        return Err(STATUS_UNIMPLEMENTED);
+    }
+    // Only access fields covered by the checked size.
+    let (open, push, drain) = unsafe {
+        (
+            (*host).conduit_open_batch,
+            (*host).conduit_push_batch,
+            (*host).conduit_drain_batch,
+        )
+    };
+    if open.is_none() || push.is_none() || drain.is_none() {
+        return Err(STATUS_UNIMPLEMENTED);
+    }
     let direction = if method == 3 {
         BUNDLE_TO_HOST
     } else {
@@ -262,17 +300,13 @@ fn open_conduit(method: u32, token: Handle) -> Result<wire::ConduitRef, StatusCo
     };
     let mut id = 0;
     // SAFETY: the table lives through finish and all arguments are initialized.
-    unsafe {
-        check(host.conduit_open_batch.unwrap()(
-            host.ctx, token, &config, &mut id,
-        ))?
-    };
+    unsafe { check(open.unwrap()((*host).ctx, token, &config, &mut id))? };
     if method == 3 {
         let mut slab_id = 0;
         let mut slab = ptr::null_mut();
         unsafe {
-            check(host.alloc_batch_buf.unwrap()(
-                host.ctx,
+            check((*host).alloc_batch_buf.unwrap()(
+                (*host).ctx,
                 CONDUIT_BYTES.len() + 1,
                 &mut slab_id,
                 &mut slab,
@@ -303,8 +337,8 @@ fn open_conduit(method: u32, token: Handle) -> Result<wire::ConduitRef, StatusCo
         ];
         let mut pushed = ConduitPushBatchResult::default();
         let status = unsafe {
-            host.conduit_push_batch.unwrap()(
-                host.ctx,
+            push.unwrap()(
+                (*host).ctx,
                 id,
                 rows.as_ptr().cast(),
                 rows.len(),
@@ -313,7 +347,7 @@ fn open_conduit(method: u32, token: Handle) -> Result<wire::ConduitRef, StatusCo
             )
         };
         if pushed.consumed == 0 {
-            unsafe { host.release_batch_buf.unwrap()(host.ctx, slab_id) };
+            unsafe { (*host).release_batch_buf.unwrap()((*host).ctx, slab_id) };
         }
         check(status)?;
         if pushed.consumed != rows.len() {
@@ -328,6 +362,12 @@ fn open_conduit(method: u32, token: Handle) -> Result<wire::ConduitRef, StatusCo
 
 fn close_conduit(method: u32, id: Handle) -> Result<(), StatusCode> {
     let host = host();
+    // Methods 5 and 6 use a handle returned by a successful batch open.
+    let batch_end = core::mem::offset_of!(HostTable, conduit_drain_batch)
+        + size_of::<Option<ConduitDrainBatchFn>>();
+    if (unsafe { (*host).struct_size } as usize) < batch_end {
+        return Err(STATUS_UNIMPLEMENTED);
+    }
     if method == 5 {
         drop(
             READY
@@ -337,8 +377,8 @@ fn close_conduit(method: u32, id: Handle) -> Result<(), StatusCode> {
         let mut rows = [std::mem::MaybeUninit::<ConduitRead>::uninit(); 2];
         let mut len = 0;
         unsafe {
-            check(host.conduit_drain_batch.unwrap()(
-                host.ctx,
+            check((*host).conduit_drain_batch.unwrap()(
+                (*host).ctx,
                 id,
                 1,
                 rows.as_mut_ptr().cast(),
@@ -354,7 +394,7 @@ fn close_conduit(method: u32, id: Handle) -> Result<(), StatusCode> {
                 && first.header.seq == u64::MAX - 1
                 && second.header.seq == u64::MAX
                 && second.header.slab_id == 0;
-            host.release_batch_bufs.unwrap()(host.ctx, &first.header.slab_id, 1);
+            (*host).release_batch_bufs.unwrap()((*host).ctx, &first.header.slab_id, 1);
             if !valid {
                 return Err(STATUS_DATA_LOSS);
             }
@@ -363,7 +403,7 @@ fn close_conduit(method: u32, id: Handle) -> Result<(), StatusCode> {
     let mut closed = ConduitCloseResult {
         undelivered_lossless: 0,
     };
-    unsafe { check(host.conduit_close.unwrap()(host.ctx, id, &mut closed))? };
+    unsafe { check((*host).conduit_close.unwrap()((*host).ctx, id, &mut closed))? };
     if closed.undelivered_lossless == 0 {
         Ok(())
     } else {
@@ -409,8 +449,8 @@ unsafe extern "C" fn tool_complete(
         let mut attachment = unsafe { *attachments.ptr };
         let mut slab = ptr::null_mut();
         status.code = unsafe {
-            host.alloc_batch_buf.unwrap()(
-                host.ctx,
+            (*host).alloc_batch_buf.unwrap()(
+                (*host).ctx,
                 attachment.bytes.len,
                 &mut attachment.slab_id,
                 &mut slab,
@@ -484,6 +524,7 @@ pub unsafe extern "C" fn hya_v3_entry(
             RELEASED.store(0, SeqCst);
             STARTED.store(false, SeqCst);
             NEGOTIATED.store(false, SeqCst);
+            CATALOG_AVAILABLE.store(false, SeqCst);
             BUSY.store(false, SeqCst);
             WAITING.store(0, SeqCst);
             *READABLE.lock().unwrap() = 0;
