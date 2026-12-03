@@ -222,7 +222,7 @@ impl RegistryClient {
     fn warn_v1(&self) {
         if !self.warned_v1.swap(true, Ordering::Relaxed) {
             eprintln!(
-                "warning: registry {} uses deprecated Registry v1 (/.well-known/hya-registry.json or /v1/); migrate to Registry v2. Official Registry v1 routes sunset with the HT-19.2 release",
+                "warning: registry {} uses deprecated Registry v1 (/.well-known/hya-registry.json or /v1/); migrate to Registry v2. Official Registry v1 routes are scheduled for removal in Hya 0.59.0",
                 self.name
             );
         }

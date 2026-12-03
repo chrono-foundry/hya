@@ -251,8 +251,9 @@ hya bundle install ./bundle.hyabundle -y
 ```
 
 Publish v3 artifacts through Registry v2, discovered at
-`/.well-known/hya-registry-v2.json` with routes under `/v2/**`. Official v1
-files are deprecated and sunset with the HT-19.2 release.
+`/.well-known/hya-registry-v2.json` with routes under `/v2/**`. Registry v1
+was deprecated in 0.56.0 (HT-19.2) and remains byte-compatible during the
+transition. Official v1 endpoints are scheduled for removal in 0.59.0.
 See the [Registry protocol](registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 ## Interface definitions

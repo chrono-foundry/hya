@@ -26,6 +26,9 @@ default_model = "hya/offline"
 profile = "bare"
 ```
 
+For worked capacity settings, overload behavior, and diagnostics, see
+[Limits and Tuning](../guide/limits-and-tuning.md).
+
 ### Top-level keys
 
 | Key | Type | Default | Description |
@@ -47,7 +50,7 @@ profile = "bare"
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
 | `catalog_scopes` | Table | See [catalog scope caching](#catalog_scopes) | Directory and Project overlay capacities and idle timeout. |
-| `projection_cache_budget_bytes` | Positive integer | `1610612736` | Estimated heap budget for cached session projections. |
+| `projection_cache_budget_bytes` | `Option<NonZeroUsize>` | `1610612736` | Estimated heap budget for cached session projections. |
 | `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
 | `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
 
@@ -283,7 +286,7 @@ at a time, so it can hold at most one turn step and one model stream at a time.
 Model calls outside a turn use the depth-1 stream pool. A side call with
 active child context uses that child's depth. The root pool is reserved for root turns.
 
-Set `[admission]` in `config.toml` or in the selected profile, then restart
+Set `[admission]` in the base `config.toml`, then restart
 the backend. For example, a benchmark with 1,000 simultaneous root turns and
 additional room for child turns can use the following `config.toml` settings.
 The three stream reservations sum to 1,192 and fit within a single HTTP
@@ -308,12 +311,12 @@ overload. Integers fit an unsigned 32-bit value.
 
 | Field | Type | Default | Contract |
 | --- | --- | --- | --- |
-| `streams` | Three positive integers | `[28, 50, 50]` | Concurrent model streams, from provider open through collection. To reach a stream limit with turns, set the corresponding step limit at least as high. |
-| `steps` | Three positive integers | `[56, 100, 100]` | Concurrent steps, including request preparation and the tool batch. User-issued shell steps also consume a slot. |
-| `tools` | Three positive integers | `[28, 50, 50]` | Concurrent leaf tool executions. Task-class tools, `wait`, `workflow`, and `code-mode__run` are orchestrators. A tool using the nested tool plane releases its own slot before delegation. Delegated leaf calls consume slots. |
-| `session_tools` | Positive integer | `8` | Concurrent leaf tool executions in a single session, also subject to its depth limit. |
-| `queue_capacity` | Nonnegative integer | `1024` | Maximum waiting entries per depth in each of the step and stream queues. Zero rejects immediately when a pool is full. |
-| `wait_timeout_ms` | Positive integer | `30000` | Maximum admission wait for a step or stream, including any legacy stream-permit hook, in milliseconds. |
+| `streams` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Concurrent model streams, from provider open through collection. To reach a stream limit with turns, set the corresponding step limit at least as high. |
+| `steps` | `Option<[NonZeroU32; 3]>` | `[56, 100, 100]` | Concurrent steps, including request preparation and the tool batch. User-issued shell steps also consume a slot. |
+| `tools` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Concurrent leaf tool executions. Task-class tools, `wait`, `workflow`, and `code-mode__run` are orchestrators. A tool using the nested tool plane releases its own slot before delegation. Delegated leaf calls consume slots. |
+| `session_tools` | `Option<NonZeroU32>` | `8` | Concurrent leaf tool executions in a single session, also subject to its depth limit. |
+| `queue_capacity` | `Option<u32>` | `1024` | Maximum waiting entries per depth in each of the step and stream queues. Zero rejects immediately when a pool is full. |
+| `wait_timeout_ms` | `Option<NonZeroU32>` | `30000` | Maximum admission wait for a step or stream, in milliseconds. |
 
 The event pipeline sheds droppable telemetry, conflates live deltas, and
 backpressures lossless work. Saturated step and stream pools queue requests in
@@ -345,7 +348,8 @@ Without either override, the host uses its default stream policy.
 
 Each MCP entry accepts `command` (string array for stdio), `url` (string for a
 remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
-(nonnegative integer), and `enabled` (boolean).
+(nonnegative integer), and `enabled` (boolean). `timeout_ms` is `Option<u64>` and defaults to
+`30000`. Ordinary in-flight requests are capped at 64 per connection.
 
 ```toml
 [mcp.local-stdio]
@@ -413,11 +417,11 @@ Use `command` (array of strings) or `plugin_dir` (path string for a
 Claude adapter) to declare a process. A Bun declaration can select the
 bundled adapter with `kind = "bun"`. Other optional fields are `kind`
 (`rust`, `bun`, or `claude`), `enabled` (boolean, default true for a new process),
-`timeout_ms` (integer), and `env` (table of strings). The `config` table
+`timeout_ms` (`Option<u64>`, default `30000`), and `env` (table of strings). The `config` table
 reaches the child process as a JSON object in `HYA_PLUGIN_CONFIG_JSON`.
 A project plugin keeps its manifest command when the base config only
 provides `enabled` and/or `config` for its ID. Omitted enablement preserves
-the manifest value.
+the manifest value. Ordinary in-flight requests are capped at 64 per connection.
 
 ```toml
 [plugins.analyzer]
@@ -455,10 +459,10 @@ references resolve from the backend's working directory. File contents are trimm
 | `hya/network` | `~/.config/hya/bundles/hya/network.toml` | `webfetch: { enabled: true, allow_private_networks: false }`, `websearch: { enabled: true, provider: exa \| parallel, endpoint?, key? }` |
 | `hya/workspace-files` | `~/.config/hya/bundles/hya/workspace-files.toml` | Optional `references:` map of local paths or Git repositories injected into prompts as `<available_references>` and auto-approved for `ExternalDirectory` |
 | `hya/coding-extras` | `~/.config/hya/bundles/hya/coding-extras.toml` | `formatter: false \| true \| map<name, { command, extensions, environment?, disabled? }>`, `lsp: true \| false \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
-| `hya/compaction` | `~/.config/hya/bundles/hya/compaction.toml` | `compaction: { keep_recent: 6, summary_max_tokens: 4096 }` (`summary_max_tokens` caps the terminal handoff `hya/multi-agent` writes; `token_accounting` moved to `config.toml` `context.token_accounting`; leaving it here fails each turn) |
+| `hya/compaction` | `~/.config/hya/bundles/hya/compaction.toml` | `compaction: { keep_recent: 6 }` (`token_accounting` moved to `config.toml` `context.token_accounting`; leaving it here fails each turn) |
 | `hya/goal` | `~/.config/hya/bundles/hya/goal.toml` | `goal: { evaluator_model?: "provider/model" }` |
 | `hya/loop` | `~/.config/hya/bundles/hya/loop.toml` | `loop: { evaluator_model?: "provider/model" }` (falls back to `hya/goal`'s `goal.evaluator_model` when unset) |
-| `hya/multi-agent` | `~/.config/hya/bundles/hya/multi-agent.toml` | `subagents: { max_concurrency: 100, per_run_budget: 1024, per_team_turn_budget: 1024, per_team_message_budget: 1024 }` |
+| `hya/multi-agent` | `~/.config/hya/bundles/hya/multi-agent.toml` | `subagents: { per_run_budget: 1024, per_team_turn_budget: 1024, per_team_message_budget: 1024 }` (each `Option<u64>`); terminal handoff `summary_max_tokens` (`u32`, default `4096`) at the top level or under `[compaction]`. See the [migration example](../guide/limits-and-tuning.md#configuration-interface). |
 
 Example (`~/.config/hya/bundles/hya/network.toml`):
 

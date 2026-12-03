@@ -11,7 +11,7 @@ members = [
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
-version = "0.55.1"
+version = "0.56.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"

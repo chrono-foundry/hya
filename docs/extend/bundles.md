@@ -472,6 +472,12 @@ hya --bundles workflow,tui,provider-openai # Select specific bundles/presets + p
 hya --bundles full,-network                # Full set minus specific bundles
 ```
 
+Hya 0.56.0 retires the ABI v2 loader. Legacy ABI v2 entries in
+`registry.sqlite3` still appear in `hya bundle list`. Run
+`hya bundle upgrade --all -y` to replace them with compatible ABI v3
+packages, including same-version replacements where published. ABI v3 uses
+the C boundary and [batched conduits](native-v3-conduits.md).
+
 > **Activating native / provider changes:** Static, JS, and TUI changes refresh live via `hya bundle refresh` (or `/reload-bundles`). After installing, upgrading, or toggling a **native library** or **provider bundle**, run `hya server restart` so the daemon reloads the dynamic libraries and provider catalog.
 
 ---
@@ -594,8 +600,10 @@ Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For nat
 For ABI v3 use `abi_major: 3` with the manifest's `encoding`,
 `required_interfaces`, and `optional_interfaces`. Omit the lockstep digest.
 Publish both ABI variants in a single Registry v2 `artifacts` array when
-you support both. Registry `/v1/**` is deprecated as of the ABI v3
-transition release and serves v2 metadata through the overlap. See the
+you support both. Hya 0.56.0 (HT-19.2) deprecates Registry Schema v1,
+`/.well-known/hya-registry.json`, and `/v1/**`. The v1 wire format
+stays byte-compatible during the transition, with official endpoints
+scheduled for removal in 0.59.0. See the
 [release-based sunset schedule](registry-protocol.md#registry-v1-deprecation-and-sunset).
 
 > **Prerequisite parity:** Every `requires` entry declared inside the `.hyabundle` manifest must also appear in the registry release's `requires` array so clients can resolve and verify the complete closure before installing.

@@ -360,16 +360,16 @@ flowchart LR
     Rewrite --> Send
 ```
 
-- **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's ABI v2 `ProjectionReducer` into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
+- **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's [ABI v3 reducer](../extend/native-v3-reducers.md) into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
 - **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `HostModelCaller::compact_window` on `Arc<dyn HostRuntime>`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
 - **Manual `/compact` & `/summarize`:** Acquires the session turn lease, tries `remote` first, and falls back to Kernel `Rewrite` (`threshold: 0`, marked `manual: true`).
-- **Configuration & ABI v2 Interfaces (`hya/compaction`):**
-  - Per-bundle config file: `~/.config/hya/bundles/hya/compaction.toml`. The rewriter reads `keep_recent` itself on first use (`HostCatalogReader::bundle_config("hya/compaction")`, then `HYA_COMPACTION_KEEP_RECENT`); `hya/multi-agent` reads `summary_max_tokens` (env `HYA_COMPACTION_SUMMARY_MAX_TOKENS`) at start as the output cap of the terminal handoff. A `token_accounting` key in this file fails each turn: it moved to the core.
-    ```yaml
-    compaction:
-      keep_recent: 6
-      summary_max_tokens: 4096
+- **Configuration (`hya/compaction`):**
+  - Set `keep_recent` in `~/.config/hya/bundles/hya/compaction.toml`. The rewriter reads it on first use, with `HYA_COMPACTION_KEEP_RECENT` taking precedence.
+    ```toml
+    [compaction]
+    keep_recent = 6
     ```
+  - The ABI v3 `hya/multi-agent` bundle reads its terminal handoff cap at startup. See the [handoff migration example](../guide/limits-and-tuning.md#configuration-interface).
   - Token accounting is a core setting, read whatever bundles are enabled: `config.toml` `context.token_accounting` (`auto`, `provider`, or `estimate`) (env `HYA_TOKEN_ACCOUNTING` wins). It drives the request overhead estimate, the pre-send check, and reaches rewriters as `RewriteCtx::token_accounting`.
 
   - Extension event schemas (`Event::Extension`, `bundle: "hya/compaction"`):

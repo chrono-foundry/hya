@@ -77,10 +77,11 @@ cp /tmp/hya-v3-sdk/Cargo.lock.abi /tmp/hya-v3-sdk/Cargo.lock
 cargo build --locked --manifest-path /tmp/hya-v3-sdk/Cargo.toml
 ```
 
-Official bundles publish independently to Registry v2. The HT-19.2 release
-retires the official Registry v1 files. When writing the HT-19.2 release
-notes, include the one-time installer and bundle upgrade steps for users
-on Hya 0.55.x. [Native ABI migration](../extend/native-abi-migration.md)
+Official bundles publish independently to Registry v2. Hya 0.56.0
+(HT-19.2) deprecates Registry v1 and preserves byte-compatible responses
+during the transition. Official v1 endpoints are scheduled for removal in
+0.59.0. The 0.56.0 release notes include the one-time installer and bundle
+upgrade steps for users on Hya 0.55.x. [Native ABI migration](../extend/native-abi-migration.md)
 
 ### Retracting a bad release tag cleanly
 

@@ -29,6 +29,7 @@ New to Hya, or looking up how to run a workflow, switch models, or connect from 
 - **[Workflows](guide/workflows.md)** — Running multi-stage `*.hya.md` pipelines from `/workflow` or the CLI.
 - **[Skills, Custom Commands & MCP](guide/skills-commands-and-mcp.md)** — Loading `SKILL.md` guides, writing `/commands`, connecting MCP tool servers, and Code Mode.
 - **[Background Server & Remote Relay](guide/daemon-and-relay.md)** — Controlling `hya serve` and connecting across machines over end-to-end encrypted `hya://` links.
+- **[Limits and Tuning](guide/limits-and-tuning.md)** — Admission, storage and concurrency limits, diagnostics, and benchmark recipes.
 - **[Migrating from Hya v1 to v2](guide/migration-v1-to-v2.md)** — Upgrading v1 SQLite databases, `config.yaml`, `tui.toml`/`tui.json`, and user bundles with `hya-migration` and SHA-256 verified rollback.
 - **[Migrating from Config v2 to v3](guide/migration-v2-to-v3.md)** — Atomic offline `hya-migration run` upgrade from `config.yaml`, `auth/*.yaml`, and `tui.json` to `config.toml` v3, `models.toml`, `auth.json` (`0600`), and `tui-state.json` with SHA-256 verified rollback.
 
@@ -84,3 +85,4 @@ Working inside the `hya` repository or exploring how the runtime is built?
 - **[Development & Coding Standards](contributing/development.md)** · **[Plan Template](templates/plan.md)** · **[Testing & Verification](contributing/testing.md)** · **[Dev Tooling (`xtask`) & Docs Site](contributing/tooling-and-docs-site.md)** · **[Versioning & Release Guide](contributing/release.md)**
 - **[Performance Bottleneck Harness](contributing/perf-harness.md)** · **[Read-in-code Baseline](contributing/perf-baselines/read-in-code-baseline.md)**
 - **[Native ABI v3 Prototype Benchmark](contributing/perf-baselines/abi-v3-prototype-bench.md)** · **[Performance SLOs and Regression Gates](contributing/perf-slos.md)**
+- **[Performance Bottleneck Report](contributing/perf-baselines/report.md)** · **[Whole-process Load Baseline](contributing/perf-baselines/whole-process-baseline.md)** · **[HT-19.1 Acceptance](contributing/perf-baselines/ht19-acceptance.md)**

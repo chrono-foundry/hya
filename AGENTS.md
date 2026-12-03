@@ -300,7 +300,9 @@ Build the host with `cargo build-core`. Native ABI v3 authors use
 `cargo run --locked -p xtask -- package-abi-v3-sdk --out dist-sdk`.
 ABI v1 and v2 are retired. Keep legacy prepared SQLite rows readable for list, remove and upgrade. Run `bash .github/scripts/check-retired-native-abi.sh` to guard active code and CI configuration.
 Registry v2 discovery uses `/.well-known/hya-registry-v2.json` and `/v2/**`.
-Registry `/v1/**` is deprecated. Official static v1 routes sunset with HT-19.2.
+Registry Schema v1, `/.well-known/hya-registry.json`, and `/v1/**` were deprecated
+in `0.56.0` (HT-19.2) and stay byte-compatible through the transition.
+Official v1 endpoints are scheduled for removal in `0.59.0`.
 Compose the host with local packages or registry artifacts using
 `hya bundle install`. Core tests use fixture packages and fake providers.
 
