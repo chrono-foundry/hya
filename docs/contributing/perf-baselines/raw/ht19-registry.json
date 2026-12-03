@@ -1,0 +1,619 @@
+{
+  "schema_version": 1,
+  "revision": "5ae8bf400529b79bf572d76448a2a94703baa47b",
+  "hya_sha256": "9ae0d9d2f30fe628efa553946335ae74dd6e2f0d61ef8f055cea4993c3e8ddb4",
+  "trust_root": "isolated Fulcio/Rekor test fixture",
+  "signed_archives": 31,
+  "install_command": [
+    "/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/target/release/hya",
+    "bundle",
+    "install",
+    "--profile",
+    "default",
+    "-y"
+  ],
+  "install_transcript": "self-check: none declared\ninstalled hya/hashline 0.2.0 scope=user generation=1 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/coding-extras 0.2.0 scope=user generation=2 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/multi-agent 0.2.0 scope=user generation=3 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/network 0.2.0 scope=user generation=4 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/core-skills 0.1.0 scope=user generation=5 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/core-commands 0.1.0 scope=user generation=6 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/core-agents 0.1.0 scope=user generation=7 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/agent-channels 0.2.0 scope=user generation=8 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/goal 0.2.0 scope=user generation=9 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/loop 0.2.0 scope=user generation=10 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/workflow 0.2.0 scope=user generation=11 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/plan 0.2.0 scope=user generation=12 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/basic-tui-components 0.1.0 scope=user generation=13 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/compaction 0.2.0 scope=user generation=14 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/workspace-files 0.2.0 scope=user generation=15 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/session-title 0.2.0 scope=user generation=16 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/provider-anthropic 0.2.0 scope=user generation=17 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/provider-google 0.2.0 scope=user generation=18 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/provider-openai 0.2.0 scope=user generation=19 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/provider-grok 0.2.0 scope=user generation=20 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\nself-check: none declared\ninstalled hya/direct-shell 0.2.0 scope=user generation=21 trust_tier=official\nactivation: no backend runs for /home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/.dev/ht19/signed-home/state/sessions.db; it loads when one starts\n",
+  "inventory": [
+    {
+      "name": "hya/agent-channels",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/basic-tui-components",
+      "version": "0.1.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/coding-extras",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/compaction",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/core-agents",
+      "version": "0.1.0",
+      "agents": "hya-main,hya-title",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/core-commands",
+      "version": "0.1.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/core-skills",
+      "version": "0.1.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/direct-shell",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/goal",
+      "version": "0.2.0",
+      "agents": "hya-goal-guide,hya-goal-verifier",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/hashline",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/loop",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/multi-agent",
+      "version": "0.2.0",
+      "agents": "hya-reviewer,hya-scout,hya-task",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/network",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/plan",
+      "version": "0.2.0",
+      "agents": "hya-plan",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/provider-anthropic",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/provider-google",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/provider-grok",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/provider-openai",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/session-title",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/workflow",
+      "version": "0.2.0",
+      "agents": "hya-pir-implementer,hya-pir-planner,hya-pir-reviewer",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    },
+    {
+      "name": "hya/workspace-files",
+      "version": "0.2.0",
+      "agents": "",
+      "state": "active",
+      "kind": "Bundle",
+      "scope": "user"
+    }
+  ],
+  "installed_provenance": {
+    "hya/hashline": "official",
+    "hya/coding-extras": "official",
+    "hya/multi-agent": "official",
+    "hya/network": "official",
+    "hya/core-skills": "official",
+    "hya/core-commands": "official",
+    "hya/core-agents": "official",
+    "hya/agent-channels": "official",
+    "hya/goal": "official",
+    "hya/loop": "official",
+    "hya/workflow": "official",
+    "hya/plan": "official",
+    "hya/basic-tui-components": "official",
+    "hya/compaction": "official",
+    "hya/workspace-files": "official",
+    "hya/session-title": "official",
+    "hya/provider-anthropic": "official",
+    "hya/provider-google": "official",
+    "hya/provider-openai": "official",
+    "hya/provider-grok": "official",
+    "hya/direct-shell": "official"
+  },
+  "requests": [
+    {
+      "path": "/.well-known/hya-registry-v2.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/profiles/default.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/hashline.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/coding-extras.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/multi-agent.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/network.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/core-skills.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/core-commands.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/core-agents.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/agent-channels.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/goal.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/loop.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/workflow.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/plan.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/basic-tui-components.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/compaction.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/workspace-files.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/session-title.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/provider-anthropic.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/provider-google.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/provider-openai.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/provider-grok.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/bundles/hya/direct-shell.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/advisories.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/advisories.json.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--hashline-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--hashline-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--coding-extras-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--coding-extras-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--multi-agent-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--multi-agent-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--network-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--network-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-skills-any.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-skills-any.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-commands-any.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-commands-any.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-agents-any.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--core-agents-any.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--agent-channels-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--agent-channels-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--goal-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--goal-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--loop-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--loop-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--workflow-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--workflow-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--plan-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--plan-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--basic-tui-components-any.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--basic-tui-components-any.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--compaction-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--compaction-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--workspace-files-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--workspace-files-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--session-title-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--session-title-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-anthropic-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-anthropic-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-google-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-google-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-openai-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-openai-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-grok-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--provider-grok-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--direct-shell-x86_64-unknown-linux-gnu.hyabundle",
+      "status": 200
+    },
+    {
+      "path": "/v2/artifacts/hya--direct-shell-x86_64-unknown-linux-gnu.hyabundle.sigstore.json",
+      "status": 200
+    }
+  ],
+  "native_archives": [
+    {
+      "bundle": "hya/hashline",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "80b759c21a435154ee892eca61e66be91e7df5d1cca4f24b2fbf82dde5766b68"
+    },
+    {
+      "bundle": "hya/coding-extras",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "d86c885e24de6be5c8386f21457deb0f764cb546bbb8a09fbcd327cfb54f3c29"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "3fd1934b1871894bbe5fdaecc4c3fddcb5e23f95c746e74046d06642d473eacb"
+    },
+    {
+      "bundle": "hya/network",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "51da9200d1ebc4e220a591dd348257ade596f169effbf35f1ca57dfbebb76413"
+    },
+    {
+      "bundle": "hya/agent-channels",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "6978c61bc9c292ec93137f5205a06a2efe3cceefd00f16e10f22ff016fec6ac6"
+    },
+    {
+      "bundle": "hya/goal",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "afe0adbeaf0650b845aba3ace18de752238ef2856f3090fd3bf24ddbe5a028d7"
+    },
+    {
+      "bundle": "hya/loop",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "9643ff5468e50cfd73567b2850188702b970638fd30c1f3368383da47d094b4f"
+    },
+    {
+      "bundle": "hya/workflow",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "4011d29104a2955d553533e53e5d551b381d5ee1f20d44416db128a55c459431"
+    },
+    {
+      "bundle": "hya/plan",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "f59a2282c805dc29c217089efc104c66d864011740a3475d49c5d7e0041814d5"
+    },
+    {
+      "bundle": "hya/compaction",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "332e754b52caf21b0bc86273100858ca7ca8a04ad38f170ce19f84e5ad528e91"
+    },
+    {
+      "bundle": "hya/workspace-files",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "4796b35c2dcca3268e4365def8518be377224b9d2845bc24235467351db3dde9"
+    },
+    {
+      "bundle": "hya/session-title",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "9e0291df921a198e1757b3e61b3310f55d73f602224666f79ccb75dd26e1f4a6"
+    },
+    {
+      "bundle": "hya/provider-anthropic",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "f1ee890f45353838c3dc7d5d28759af6909b8d9b6bc6afea18d37362f6f4c9be"
+    },
+    {
+      "bundle": "hya/provider-google",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "a637ba798215cb11821a92c3153974ffc3469d07e71122d5335081ef1f9a0bce"
+    },
+    {
+      "bundle": "hya/provider-openai",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "f68783db1afc51cda79aa1ad9674b57b441e7f251b0d7532b6d9f072975a7aa5"
+    },
+    {
+      "bundle": "hya/provider-grok",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "6fbc62f308cfb80702a9d19699a06b26c0e9bf57e96d4c16eebfec28118a2b05"
+    },
+    {
+      "bundle": "hya/direct-shell",
+      "version": "0.2.0",
+      "abi_major": 3,
+      "entry": "hya_v3_entry",
+      "retired_symbols": [],
+      "archive_sha256": "a8fbd27d1b746fdace6edf284841a1a0e6fab5196f46558feb492cd7d02765ca"
+    }
+  ],
+  "host_retired_symbols": [],
+  "source_abi_check": "No retired native ABI references in active code or config"
+}

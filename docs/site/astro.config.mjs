@@ -130,6 +130,7 @@ export default defineConfig({
           { label: 'Read-in-code Baseline', slug: 'contributing/perf-baselines/read-in-code-baseline' },
           { label: 'Performance Bottleneck Report', slug: 'contributing/perf-baselines/report' },
           { label: 'Whole-process Load Baseline', slug: 'contributing/perf-baselines/whole-process-baseline' },
+          { label: 'HT-19.1 Acceptance', slug: 'contributing/perf-baselines/ht19-acceptance' },
           { label: 'Performance SLOs and Regression Gates', slug: 'contributing/perf-slos' },
           { label: 'Dev Tooling & Docs Site', slug: 'contributing/tooling-and-docs-site' },
           { label: 'Versioning & Release Guide', slug: 'contributing/release' },

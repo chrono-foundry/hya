@@ -187,12 +187,33 @@ per step. Both presets use one token per frame and one step per session.
 | `--hya-bin PATH` | Backend executable, default `target/release/hya`. |
 | `--bundles-dir PATH` | Offline default bundle source checkout with prebuilt ABI-compatible `target/release/lib*.so` libraries. Defaults to `~/Projects/hya-bundles`. The driver packages and installs the sources under `bundles/builtin` into a fresh registry with local provenance. |
 | `--data-dir PATH` | Alternative to `--bundles-dir`. Snapshot the installed registry at `PATH/bundles/registry.sqlite3` into the temporary home. Supply a clean data directory containing the enabled default bundle set. |
+| `--sigstore-trusted-root PATH` | Pass this trust root to the backend while it verifies an offline fixture registry supplied with `--data-dir`. |
+| `--config-overlay PATH` | Append a TOML fragment to the generated Config v3 file, for example an `[admission]` table. |
+| `--depth-streams ROOT CHILD GRANDCHILD` | Create this many sessions at each depth instead of specifying `--concurrent-streams`. Each populated child tier uses a session from the preceding tier as its parent. |
+| `--tool-streams N` | Apply the configured tool batch to the first N streams. Defaults to all streams. |
+| `--tool-tokens-per-step N` | Set the paced text length on streams that issue tool batches. Defaults to `--tokens-per-step`. |
+| `--grpc-subscriber` | Keep a gRPC `Events.StreamGlobalEvents` subscriber open alongside the configured SSE subscribers. |
+| `--replay-readers N` | Run N concurrent readers against the backend's SQLite-backed event replay endpoint. |
+| `--offer-overload` | Alternate turn submissions between HTTP and gRPC. Count HTTP 429, gRPC `RESOURCE_EXHAUSTED`, and overload failures returned after admission separately. |
+| `--crash-recovery` | At the configured duration cutoff, freeze the backend, read the committed SQLite event prefix, SIGKILL and restart the backend, then compare the committed prefix and replay a session over the API. |
 | `--subscribers none\|global\|per-session` | Default `per-session`. Open zero subscriptions, one `GET /v2/events/stream`, or one `GET /v2/sessions/{session}/events/stream` per root. |
 | `--concurrent-streams N`, `--tokens-per-sec N`, `--tokens-per-frame N`, `--tokens-per-step N`, `--steps N` | Positive integers overriding preset values. |
 | `--tool-calls-per-step N`, `--padding-bytes N` | Nonnegative integers. Zero tool calls exercises text only. Padding adds this many spaces to each marked content delta. |
 | `--duration-secs N` | Optional positive load window starting after session and SSE setup. A deliberate duration cutoff writes telemetry and succeeds even with steps in progress. |
-| `--timeout-secs N` | Positive hard wall-clock budget including setup. Defaults to 15 for CI and 120 for target, with a 120-second ceiling for target. The driver reserves two seconds for final sampling, reporting and teardown. A deadline hit reports a timeout and exits unsuccessfully. |
+| `--rotate-sessions` | Requires `--duration`. Start the next turn in a fresh session after each successful turn. The original root and child used as parents stay in place, so replacements keep their configured depths. Completed sessions stay available for event replay and normal projection-cache eviction. By default workers continue until the duration cutoff. An explicit `--steps` limits turns per worker slot. |
+| `--timeout-secs N` | Positive hard wall-clock budget including setup. Defaults to 15 for CI and 120 for target, plus the requested duration when supplied. The driver reserves two seconds for final sampling, reporting and teardown. Allow extra time for crash recovery startup. A deadline hit exits unsuccessfully. |
 | `--out PATH` | Additionally write the JSON object to a file. Stdout always contains the Markdown summary and JSON when measurement starts successfully. |
+
+Run the signed HT-19.1 rotating profile with
+`python3 scripts/ht19-acceptance.py soak --home PATH --out PATH` after the
+offline registry install. It uses `scripts/ht19-overlays/soak.toml`, a
+512 MiB projection cache, 450 root, 25 child and 25 grandchild slots, one
+2,560-call tool stream, global SSE and gRPC subscribers, and eight replay
+readers. `--duration` defaults to 300 seconds. Use 1,800 or 7,200 seconds
+for operator runs. The runner writes the evidence and exits unsuccessfully
+if a rotating run ends early, reports a failure, completes zero sessions,
+exceeds 30 seconds without observed commit progress while work is active,
+or reaches the 256 MiB WAL ceiling.
 
 ### Interfaces
 
@@ -205,6 +226,10 @@ A root request identifies its stream with a user message
 are configured pacing units. Marker text and padding change the byte size
 and the model tokenizer's token count. Timer wakeups and socket buffering
 can coalesce closely spaced emissions.
+The synthetic listener sets `TCP_NODELAY` to avoid delayed acknowledgments
+adding to the provider-to-client latency measured by the driver.
+The model fixture uses a 2,000,000-token context limit so the result-verification
+round can replay the full 2,560-call batch under the default compaction bundle.
 
 After the text, a tool step emits indexed OpenAI `delta.tool_calls` for
 `read({"path":"fixture.txt"})` and finishes with `tool_calls`. A follow-up
@@ -223,14 +248,22 @@ values use MiB and latencies use milliseconds.
 | Field | Meaning |
 | --- | --- |
 | `options`, `load` | Parsed CLI options and effective workload values. |
-| `outcome` | Status `completed\|duration\|timeout\|failed`, measured seconds, starting host load average, completed sessions, failure count and first error (string or null). |
+| `outcome` | Status `completed\|duration\|timeout\|failed`, measured seconds, starting host load average, completed sessions, failure count and first error (string or null). In rotation mode each successful turn counts as one completed session. |
 | `backend_pid`, `peak_rss_mib`, `final_rss_mib` | PID, kernel high-water RSS and last observed RSS before teardown. |
-| `committed_events_per_sec` | Event-log SQLite autoincrement watermark delta since setup divided by the latest sample's elapsed seconds. Includes title and tool activity. |
-| `peak_admitted_turns`, `peak_active_provider_streams` | Highest simultaneous admitted turns observed by the client and active root provider response bodies. Background title requests affect neither count. |
-| `root_provider_requests`, `title_provider_requests`, `observed_tool_results`, `emitted_delta_frames`, `emitted_logical_tokens` | Cumulative counters. Tool results are counted when they arrive in a follow-up model request. |
+| `backend_stderr` | Last 64 KiB of backend stderr, decoded as UTF-8 with replacement for invalid bytes. Captured through teardown, including on successful runs. |
+| `committed_events`, `committed_events_per_sec` | Last observed event-log SQLite autoincrement watermark delta since setup and its rate over the measured interval. Includes title and tool activity. |
+| `max_commit_stall_secs`, `max_wal_bytes` | Longest sampled interval without watermark progress while an admitted turn or provider stream is active, after five seconds of warm-up, and the peak sampled WAL size. A missing watermark does not establish commit progress. |
+| `peak_admitted_turns`, `peak_active_provider_streams`, `peak_active_provider_streams_by_depth` | Highest simultaneous admitted turns observed by the client and active provider response bodies, including independent peaks per depth. Background title requests affect neither count. |
+| `root_provider_requests`, `title_provider_requests`, `observed_tool_results`, `verified_fixture_reads`, `emitted_delta_frames`, `emitted_logical_tokens` | Cumulative counters. Tool results are counted when they arrive in a follow-up model request. The fixture read counter requires the expected file content in the result. |
 | `delta_latency_ms`, `step_latency_ms` | Each is `{samples, p50, p95, p99, max}`. Delta latency runs from provider emission to live SSE receipt of the marker, and step latency runs from prompt submission through terminal turn response. Percentiles are histogram upper bounds capped at the exact maximum. Empty distributions have null latency fields. |
 | `live_part_appended_frames`, `live_part_appended_frames_per_sec`, `streams[]` | Aggregate and per-stream counts and rates for live `partAppended` frames for root sessions, including tool-argument fragments, plus per-stream index and completed step count. Counts and rates are null for `none`. Rates divide by the measured load window. |
-| `subscription_resyncs`, `samples[]` | Resync count and approximately 250 ms snapshots. Each sample has elapsed seconds, current and high-water RSS, process user and system CPU in cores, committed events (nullable if SQLite is temporarily busy), WAL bytes, current provider requests and admitted turns, emitted delta frames and cumulative resyncs. In-flight turns, provider requests, resyncs and WAL bytes are backlog proxies. |
+| `streams[].live_part_appended_frames_max_1s` | Highest live part append count in a rolling one-second window, timestamped at SSE receipt. |
+| `grpc_event_frames`, `grpc_resyncs`, `replay_reads` | Counts for the additional gRPC subscriber and successful API replay requests. |
+| `rotated_sessions` | Fresh sessions created after successful turns. Excludes the original fixture sessions. In rotation mode, replay readers follow current slot sessions, and the one-second live append maximum is calculated separately for each session before reporting the maximum per slot. |
+| `offered_turns`, `accepted_turns`, `http_429`, `grpc_resource_exhausted`, `terminal_overload` | Attempted submissions, returned turn handles, and outcomes specific to overload. Terminal overloads follow a returned handle. |
+| `subscription_resyncs`, `samples[]` | Resync count and approximately 250 ms snapshots, sampled once per second with gRPC or replay readers. Samples include elapsed seconds, current and high-water RSS, anonymous/file/shared RSS, CPU cores, committed events (nullable if SQLite is temporarily busy), WAL bytes, active provider requests, admitted turns, emitted delta frames and resyncs. Samples with extra readers also include open FDs and inotify instances. |
+| `samples[].emitted_logical_tokens`, `samples[].interval_text_latency_ms` | Cumulative logical tokens and the SSE marker latency histogram summary since the previous resource sample. Subtract successive token counts and divide by the elapsed interval for achieved throughput. |
+| `outcome.crash_recovery` | Null unless the SIGKILL probe finishes. Contains active provider streams, committed watermark and row count, the verified SHA-256 of the committed prefix, the count of replayed pre-crash events in one session, and the lost committed event count. |
 
 ## Native ABI v3 prototype
 

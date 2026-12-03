@@ -21,6 +21,7 @@ eventsource-stream = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
 heck = "0.5"
+hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
@@ -45,11 +46,13 @@ reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
+tonic = { workspace = true }
 tonic-build = { workspace = true }
 syn = { version = "2.0.119", features = ["full", "parsing"] }

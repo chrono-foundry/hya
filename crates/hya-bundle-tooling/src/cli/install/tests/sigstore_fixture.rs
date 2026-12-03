@@ -2,8 +2,8 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rcgen::{
-    BasicConstraints, CertificateParams, CustomExtension, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, date_time_ymd,
+    BasicConstraints, Certificate as CaCertificate, CertificateParams, CustomExtension,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, date_time_ymd,
 };
 use ring::{
     rand::SystemRandom,
@@ -97,103 +97,139 @@ fn sct_extension(spki: &[u8], log_key: &KeyPair, precert: &[u8], time: u64) -> C
 }
 
 pub(super) fn signed_fixture(artifact: &[u8]) -> (String, String) {
-    sign_fixture(artifact, BUNDLE_CLAIMS)
+    let signer = FixtureSigner::new();
+    (signer.root(), signer.sign_bundle(artifact))
 }
 
 pub(super) fn signed_advisories(artifact: &[u8]) -> (String, String) {
-    let mut claims = BUNDLE_CLAIMS;
-    claims[2].1 = "https://github.com/chrono-foundry/hya-registry";
-    claims[3].1 = "https://github.com/chrono-foundry/hya-registry/.github/workflows/release-advisories.yml@refs/tags/v1";
-    sign_fixture(artifact, claims)
+    let signer = FixtureSigner::new();
+    (signer.root(), signer.sign_advisories(artifact))
 }
 
-fn sign_fixture(artifact: &[u8], claims: [(u64, &'static str); 6]) -> (String, String) {
-    const INTEGRATED_TIME: u64 = 1_735_689_601;
-    let ca_key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ca = params.self_signed(&ca_key).unwrap();
-    let log_key = KeyPair::generate().unwrap();
-    let leaf_key = KeyPair::generate().unwrap();
-    let mut params = leaf_params(claims);
-    // The serial stays identical when the precertificate is reissued with the SCT.
-    params.serial_number = Some(42u64.into());
-    let precert = params.clone().signed_by(&leaf_key, &ca, &ca_key).unwrap();
-    params.custom_extensions.push(sct_extension(
-        &ca_key.public_key_der(),
-        &log_key,
-        precert.der(),
-        INTEGRATED_TIME * 1000,
-    ));
-    let leaf = params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+/// Isolated test authority for publishing several fixtures to one registry.
+pub(super) struct FixtureSigner {
+    ca_key: KeyPair,
+    ca: CaCertificate,
+    log_key: KeyPair,
+}
 
-    let log_id = Sha256::digest(log_key.public_key_der());
-    let log = json!({
-        "baseUrl": "https://log.example",
-        "hashAlgorithm": "SHA2_256",
-        "publicKey": {
-            "rawBytes": B64.encode(log_key.public_key_der()),
-            "keyDetails": "PKIX_ECDSA_P256_SHA_256"
-        },
-        "logId": {"keyId": B64.encode(log_id)}
-    });
-    let root = json!({
-        "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
-        "tlogs": [log.clone()], "ctlogs": [log],
-        "certificateAuthorities": [{
-            "subject": {}, "uri": "https://fulcio.example",
-            "certChain": {"certificates": [{"rawBytes": B64.encode(ca.der())}]}
-        }]
-    });
-    let artifact_hash = Sha256::digest(artifact);
-    let verifier = B64.encode(leaf.pem());
-    let kind = "hashedrekord";
-    let sig = B64.encode(sign(&leaf_key, artifact));
-    let spec = json!({
-        "data": {"hash": {"algorithm": "sha256", "value": hex::encode(artifact_hash)}},
-        "signature": {"content": sig, "publicKey": {"content": verifier}}
-    });
-    let message_signature = json!({
-        "messageDigest": {"algorithm": "SHA2_256", "digest": B64.encode(artifact_hash)},
-        "signature": sig
-    });
-
-    let body = json!({"apiVersion": "0.0.1", "kind": kind, "spec": spec}).to_string();
-    let leaf_hash = Sha256::new()
-        .chain_update([0])
-        .chain_update(&body)
-        .finalize();
-    let checkpoint = format!("log.example\n1\n{}\n", B64.encode(leaf_hash));
-    let mut checkpoint_sig = log_id[..4].to_vec();
-    checkpoint_sig.extend(sign(&log_key, checkpoint.as_bytes()));
-    let checkpoint = format!(
-        "{checkpoint}\n— log.example {}\n",
-        B64.encode(checkpoint_sig)
-    );
-    let body = B64.encode(body);
-    let set = serde_json_canonicalizer::to_vec(&json!({
-        "body": body, "integratedTime": INTEGRATED_TIME, "logIndex": 0,
-        "logID": hex::encode(log_id)
-    }))
-    .unwrap();
-    let bundle = json!({
-        "messageSignature": message_signature,
-        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-        "verificationMaterial": {
-            "certificate": {"rawBytes": B64.encode(leaf.der())},
-            "tlogEntries": [{
-                "logIndex": "0", "logId": {"keyId": B64.encode(log_id)},
-                "kindVersion": {"kind": kind, "version": "0.0.1"},
-                "integratedTime": INTEGRATED_TIME.to_string(),
-                "inclusionPromise": {"signedEntryTimestamp": B64.encode(sign(&log_key, &set))},
-                "inclusionProof": {
-                    "logIndex": "0", "treeSize": "1", "rootHash": B64.encode(leaf_hash),
-                    "hashes": [], "checkpoint": {"envelope": checkpoint}
-                },
-                "canonicalizedBody": body
-            }]
+impl FixtureSigner {
+    pub(super) fn new() -> Self {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca = params.self_signed(&ca_key).unwrap();
+        let log_key = KeyPair::generate().unwrap();
+        Self {
+            ca_key,
+            ca,
+            log_key,
         }
-    });
-    (root.to_string(), bundle.to_string())
+    }
+
+    pub(super) fn root(&self) -> String {
+        let log_id = Sha256::digest(self.log_key.public_key_der());
+        let log = json!({
+            "baseUrl": "https://log.example",
+            "hashAlgorithm": "SHA2_256",
+            "publicKey": {
+                "rawBytes": B64.encode(self.log_key.public_key_der()),
+                "keyDetails": "PKIX_ECDSA_P256_SHA_256"
+            },
+            "logId": {"keyId": B64.encode(log_id)}
+        });
+        json!({
+            "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+            "tlogs": [log.clone()], "ctlogs": [log],
+            "certificateAuthorities": [{
+                "subject": {}, "uri": "https://fulcio.example",
+                "certChain": {"certificates": [{"rawBytes": B64.encode(self.ca.der())}]}
+            }]
+        })
+        .to_string()
+    }
+
+    pub(super) fn sign_bundle(&self, artifact: &[u8]) -> String {
+        self.sign_fixture(artifact, BUNDLE_CLAIMS)
+    }
+
+    pub(super) fn sign_advisories(&self, artifact: &[u8]) -> String {
+        let mut claims = BUNDLE_CLAIMS;
+        claims[2].1 = "https://github.com/chrono-foundry/hya-registry";
+        claims[3].1 = "https://github.com/chrono-foundry/hya-registry/.github/workflows/release-advisories.yml@refs/tags/v1";
+        self.sign_fixture(artifact, claims)
+    }
+
+    fn sign_fixture(&self, artifact: &[u8], claims: [(u64, &'static str); 6]) -> String {
+        const INTEGRATED_TIME: u64 = 1_735_689_601;
+        let Self {
+            ca_key,
+            ca,
+            log_key,
+        } = self;
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut params = leaf_params(claims);
+        // The serial stays identical when the precertificate is reissued with the SCT.
+        params.serial_number = Some(42u64.into());
+        let precert = params.clone().signed_by(&leaf_key, ca, ca_key).unwrap();
+        params.custom_extensions.push(sct_extension(
+            &ca_key.public_key_der(),
+            log_key,
+            precert.der(),
+            INTEGRATED_TIME * 1000,
+        ));
+        let leaf = params.signed_by(&leaf_key, ca, ca_key).unwrap();
+        let log_id = Sha256::digest(log_key.public_key_der());
+        let artifact_hash = Sha256::digest(artifact);
+        let verifier = B64.encode(leaf.pem());
+        let kind = "hashedrekord";
+        let sig = B64.encode(sign(&leaf_key, artifact));
+        let spec = json!({
+            "data": {"hash": {"algorithm": "sha256", "value": hex::encode(artifact_hash)}},
+            "signature": {"content": sig, "publicKey": {"content": verifier}}
+        });
+        let message_signature = json!({
+            "messageDigest": {"algorithm": "SHA2_256", "digest": B64.encode(artifact_hash)},
+            "signature": sig
+        });
+
+        let body = json!({"apiVersion": "0.0.1", "kind": kind, "spec": spec}).to_string();
+        let leaf_hash = Sha256::new()
+            .chain_update([0])
+            .chain_update(&body)
+            .finalize();
+        let checkpoint = format!("log.example\n1\n{}\n", B64.encode(leaf_hash));
+        let mut checkpoint_sig = log_id[..4].to_vec();
+        checkpoint_sig.extend(sign(log_key, checkpoint.as_bytes()));
+        let checkpoint = format!(
+            "{checkpoint}\n— log.example {}\n",
+            B64.encode(checkpoint_sig)
+        );
+        let body = B64.encode(body);
+        let set = serde_json_canonicalizer::to_vec(&json!({
+            "body": body, "integratedTime": INTEGRATED_TIME, "logIndex": 0,
+            "logID": hex::encode(log_id)
+        }))
+        .unwrap();
+        let bundle = json!({
+            "messageSignature": message_signature,
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {
+                "certificate": {"rawBytes": B64.encode(leaf.der())},
+                "tlogEntries": [{
+                    "logIndex": "0", "logId": {"keyId": B64.encode(log_id)},
+                    "kindVersion": {"kind": kind, "version": "0.0.1"},
+                    "integratedTime": INTEGRATED_TIME.to_string(),
+                    "inclusionPromise": {"signedEntryTimestamp": B64.encode(sign(log_key, &set))},
+                    "inclusionProof": {
+                        "logIndex": "0", "treeSize": "1", "rootHash": B64.encode(leaf_hash),
+                        "hashes": [], "checkpoint": {"envelope": checkpoint}
+                    },
+                    "canonicalizedBody": body
+                }]
+            }
+        });
+        bundle.to_string()
+    }
 }

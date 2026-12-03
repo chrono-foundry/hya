@@ -67,7 +67,8 @@ The HT-0 release gate defaults to `text-8` and `tool-fanout`. Its observed
 latencies give an early diagnostic for delivered text. SLO acceptance also
 requires the target and overload profiles and the contract-specific probes
 in the SLO table. See the [whole-process baseline](perf-baselines/whole-process-baseline.md)
-for the bare/default ramp and the [bottleneck harness](perf-harness.md)
+for the bare/default ramp, the [HT-19.1 acceptance report](perf-baselines/ht19-acceptance.md)
+for the ABI v3 campaigns, and the [bottleneck harness](perf-harness.md)
 for isolated subsystem measurements.
 
 The tracked HT-0 release reference was recorded on December 2, 2026
@@ -129,7 +130,15 @@ starting a new series.
 Delivery loss with remaining valid samples is an observed outcome. Compare
 the minimum delivered marker fraction and the maximum resync count across
 all repetitions. Resyncs can cover many missed markers. Latencies measure
-only the markers that arrive.
+only the markers that arrive. The load driver's synthetic loopback provider
+sets `TCP_NODELAY` to eliminate artificial Nagle stalls.
+
+For the 300-second HT-19.1 half-target soak, the acceptance runner uses
+`--rotate-sessions` with the 512 MiB projection-cache overlay
+`scripts/ht19-overlays/soak.toml`. It preserves a bounded backend stderr
+tail and rejects a run that ends early, completes zero sessions, reports
+failed work, reaches a 256 MiB WAL, or spends over 30 seconds without
+observed commit progress while work is active after warm-up.
 
 ## Interface
 
