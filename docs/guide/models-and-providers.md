@@ -51,6 +51,7 @@ A provider can hold several accounts. Each login adds an account with a number (
 ```sh
 hya auth use grok 1       # send requests with account 1
 hya auth logout grok 2    # remove account 2 (the number may be left out when there is only one)
+hya auth login chatgpt --oauth chatgpt-plan --account 1   # sign in again to account 1
 ```
 
 ---

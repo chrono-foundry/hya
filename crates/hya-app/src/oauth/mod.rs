@@ -53,6 +53,9 @@ pub struct OAuthLoginOptions {
     pub provider: String,
     /// OAuth type of the registered flow to run (`--type`).
     pub oauth_type: String,
+    /// Saved account to sign in again (`--account`); its issued client id is
+    /// reused. `None` signs in a new or existing account with a new client.
+    pub account: Option<u32>,
     /// Use a localhost callback instead of the flow's default (`--loopback`).
     pub loopback: bool,
     /// `--browser` (`Some(true)`) or `--no-browser` (`Some(false)`); `None`
@@ -139,12 +142,32 @@ pub async fn login(
         .or_else(crate::auth::auth_file_path)
         .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     let store = JsonFileCredentialStore::new(auth_path.clone());
-    let previous = store.load(provider)?;
-    let client_id = previous
-        .as_ref()
-        .and_then(AuthCredential::oauth)
-        .filter(|credential| credential.oauth_type == flow.oauth_type())
-        .and_then(|credential| credential.client_id.clone());
+    // An issued client id belongs to one user, so only a named account reuses it.
+    let client_id = match options.account {
+        Some(id) => {
+            let account = store
+                .accounts(provider)?
+                .into_iter()
+                .find(|account| account.id == id)
+                .ok_or_else(|| {
+                    OAuthError::Config(format!(
+                        "`{provider}` has no account {id} (see `hya auth list`)"
+                    ))
+                })?;
+            let oauth = account
+                .credential
+                .oauth()
+                .filter(|oauth| oauth.oauth_type == flow.oauth_type())
+                .ok_or_else(|| {
+                    OAuthError::Config(format!(
+                        "account {id} of `{provider}` is not a {} account",
+                        flow.oauth_type()
+                    ))
+                })?;
+            oauth.client_id.clone()
+        }
+        None => None,
+    };
     let http = ensure::default_oauth_http()?;
     let credential = flow
         .login(
@@ -347,6 +370,7 @@ mod tests {
             OAuthLoginOptions {
                 provider: "acme".into(),
                 oauth_type: "wrong-type".into(),
+                account: None,
                 loopback: false,
                 browser: None,
                 model: None,
@@ -372,32 +396,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_login_reuses_only_the_matching_providers_client_id() {
+    async fn oauth_login_reuses_the_client_id_of_the_named_account_only() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
-        for (provider, oauth_type, expected_client_id) in [
-            ("acme", "acme-sso", Some("issued-client")),
-            ("acme", "other-sso", None),
-            ("another", "acme-sso", None),
-        ] {
+        for (oauth_type, account_id) in [("acme-sso", "alice"), ("other-sso", "bob")] {
             store
                 .save(
                     "acme",
                     &AuthCredential::OAuth(hya_provider::OAuthCredential {
                         oauth_type: oauth_type.into(),
-                        client_id: Some("issued-client".into()),
+                        client_id: Some(format!("client-{account_id}")),
                         access_token: "access".into(),
                         refresh_token: "refresh".into(),
                         expires_at: "2030-01-01T00:00:00Z".into(),
-                        account_id: None,
+                        account_id: Some(account_id.into()),
                         id_token: None,
                     }),
                 )
                 .unwrap();
+        }
+        for (provider, account, expected_client_id, error) in [
+            (
+                "acme",
+                Some(1),
+                Some("client-alice"),
+                "fixture login stopped",
+            ),
+            ("acme", None, None, "fixture login stopped"),
+            (
+                "acme",
+                Some(2),
+                None,
+                "account 2 of `acme` is not a acme-sso account",
+            ),
+            ("acme", Some(3), None, "`acme` has no account 3"),
+            ("another", Some(1), None, "`another` has no account 1"),
+        ] {
             let err = login(
                 OAuthLoginOptions {
                     provider: provider.into(),
                     oauth_type: "acme-sso".into(),
+                    account,
                     loopback: false,
                     browser: None,
                     model: None,
@@ -410,7 +449,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(err.to_string().contains("fixture login stopped"), "{err}");
+            assert!(err.to_string().contains(error), "{account:?}: {err}");
         }
     }
 }

@@ -22,6 +22,11 @@ pub(crate) enum AuthCommand {
         /// Use subscription OAuth (e.g. `hya auth login chatgpt --oauth chatgpt-plan`).
         #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")]
         oauth_type: Option<String>,
+        /// Sign in again to this saved account (see `hya auth list`), reusing
+        /// its issued OAuth client. Without it, the login adds an account or
+        /// replaces the same signed-in one.
+        #[arg(long, value_name = "ID", requires = "oauth_type")]
+        account: Option<u32>,
         /// Use a localhost callback for flows that support it (always used by
         /// `chatgpt-plan`).
         #[arg(long, requires = "oauth_type")]
@@ -83,6 +88,7 @@ pub(crate) async fn run(
         AuthCommand::Login {
             provider,
             oauth_type: Some(oauth_type),
+            account,
             loopback,
             no_browser,
             browser,
@@ -96,6 +102,7 @@ pub(crate) async fn run(
                 OAuthLoginOptions {
                     provider: provider.clone(),
                     oauth_type: oauth_type.trim().to_string(),
+                    account,
                     loopback,
                     browser,
                     model: register_model,
