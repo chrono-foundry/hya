@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
-use crate::auth::{AuthCredential, CachedAuth, OAuthCredential, cached_auth, load_credential_in};
+use crate::auth::{AuthCredential, CachedAuth, OAuthCredential, cached_auth};
 
 use super::{OAuthError, is_expired};
 
@@ -26,6 +26,10 @@ pub(super) fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthErro
 pub struct OAuthStatus {
     /// Provider id the credential is saved under.
     pub provider: String,
+    /// Account id within the provider.
+    pub account: u32,
+    /// Whether requests to the provider use this account.
+    pub active: bool,
     /// `api` or `oauth`.
     pub kind: String,
     /// OAuth type, for OAuth credentials.
@@ -270,7 +274,7 @@ async fn refresh_credential(
     }
 }
 
-/// Status snapshot for one or all providers under `dir`.
+/// One row per saved account, for one or all providers under `dir`.
 pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthStatus>, OAuthError> {
     let providers = if let Some(p) = provider {
         vec![p.to_string()]
@@ -279,36 +283,28 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
     };
     let mut out = Vec::new();
     for p in providers {
-        let Some(cred) = load_credential_in(dir, &p)? else {
-            continue;
-        };
-        match cred {
-            AuthCredential::Api { .. } => out.push(OAuthStatus {
-                provider: p,
+        for account in crate::auth::accounts_in(dir, &p)? {
+            let mut status = OAuthStatus {
+                provider: p.clone(),
+                account: account.id,
+                active: account.active,
                 kind: "api".into(),
                 oauth_type: None,
                 expires_at: None,
                 expired: false,
                 account_id: None,
                 email: None,
-            }),
-            AuthCredential::OAuth(oauth) => {
-                let expired = is_expired(&oauth.expires_at, Duration::from_secs(0)).unwrap_or(true);
-                let email = oauth
-                    .id_token
-                    .as_deref()
-                    .and_then(super::decode_jwt_payload)
-                    .and_then(|claims| Some(claims.get("email")?.as_str()?.to_owned()));
-                out.push(OAuthStatus {
-                    provider: p,
-                    kind: "oauth".into(),
-                    oauth_type: Some(oauth.oauth_type),
-                    expires_at: Some(oauth.expires_at),
-                    expired,
-                    account_id: oauth.account_id,
-                    email,
-                });
+            };
+            if let AuthCredential::OAuth(oauth) = account.credential {
+                status.kind = "oauth".into();
+                status.expired =
+                    is_expired(&oauth.expires_at, Duration::from_secs(0)).unwrap_or(true);
+                status.email = oauth.id_token.as_deref().and_then(super::id_token_email);
+                status.oauth_type = Some(oauth.oauth_type);
+                status.expires_at = Some(oauth.expires_at);
+                status.account_id = oauth.account_id;
             }
+            out.push(status);
         }
     }
     Ok(out)
@@ -318,7 +314,7 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::auth::{save_credential_in, save_token_in};
+    use crate::auth::{load_credential_in, save_credential_in, save_token_in};
     use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

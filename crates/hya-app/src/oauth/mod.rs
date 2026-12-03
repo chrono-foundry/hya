@@ -36,6 +36,16 @@ pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The `email` claim of an ID token, for showing which account is signed in.
+pub fn id_token_email(id_token: &str) -> Option<String> {
+    Some(
+        decode_jwt_payload(id_token)?
+            .get("email")?
+            .as_str()?
+            .to_owned(),
+    )
+}
+
 /// Options for `oauth login`.
 #[derive(Debug, Clone)]
 pub struct OAuthLoginOptions {
@@ -71,6 +81,8 @@ pub struct OAuthLoginResult {
     pub kind: String,
     /// Path of the shared `auth.json` credential file.
     pub auth_path: PathBuf,
+    /// Saved account id within the provider; now the active account.
+    pub account: u32,
     /// Path of the updated `config.yaml`.
     pub config_path: PathBuf,
     /// Inference base URL registered for the provider.
@@ -147,7 +159,7 @@ pub async fn login(
         .await?;
 
     let auth_cred = AuthCredential::OAuth(credential.clone());
-    store.save(provider, &auth_cred)?;
+    let account = store.save(provider, &auth_cred)?;
 
     let base_url = options
         .base_url
@@ -211,6 +223,7 @@ pub async fn login(
         oauth_type: flow.oauth_type().to_string(),
         kind,
         auth_path,
+        account,
         config_path,
         base_url,
         model,

@@ -86,7 +86,7 @@ impl AuthCredential {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum StoredCredential {
     Api { token: String },
@@ -128,6 +128,118 @@ impl StoredCredential {
     }
 }
 
+impl From<&AuthCredential> for StoredCredential {
+    fn from(credential: &AuthCredential) -> Self {
+        match credential {
+            AuthCredential::Api { token } => Self::Api {
+                token: token.clone(),
+            },
+            AuthCredential::OAuth(oauth) => Self::OAuth(oauth.clone()),
+        }
+    }
+}
+
+/// One `auth.json` entry: a provider's accounts, or a lone credential (account 1).
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum StoredEntry {
+    // String keys: untagged enums cannot deserialize integer map keys.
+    Accounts {
+        active: u32,
+        accounts: BTreeMap<String, StoredCredential>,
+    },
+    Single(StoredCredential),
+}
+
+/// The accounts saved under one provider id; `active` is the one in use.
+struct ProviderAccounts {
+    active: u32,
+    accounts: BTreeMap<u32, StoredCredential>,
+}
+
+impl ProviderAccounts {
+    fn from_stored(provider: &str, entry: StoredEntry) -> io::Result<Self> {
+        let (active, accounts) = match entry {
+            StoredEntry::Single(credential) => (1, BTreeMap::from([(1, credential)])),
+            StoredEntry::Accounts { active, accounts } => {
+                let accounts = accounts
+                    .into_iter()
+                    .map(|(id, credential)| match id.parse::<u32>() {
+                        Ok(id) => Ok((id, credential)),
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("provider `{provider}` has a non-numeric account id"),
+                        )),
+                    })
+                    .collect::<io::Result<_>>()?;
+                (active, accounts)
+            }
+        };
+        if !accounts.contains_key(&active) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("provider `{provider}` has no active account {active}"),
+            ));
+        }
+        Ok(Self { active, accounts })
+    }
+
+    // A lone account 1 keeps the pre-account format, which older versions read.
+    fn into_stored(mut self) -> StoredEntry {
+        if self.accounts.len() == 1
+            && let Some(credential) = self.accounts.remove(&1)
+        {
+            return StoredEntry::Single(credential);
+        }
+        StoredEntry::Accounts {
+            active: self.active,
+            accounts: self
+                .accounts
+                .into_iter()
+                .map(|(id, credential)| (id.to_string(), credential))
+                .collect(),
+        }
+    }
+
+    fn active(&self) -> &StoredCredential {
+        &self.accounts[&self.active]
+    }
+}
+
+/// One saved account of a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAccount {
+    /// Account id, unique within the provider and never reused.
+    pub id: u32,
+    /// Whether requests to the provider use this account.
+    pub active: bool,
+    /// The account's credential.
+    pub credential: AuthCredential,
+}
+
+/// Whether `new` signs in the same account as `old`, so a login replaces it.
+/// API keys are one account per provider; OAuth accounts match by type and
+/// by account id or ID-token email when both sides have one.
+fn same_account(old: &AuthCredential, new: &AuthCredential) -> bool {
+    fn identity(oauth: &OAuthCredential) -> Option<String> {
+        oauth
+            .account_id
+            .clone()
+            .or_else(|| crate::oauth::id_token_email(oauth.id_token.as_deref()?))
+    }
+    match (old, new) {
+        (AuthCredential::Api { .. }, AuthCredential::Api { .. }) => true,
+        (AuthCredential::OAuth(old), AuthCredential::OAuth(new)) => {
+            old.oauth_type == new.oauth_type
+                && match (identity(old), identity(new)) {
+                    (Some(old), Some(new)) => old == new,
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
 fn nonempty(value: String) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
@@ -140,13 +252,15 @@ fn required_field(value: String, name: &str) -> io::Result<String> {
 
 /// Storage for API and OAuth credentials keyed by provider ID.
 pub trait CredentialStore: Send + Sync {
-    /// Load a credential, returning `None` for an unknown provider.
+    /// Load the active account's credential, returning `None` for an unknown provider.
     fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>>;
 
-    /// Replace or add the provider's credential.
-    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<()>;
+    /// Save a credential as the provider's active account: it replaces the
+    /// same account (the API key, or the same OAuth account) or adds a new
+    /// one. Returns the account id.
+    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32>;
 
-    /// Remove a credential and return whether it was present.
+    /// Remove all of a provider's accounts and return whether it had any.
     fn remove(&self, provider: &str) -> io::Result<bool>;
 
     /// List provider IDs with stored credentials in sorted order.
@@ -167,7 +281,7 @@ impl JsonFileCredentialStore {
         Self { path }
     }
 
-    fn read(&self) -> io::Result<BTreeMap<String, StoredCredential>> {
+    fn read(&self) -> io::Result<BTreeMap<String, ProviderAccounts>> {
         let content = match fs::read(&self.path) {
             Ok(content) => content,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -179,8 +293,8 @@ impl JsonFileCredentialStore {
             }
         };
         // Serde errors can include the offending input, which may be a token.
-        let entries: BTreeMap<String, StoredCredential> = serde_json::from_slice(&content)
-            .map_err(|error| {
+        let entries: BTreeMap<String, StoredEntry> =
+            serde_json::from_slice(&content).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -191,10 +305,14 @@ impl JsonFileCredentialStore {
                     ),
                 )
             })?;
-        for provider in entries.keys() {
-            validate_provider_id(provider)?;
-        }
-        Ok(entries)
+        entries
+            .into_iter()
+            .map(|(provider, entry)| {
+                validate_provider_id(&provider)?;
+                let accounts = ProviderAccounts::from_stored(&provider, entry)?;
+                Ok((provider, accounts))
+            })
+            .collect()
     }
 
     fn lock(&self) -> io::Result<fs::File> {
@@ -231,21 +349,37 @@ impl JsonFileCredentialStore {
     ) -> io::Result<bool> {
         let _lock = self.lock()?;
         let mut entries = self.read()?;
-        let current = entries
-            .remove(provider)
-            .map(StoredCredential::into_credential)
-            .transpose()?;
-        if current.as_ref().and_then(AuthCredential::oauth) != Some(previous) {
+        let Some(saved) = entries.get_mut(provider) else {
             return Ok(false);
+        };
+        // The refreshed account may no longer be the active one.
+        let mut refreshed_account = None;
+        for (id, stored) in &saved.accounts {
+            if stored
+                .clone()
+                .into_credential()
+                .is_ok_and(|current| current.oauth() == Some(previous))
+            {
+                refreshed_account = Some(*id);
+            }
         }
-        entries.insert(provider.to_owned(), StoredCredential::OAuth(refreshed));
-        self.write(&entries)?;
+        let Some(id) = refreshed_account else {
+            return Ok(false);
+        };
+        saved
+            .accounts
+            .insert(id, StoredCredential::OAuth(refreshed));
+        self.write(entries)?;
         self.invalidate_cache();
         Ok(true)
     }
 
-    fn write(&self, entries: &BTreeMap<String, StoredCredential>) -> io::Result<()> {
-        let body = serde_json::to_string_pretty(entries).map_err(io::Error::other)?;
+    fn write(&self, entries: BTreeMap<String, ProviderAccounts>) -> io::Result<()> {
+        let entries: BTreeMap<String, StoredEntry> = entries
+            .into_iter()
+            .map(|(provider, accounts)| (provider, accounts.into_stored()))
+            .collect();
+        let body = serde_json::to_string_pretty(&entries).map_err(io::Error::other)?;
         crate::agent_model_config::atomic_replace(&self.path, &body, None).map_err(io::Error::other)
     }
 }
@@ -439,6 +573,8 @@ impl CachedAuth {
                     (
                         id,
                         entry
+                            .active()
+                            .clone()
                             .into_credential()
                             .map(CachedCredential::new)
                             .map(Arc::new),
@@ -471,24 +607,47 @@ impl CredentialStore for JsonFileCredentialStore {
         validate_provider_id(provider)?;
         self.read()?
             .remove(provider)
-            .map(StoredCredential::into_credential)
+            .map(|saved| saved.active().clone().into_credential())
             .transpose()
     }
 
-    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<()> {
+    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32> {
         validate_provider_id(provider)?;
-        let entry = match credential {
-            AuthCredential::Api { token } => StoredCredential::Api {
-                token: token.clone(),
-            },
-            AuthCredential::OAuth(oauth) => StoredCredential::OAuth(oauth.clone()),
-        };
         let _lock = self.lock()?;
         let mut entries = self.read()?;
-        entries.insert(provider.to_string(), entry);
-        self.write(&entries)?;
+        let id = match entries.get_mut(provider) {
+            Some(saved) => {
+                let mut same = None;
+                for (id, stored) in &saved.accounts {
+                    // A corrupt account never matches, so the login is saved as a new account.
+                    if stored
+                        .clone()
+                        .into_credential()
+                        .is_ok_and(|old| same_account(&old, credential))
+                    {
+                        same = Some(*id);
+                    }
+                }
+                let id = same
+                    .unwrap_or_else(|| saved.accounts.last_key_value().map_or(1, |(id, _)| id + 1));
+                saved.accounts.insert(id, credential.into());
+                saved.active = id;
+                id
+            }
+            None => {
+                entries.insert(
+                    provider.to_owned(),
+                    ProviderAccounts {
+                        active: 1,
+                        accounts: BTreeMap::from([(1, credential.into())]),
+                    },
+                );
+                1
+            }
+        };
+        self.write(entries)?;
         self.invalidate_cache();
-        Ok(())
+        Ok(id)
     }
 
     fn remove(&self, provider: &str) -> io::Result<bool> {
@@ -498,13 +657,72 @@ impl CredentialStore for JsonFileCredentialStore {
         if entries.remove(provider).is_none() {
             return Ok(false);
         }
-        self.write(&entries)?;
+        self.write(entries)?;
         self.invalidate_cache();
         Ok(true)
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
         Ok(self.read()?.into_keys().collect())
+    }
+}
+
+impl JsonFileCredentialStore {
+    /// A provider's accounts in id order; empty for an unknown provider.
+    pub fn accounts(&self, provider: &str) -> io::Result<Vec<SavedAccount>> {
+        validate_provider_id(provider)?;
+        let Some(saved) = self.read()?.remove(provider) else {
+            return Ok(Vec::new());
+        };
+        saved
+            .accounts
+            .into_iter()
+            .map(|(id, stored)| {
+                Ok(SavedAccount {
+                    id,
+                    active: id == saved.active,
+                    credential: stored.into_credential()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Remove one account. When it was active, the lowest remaining id becomes
+    /// active. Returns the removed credential, or `None` for an unknown account.
+    pub fn remove_account(&self, provider: &str, id: u32) -> io::Result<Option<AuthCredential>> {
+        validate_provider_id(provider)?;
+        let _lock = self.lock()?;
+        let mut entries = self.read()?;
+        let Some(saved) = entries.get_mut(provider) else {
+            return Ok(None);
+        };
+        let Some(removed) = saved.accounts.remove(&id) else {
+            return Ok(None);
+        };
+        match saved.accounts.first_key_value() {
+            None => {
+                entries.remove(provider);
+            }
+            Some((&first, _)) if saved.active == id => saved.active = first,
+            Some(_) => {}
+        }
+        self.write(entries)?;
+        self.invalidate_cache();
+        removed.into_credential().map(Some)
+    }
+
+    /// Make an account the active one. Returns `false` for an unknown account.
+    pub fn activate(&self, provider: &str, id: u32) -> io::Result<bool> {
+        validate_provider_id(provider)?;
+        let _lock = self.lock()?;
+        let mut entries = self.read()?;
+        match entries.get_mut(provider) {
+            Some(saved) if saved.accounts.contains_key(&id) => saved.active = id,
+            _ => return Ok(false),
+        }
+        self.write(entries)?;
+        self.invalidate_cache();
+        Ok(true)
     }
 }
 
@@ -534,7 +752,7 @@ pub fn default_store() -> io::Result<JsonFileCredentialStore> {
 }
 
 /// Save a plain API token for `provider` in the given data directory.
-pub fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<()> {
+pub fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
     save_credential_in(dir, provider, &api_credential(token))
 }
 
@@ -543,7 +761,7 @@ pub fn save_credential_in(
     dir: &Path,
     provider: &str,
     credential: &AuthCredential,
-) -> io::Result<()> {
+) -> io::Result<u32> {
     JsonFileCredentialStore::new(auth_file_in(dir)).save(provider, credential)
 }
 
@@ -574,12 +792,12 @@ fn api_credential(token: &str) -> AuthCredential {
 }
 
 /// Save a plain API token for `provider` in the default store.
-pub fn save_token(provider: &str, token: &str) -> io::Result<()> {
+pub fn save_token(provider: &str, token: &str) -> io::Result<u32> {
     save_credential(provider, &api_credential(token))
 }
 
 /// Save a full credential for `provider` in the default store.
-pub fn save_credential(provider: &str, credential: &AuthCredential) -> io::Result<()> {
+pub fn save_credential(provider: &str, credential: &AuthCredential) -> io::Result<u32> {
     default_store()?.save(provider, credential)
 }
 
@@ -588,7 +806,12 @@ pub fn list_tokens() -> io::Result<Vec<String>> {
     default_store()?.list()
 }
 
-/// Remove the credential for `provider` from the default store.
+/// List the accounts of `provider` in the given data directory.
+pub fn accounts_in(dir: &Path, provider: &str) -> io::Result<Vec<SavedAccount>> {
+    JsonFileCredentialStore::new(auth_file_in(dir)).accounts(provider)
+}
+
+/// Remove every saved account of `provider` from the default store.
 pub fn remove_token(provider: &str) -> io::Result<bool> {
     default_store()?.remove(provider)
 }
@@ -676,6 +899,89 @@ mod tests {
         assert_eq!(load_credential_in(&dir, "codex").unwrap(), Some(oauth));
     }
 
+    fn oauth(account: &str, access: &str) -> AuthCredential {
+        AuthCredential::OAuth(OAuthCredential {
+            oauth_type: "chatgpt-plan".into(),
+            client_id: None,
+            access_token: access.into(),
+            refresh_token: format!("refresh-{access}"),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: Some(account.into()),
+            id_token: None,
+        })
+    }
+
+    #[test]
+    fn accounts_add_replace_switch_refresh_and_remove() {
+        let dir = tempdir();
+        let store = JsonFileCredentialStore::new(auth_file_in(&dir));
+        assert_eq!(store.save("chatgpt", &oauth("alice", "a1")).unwrap(), 1);
+        assert_eq!(store.save("chatgpt", &oauth("bob", "b1")).unwrap(), 2);
+        // A second login of the same account replaces it and makes it active.
+        assert_eq!(store.save("chatgpt", &oauth("alice", "a2")).unwrap(), 1);
+        assert_eq!(store.load("chatgpt").unwrap(), Some(oauth("alice", "a2")));
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(auth_file_in(&dir)).unwrap()).unwrap();
+        assert_eq!(stored["chatgpt"]["active"], 1);
+        assert_eq!(stored["chatgpt"]["accounts"]["2"]["access_token"], "b1");
+
+        assert!(store.activate("chatgpt", 2).unwrap() && !store.activate("chatgpt", 9).unwrap());
+        assert_eq!(
+            load_token_in(&dir, "chatgpt").unwrap().as_deref(),
+            Some("b1")
+        );
+        // A refresh started on account 1 lands there even though 2 is now active.
+        let AuthCredential::OAuth(refreshed) = oauth("alice", "a3") else {
+            unreachable!()
+        };
+        let AuthCredential::OAuth(previous) = oauth("alice", "a2") else {
+            unreachable!()
+        };
+        assert!(store.save_refresh("chatgpt", &previous, refreshed).unwrap());
+        let accounts = store.accounts("chatgpt").unwrap();
+        assert_eq!(
+            accounts,
+            vec![
+                SavedAccount {
+                    id: 1,
+                    active: false,
+                    credential: oauth("alice", "a3")
+                },
+                SavedAccount {
+                    id: 2,
+                    active: true,
+                    credential: oauth("bob", "b1")
+                },
+            ]
+        );
+
+        // Removing the active account activates the lowest remaining id; ids are not reused.
+        assert_eq!(
+            store.remove_account("chatgpt", 2).unwrap(),
+            Some(oauth("bob", "b1"))
+        );
+        assert_eq!(store.remove_account("chatgpt", 2).unwrap(), None);
+        assert_eq!(store.load("chatgpt").unwrap(), Some(oauth("alice", "a3")));
+        assert_eq!(store.save("chatgpt", &oauth("carol", "c1")).unwrap(), 2);
+        assert_eq!(
+            store.remove_account("chatgpt", 1).unwrap(),
+            Some(oauth("alice", "a3"))
+        );
+        assert_eq!(
+            store.remove_account("chatgpt", 2).unwrap(),
+            Some(oauth("carol", "c1"))
+        );
+        assert_eq!(list_tokens_in(&dir).unwrap(), Vec::<String>::new());
+
+        // An API key replaces the provider's API-key account.
+        assert_eq!(save_token_in(&dir, "openai", "sk-1").unwrap(), 1);
+        assert_eq!(save_token_in(&dir, "openai", "sk-2").unwrap(), 1);
+        assert_eq!(
+            load_token_in(&dir, "openai").unwrap().as_deref(),
+            Some("sk-2")
+        );
+    }
+
     #[test]
     fn hand_written_malformed_and_unknown_oauth_type_documents() {
         let dir = tempdir();
@@ -708,6 +1014,15 @@ mod tests {
         let error = load_credential_in(&dir, "malformed").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!error.to_string().contains("sk-secret-from-invalid-json"));
+        fs::write(
+            &path,
+            r#"{"lost":{"active":2,"accounts":{"1":{"type":"api","token":"sk"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_credential_in(&dir, "lost").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

@@ -1,4 +1,7 @@
-//! `hya auth login|logout|list`: unified API-key and OAuth credential management.
+//! `hya auth login|logout|use|list`: API-key and OAuth credential management.
+//!
+//! A provider id can hold several accounts, numbered from 1; requests use the
+//! active one, which is the last one logged in unless `hya auth use` picks another.
 
 use std::io::Read as _;
 
@@ -43,10 +46,19 @@ pub(crate) enum AuthCommand {
         #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")]
         api_key_stdin: bool,
     },
-    /// Delete the saved credential (API key or OAuth account) of one provider id.
+    /// Delete one saved account of a provider (see `hya auth list` for ids).
     Logout {
-        /// Provider id whose saved credential to remove (see `hya auth list`).
+        /// Provider id the account belongs to.
         provider: String,
+        /// Account id; may be omitted when the provider has a single account.
+        account: Option<u32>,
+    },
+    /// Make a saved account the one requests to the provider use.
+    Use {
+        /// Provider id the account belongs to.
+        provider: String,
+        /// Account id (see `hya auth list`).
+        account: u32,
     },
     /// List configured providers and saved credentials: credential type,
     /// OAuth account and expiry (no secrets).
@@ -97,8 +109,8 @@ pub(crate) async fn run(
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!(
-                "Saved OAuth credentials for provider '{}' ({}).",
-                result.provider, result.oauth_type
+                "Saved OAuth credentials for provider '{}' ({}) as account {}, now active.",
+                result.provider, result.oauth_type, result.account
             );
             println!("  auth:   {}", result.auth_path.display());
             println!(
@@ -152,9 +164,11 @@ pub(crate) async fn run(
                 anyhow::ensure!(!trimmed.is_empty(), "API key must not be empty");
                 trimmed
             };
-            auth::save_token(&provider, &token)
+            let account = auth::save_token(&provider, &token)
                 .with_context(|| format!("save token for {provider}"))?;
-            println!("Saved auth token for provider '{provider}'.");
+            println!(
+                "Saved auth token for provider '{provider}' as account {account}, now active."
+            );
             if config::provider_declarations()?
                 .iter()
                 .any(|decl| decl.id == provider)
@@ -163,32 +177,71 @@ pub(crate) async fn run(
             }
             Ok(())
         }
-        AuthCommand::Logout { provider } => {
-            let dir = auth::auth_dir().ok_or_else(|| {
-                anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
-            })?;
-            let Some(status) = oauth::oauth_status_in(&dir, Some(&provider))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .pop()
+        AuthCommand::Logout { provider, account } => {
+            let store = auth::default_store()?;
+            let accounts = store.accounts(&provider)?;
+            let id = match (account, accounts.as_slice()) {
+                (Some(id), _) => id,
+                (None, [only]) => only.id,
+                (None, []) => {
+                    let saved = auth::list_tokens().context("list saved credentials")?;
+                    anyhow::bail!(
+                        "no saved credentials for `{provider}`; saved: {} (see `hya auth list`)",
+                        if saved.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            saved.join(", ")
+                        }
+                    );
+                }
+                (None, _) => anyhow::bail!(
+                    "`{provider}` has {} accounts; name one: {}",
+                    accounts.len(),
+                    account_choices(&provider, &accounts)
+                ),
+            };
+            let Some(removed) = store
+                .remove_account(&provider, id)
+                .with_context(|| format!("remove account {id} of `{provider}`"))?
             else {
-                let saved = auth::list_tokens().context("list saved credentials")?;
                 anyhow::bail!(
-                    "no saved credentials for `{provider}`; saved: {} (see `hya auth list`)",
-                    if saved.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        saved.join(", ")
-                    }
+                    "`{provider}` has no account {id}; saved: {}",
+                    account_choices(&provider, &accounts)
                 );
             };
-            auth::remove_token(&provider)
-                .with_context(|| format!("remove saved credentials for `{provider}`"))?;
-            println!("Logged out `{provider}` ({}).", credential_label(&status));
+            println!(
+                "Logged out `{provider}` account {id} ({}).",
+                credential_label(&removed)
+            );
+            if let Some(active) = store.accounts(&provider)?.into_iter().find(|a| a.active) {
+                println!(
+                    "`{provider}` now uses account {} ({}).",
+                    active.id,
+                    credential_label(&active.credential)
+                );
+            }
             if config::provider_declarations()?
                 .iter()
                 .any(|decl| decl.id == provider)
             {
-                sync_running_backend(db, &provider, SyncAction::DropKey).await;
+                sync_running_backend(db, &provider, SyncAction::Rebuild).await;
+            }
+            Ok(())
+        }
+        AuthCommand::Use { provider, account } => {
+            let store = auth::default_store()?;
+            if !store.activate(&provider, account)? {
+                anyhow::bail!(
+                    "`{provider}` has no account {account}; saved: {}",
+                    account_choices(&provider, &store.accounts(&provider)?)
+                );
+            }
+            println!("`{provider}` now uses account {account}.");
+            if config::provider_declarations()?
+                .iter()
+                .any(|decl| decl.id == provider)
+            {
+                sync_running_backend(db, &provider, SyncAction::Rebuild).await;
             }
             Ok(())
         }
@@ -197,7 +250,27 @@ pub(crate) async fn run(
 }
 
 /// `oauth chatgpt-plan, me@example.com` or `api key`.
-fn credential_label(status: &oauth::OAuthStatus) -> String {
+fn credential_label(credential: &auth::AuthCredential) -> String {
+    let Some(oauth) = credential.oauth() else {
+        return "api key".to_owned();
+    };
+    let email = oauth.id_token.as_deref().and_then(oauth::id_token_email);
+    match email.as_ref().or(oauth.account_id.as_ref()) {
+        Some(account) => format!("oauth {}, {account}", oauth.oauth_type),
+        None => format!("oauth {}", oauth.oauth_type),
+    }
+}
+
+/// `1 (oauth chatgpt-plan, a@example.com), 2 (…)` with a usage hint.
+fn account_choices(provider: &str, accounts: &[auth::SavedAccount]) -> String {
+    let listed: Vec<String> = accounts
+        .iter()
+        .map(|account| format!("{} ({})", account.id, credential_label(&account.credential)))
+        .collect();
+    format!("{} (`hya auth logout {provider} <id>`)", listed.join(", "))
+}
+
+fn status_label(status: &oauth::OAuthStatus) -> String {
     match &status.oauth_type {
         Some(oauth_type) => match status.email.as_ref().or(status.account_id.as_ref()) {
             Some(account) => format!("oauth {oauth_type}, {account}"),
@@ -216,37 +289,39 @@ fn list(provider: Option<&str>, json: bool) -> anyhow::Result<()> {
         .into_iter()
         .filter(|decl| provider.is_none_or(|id| decl.id == id))
         .collect();
-    // Configured providers in config order, then credentials for unconfigured ids.
-    let mut rows: Vec<_> = declared
-        .iter()
-        .map(|decl| {
-            let status = saved.iter().find(|status| status.provider == decl.id);
-            (decl.id.as_str(), Some(decl), status)
+    // Configured providers in config order, then ids that only have credentials.
+    let mut ids: Vec<&str> = declared.iter().map(|decl| decl.id.as_str()).collect();
+    for status in &saved {
+        if !ids.contains(&status.provider.as_str()) {
+            ids.push(&status.provider);
+        }
+    }
+    let rows: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let decl = declared.iter().find(|decl| decl.id == id);
+            let accounts: Vec<_> = saved.iter().filter(|s| s.provider == id).collect();
+            (id, decl, accounts)
         })
         .collect();
-    rows.extend(
-        saved
-            .iter()
-            .filter(|status| !declared.iter().any(|decl| decl.id == status.provider))
-            .map(|status| (status.provider.as_str(), None, Some(status))),
-    );
     if json {
         let rows: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(id, decl, status)| {
+            .map(|(id, decl, accounts)| {
                 serde_json::json!({
                     "provider": id,
                     "provider_kind": decl.map(|decl| &decl.kind),
-                    "credential": match (status, decl) {
-                        (Some(status), _) => status.kind.as_str(),
-                        (None, Some(decl)) if decl.inline_api_key => "config",
-                        (None, _) => "none",
-                    },
-                    "oauth_type": status.and_then(|s| s.oauth_type.as_ref()),
-                    "account_id": status.and_then(|s| s.account_id.as_ref()),
-                    "email": status.and_then(|s| s.email.as_ref()),
-                    "expires_at": status.and_then(|s| s.expires_at.as_ref()),
-                    "expired": status.is_some_and(|s| s.expired),
+                    "config_api_key": decl.is_some_and(|decl| decl.inline_api_key),
+                    "accounts": accounts.iter().map(|s| serde_json::json!({
+                        "id": s.account,
+                        "active": s.active,
+                        "credential": s.kind,
+                        "oauth_type": s.oauth_type,
+                        "account_id": s.account_id,
+                        "email": s.email,
+                        "expires_at": s.expires_at,
+                        "expired": s.expired,
+                    })).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -258,28 +333,30 @@ fn list(provider: Option<&str>, json: bool) -> anyhow::Result<()> {
         println!("Log in with `hya auth login <provider> [--oauth <type>]`.");
         return Ok(());
     }
-    for (id, decl, status) in rows {
+    for (id, decl, accounts) in rows {
         let kind = decl.map_or("(not in models.toml)", |decl| decl.kind.as_str());
-        let credential = match (status, decl) {
-            (Some(status), _) => credential_label(status),
-            (None, Some(decl)) if decl.inline_api_key => "config api_key".to_owned(),
-            (None, _) => "not logged in".to_owned(),
-        };
-        print!("{id}  {kind}  {credential}");
-        if let Some(status) = status.filter(|status| status.oauth_type.is_some()) {
-            let exp = status.expires_at.as_deref().unwrap_or("?");
-            print!(
-                "  expires={exp}  status={}",
-                if status.expired { "EXPIRED" } else { "ok" }
-            );
+        match (accounts.is_empty(), decl) {
+            (false, _) => println!("{id}  {kind}"),
+            (true, Some(decl)) if decl.inline_api_key => println!("{id}  {kind}  config api_key"),
+            (true, _) => println!("{id}  {kind}  not logged in"),
         }
-        println!();
-        if let Some(status) = status.filter(|status| status.expired) {
-            println!(
-                "  re-login: hya auth login {id} --oauth {}",
-                status.oauth_type.as_deref().unwrap_or_default()
+        for status in accounts {
+            print!(
+                "  {} {}  {}",
+                if status.active { '*' } else { ' ' },
+                status.account,
+                status_label(status)
             );
+            if let Some(oauth_type) = &status.oauth_type {
+                let exp = status.expires_at.as_deref().unwrap_or("?");
+                print!("  expires={exp}");
+                if status.expired {
+                    print!("  EXPIRED (re-login: hya auth login {id} --oauth {oauth_type})");
+                }
+            }
+            println!();
         }
     }
+    println!("* = active account. Switch with `hya auth use <provider> <id>`.");
     Ok(())
 }
