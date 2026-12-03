@@ -13,6 +13,9 @@ impl serde::Serialize for AdvanceRequest {
         if self.redirect_token.is_some() {
             len += 1;
         }
+        if !self.redirect_params.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.AdvanceRequest", len)?;
         if self.flow != 0 {
             #[allow(clippy::needless_borrow)]
@@ -23,6 +26,9 @@ impl serde::Serialize for AdvanceRequest {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("redirectToken", ToString::to_string(&v).as_str())?;
+        }
+        if !self.redirect_params.is_empty() {
+            struct_ser.serialize_field("redirectParams", &self.redirect_params)?;
         }
         struct_ser.end()
     }
@@ -37,12 +43,15 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
             "flow",
             "redirect_token",
             "redirectToken",
+            "redirect_params",
+            "redirectParams",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Flow,
             RedirectToken,
+            RedirectParams,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -67,6 +76,7 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
                         match value {
                             "flow" => Ok(GeneratedField::Flow),
                             "redirectToken" | "redirect_token" => Ok(GeneratedField::RedirectToken),
+                            "redirectParams" | "redirect_params" => Ok(GeneratedField::RedirectParams),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -88,6 +98,7 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
             {
                 let mut flow__ = None;
                 let mut redirect_token__ = None;
+                let mut redirect_params__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Flow => {
@@ -106,6 +117,14 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::RedirectParams => {
+                            if redirect_params__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("redirectParams"));
+                            }
+                            redirect_params__ = Some(
+                                map_.next_value::<std::collections::BTreeMap<_, _>>()?
+                            );
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -114,6 +133,7 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
                 Ok(AdvanceRequest {
                     flow: flow__.unwrap_or_default(),
                     redirect_token: redirect_token__,
+                    redirect_params: redirect_params__.unwrap_or_default(),
                 })
             }
         }
@@ -5931,6 +5951,9 @@ impl serde::Serialize for SaveCredentialRequest {
         if self.account_id.is_some() {
             len += 1;
         }
+        if self.client_id.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.SaveCredentialRequest", len)?;
         if self.flow != 0 {
             #[allow(clippy::needless_borrow)]
@@ -5960,6 +5983,9 @@ impl serde::Serialize for SaveCredentialRequest {
         if let Some(v) = self.account_id.as_ref() {
             struct_ser.serialize_field("accountId", v)?;
         }
+        if let Some(v) = self.client_id.as_ref() {
+            struct_ser.serialize_field("clientId", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -5981,6 +6007,8 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
             "expiresAtMillis",
             "account_id",
             "accountId",
+            "client_id",
+            "clientId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5991,6 +6019,7 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
             IdToken,
             ExpiresAtMillis,
             AccountId,
+            ClientId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6019,6 +6048,7 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
                             "idToken" | "id_token" => Ok(GeneratedField::IdToken),
                             "expiresAtMillis" | "expires_at_millis" => Ok(GeneratedField::ExpiresAtMillis),
                             "accountId" | "account_id" => Ok(GeneratedField::AccountId),
+                            "clientId" | "client_id" => Ok(GeneratedField::ClientId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6044,6 +6074,7 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
                 let mut id_token__ = None;
                 let mut expires_at_millis__ = None;
                 let mut account_id__ = None;
+                let mut client_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Flow => {
@@ -6092,6 +6123,12 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
                             }
                             account_id__ = map_.next_value()?;
                         }
+                        GeneratedField::ClientId => {
+                            if client_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientId"));
+                            }
+                            client_id__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6104,6 +6141,7 @@ impl<'de> serde::Deserialize<'de> for SaveCredentialRequest {
                     id_token: id_token__,
                     expires_at_millis: expires_at_millis__,
                     account_id: account_id__,
+                    client_id: client_id__,
                 })
             }
         }
@@ -6461,6 +6499,12 @@ impl serde::Serialize for StartRequest {
         if self.redirect_uri.is_some() {
             len += 1;
         }
+        if self.client_id.is_some() {
+            len += 1;
+        }
+        if self.host_id.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.StartRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -6483,6 +6527,12 @@ impl serde::Serialize for StartRequest {
         if let Some(v) = self.redirect_uri.as_ref() {
             struct_ser.serialize_field("redirectUri", v)?;
         }
+        if let Some(v) = self.client_id.as_ref() {
+            struct_ser.serialize_field("clientId", v)?;
+        }
+        if let Some(v) = self.host_id.as_ref() {
+            struct_ser.serialize_field("hostId", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -6500,6 +6550,10 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             "credentialToken",
             "redirect_uri",
             "redirectUri",
+            "client_id",
+            "clientId",
+            "host_id",
+            "hostId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -6509,6 +6563,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             Loopback,
             CredentialToken,
             RedirectUri,
+            ClientId,
+            HostId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6536,6 +6592,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                             "loopback" => Ok(GeneratedField::Loopback),
                             "credentialToken" | "credential_token" => Ok(GeneratedField::CredentialToken),
                             "redirectUri" | "redirect_uri" => Ok(GeneratedField::RedirectUri),
+                            "clientId" | "client_id" => Ok(GeneratedField::ClientId),
+                            "hostId" | "host_id" => Ok(GeneratedField::HostId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6560,6 +6618,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                 let mut loopback__ = None;
                 let mut credential_token__ = None;
                 let mut redirect_uri__ = None;
+                let mut client_id__ = None;
+                let mut host_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -6596,6 +6656,18 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                             }
                             redirect_uri__ = map_.next_value()?;
                         }
+                        GeneratedField::ClientId => {
+                            if client_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientId"));
+                            }
+                            client_id__ = map_.next_value()?;
+                        }
+                        GeneratedField::HostId => {
+                            if host_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hostId"));
+                            }
+                            host_id__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6607,6 +6679,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                     loopback: loopback__.unwrap_or_default(),
                     credential_token: credential_token__,
                     redirect_uri: redirect_uri__,
+                    client_id: client_id__,
+                    host_id: host_id__,
                 })
             }
         }

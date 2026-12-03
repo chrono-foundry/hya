@@ -352,8 +352,8 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.bundle.PostWrite", 110, 1),
     ("hya.native.v3.bundle.CommitObserver", 111, 1),
     ("hya.native.v3.provider.Protocol", 201, 1),
-    ("hya.native.v3.provider.OAuth", 202, 1),
-    ("hya.native.v3.provider.OAuthHost", 203, 1),
+    ("hya.native.v3.provider.OAuth", 202, 2),
+    ("hya.native.v3.provider.OAuthHost", 203, 2),
 ];
 /// Typed bundle service contracts.
 pub mod bundle {
@@ -559,13 +559,13 @@ pub mod provider {
         COMPACT_REPLY: compact_reply(crate::wire::provider::CompactReplyRequest) -> crate::wire::provider::CompactReplyResponse = (9, 1);
     }
     crate::rpc::service! {
-        oauth = (202, 1);
+        oauth = (202, 2);
         START: start(crate::wire::provider::StartRequest) -> crate::wire::provider::OAuthStepResponse = (1, 1);
         ADVANCE: advance(crate::wire::provider::AdvanceRequest) -> crate::wire::provider::OAuthStepResponse = (2, 1);
         RELEASE: release(crate::wire::provider::ReleaseRequest) -> crate::wire::Empty = (3, 1);
     }
     crate::rpc::service! {
-        oauth_host = (203, 1);
+        oauth_host = (203, 2);
         POST: post(crate::wire::provider::PostRequest) -> crate::wire::provider::PostResponse = (1, 1);
         SAVE_CREDENTIAL: save_credential(crate::wire::provider::SaveCredentialRequest) -> crate::wire::provider::OAuthCredentialReceipt = (2, 1);
     }

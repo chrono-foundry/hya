@@ -367,6 +367,8 @@ impl Flow {
                     credential_token,
                     redirect_uri: loopback
                         .then(|| "http://localhost:1455/auth/callback".to_owned()),
+                    client_id: None,
+                    host_id: None,
                 }),
                 None,
                 context,

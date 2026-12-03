@@ -456,13 +456,28 @@ pub struct StartRequest {
     pub credential_token: ::core::option::Option<u64>,
     #[prost(string, optional, tag = "5")]
     pub redirect_uri: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 2: the OAuth client id saved with the credential being refreshed,
+    /// or with the provider's previous credential of the same type on login.
+    #[prost(string, optional, tag = "6")]
+    pub client_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 2: stable opaque id of this host installation (`urn:uuid:...`),
+    /// generated once and persisted by the host.
+    #[prost(string, optional, tag = "7")]
+    pub host_id: ::core::option::Option<::prost::alloc::string::String>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AdvanceRequest {
     #[prost(uint64, tag = "1")]
     pub flow: u64,
     #[prost(uint64, optional, tag = "2")]
     pub redirect_token: ::core::option::Option<u64>,
+    /// Revision 2: loopback callback query parameters other than `code` and
+    /// `state`, such as an issued `client_id` or the granted `scope`.
+    #[prost(btree_map = "string, string", tag = "3")]
+    pub redirect_params: ::prost::alloc::collections::BTreeMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReleaseRequest {
@@ -499,6 +514,8 @@ pub struct PostRequest {
     #[prost(string, repeated, tag = "5")]
     pub secret_response_fields: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// Revision 2: when the response carries an `id_token`, `public_body` also holds
+/// its decoded, unverified JWT payload under `id_token_claims`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PostResponse {
     #[prost(uint32, tag = "1")]
@@ -525,6 +542,10 @@ pub struct SaveCredentialRequest {
     pub expires_at_millis: ::core::option::Option<i64>,
     #[prost(string, optional, tag = "6")]
     pub account_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 2: OAuth client id stored with the credential and returned in
+    /// `StartRequest.client_id` on refresh and on a later login.
+    #[prost(string, optional, tag = "7")]
+    pub client_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

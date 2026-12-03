@@ -355,6 +355,7 @@ message OAuthStepResponse {
 // The host restricts HTTP and credential authority to the auth flow. Polling and browser interaction remain host-owned.
 service OAuth {
   option (hya.native.v3.interface_id) = 202;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Start(StartRequest) returns (OAuthStepResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -375,11 +376,20 @@ message StartRequest {
   bool loopback = 3;
   optional uint64 credential_token = 4;
   optional string redirect_uri = 5;
+  // Revision 2: the OAuth client id saved with the credential being refreshed,
+  // or with the provider's previous credential of the same type on login.
+  optional string client_id = 6;
+  // Revision 2: stable opaque id of this host installation (`urn:uuid:...`),
+  // generated once and persisted by the host.
+  optional string host_id = 7;
 }
 
 message AdvanceRequest {
   uint64 flow = 1;
   optional uint64 redirect_token = 2;
+  // Revision 2: loopback callback query parameters other than `code` and
+  // `state`, such as an issued `client_id` or the granted `scope`.
+  map<string, string> redirect_params = 3;
 }
 
 message ReleaseRequest {
@@ -397,6 +407,7 @@ message FormField {
 // HTTP transport stays on the host. Secret response fields are removed from the public body and supplied as scoped tokens. No credential-store file crosses the interface.
 service OAuthHost {
   option (hya.native.v3.interface_id) = 203;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Post(PostRequest) returns (PostResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -415,6 +426,8 @@ message PostRequest {
   repeated string secret_response_fields = 5;
 }
 
+// Revision 2: when the response carries an `id_token`, `public_body` also holds
+// its decoded, unverified JWT payload under `id_token_claims`.
 message PostResponse {
   uint32 status = 1;
   AttachmentRef public_body = 2;
@@ -428,4 +441,7 @@ message SaveCredentialRequest {
   optional uint64 id_token = 4;
   optional int64 expires_at_millis = 5;
   optional string account_id = 6;
+  // Revision 2: OAuth client id stored with the credential and returned in
+  // `StartRequest.client_id` on refresh and on a later login.
+  optional string client_id = 7;
 }
