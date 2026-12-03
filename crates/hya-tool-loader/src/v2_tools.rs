@@ -5,8 +5,12 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hya_bundle::{Bundle, PreparedNativeCapability};
+use hya_bundle::{Bundle, PreparedNativeCapability, PreparedResource};
 use hya_runtime_abi::{AbiError, HostRuntime, NativeRegistrations};
+use hya_tool::ResolvedTool;
+use hya_tool::effects::{
+    EffectClass, EffectSelector, Exclusivity, ToolCallEffects, apply_patch_effects,
+};
 use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry, ToolViewFlags};
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,6 +45,8 @@ struct ToolDescriptor {
     name: String,
     #[serde(default)]
     permission: Option<DescriptorPermission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effects: Option<EffectSelector>,
     #[serde(default)]
     aliases: Vec<DescriptorAlias>,
     #[serde(default)]
@@ -53,15 +59,47 @@ struct ToolDescriptor {
     file_operations_rule: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ToolDescriptorCollection {
-    tools: Vec<ToolDescriptor>,
+/// Load the descriptor selected by a bundle's `resources.tools` entry.
+fn descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
+    let path = &resource.source_path;
+    let mut value: Value = if path.ends_with(".json") {
+        serde_json::from_str(&resource.content).map_err(|error| format!("{path}: {error}"))?
+    } else {
+        serde_norway::from_str(&resource.content).map_err(|error| format!("{path}: {error}"))?
+    };
+    if let Some(tools) = value.get_mut("tools") {
+        return tools
+            .as_array_mut()
+            .and_then(|tools| {
+                tools.iter_mut().find(|tool| {
+                    tool.get("name").and_then(Value::as_str) == Some(&resource.local_id)
+                })
+            })
+            .map(Value::take)
+            .ok_or_else(|| format!("{path}: no entry for `{}`", resource.local_id));
+    }
+    Ok(value)
+}
+
+/// Read the effects declared by a tool descriptor in a prepared JS bundle.
+pub fn tool_effect_selector(resource: &PreparedResource) -> Result<Option<EffectSelector>, String> {
+    let path = resource.source_path.as_str();
+    if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
+        return Ok(None);
+    }
+    let mut descriptor = descriptor_value(resource)?;
+    match descriptor.get_mut("effects") {
+        Some(value) => serde_json::from_value(value.take())
+            .map_err(|error| format!("{}: {error}", resource.source_path)),
+        None => Ok(None),
+    }
 }
 
 /// One tool a bundle declares, with everything its registry entry records.
 struct DeclaredTool {
     name: String,
     permission: ToolPermission,
+    effects: Option<EffectSelector>,
     aliases: Vec<(String, AliasVisibility)>,
     prompt: Option<String>,
     protected: bool,
@@ -79,26 +117,9 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
     let mut declared = Vec::with_capacity(bundle.tools().len());
     for resource in bundle.tools() {
         let path = &resource.source_path;
-        let value: Value = if path.ends_with(".json") {
-            serde_json::from_str(&resource.content)
-                .map_err(|e| format!("{identity}: {path}: {e}"))?
-        } else {
-            serde_norway::from_str(&resource.content)
-                .map_err(|e| format!("{identity}: {path}: {e}"))?
-        };
-        let descriptor = if value.get("tools").is_some() {
-            serde_json::from_value::<ToolDescriptorCollection>(value)
-                .map_err(|e| format!("{identity}: {path}: {e}"))?
-                .tools
-                .into_iter()
-                .find(|entry| entry.name == resource.local_id)
-                .ok_or_else(|| {
-                    format!("{identity}: {path}: no entry for `{}`", resource.local_id)
-                })?
-        } else {
-            serde_json::from_value::<ToolDescriptor>(value)
-                .map_err(|e| format!("{identity}: {path}: {e}"))?
-        };
+        let value = descriptor_value(resource).map_err(|error| format!("{identity}: {error}"))?;
+        let descriptor: ToolDescriptor = serde_json::from_value(value)
+            .map_err(|error| format!("{identity}: {path}: {error}"))?;
         if descriptor.name != resource.local_id {
             return Err(format!(
                 "{identity}: {path} declares `{}` but its resource id is `{}`",
@@ -133,6 +154,7 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
                     ToolPermission::Tool
                 }
             },
+            effects: descriptor.effects,
             aliases,
             prompt: descriptor.prompt_hint,
             protected: descriptor.protected,
@@ -263,9 +285,54 @@ fn register_declared(
             .position(|exported| exported.name() == tool.name)
             .map(|index| tools.swap_remove(index))
             .ok_or_else(|| format!("{identity} exports no `{}`", tool.name))?;
-        registry.register_builtin(
-            implementation,
-            tool.permission,
+        let hashline_reader = identity == "hya/hashline"
+            && matches!(tool.name.as_str(), "read" | "grep")
+            && tool.overrides.as_deref() == Some("hya/bare");
+        let resolved = ResolvedTool::new(implementation, tool.permission);
+        let resolved = if identity == "hya/coding-extras" && tool.name == "apply_patch" {
+            resolved.with_effects(Arc::new(apply_patch_effects))
+        } else if identity == "hya/multi-agent" && tool.name == "wait" {
+            // The v2 tool stages acknowledgments despite its permission class.
+            resolved.with_effects(Arc::new(|_, _| {
+                ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Exclusive)
+            }))
+        } else if hashline_reader {
+            let is_read = tool.name == "read";
+            let selector = tool.effects;
+            resolved
+                .with_effects(Arc::new(move |input, workdir| {
+                    let effects = if is_read {
+                        let path = input
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .filter(|path| !path.is_empty())
+                            .or_else(|| input.get("filePath").and_then(Value::as_str));
+                        ToolCallEffects::read_only().with_path(workdir, path, true, false)
+                    } else {
+                        hya_tool::effects::grep_effects(input, workdir)
+                    };
+                    if effects.exclusivity == Exclusivity::Exclusive {
+                        return effects;
+                    }
+                    if let Some(selector) = &selector {
+                        let declared = selector.resolve(input, workdir);
+                        let mut effects = effects;
+                        effects.read_set.extend(declared.read_set);
+                        effects.write_set = declared.write_set;
+                        effects.effect_class = declared.effect_class;
+                        effects.exclusivity = declared.exclusivity;
+                        effects.barrier = declared.barrier;
+                        effects
+                    } else {
+                        effects
+                    }
+                }))
+                .with_hashline_reader()
+        } else {
+            resolved.with_effect_selector(tool.effects)
+        };
+        registry.register_resolved_builtin(
+            resolved,
             tool.aliases
                 .iter()
                 .map(|(alias, visibility)| (alias.as_str(), *visibility)),
@@ -455,6 +522,7 @@ mod tests {
         DeclaredTool {
             name: descriptor.name,
             permission: ToolPermission::ReadOnly,
+            effects: descriptor.effects,
             aliases: Vec::new(),
             prompt: descriptor.prompt_hint,
             protected: descriptor.protected,
@@ -475,6 +543,166 @@ mod tests {
             vec![declared(r#"{ "name": "wait" }"#, overrides)],
             vec![Arc::new(Named("wait"))],
         )
+    }
+
+    #[test]
+    fn native_descriptor_effects_and_hashline_cap_survive_an_alias() {
+        use hya_tool::effects::{EffectClass, ResourceKey};
+        use serde_json::json;
+
+        let registry = ToolRegistry::default();
+        let mut read = declared(
+            r#"{"name":"read","effects":{"effect_class":"read_only","read_set":["/filePath"]}}"#,
+            Some("hya/bare"),
+        );
+        read.aliases
+            .push(("inspect".into(), AliasVisibility::Hidden));
+        register_declared(
+            &registry,
+            "hya/hashline",
+            vec![read, declared(r#"{"name":"grep"}"#, Some("hya/bare"))],
+            vec![Arc::new(Named("read")), Arc::new(Named("grep"))],
+        )
+        .unwrap();
+        let snapshot = registry.snapshot();
+        let workdir = std::env::current_dir().unwrap();
+        for name in ["read", "inspect", "grep"] {
+            assert!(snapshot.resolve(name).unwrap().is_hashline_reader());
+        }
+        let effects = snapshot
+            .resolve("inspect")
+            .unwrap()
+            .call_effects(&json!({"filePath": "Cargo.toml"}), &workdir);
+        assert_eq!(effects.effect_class, EffectClass::ReadOnly);
+        assert_eq!(
+            effects.read_set,
+            [ResourceKey::for_path(&workdir, "Cargo.toml").unwrap()].into()
+        );
+        register_declared(
+            &registry,
+            "acme/other",
+            vec![declared(r#"{"name":"write"}"#, None)],
+            vec![Arc::new(Named("write"))],
+        )
+        .unwrap();
+        assert!(!registry.resolve("write").unwrap().is_hashline_reader());
+    }
+
+    #[test]
+    fn hashline_grep_only_defaults_an_omitted_path_to_workdir() {
+        use serde_json::json;
+
+        let registry = ToolRegistry::default();
+        register_declared(
+            &registry,
+            "hya/hashline",
+            vec![declared(
+                r#"{"name":"grep","effects":{"effect_class":"read_only"}}"#,
+                Some("hya/bare"),
+            )],
+            vec![Arc::new(Named("grep"))],
+        )
+        .unwrap();
+        let grep = registry.resolve("grep").unwrap();
+        let workdir = std::path::Path::new(".");
+        for input in [json!({}), json!({"path":"."})] {
+            assert_eq!(
+                grep.call_effects(&input, workdir).exclusivity,
+                Exclusivity::Concurrent
+            );
+        }
+        for path in [Value::Null, json!(0), json!(false), json!([]), json!({})] {
+            assert_eq!(
+                grep.call_effects(&json!({"path":path}), workdir)
+                    .exclusivity,
+                Exclusivity::Exclusive
+            );
+        }
+    }
+
+    #[test]
+    fn native_wait_has_a_session_barrier_even_with_a_read_only_descriptor() {
+        let registry = ToolRegistry::default();
+        register_declared(
+            &registry,
+            "hya/multi-agent",
+            vec![declared(
+                r#"{"name":"wait","effects":{"effect_class":"read_only"}}"#,
+                None,
+            )],
+            vec![Arc::new(Named("wait"))],
+        )
+        .unwrap();
+        let wait = registry.resolve("wait").unwrap();
+        assert_eq!(wait.permission, ToolPermission::ReadOnly);
+        let effects = wait.call_effects(&serde_json::json!({}), std::path::Path::new("."));
+        assert_eq!(effects.effect_class, EffectClass::SessionControl);
+        assert_eq!(effects.exclusivity, Exclusivity::Exclusive);
+        assert!(effects.barrier);
+    }
+
+    #[test]
+    fn native_patch_declares_each_touched_path_and_rejects_malformed_footprints() {
+        use serde_json::json;
+        use std::path::Path;
+
+        let registry = ToolRegistry::default();
+        register_declared(
+            &registry,
+            "hya/coding-extras",
+            vec![declared(r#"{"name":"apply_patch"}"#, None)],
+            vec![Arc::new(Named("apply_patch"))],
+        )
+        .unwrap();
+        let patch = registry.resolve("apply_patch").unwrap();
+        let workdir = Path::new(".");
+        let text = "*** Begin Patch\n*** Add File: first.txt\n+new\n*** Update File: Cargo.toml\n*** Move to: moved.toml\n@@\n-old\n+new\n*** Delete File: remove.txt\n*** End Patch";
+        let effects = patch.call_effects(&json!({"patchText":text}), workdir);
+        assert_eq!(effects.exclusivity, Exclusivity::Concurrent);
+        assert_eq!(effects.read_set.len(), 2);
+        assert_eq!(effects.write_set.len(), 4);
+
+        for path in [
+            "first.txt",
+            "Cargo.toml",
+            "moved.toml",
+            "remove.txt",
+            "unrelated.txt",
+        ] {
+            for (read, write) in [(true, false), (false, true), (true, true)] {
+                let class = if write {
+                    EffectClass::WorkspaceWrite
+                } else {
+                    EffectClass::ReadOnly
+                };
+                let other = ToolCallEffects::new(class, Exclusivity::Concurrent).with_path(
+                    workdir,
+                    Some(path),
+                    read,
+                    write,
+                );
+                assert_eq!(
+                    effects.conflicts_with(&other),
+                    path != "unrelated.txt",
+                    "{path}"
+                );
+            }
+        }
+        for input in [
+            json!({}),
+            json!({"patchText":text, "patch":text}),
+            json!({"patchText": "bad"}),
+            json!({"patchText":"*** Begin Patch\n*** Add File: a\nbad\n*** End Patch"}),
+            json!({"patchText":"*** Begin Patch\n*** Update File: a\n*** Move to:\n*** End Patch"}),
+            json!({"patchText":"*** Begin Patch\n*** Add File: ../bad\n+x\n*** End Patch"}),
+            json!({"patchText":"*** Begin Patch\n*** Add File: Cargo.toml/child\n+x\n*** End Patch"}),
+        ] {
+            assert_eq!(
+                patch.call_effects(&input, workdir).exclusivity,
+                Exclusivity::Exclusive,
+                "{input}"
+            );
+        }
     }
 
     #[test]

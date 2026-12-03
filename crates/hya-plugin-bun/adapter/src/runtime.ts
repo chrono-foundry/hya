@@ -55,7 +55,7 @@ export function handleRequest(
     if (request.method === METHOD_EVENT) {
       return handleEventNotification(request, context)
     }
-    return { response: "", shouldExit: false }
+    return { response: "", ok: false }
   }
   return handleRequestWithResponse(request, context)
 }
@@ -96,7 +96,7 @@ function handleRequestWithResponse(
           ERROR_CODES.METHOD_NOT_FOUND,
           `method not found: ${request.method}`,
         ),
-        shouldExit: false,
+        ok: false,
       }
   }
 }
@@ -106,7 +106,7 @@ async function handleShutdown(
   context: RequestContext,
 ): Promise<HandledRequest> {
   await runDisposeHooks(context)
-  return { response: okResponse(request.id, {}), shouldExit: true }
+  return { response: okResponse(request.id, {}), ok: true }
 }
 
 type DisposeHook = () => unknown

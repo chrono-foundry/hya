@@ -207,7 +207,7 @@ pub(super) fn prepare_resource_sets(
     let skills = prepare_resources(bundle_id, "skill", files, resources.skills)?;
     let commands = prepare_command_resources(bundle_id, files, resources.commands)?;
     let mcp = prepare_mcp_resources(bundle_id, files, resources.mcp)?;
-    let hooks = prepare_hook_resources(bundle_id, files, resources.hooks)?;
+    let hooks = prepare_hook_resources(bundle_id, files, resources.hooks, runtime)?;
     let process_backed = process.is_some();
     let managed_js = runtime.is_some_and(|rt| {
         rt.kind == PreparedRuntimeKind::Js && rt.mode == Some(PreparedJsRuntimeMode::Managed)
@@ -643,6 +643,7 @@ fn prepare_hook_resources(
     bundle_id: &str,
     files: &BTreeMap<String, Vec<u8>>,
     resources: Vec<SourceResource>,
+    runtime: Option<&PreparedRuntime>,
 ) -> Result<Vec<PreparedResource>, BundleError> {
     let prepared = prepare_resources(bundle_id, "hook", files, resources)?;
     for resource in &prepared {
@@ -684,6 +685,23 @@ fn prepare_hook_resources(
         if descriptor.hooks.is_empty() {
             return Err(invalid(
                 "`hooks` must contain at least one entry".to_string(),
+            ));
+        }
+        if descriptor.chat_params_scope.is_some() && resource.local_id != "chat.params" {
+            return Err(invalid(
+                "`chat_params_scope` requires the `chat.params` resource ID".into(),
+            ));
+        }
+        if descriptor.chat_params_scope.is_some()
+            && (!runtime.is_some_and(|rt| {
+                rt.kind == PreparedRuntimeKind::Native && rt.abi_version == Some(2)
+            }) || !descriptor.hooks.iter().any(|entry| {
+                entry.event == "chat.params"
+                    && matches!(entry.handler, SourceHookHandler::Native { .. })
+            }))
+        {
+            return Err(invalid(
+                "`chat_params_scope` requires a native ABI v2 chat.params hook".into(),
             ));
         }
         let mut matched_event = false;

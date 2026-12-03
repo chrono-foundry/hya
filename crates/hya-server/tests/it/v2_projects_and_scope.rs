@@ -1434,6 +1434,16 @@ impl hya_server::PermissionsControl for TestPermissions {
         unreachable!("this test does not answer permission requests");
     }
 
+    async fn add_remembered_grant(
+        &self,
+        _project_root: Option<&Path>,
+        _action: hya_tool::Action,
+        _rule: &str,
+        _pattern: &str,
+    ) -> Result<(), String> {
+        unreachable!("this test does not save grouped selectors")
+    }
+
     async fn delete_rule(&self, id: &str) -> Result<bool, String> {
         let mut rules = self.rules.lock().unwrap();
         let before = rules.len();

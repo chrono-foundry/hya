@@ -102,7 +102,7 @@ export function PaneWorkspace() {
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
     void store.state.draft; void store.state.secretEntry
     const prompt = currentPrompt(store.state)?.view, pending = pendingLines(store.state, size().width).length
-    return (ui.composerHeight?.() ?? 3) + (prompt ? 4 + prompt.body.length + prompt.options.length : 0)
+    return (ui.composerHeight?.() ?? 3) + (prompt ? 4 + prompt.body.length + prompt.options.length + (prompt.group ? 2 : 0) : 0)
       + (pending ? Math.min(3, pending) + 2 : 0) + (store.state.modeConfirm ? 1 : 0) + (statusLineShown(store.state, size().width) ? 1 : 0) + dockRowCount(store.state, size().width)
   }
   const rects = createMemo(() => { revision(); return layoutRects(visibleRoot(), { left: 0, top: 0, right: size().width, bottom: size().height }, minimum) })

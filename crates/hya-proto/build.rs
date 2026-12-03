@@ -19,6 +19,7 @@ const ABI_SOURCES: &[&str] = &[
     "project.rs",
     "projection/mod.rs",
     "projection/session.rs",
+    "permission.rs",
     "revert.rs",
     "todo.rs",
     "tokens.rs",

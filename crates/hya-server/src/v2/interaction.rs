@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 
 use super::Json;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::pending::{PermissionRequestView, QuestionRequestView};
 use hya_api::v2 as pb;
 use hya_api::v2::respond_interaction_request::Response;
 use hya_proto::SessionId;
+use hya_tool::permission_batch::{GrantId, ScopedGrant};
 
 use super::V2Error;
 
@@ -21,6 +22,12 @@ pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/interactions", get(list_interactions))
         .route("/v2/interactions/:id/respond", post(respond_interaction))
+        .route(
+            "/v2/interactions/:id/members",
+            get(list_interaction_members),
+        )
+        .route("/v2/permissions/grants", get(list_session_grants))
+        .route("/v2/permissions/grants/:id", delete(revoke_session_grant))
 }
 
 async fn list_interactions(
@@ -112,6 +119,17 @@ async fn respond_interaction(
                 }
                 Ok(Json(pb::RespondInteractionResponse { applied }))
             }
+            Some(Response::PermissionGroup(group)) => {
+                let persists = group.scope == pb::ApprovalScope::Always as i32;
+                let applied = st
+                    .permission_requests
+                    .reply_group(&st.engine, &id, group, st.permissions_control.as_deref())
+                    .await?;
+                if applied && persists && st.permissions_control.is_some() {
+                    st.notify_catalog_updated();
+                }
+                Ok(Json(pb::RespondInteractionResponse { applied }))
+            }
             Some(Response::Question(question)) => {
                 let session = st
                     .question_requests
@@ -171,6 +189,7 @@ impl From<PermissionRequestView> for pb::Interaction {
             r#type: pb::InteractionType::Permission as i32,
             title,
             payload: Some(super::convert::to_struct(Value::Object(payload))),
+            group: view.group,
             ..Self::default()
         }
     }
@@ -204,6 +223,77 @@ impl From<QuestionRequestView> for pb::Interaction {
                 json!({ "questions": view.questions }),
             )),
             time_created: None,
+            group: None,
         }
+    }
+}
+
+async fn list_interaction_members(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::ListInteractionMembersResponse>, V2Error> {
+    let request: pb::ListInteractionMembersRequest =
+        super::query_request(&[("request", &id)], &query)?;
+    st.permission_requests
+        .list_members(&id, &request.page)
+        .await
+        .map(Json)
+}
+
+async fn list_session_grants(
+    State(st): State<ServerState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::ListSessionGrantsResponse>, V2Error> {
+    let request: pb::ListSessionGrantsRequest = super::query_request(&[], &query)?;
+    let session = grant_session(&request.session)?;
+    let (grants, page) =
+        super::catalog::paginate(st.engine.list_session_grants(session).await?, &request.page)?;
+    Ok(Json(pb::ListSessionGrantsResponse {
+        grants: grants
+            .into_iter()
+            .map(|(id, grant)| session_grant(session, id, grant))
+            .collect(),
+        page: Some(page),
+    }))
+}
+
+async fn revoke_session_grant(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::RevokeSessionGrantResponse>, V2Error> {
+    let request: pb::RevokeSessionGrantRequest = super::query_request(&[("grant", &id)], &query)?;
+    let session = grant_session(&request.session)?;
+    let id = id
+        .parse()
+        .map_err(|_| V2Error::invalid_argument("invalid grant id"))?;
+    Ok(Json(pb::RevokeSessionGrantResponse {
+        revoked: st.engine.revoke_session_grant(session, GrantId(id)).await?,
+    }))
+}
+
+fn grant_session(id: &str) -> Result<SessionId, V2Error> {
+    id.parse()
+        .map_err(|_| V2Error::invalid_argument("invalid session id"))
+}
+
+pub(super) fn session_grant(
+    session: SessionId,
+    id: GrantId,
+    grant: ScopedGrant,
+) -> pb::SessionGrant {
+    pb::SessionGrant {
+        id: id.0.to_string(),
+        session: session.to_string(),
+        tool_or_effect: grant.tool_or_effect,
+        pattern: grant.pattern,
+        remaining_budget: grant.remaining_budget,
+        scope: match grant.scope {
+            hya_tool::permission_batch::ApprovalScope::Call => pb::ApprovalScope::Call,
+            hya_tool::permission_batch::ApprovalScope::Step => pb::ApprovalScope::Step,
+            hya_tool::permission_batch::ApprovalScope::Turn => pb::ApprovalScope::Turn,
+            hya_tool::permission_batch::ApprovalScope::Session => pb::ApprovalScope::Session,
+        } as i32,
     }
 }

@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 use super::SessionEngine;
 
 const DEPTH_COUNT: usize = 3;
+// ABI v2 hashline shares an eight-target snapshot cache (HT-17.1).
+const HASHLINE_SESSION_READERS: u32 = 8;
 
 /// Process capacity for sessions at one recursion depth.
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +147,7 @@ struct State {
     policy: StreamGovernorPolicy,
     pools: [[Pool; 3]; DEPTH_COUNT],
     session_tools: HashMap<SessionId, u32>,
+    hashline_readers: HashMap<SessionId, u32>,
 }
 
 impl State {
@@ -170,6 +173,7 @@ impl Default for StreamGovernor {
             policy: StreamGovernorPolicy::default(),
             pools: Default::default(),
             session_tools: HashMap::new(),
+            hashline_readers: HashMap::new(),
         }))
     }
 }
@@ -328,12 +332,14 @@ impl StreamGovernor {
         if Self::orchestrates(tool) {
             return Ok(None);
         }
-        self.try_tool(session, depth).map(Some)
+        self.try_tool(session, depth, tool.is_hashline_reader())
+            .map(Some)
     }
 
     fn orchestrates(tool: &ResolvedTool) -> bool {
-        tool.permission == ToolPermission::Task
-            || matches!(tool.tool.name(), "wait" | "workflow" | "code-mode__run")
+        !tool.is_hashline_reader()
+            && (tool.permission == ToolPermission::Task
+                || matches!(tool.tool.name(), "wait" | "workflow" | "code-mode__run"))
     }
 
     /// Check before an approval can suspend a step. Admission is checked
@@ -348,7 +354,7 @@ impl StreamGovernor {
             return Ok(());
         }
         let key = pool_key(Resource::Tool, depth)?;
-        self.available_tool_pool(&mut self.state(), key, session)
+        self.available_tool_pool(&mut self.state(), key, session, tool.is_hashline_reader())
             .map(|_| ())
     }
 
@@ -357,6 +363,7 @@ impl StreamGovernor {
         state: &'a mut State,
         key: PoolKey,
         session: SessionId,
+        hashline_reader: bool,
     ) -> Result<&'a mut Pool, ToolError> {
         let capacity = state.capacity(key);
         let session_full = state
@@ -365,19 +372,42 @@ impl StreamGovernor {
             .copied()
             .unwrap_or_default()
             >= state.policy.session_tools;
+        let hashline_full = hashline_reader
+            && state
+                .hashline_readers
+                .get(&session)
+                .copied()
+                .unwrap_or_default()
+                >= HASHLINE_SESSION_READERS;
         let pool = state.pool(key);
+        if hashline_full {
+            return Err(reject(
+                pool,
+                key,
+                "hashline session reader capacity exhausted",
+            ));
+        }
         if pool.metrics.active >= capacity || session_full {
             return Err(reject(pool, key, "leaf execution capacity exhausted"));
         }
         Ok(pool)
     }
 
-    fn try_tool(self: &Arc<Self>, session: SessionId, depth: u32) -> Result<Permit, ToolError> {
+    fn try_tool(
+        self: &Arc<Self>,
+        session: SessionId,
+        depth: u32,
+        hashline_reader: bool,
+    ) -> Result<Permit, ToolError> {
         let key = pool_key(Resource::Tool, depth)?;
         let mut state = self.state();
-        let pool = self.available_tool_pool(&mut state, key, session)?;
-        let permit = self.grant(pool, key, Some(session), false);
+        let pool = self.available_tool_pool(&mut state, key, session, hashline_reader)?;
+        let mut permit = self.grant(pool, key, Some(session), false);
         *state.session_tools.entry(session).or_default() += 1;
+        if hashline_reader {
+            *state.hashline_readers.entry(session).or_default() += 1;
+            permit.hashline_reader = true;
+        }
         Ok(permit)
     }
 
@@ -399,6 +429,7 @@ impl StreamGovernor {
             key,
             session,
             pending,
+            hashline_reader: false,
         }
     }
 }
@@ -426,6 +457,7 @@ pub(super) struct Permit {
     key: PoolKey,
     session: Option<SessionId>,
     pending: bool,
+    hashline_reader: bool,
 }
 
 impl Drop for Permit {
@@ -438,15 +470,22 @@ impl Drop for Permit {
             pool.metrics.active -= 1;
         }
         pool.wake_head();
-        if let Some(session) = self.session
-            && let std::collections::hash_map::Entry::Occupied(mut entry) =
-                state.session_tools.entry(session)
-        {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
-                entry.remove();
+        if let Some(session) = self.session {
+            release_session_permit(&mut state.session_tools, session);
+            if self.hashline_reader {
+                release_session_permit(&mut state.hashline_readers, session);
             }
         }
+    }
+}
+
+fn release_session_permit(counts: &mut HashMap<SessionId, u32>, session: SessionId) {
+    let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(session) else {
+        unreachable!("session counted at admission");
+    };
+    *entry.get_mut() -= 1;
+    if *entry.get() == 0 {
+        entry.remove();
     }
 }
 
@@ -588,14 +627,14 @@ mod tests {
             drop(state);
             drop(second);
         }
-        let leaf = governor.try_tool(SessionId::new(), 0).unwrap();
+        let leaf = governor.try_tool(SessionId::new(), 0, false).unwrap();
         for _ in 0..2 {
             assert!(matches!(
-                governor.try_tool(SessionId::new(), 0),
+                governor.try_tool(SessionId::new(), 0, false),
                 Err(ToolError::Overloaded(_))
             ));
         }
-        let child = governor.try_tool(SessionId::new(), 1).unwrap();
+        let child = governor.try_tool(SessionId::new(), 1, false).unwrap();
         drop((leaf, child));
         assert_eq!(
             governor.state().pools[0][Resource::Tool as usize]
@@ -666,16 +705,50 @@ mod tests {
         let governor = governor(1, 0);
         governor.state().policy.depths[0].tools = 2;
         let session = SessionId::new();
-        let first = governor.try_tool(session, 0).unwrap();
+        let first = governor.try_tool(session, 0, false).unwrap();
         assert!(matches!(
-            governor.try_tool(session, 0),
+            governor.try_tool(session, 0, false),
             Err(ToolError::Overloaded(_))
         ));
-        let other = governor.try_tool(SessionId::new(), 0).unwrap();
+        let other = governor.try_tool(SessionId::new(), 0, false).unwrap();
         drop(first);
-        let next = governor.try_tool(session, 0).unwrap();
+        let next = governor.try_tool(session, 0, false).unwrap();
         drop((other, next));
         assert!(governor.state().session_tools.is_empty());
+    }
+
+    #[test]
+    fn hashline_read_and_grep_share_an_eight_per_session_limit() {
+        let governor = Arc::new(StreamGovernor::default());
+        governor.state().policy.session_tools = 16;
+        let session = SessionId::new();
+        let read = ResolvedTool::new(Arc::new(TestTool("read")), ToolPermission::ReadOnly)
+            .with_hashline_reader();
+        let grep = ResolvedTool::new(Arc::new(TestTool("grep")), ToolPermission::ReadOnly)
+            .with_hashline_reader();
+        let other = ResolvedTool::new(Arc::new(TestTool("inspect")), ToolPermission::ReadOnly);
+        let mut held: Vec<_> = (0..8)
+            .map(|index| {
+                governor
+                    .leaf(if index % 2 == 0 { &read } else { &grep }, session, 0)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        assert!(matches!(
+            governor.check_leaf(&grep, session, 0),
+            Err(ToolError::Overloaded(_))
+        ));
+        assert!(matches!(
+            governor.leaf(&read, session, 1),
+            Err(ToolError::Overloaded(_))
+        ));
+        assert!(governor.leaf(&other, session, 0).is_ok());
+        assert!(governor.leaf(&read, SessionId::new(), 0).is_ok());
+        drop(held.pop());
+        assert!(governor.leaf(&grep, session, 0).is_ok());
+        drop(held);
+        assert!(governor.state().hashline_readers.is_empty());
     }
 
     struct TestTool(&'static str);
@@ -825,7 +898,7 @@ mod tests {
         let (engine, session, agent) = harness(provider.clone()).await;
         let root_leaf = engine
             .stream_governor
-            .try_tool(SessionId::new(), 0)
+            .try_tool(SessionId::new(), 0, false)
             .unwrap();
         let finish = tokio::time::timeout(
             Duration::from_secs(5),
@@ -854,7 +927,7 @@ mod tests {
         let (engine, session, agent) = harness(provider.clone()).await;
         let _leaf = engine
             .stream_governor
-            .try_tool(SessionId::new(), 0)
+            .try_tool(SessionId::new(), 0, false)
             .unwrap();
         let result = engine
             .run_turn(session, &agent, CancellationToken::new())

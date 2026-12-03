@@ -31,6 +31,7 @@ mod revert;
 mod roots;
 mod scope_binding;
 mod scoped_grants;
+pub use scoped_grants::{SessionGrantChange, SessionGrantChangeKind};
 mod session_hooks;
 mod session_state;
 mod shell;
@@ -242,7 +243,11 @@ impl SessionEngine {
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
         let runtime_owner = hya_proto::OwnerRunId::new();
-        let turn_gate = Arc::new(turn_gate::TurnGate::new(store.clone()));
+        let session_permissions = Arc::<permissions::SessionPermissions>::default();
+        let turn_gate = Arc::new(turn_gate::TurnGate::new(
+            store.clone(),
+            Arc::clone(&session_permissions.grants),
+        ));
         let artifacts = ArtifactPlane;
         Self {
             workspace_watches: Default::default(),
@@ -258,7 +263,7 @@ impl SessionEngine {
             catalog_refresh: None,
             scope_cache: Arc::new(scope_binding::ScopeCache::new()),
             permission,
-            session_permissions: Arc::default(),
+            session_permissions,
             interaction,
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),
@@ -376,8 +381,14 @@ impl SessionEngine {
 
     /// Replace the process-wide chain with the hooks of the enabled sources.
     #[must_use]
-    pub fn with_hook_list(mut self, hooks: Vec<Arc<dyn hya_runtime_abi::NativeHook>>) -> Self {
-        self.hooks = Arc::new(crate::hooks::HookChain::of_hooks(hooks));
+    pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_runtime_abi::NativeHook>>) -> Self {
+        self.with_hook_chain(crate::hooks::HookChain::of_hooks(hooks))
+    }
+
+    /// Replace the process-wide chain with prepared hook entries.
+    #[must_use]
+    pub fn with_hook_chain(mut self, hooks: crate::hooks::HookChain) -> Self {
+        self.hooks = Arc::new(hooks);
         self
     }
 

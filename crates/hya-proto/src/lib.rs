@@ -21,6 +21,8 @@ pub mod ids;
 pub mod message;
 /// Agent, model, and tool name newtypes plus the model-facing tool schema.
 pub mod model;
+/// Durable permission audit payloads.
+pub mod permission;
 /// Recent activity of a Project's sessions (`ProjectChanges`).
 pub mod project;
 /// Idempotent event-log reducer: `Projection` and session/team view structs.

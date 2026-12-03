@@ -10,5 +10,5 @@ export async function handleEventNotification(
   if (isEventNotificationParams(request.params)) {
     await runEventHooks(context.hooks, request.params.envelope)
   }
-  return { response: "", shouldExit: false }
+  return { response: "", ok: false }
 }

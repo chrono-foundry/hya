@@ -45,8 +45,28 @@ Orchestrators run `hya acp` like an editor (Paseo: a provider with `"extends": "
 - **Attach context:** paste or drop images (sent to the model as image attachments), mention files (embedded file contents are inlined into the prompt), or link files (`[name](uri)` for the model to read with its tools).
 - **Run slash commands:** the session's hya commands and skills appear in the editor's command menu; a prompt that starts with `/name` runs that command (`/name args` passes the arguments).
 - **Follow the work:** answer text and reasoning stream as they are written; tool calls show their kind (read, edit, execute, search, fetch), the files they touch, edit and write diffs, and their output; the todo list shows as the agent plan; title changes, context compactions (to editors that accept them), and context-window usage are reported as they happen.
-- **Approve tools in the editor:** permission asks offer **Allow once**, **Always allow** (saved as a rule in `permissions.toml`, only offered when hya knows what to remember), and **Reject once**. File asks use the backend’s resolved path for locations and diffs, so an orchestrator can auto-approve by policy (for example, edits inside the workspace). External-directory grants use ACP kind `other` with the resolved directory as their location. Questions the agent asks the user are shown as a form when the editor supports ACP form elicitation, and are declined otherwise.
+- **Approve tools in the editor:** individual permission asks offer **Allow once**, **Always allow** (saved as a rule in `permissions.toml`, only offered when hya knows what to remember), and **Reject once**. File asks use the backend’s resolved path for locations and diffs, so an orchestrator can auto-approve by policy (for example, edits inside the workspace). External-directory grants use ACP kind `other` with the resolved directory as their location. Questions the agent asks the user are shown as a form when the editor supports ACP form elicitation, and are declined otherwise.
 - **Bring your own MCP servers:** the MCP servers your editor configures are attached to each session you open: stdio servers run inside `hya acp` in the session's folder, HTTP and SSE servers are reached by the daemon with the headers you set.
+
+### Grouped approvals
+
+When several calls share a permission pattern, the editor receives one
+`session/request_permission` for the group. The tool-call title includes
+the count, verbatim normalized pattern, and sampled subjects. For example,
+approve a group of related reads with **Allow for this step** to cover the
+current batch.
+
+| Option ID | ACP kind | Group response |
+| --- | --- | --- |
+| `allow_step` | `allow_once` | Allow with step scope |
+| `allow_turn` | `allow_once` | Allow with turn scope |
+| `allow_session` | `allow_once` | Allow with session scope |
+| `allow_always` | `allow_always` | Persist an allow rule, when offered |
+| `deny_group` | `reject_once` | Deny the group |
+
+The editor returns a selected `optionId` in the permission outcome. Hya
+translates it to a `PermissionGroupResponse`. A cancelled outcome or a
+selection outside the offered options denies the group.
 
 ## 3. How `hya acp` works
 
@@ -99,7 +119,7 @@ Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether t
 | `session/cancel` | Editor → Hya | Notification `{ sessionId }` cancelling the active turn cleanly (idempotent). |
 | `session/close` | Editor → Hya | Cancels any active turn on `{ sessionId }` and shuts down its session-scoped MCP servers while keeping the saved transcript. |
 | `session/update` | Hya → Editor | `user_message_chunk` (replay only), `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update` (title), `usage_update` (context tokens used and the model's window, when known), `compaction_update` (a completed compaction with its summary, when the client advertised `session.compaction`), and `notice` (a warning that the daemon is stopping, when the client advertised `session.notices`). |
-| `session/request_permission` | Hya → Editor | `{ sessionId, toolCall, options }`: `toolCall` carries `kind`, `locations`, `content` (an edit's diff), and `rawInput`; option ids are `allow`, `always` (when offered), and `deny`. Any other outcome rejects once. |
+| `session/request_permission` | Hya → Editor | `{ sessionId, toolCall, options }`: `toolCall` carries `kind`, `locations`, `content` (an edit's diff), and `rawInput`; individual option IDs are `allow`, `always` (when offered), and `deny`. See [grouped approvals](#grouped-approvals) for group option IDs. |
 | `elicitation/create` | Hya → Editor | Form mode, session scope, one required string field `answer` (an `enum` of the question's options when it has any). `accept` answers; `decline` and `cancel` reject the question. |
 
 Example `session/prompt` request with an image and a mentioned file:

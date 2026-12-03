@@ -275,12 +275,16 @@ impl CompiledPermissionSnapshot {
         let additional = std::mem::take(&mut call.additional);
         let mut checks = SmallVec::new();
         for call in std::iter::once(call).chain(additional) {
-            let mode = self.decide(&call.primary);
+            let mut rules = SmallVec::new();
+            let mode = self.decide_with_rules(&call.primary, |tier, selector| {
+                rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+            });
             let key = self.grantable(&call.primary, mode).then(|| {
                 group_key(
                     call.tool.as_deref().unwrap_or_default(),
                     &call.primary,
                     call.directory.clone(),
+                    call.effect,
                 )
             });
             let canonical_directory = call.resolved_path.as_ref().and(call.directory.as_ref());
@@ -291,14 +295,19 @@ impl CompiledPermissionSnapshot {
                 resolved_path: call.resolved_path,
                 key,
                 grant: None,
+                rules,
                 remember: None,
             });
             if let Some(external) = call.external {
-                let mode = self.decide(&external);
+                let mut rules = SmallVec::new();
+                let mode = self.decide_with_rules(&external, |tier, selector| {
+                    rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+                });
                 let key = self.grantable(&external, mode).then(|| {
                     let mut key = ApprovalGroupKey::new(
                         "ExternalDir",
                         grant_directory(&external.resource.pattern()).to_owned(),
+                        call.effect,
                     );
                     key.directory = canonical_directory.map(|path| path.as_os_str().to_owned());
                     key
@@ -310,14 +319,18 @@ impl CompiledPermissionSnapshot {
                     resolved_path: call.directory,
                     key,
                     grant: None,
+                    rules,
                     remember: None,
                 });
             }
             if let Some(bridge) = call.bridge {
-                let mode = self.bridge_mode(&bridge);
+                let mut rules = SmallVec::new();
+                let mode = self.bridge_mode(&bridge, |tier, selector| {
+                    rules.push((tier.to_owned(), std::sync::Arc::from(selector)));
+                });
                 let key = self
                     .grantable(&bridge, mode)
-                    .then(|| group_key("", &bridge, None));
+                    .then(|| group_key("", &bridge, None, call.effect));
                 checks.push(Check {
                     action: bridge.action,
                     resource: bridge.resource,
@@ -325,6 +338,7 @@ impl CompiledPermissionSnapshot {
                     resolved_path: None,
                     key,
                     grant: None,
+                    rules,
                     remember: None,
                 });
             }
@@ -347,6 +361,21 @@ impl CallApproval {
                 check.grant = Some(id);
             }
         }
+    }
+
+    /// Whether any capability check rejects the invocation.
+    pub fn is_denied(&self) -> bool {
+        self.0.iter().any(|check| check.mode == Mode::Deny)
+    }
+
+    /// Selectors matched by the current decision, qualified by policy tier.
+    pub fn rule_ids(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.0.iter().flat_map(|check| {
+            check
+                .rules
+                .iter()
+                .map(|(tier, selector)| (tier.as_str(), selector.as_ref()))
+        })
     }
 
     /// Grant ids selected for execution-start charging.
@@ -529,6 +558,11 @@ impl CallApproval {
 }
 
 impl CallConsent {
+    /// Whether no concrete checks have received approval.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn covers(&self, check: &Check) -> bool {
         self.0.iter().any(|prior| {
             prior.action == check.action
@@ -631,13 +665,13 @@ fn accept(
 
 impl PermissionPlane {
     /// Prepare invocation-policy checks for a plane without a compiled snapshot.
-    pub async fn legacy_call_approval(&self, invocation: &Invocation) -> CallApproval {
+    pub async fn legacy_call_approval(&self, call: &BatchInvocation<'_>) -> CallApproval {
         use crate::RememberScope;
 
         let Some(policy) = &self.invocation_policy else {
             return CallApproval(SmallVec::new());
         };
-        let decision = policy.evaluate(invocation);
+        let (decision, selector) = policy.evaluate_with_rule(call.invocation);
         let (action, resource) = decision.subject.permission();
         let remembered = decision.mode == Mode::Ask
             && self.native_grants.lock().await.contains(&decision.subject);
@@ -646,13 +680,22 @@ impl PermissionPlane {
         } else {
             decision.mode
         };
+        let key = (mode == Mode::Ask).then(|| {
+            let mut key = ApprovalGroupKey::exact(&action, &resource);
+            key.effect = effect(call.tool, call.permission);
+            key
+        });
         CallApproval(smallvec::smallvec![Check {
-            key: (mode == Mode::Ask).then(|| ApprovalGroupKey::exact(&action, &resource)),
+            key,
             action,
             resource,
             mode,
             resolved_path: None,
             grant: None,
+            rules: selector
+                .into_iter()
+                .map(|selector| ("legacy".into(), std::sync::Arc::from(selector)))
+                .collect(),
             remember: Some(RememberScope::Exact(decision.subject)),
         }])
     }
@@ -665,9 +708,21 @@ impl PermissionPlane {
 }
 
 impl ApprovalGroupKey {
+    /// Opaque group identifier exposed on prompts and in durable permission audit events.
+    pub fn id(&self) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
+        static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        format!("{:016x}", KEYS.hash_one(self))
+    }
+
     /// Build a conservative identity for an unbatched ABI request.
     pub fn exact(action: &Action, resource: &Resource) -> Self {
-        let mut key = Self::new(action.as_str(), resource.pattern());
+        let mut key = Self::new(
+            action.as_str(),
+            resource.pattern(),
+            EffectClass::ProcessExec,
+        );
         key.operation = Some("legacy".into());
         key
     }
@@ -700,10 +755,16 @@ impl ApprovalGroupKey {
         self.tool != "ExternalDir" && self.directory.is_some()
     }
 
-    fn new(tool: &str, pattern: String) -> Self {
+    /// Effect class of calls that can share this approval.
+    pub fn effect(&self) -> EffectClass {
+        self.effect
+    }
+
+    fn new(tool: &str, pattern: String, effect: EffectClass) -> Self {
         Self {
             tool: tool.into(),
             pattern,
+            effect,
             shell_prefix: false,
             operation: None,
             directory: None,
@@ -739,6 +800,7 @@ fn group_key(
     tool: &str,
     primary: &ResolvedSubject,
     directory: Option<PathBuf>,
+    effect: EffectClass,
 ) -> ApprovalGroupKey {
     let action = &primary.action;
     let pattern = || primary.resource.pattern();
@@ -746,13 +808,14 @@ fn group_key(
         let mut key = ApprovalGroupKey::new(
             label,
             directory.as_deref().map_or_else(pattern, directory_pattern),
+            effect,
         );
         key.directory = directory.map(PathBuf::into_os_string);
         key
     };
     match action {
         Action::Bash => {
-            let mut key = ApprovalGroupKey::new("Bash", pattern().trim().to_owned());
+            let mut key = ApprovalGroupKey::new("Bash", pattern().trim().to_owned(), effect);
             if let Some(prefix) =
                 primary
                     .subjects
@@ -772,11 +835,13 @@ fn group_key(
         Action::WebFetch => {
             let pattern = pattern();
             let origin = web_origin(&pattern);
-            ApprovalGroupKey::new("WebFetch", origin.unwrap_or(pattern))
+            ApprovalGroupKey::new("WebFetch", origin.unwrap_or(pattern), effect)
         }
-        Action::WebSearch => ApprovalGroupKey::new("WebSearch", pattern().trim().to_owned()),
-        Action::Skill => ApprovalGroupKey::new("Skill", pattern()),
-        Action::Mcp => ApprovalGroupKey::new(&pattern(), String::new()),
+        Action::WebSearch => {
+            ApprovalGroupKey::new("WebSearch", pattern().trim().to_owned(), effect)
+        }
+        Action::Skill => ApprovalGroupKey::new("Skill", pattern(), effect),
+        Action::Mcp => ApprovalGroupKey::new(&pattern(), String::new(), effect),
         _ if action.as_str() == "write" => file_key("Write"),
         _ => {
             let provider = tool
@@ -786,6 +851,7 @@ fn group_key(
             let mut key = ApprovalGroupKey::new(
                 "Tool",
                 provider.map_or_else(pattern, |(plugin, tool)| format!("{plugin}:{tool}")),
+                effect,
             );
             key.operation = provider.map(|_| tool.to_owned());
             key

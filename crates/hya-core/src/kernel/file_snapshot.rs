@@ -791,6 +791,198 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn builtin_write_and_edit_share_keys_through_file_and_parent_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        std::fs::write(workdir.join("real_b"), "before").unwrap();
+        symlink("real_b", workdir.join("symlink_a")).unwrap();
+        std::fs::hard_link(workdir.join("real_b"), workdir.join("hardlink_a")).unwrap();
+        std::fs::create_dir(workdir.join("parent")).unwrap();
+        symlink("parent", workdir.join("parent_alias")).unwrap();
+
+        let registry = crate::kernel::tools::standard_registry();
+        let write = registry.resolve("write").unwrap();
+        let edit = registry.resolve("edit").unwrap();
+        for (alias, target) in [
+            ("symlink_a", "real_b"),
+            ("hardlink_a", "real_b"),
+            ("parent_alias/missing/new.txt", "parent/missing/new.txt"),
+        ] {
+            let write = write.call_effects(&json!({"path": alias}), workdir);
+            let edit = edit.call_effects(&json!({"path": target}), workdir);
+            assert_eq!(write.write_set.len(), 1);
+            assert!(write.conflicts_with(&edit), "{alias} and {target}");
+            assert_eq!(edit.read_set, edit.write_set);
+            assert!(write.read_set.is_empty());
+        }
+        let one = write.call_effects(&json!({"path": "parent/one"}), workdir);
+        let two = write.call_effects(&json!({"path": "parent_alias/two"}), workdir);
+        assert!(!one.conflicts_with(&two));
+    }
+
+    #[test]
+    fn directory_reads_and_missing_ancestors_conflict_with_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        std::fs::create_dir(workdir.join("src")).unwrap();
+        std::fs::create_dir(workdir.join("dir")).unwrap();
+        std::fs::write(workdir.join("src/lib.rs"), "").unwrap();
+        std::fs::hard_link(workdir.join("src/lib.rs"), workdir.join("alias.txt")).unwrap();
+        std::fs::write(workdir.join(".gitignore"), "").unwrap();
+        std::os::unix::fs::symlink("src", workdir.join("linked")).unwrap();
+        let tools = crate::kernel::tools::standard_registry();
+        let effects = |name: &str, path: &str| {
+            tools
+                .resolve(name)
+                .unwrap()
+                .call_effects(&json!({"path":path}), workdir)
+        };
+        let grep = effects("grep", "src");
+        assert!(grep.conflicts_with(&effects("write", "src/lib.rs")));
+        assert!(grep.conflicts_with(&effects("write", "linked/new.rs")));
+        assert!(grep.conflicts_with(&effects("write", "alias.txt")));
+        assert!(grep.conflicts_with(&effects("write", ".gitignore")));
+        assert!(grep.conflicts_with(&effects("write", "tests/a.rs")));
+        assert!(!grep.conflicts_with(&effects("read", "other.txt")));
+        assert!(!effects("read", "a.txt").conflicts_with(&effects("write", "b.txt")));
+        assert!(!grep.conflicts_with(&effects("grep", "dir")));
+        assert!(!grep.conflicts_with(&effects("read", "src")));
+        assert!(!grep.conflicts_with(&effects("grep", "src")));
+        assert!(effects("read", "dir").conflicts_with(&effects("write", "dir/new.txt")));
+        assert!(effects("write", "new").conflicts_with(&effects("write", "new/child")));
+    }
+
+    #[test]
+    fn shell_effects_do_not_trust_path_resolved_builtins() {
+        use hya_tool::effects::{EffectClass, Exclusivity};
+
+        let tools = crate::kernel::tools::standard_registry();
+        let bash = tools.resolve("bash").unwrap();
+        for command in [
+            "true",
+            ":",
+            "false",
+            "true > output",
+            "true | false",
+            "true; false",
+            "$(true)",
+        ] {
+            let effects = bash.call_effects(&json!({"command": command}), Path::new("."));
+            assert_eq!(effects.effect_class, EffectClass::ProcessExec);
+            assert_eq!(effects.exclusivity, Exclusivity::Exclusive);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_capture_stays_within_declared_builtin_writes() {
+        use hya_tool::effects::{Exclusivity, ResourceKey};
+        use hya_tool::{
+            Action, Mode, PermissionPlane, PermissionRules, Rule, SkillCatalogEntry,
+            SkillCatalogOrigin, SkillPlane, ToolCtx,
+        };
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        assert!(git(workdir, &["init", "-q"]).await.is_some());
+        std::fs::write(workdir.join("source.txt"), "alpha").unwrap();
+        std::fs::write(workdir.join("untouched.txt"), "sentinel").unwrap();
+        let (permission, _asks) = PermissionPlane::new(PermissionRules::new(
+            [
+                Action::Read,
+                Action::Grep,
+                Action::Skill,
+                Action::Edit,
+                Action::Bash,
+            ]
+            .map(|action| Rule::new(action, "*", Mode::Allow))
+            .to_vec(),
+        ));
+        let mut ctx = ToolCtx::new(workdir.into(), permission, CancellationToken::new());
+        ctx.skills = SkillPlane::from_snapshot(Arc::new(vec![SkillCatalogEntry {
+            name: "demo".into(),
+            description: "Demo skill".into(),
+            content: "Read instructions.".into(),
+            allowed_tools: Vec::new(),
+            model: None,
+            path: workdir.join("SKILL.md"),
+            dir: workdir.into(),
+            origin: SkillCatalogOrigin::Embedded,
+            disable_model_invocation: false,
+        }]));
+        let store = SessionStore::connect_memory().await.unwrap();
+        let session = SessionId::new();
+        store
+            .append_event(
+                session,
+                &Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: hya_proto::AgentName::new("build"),
+                    model: hya_proto::ModelRef::new("fake"),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: hya_proto::SessionKind::Project,
+                },
+            )
+            .await
+            .unwrap();
+
+        let registry = crate::kernel::tools::standard_registry();
+        for (name, input, expected) in [
+            ("read", json!({"path":"source.txt"}), None),
+            ("grep", json!({"pattern":"alpha"}), None),
+            ("skill", json!({"name":"demo"}), None),
+            (
+                "edit",
+                json!({"path":"source.txt","old":"alpha","new":"beta"}),
+                Some("source.txt"),
+            ),
+            (
+                "write",
+                json!({"path":"new.txt","content":"created"}),
+                Some("new.txt"),
+            ),
+        ] {
+            let resolved = registry.resolve(name).unwrap();
+            let effects = resolved.call_effects(&input, workdir);
+            assert_eq!(effects.exclusivity, Exclusivity::Concurrent, "{name}");
+            let expected_key = expected.and_then(|path| ResourceKey::for_path(workdir, path));
+
+            // Use the repo-wide capture so an unexpected write elsewhere is visible.
+            let capture = FileCapture::git(workdir, workdir).await;
+            assert!(matches!(&capture.0, Capture::Shell(Some(_))));
+            let output = resolved.tool.execute(&ctx, input).await.unwrap();
+            let (_, changes, _) = capture
+                .finish_at(
+                    &store,
+                    session,
+                    MessageId::new(),
+                    ToolCallId::new(),
+                    Some(&output),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            match (changes, expected, expected_key) {
+                (None, None, None) => assert!(effects.write_set.is_empty(), "{name}"),
+                (Some(Event::FilesChanged { files, .. }), Some(path), Some(key)) => {
+                    assert_eq!(files.len(), 1, "{name}: {files:?}");
+                    assert_eq!(
+                        Path::new(&files[0].path),
+                        workdir.canonicalize().unwrap().join(path)
+                    );
+                    assert_eq!(effects.write_set, [key].into(), "{name}");
+                }
+                (observed, _, _) => panic!("{name} observed unexpected effects: {observed:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "serial release baseline; requires git and bash"]
     async fn read_in_code_git_capture() {

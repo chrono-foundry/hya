@@ -28,10 +28,10 @@ use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::TurnBinding;
 use crate::error::CoreError;
 use crate::hooks::{
-    HookChain, HookPoint, NativeChatParamsInput, NativeStreamPermit, NativeStreamPermitInput,
-    activation_hook_for, apply_chat_params, chat_params_value, replace_activation_hooks,
+    ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
+    activation_hook_for, replace_activation_hooks,
 };
-use crate::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
+use crate::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
 use crate::runtime_registry::CompiledResourceView;
 
@@ -619,12 +619,12 @@ impl EngineHarness<'_> {
 
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
-    fn begin_step(&mut self) {
-        self.tool_gate().begin_step();
+    fn begin_step(&mut self, step: u32, mixed_order: Option<Vec<hya_proto::ToolCallId>>) {
+        self.tool_gate().begin_step(step, mixed_order);
     }
 
-    fn end_step(&mut self) {
-        self.tool_gate().end_step();
+    async fn end_step(&mut self) -> Result<(), CoreError> {
+        self.tool_gate().end_step().await
     }
 
     async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
@@ -635,8 +635,13 @@ impl ToolGate for EngineHarness<'_> {
         &mut self,
         calls: Vec<ToolCall>,
         _cancel: &CancellationToken,
+        _emit: &dyn Emit,
+        before: Vec<Event>,
+        last_batch: bool,
     ) -> Result<(), CoreError> {
-        self.tool_gate().execute_step(calls).await
+        self.tool_gate()
+            .execute_step(calls, before, last_batch)
+            .await
     }
 
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
@@ -834,35 +839,32 @@ impl Harness for EngineHarness<'_> {
                 },
                 |(_, messages)| messages,
             );
-        let request = kernel::request::request_with_messages(
+        let mut request = kernel::request::request_with_messages(
             &self.prompt.system,
             self.prompt.tools.clone(),
             &self.model,
             messages,
             effort,
         );
-        let request = if let Some(hooks) = engine
+        if let Some(hooks) = engine
             .active_hook_dispatcher(session)
             .filter(|hooks| hooks.handles(HookPoint::ChatParams))
         {
             let root_session = engine
                 .request_root_session(session, &mut self.root_session_cache)
                 .await;
-            let params = hooks
-                .chat_params(NativeChatParamsInput {
-                    session,
-                    root_session,
-                    agent: Some(AgentName::new(self.stable_id.as_str())),
-                    message: self.message,
-                    params: chat_params_value(&request),
-                })
+            hooks
+                .chat_params(
+                    ChatParamsContext {
+                        session,
+                        root_session,
+                        agent: Some(AgentName::new(self.stable_id.as_str())),
+                        message: self.message,
+                    },
+                    &mut request,
+                )
                 .await;
-            let mut request = request;
-            apply_chat_params(&mut request, params);
-            request
-        } else {
-            request
-        };
+        }
         self.offered = request.tools.clone();
         Ok(request)
     }

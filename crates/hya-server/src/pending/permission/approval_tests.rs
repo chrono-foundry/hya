@@ -20,6 +20,8 @@ use tower::ServiceExt;
 
 use super::*;
 
+mod wire_tests;
+
 struct Probe(Option<Arc<Notify>>);
 
 #[async_trait::async_trait]
@@ -81,26 +83,12 @@ async fn approval_fixture(
     asks: mpsc::UnboundedReceiver<AskRequest>,
     block: Option<Arc<Notify>>,
 ) -> (crate::AppState, Arc<SessionEngine>, AgentSpec, SessionId) {
-    let provider = FakeProvider::scripted_turns(rounds);
-    let tools = Arc::new(ToolRegistry::default());
-    tools
-        .register_with_permission(Arc::new(Probe(block)), ToolPermission::Command)
-        .unwrap();
-    for name in ["edit", "read", "skill"] {
-        tools
-            .register(Arc::new(hya_tool::NamedTool::new(
-                name,
-                Arc::new(Probe(None)),
-            )))
-            .unwrap();
-    }
-    let engine = Arc::new(SessionEngine::new(
+    let engine = approval_engine(
         SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::test_runtime(tools),
+        rounds,
         plane,
-        EventBus::default(),
-    ));
+        block,
+    );
     let agent = AgentSpec {
         name: AgentName::new("build"),
         model: ModelRef::new("fake"),
@@ -122,6 +110,38 @@ async fn approval_fixture(
     let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
         .with_permission_requests(asks);
     (app, engine, agent, session)
+}
+
+fn approval_engine(
+    store: SessionStore,
+    rounds: Vec<Vec<FakeStep>>,
+    plane: PermissionPlane,
+    block: Option<Arc<Notify>>,
+) -> Arc<SessionEngine> {
+    let provider = FakeProvider::scripted_turns(rounds);
+    let tools = Arc::new(ToolRegistry::default());
+    tools
+        .register_with_permission(Arc::new(Probe(block)), ToolPermission::Command)
+        .unwrap();
+    for name in ["edit", "read", "skill"] {
+        tools
+            .register_with_permission(
+                Arc::new(hya_tool::NamedTool::new(name, Arc::new(Probe(None)))),
+                if name == "read" {
+                    ToolPermission::ReadOnly
+                } else {
+                    ToolPermission::Tool
+                },
+            )
+            .unwrap();
+    }
+    Arc::new(SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::test_runtime(tools),
+        plane,
+        EventBus::default(),
+    ))
 }
 
 async fn next_ask(events: &mut broadcast::Receiver<PendingEvent>) -> PermissionRequestView {
@@ -237,6 +257,12 @@ async fn id_deduplicating_v2_client_replies_to_exactly_the_fifo_head() {
                 assert!(answered.insert(ask.id.clone()));
                 assert!(calls.insert(ask.call_id.unwrap()));
                 assert_eq!(ask.resource, format!("park sample {index}"));
+                let group = ask.group.unwrap();
+                assert_eq!(group.member_count, 3 - index as u32);
+                assert_eq!(
+                    group.sample_members[0].call_id,
+                    ask.call_id.unwrap().to_string()
+                );
                 assert_eq!(st.permission_requests.count().await, 1);
                 assert!(respond(&app, &ask.id, index != 0 || !reject_first, false).await);
                 resolved(&mut events, &ask.id).await;
@@ -393,6 +419,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     let plane = plane.with_policy(
         PermissionPolicy::compile(PermissionRuleSpec {
             allow: vec!["Bash(ready *)".into()],
+            deny: vec!["Bash(blocked *)".into()],
             ..Default::default()
         })
         .unwrap(),
@@ -404,6 +431,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
             shell("park sample 1"),
             shell("park sample 2"),
             shell("ready after"),
+            shell("blocked after"),
         ],
         vec![FakeStep::Text("done".into())],
     ];
@@ -424,6 +452,8 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
                 ScopedGrant::new(key, ApprovalScope::Session, Some(1), 0),
                 None,
             )
+            .await
+            .unwrap()
             .unwrap();
         assert!(respond(&app, &first.id, false, false).await);
         resolved(&mut prompts, &first.id).await;
@@ -447,7 +477,81 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     .await
     .unwrap();
     result.unwrap();
-    assert_eq!(outcomes(&engine, session).await.0, 3);
+    let (successes, errors) = outcomes(&engine, session).await;
+    assert_eq!((successes, errors.len()), (3, 2));
+
+    use hya_proto::permission::{
+        PermissionGrantRef, PermissionOutcome, PermissionRevocation, PermissionSource,
+    };
+    let log = engine.store().replay(session).await.unwrap();
+    let issued = log
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::PermissionGrantIssued { grant, .. } => Some(grant),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(issued.source, PermissionSource::User);
+    assert_eq!(issued.budget, Some(1));
+    assert!(log.iter().any(|entry| matches!(&entry.event,
+        Event::PermissionGrantRevoked { grant, reason: PermissionRevocation::Exhausted, .. }
+        if grant.id == issued.id && grant.budget == Some(0)
+    )));
+    let requests: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolCallRequested { call, input, .. } => {
+                Some((*call, input["command"].as_str().unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    let authority = |command: &str| {
+        let (ordinal, (call, _)) = requests
+            .iter()
+            .enumerate()
+            .find(|(_, (_, requested))| *requested == command)
+            .unwrap();
+        log.iter()
+            .filter_map(|entry| match &entry.event {
+                Event::PermissionBatchDecided { batch, .. } if batch.step == 1 => {
+                    let start = requests
+                        .iter()
+                        .position(|(request, _)| *request == batch.first_call)
+                        .unwrap();
+                    let offset = ordinal.checked_sub(start)?;
+                    let run = batch.attribution.iter().find(|run| run.covers(offset))?;
+                    Some((
+                        *call,
+                        run.generation.unwrap_or(batch.snapshot_generation),
+                        run,
+                        batch,
+                    ))
+                }
+                _ => None,
+            })
+            .next_back()
+            .unwrap()
+    };
+    let (_, generation, granted, _) = authority("park sample 1");
+    assert_eq!(generation, issued.snapshot_generation);
+    assert_eq!(
+        granted.grants,
+        [PermissionGrantRef {
+            session,
+            id: issued.id.clone()
+        }]
+    );
+    assert_eq!(granted.outcome, PermissionOutcome::Allowed);
+    let (_, _, allowed, _) = authority("ready after");
+    assert_eq!(allowed.rule_ids, ["allow:Bash(ready *)"]);
+    let (call, _, denied, batch) = authority("blocked after");
+    assert_eq!(denied.rule_ids, ["deny:Bash(blocked *)"]);
+    assert_eq!(denied.outcome, PermissionOutcome::Denied);
+    assert!(batch.denied_calls.contains(&call));
+    let projection = hya_proto::Projection::from_events(&log);
+    assert!(projection.session.active_grants.is_empty());
+    assert!(projection.session.pending_groups.is_empty());
 }
 
 #[tokio::test]
@@ -746,6 +850,16 @@ impl crate::PermissionsControl for SkillPermissionControl {
         Ok(())
     }
 
+    async fn add_remembered_grant(
+        &self,
+        _project_root: Option<&std::path::Path>,
+        _action: hya_tool::Action,
+        _rule: &str,
+        _pattern: &str,
+    ) -> Result<(), String> {
+        unreachable!("the skill control only receives ordinary rules")
+    }
+
     async fn delete_rule(&self, id: &str) -> Result<bool, String> {
         let mut allow = self.allow.lock().unwrap();
         if id != "skill-rule" || allow.is_empty() {
@@ -881,4 +995,618 @@ async fn unsavable_exact_bash_prompt_omits_always_and_rejects_persistent_reply()
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn durable_permission_batch_is_compact_for_2560_calls() {
+    use hya_proto::permission::PermissionOutcome;
+
+    let (app, engine, agent, session) = fixture(
+        (0..2560).map(|i| format!("park sample {i}")).collect(),
+        PermissionModel::Default,
+        None,
+    )
+    .await;
+    let mut prompts = app.server_state().permission_requests.subscribe();
+    let inspect = async {
+        let ask = next_ask(&mut prompts).await;
+        let log = engine.store().replay(session).await.unwrap();
+        let requests: Vec<_> = log
+            .iter()
+            .filter_map(|entry| match entry.event {
+                Event::ToolCallRequested { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        let audits: Vec<_> = log
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.event {
+                Event::PermissionBatchDecided { batch, .. } => Some((index, &entry.event, batch)),
+                _ => None,
+            })
+            .collect();
+        let [(index, event, batch)] = audits.as_slice() else {
+            panic!("expected one permission batch at publication");
+        };
+        assert!(matches!(
+            log[index - 1].event,
+            Event::StepFinished { step: 0, .. }
+        ));
+        assert_eq!(requests.len(), 2560);
+        assert_eq!(batch.first_call, requests[0]);
+        assert_eq!(
+            (batch.allowed_count, batch.denied_count, batch.pending_count),
+            (0, 0, 2560)
+        );
+        assert_eq!(batch.groups.len(), 1);
+        let group = ask.group.unwrap();
+        assert_eq!(batch.groups[0].key, group.group_key);
+        assert_eq!(batch.groups[0].pattern, group.group_pattern);
+        assert_eq!(batch.attribution.len(), 1);
+        assert_eq!(batch.attribution[0].outcome, PermissionOutcome::Pending);
+        assert_eq!(batch.attribution[0].count, 2560);
+        let bytes = serde_json::to_vec(event).unwrap().len();
+        println!("PermissionBatchDecided: {bytes} bytes for 2560 calls in one group");
+        assert!(bytes <= 2048);
+        assert!(respond(&app, &ask.id, false, true).await);
+    };
+    let (finish, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            inspect
+        )
+    })
+    .await
+    .unwrap();
+    finish.unwrap();
+    let log = engine.store().replay(session).await.unwrap();
+    let events: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::PermissionBatchDecided { batch, .. } => Some((&entry.event, batch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 2);
+    let (event, settlement) = events[1];
+    assert!(settlement.settled);
+    assert_eq!(settlement.denied_count, 2560);
+    assert_eq!(settlement.attribution.len(), 1);
+    assert_eq!(settlement.attribution[0].outcome, PermissionOutcome::Denied);
+    assert_eq!(settlement.attribution[0].count, 2560);
+    let bytes = serde_json::to_vec(event).unwrap().len();
+    println!("PermissionBatchDecided settlement: {bytes} bytes for 2560 denied calls");
+    assert!(bytes <= 2048);
+    assert!(
+        hya_proto::Projection::from_events(&log)
+            .session
+            .pending_groups
+            .is_empty()
+    );
+}
+
+struct AuditDbDir(std::path::PathBuf);
+
+impl AuditDbDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(SessionId::new().to_string());
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for AuditDbDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn audit_policy() -> (PermissionPlane, mpsc::UnboundedReceiver<AskRequest>) {
+    let (plane, asks) = PermissionPlane::new(PermissionRules::default());
+    let policy = PermissionPolicy::compile(PermissionRuleSpec {
+        allow: vec!["Bash(ready *)".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    (plane.with_policy(policy), asks)
+}
+
+async fn audit_session(
+    engine: &SessionEngine,
+    workdir: &std::path::Path,
+) -> (AgentSpec, SessionId) {
+    let agent = AgentSpec {
+        name: AgentName::new("build"),
+        model: ModelRef::new("fake"),
+        system_prompt: String::new(),
+        workdir: workdir.into(),
+        reasoning: None,
+    };
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            project: None,
+            kind: SessionKind::Project,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: workdir.to_str().unwrap().to_owned(),
+        })
+        .await
+        .unwrap();
+    (agent, session)
+}
+
+async fn scoped_reply(
+    app: &crate::AppState,
+    engine: &SessionEngine,
+    id: &str,
+    scope: hya_api::v2::ApprovalScope,
+    budget: u32,
+) {
+    use hya_api::v2 as pb;
+    assert!(
+        app.server_state()
+            .permission_requests
+            .reply_group(
+                engine,
+                id,
+                pb::PermissionGroupResponse {
+                    decision: pb::PermissionGroupDecision::Allow as i32,
+                    scope: scope as i32,
+                    budget: Some(budget),
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("group approval failed: {}", error.text()))
+    );
+}
+
+fn command_round(commands: &[&str]) -> Vec<FakeStep> {
+    commands
+        .iter()
+        .map(|cmd| call("probe", json!({"command": cmd})))
+        .collect()
+}
+
+#[tokio::test]
+async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart() {
+    use hya_api::v2::ApprovalScope;
+    let dir = AuditDbDir::new();
+    let path = dir.path().join("grants.db");
+    let path = path.to_str().unwrap();
+    let (agent, session, revoked_id, retained_id, retained_generation) = {
+        let (plane, asks) = audit_policy();
+        let engine = approval_engine(
+            SessionStore::connect(path).await.unwrap(),
+            vec![
+                command_round(&["park sample first", "park revoke first"]),
+                vec![FakeStep::Text("done".into())],
+            ],
+            plane,
+            None,
+        );
+        let (agent, session) = audit_session(&engine, dir.path()).await;
+        let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+            .with_permission_requests(asks);
+        let mut prompts = app.server_state().permission_requests.subscribe();
+        let replies = async {
+            let first = next_ask(&mut prompts).await;
+            let second = next_ask(&mut prompts).await;
+            scoped_reply(&app, &engine, &first.id, ApprovalScope::Session, 2).await;
+            scoped_reply(&app, &engine, &second.id, ApprovalScope::Session, 2).await;
+        };
+        let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                engine.run_turn(session, &agent, CancellationToken::new()),
+                replies
+            )
+        })
+        .await
+        .unwrap();
+        run.unwrap();
+        let grants = engine.list_session_grants(session).await.unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(
+            grants
+                .iter()
+                .all(|(_, grant)| grant.remaining_budget == Some(1))
+        );
+        let (retained_id, retained) = grants
+            .iter()
+            .find(|(_, grant)| grant.pattern == "park sample *")
+            .unwrap();
+        let (revoked_id, _) = grants
+            .iter()
+            .find(|(_, grant)| grant.pattern == "park revoke *")
+            .unwrap();
+        (
+            agent,
+            session,
+            *revoked_id,
+            *retained_id,
+            retained.issued_at_generation,
+        )
+    };
+
+    let (plane, asks) = audit_policy();
+    let engine = approval_engine(
+        SessionStore::connect(path).await.unwrap(),
+        vec![
+            command_round(&["park sample second"]),
+            vec![FakeStep::Text("done".into())],
+            command_round(&["park sample third", "park revoke second"]),
+            vec![FakeStep::Text("done".into())],
+        ],
+        plane,
+        None,
+    );
+    let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+        .with_permission_requests(asks);
+    let mut prompts = app.server_state().permission_requests.subscribe();
+    let grants = engine.list_session_grants(session).await.unwrap();
+    assert_eq!(grants.len(), 2);
+    let (_, retained) = grants.iter().find(|(id, _)| *id == retained_id).unwrap();
+    assert_eq!(retained.remaining_budget, Some(1));
+    assert_eq!(retained.issued_at_generation, retained_generation);
+    assert!(
+        engine
+            .revoke_session_grant(session, revoked_id)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(prompts.try_recv().is_err());
+    assert!(
+        engine
+            .list_session_grants(session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(engine.store().replay(session).await.unwrap().iter().any(|entry| matches!(
+        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_proto::permission::PermissionRevocation::Exhausted, .. }
+        if grant.pattern == "park sample *" && grant.budget == Some(0)
+    )));
+    let replies = async {
+        let first = next_ask(&mut prompts).await;
+        let second = next_ask(&mut prompts).await;
+        assert_eq!(first.resource, "park sample third");
+        assert_eq!(second.resource, "park revoke second");
+        assert!(respond(&app, &first.id, false, true).await);
+        assert!(respond(&app, &second.id, false, true).await);
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            replies
+        )
+    })
+    .await
+    .unwrap();
+    run.unwrap();
+    assert_eq!(outcomes(&engine, session).await.0, 3);
+}
+
+#[tokio::test]
+async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
+    use hya_api::v2::ApprovalScope;
+    use hya_proto::permission::PermissionOutcome;
+    let dir = AuditDbDir::new();
+    let path = dir.path().join("partial.db");
+    let path = path.to_str().unwrap();
+    let (plane, asks) = audit_policy();
+    let engine = approval_engine(
+        SessionStore::connect(path).await.unwrap(),
+        vec![command_round(&["park sample first", "park sibling first"])],
+        plane,
+        None,
+    );
+    let (agent, session) = audit_session(&engine, dir.path()).await;
+    let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+        .with_permission_requests(asks);
+    let mut prompts = app.server_state().permission_requests.subscribe();
+    let mut events = engine.bus().subscribe();
+    let cancel = CancellationToken::new();
+    let inspect = async {
+        let first = next_ask(&mut prompts).await;
+        let sibling = next_ask(&mut prompts).await;
+        let call = first.call_id.unwrap();
+        scoped_reply(&app, &engine, &first.id, ApprovalScope::Step, 1).await;
+        loop {
+            if matches!(events.recv().await.unwrap().event, Event::ToolResult { call: done, .. } if done == call)
+            {
+                break;
+            }
+        }
+        let reader = SessionStore::connect_read_only(path).await.unwrap();
+        let log = reader.replay(session).await.unwrap();
+        let grant = log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::PermissionGrantIssued { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .unwrap();
+        let proof = log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::ToolResult {
+                    call: done,
+                    authorization,
+                    ..
+                } if *done == call => authorization.as_ref(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(proof.outcome, PermissionOutcome::Allowed);
+        assert_eq!(proof.grants.len(), 1);
+        assert_eq!(proof.grants[0].id, grant.id);
+        assert_eq!(proof.grants[0].session, session);
+        assert!(
+            app.server_state()
+                .permission_requests
+                .session_for(&sibling.id)
+                .await
+                .is_some()
+        );
+        assert!(!log.iter().any(|entry| matches!(&entry.event, Event::PermissionBatchDecided { batch, .. } if batch.settled)));
+        cancel.cancel();
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(engine.run_turn(session, &agent, cancel.clone()), inspect)
+    })
+    .await
+    .unwrap();
+    run.unwrap();
+}
+
+#[tokio::test]
+async fn interleaved_rule_and_group_decisions_use_two_attribution_entries() {
+    let commands = (0..2560)
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("ready command {i}")
+            } else {
+                format!("park sample {i}")
+            }
+        })
+        .collect();
+    let (app, engine, agent, session) = fixture(commands, PermissionModel::Default, None).await;
+    let mut prompts = app.server_state().permission_requests.subscribe();
+    let cancel = CancellationToken::new();
+    let inspect = async {
+        let _ = next_ask(&mut prompts).await;
+        let log = engine.store().replay(session).await.unwrap();
+        let (event, batch) = log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::PermissionBatchDecided { batch, .. } => Some((&entry.event, batch)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(batch.allowed_count, 1280);
+        assert_eq!(batch.pending_count, 1280);
+        assert_eq!(batch.attribution.len(), 2);
+        for i in 0..2560 {
+            assert!(batch.attribution[i % 2].covers(i));
+            assert!(!batch.attribution[1 - i % 2].covers(i));
+        }
+        let bytes = serde_json::to_vec(event).unwrap().len();
+        println!("interleaved rule/group: {bytes} bytes");
+        assert!(bytes <= 2048);
+        cancel.cancel();
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(engine.run_turn(session, &agent, cancel.clone()), inspect)
+    })
+    .await
+    .unwrap();
+    run.unwrap();
+}
+
+#[tokio::test]
+async fn interleaved_inline_todos_share_one_step_audit() {
+    let calls = (0..256)
+        .flat_map(|i| {
+            [
+                call("probe", json!({"command": format!("ready command {i}")})),
+                call("todo", json!({"ops": []})),
+            ]
+        })
+        .collect();
+    let (plane, asks) = audit_policy();
+    let (_, engine, agent, session) = approval_fixture(
+        vec![calls, vec![FakeStep::Text("done".into())]],
+        plane,
+        asks,
+        None,
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let log = engine.store().replay(session).await.unwrap();
+    let audits: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::PermissionBatchDecided { batch, .. } => Some((&entry.event, batch)),
+            _ => None,
+        })
+        .collect();
+    let [(event, batch)] = audits.as_slice() else {
+        panic!("expected one audit, got {}", audits.len())
+    };
+    assert_eq!(batch.allowed_count, 256);
+    assert_eq!(batch.attribution.len(), 1);
+    assert_eq!(batch.attribution[0].stride, Some(2));
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry.event, Event::ToolCallRequested { .. }))
+            .count(),
+        512
+    );
+    let bytes = serde_json::to_vec(event).unwrap().len();
+    println!("interleaved inline/delegated: {bytes} bytes");
+    assert!(bytes <= 2048);
+}
+
+#[tokio::test]
+async fn irregular_interleaving_packs_2560_call_audit_under_two_kib() {
+    let commands = (0..2560)
+        .map(|i| {
+            if i % 3 == 2 {
+                format!("ready command {i}")
+            } else {
+                format!("park sample {i}")
+            }
+        })
+        .collect();
+    let (app, engine, agent, session) = fixture(commands, PermissionModel::Default, None).await;
+    let mut prompts = app.server_state().permission_requests.subscribe();
+    let cancel = CancellationToken::new();
+    let inspect = async {
+        let _ = next_ask(&mut prompts).await;
+        let log = engine.store().replay(session).await.unwrap();
+        let batch = log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::PermissionBatchDecided { batch, .. } => Some(batch),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((batch.pending_count, batch.allowed_count), (1707, 853));
+        assert_eq!(batch.attribution.len(), 2);
+        assert!(batch.attribution[0].bitset_b64.is_some());
+        assert!(batch.attribution[0].additional_runs.is_empty());
+        for i in 0..2560 {
+            let allowed = usize::from(i % 3 == 2);
+            assert!(batch.attribution[allowed].covers(i));
+            assert!(!batch.attribution[1 - allowed].covers(i));
+        }
+        assert!(batch.attribution.iter().all(|entry| !entry.covers(2560)));
+        cancel.cancel();
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(engine.run_turn(session, &agent, cancel.clone()), inspect)
+    })
+    .await
+    .unwrap();
+    run.unwrap();
+    let log = engine.store().replay(session).await.unwrap();
+    let sizes: Vec<_> = log
+        .iter()
+        .filter(|entry| matches!(entry.event, Event::PermissionBatchDecided { .. }))
+        .map(|entry| serde_json::to_vec(&entry.event).unwrap().len())
+        .collect();
+    let total: usize = sizes.iter().sum();
+    println!("irregular 2,560-call audit: {sizes:?}, {total} bytes total");
+    assert_eq!(sizes.len(), 2);
+    assert!(total < 2048, "{sizes:?}");
+}
+
+#[tokio::test]
+async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
+    use hya_api::v2::ApprovalScope;
+    use hya_proto::permission::PermissionRevocation;
+
+    for (budget, uses) in [(2560u32, 2560u32), (100, 50)] {
+        let dir = AuditDbDir::new();
+        let db = dir.path().join("budget.db");
+        let path = db.to_str().unwrap();
+        let session = {
+            let (plane, asks) = audit_policy();
+            let calls = (0..uses)
+                .map(|i| call("probe", json!({ "command": format!("park sample {i}") })))
+                .collect();
+            let engine = approval_engine(
+                SessionStore::connect(path).await.unwrap(),
+                vec![calls, vec![FakeStep::Text("done".into())]],
+                plane,
+                None,
+            );
+            let (agent, session) = audit_session(&engine, dir.path()).await;
+            let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+                .with_permission_requests(asks);
+            let mut prompts = app.server_state().permission_requests.subscribe();
+            let approve = async {
+                let group = next_ask(&mut prompts).await;
+                assert_eq!(group.group.as_ref().unwrap().member_count, uses);
+                scoped_reply(&app, &engine, &group.id, ApprovalScope::Session, budget).await;
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(
+                    engine.run_turn(session, &agent, CancellationToken::new()),
+                    approve
+                )
+            })
+            .await
+            .unwrap();
+            run.unwrap();
+            assert_eq!(
+                outcomes(&engine, session).await,
+                (uses as usize, Vec::new())
+            );
+            let log = engine.store().replay(session).await.unwrap();
+            let balances: Vec<_> = log
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    Event::PermissionGrantBudgetChanged { budget, .. } => {
+                        Some((entry.seq, *budget))
+                    }
+                    Event::PermissionGrantRevoked {
+                        reason: PermissionRevocation::Exhausted,
+                        grant,
+                        ..
+                    } => Some((entry.seq, grant.budget.unwrap())),
+                    _ => None,
+                })
+                .collect();
+            println!(
+                "{uses}-call finite-budget wave: {} budget events, {} uses left",
+                balances.len(),
+                budget - uses
+            );
+            assert_eq!(balances.len(), 1);
+            assert_eq!(balances[0].1, budget - uses);
+            if budget > uses {
+                let last_result = log
+                    .iter()
+                    .rev()
+                    .find(|entry| matches!(entry.event, Event::ToolResult { .. }))
+                    .unwrap();
+                assert_eq!(last_result.seq.0 + 1, balances[0].0.0);
+            }
+            session
+        };
+        let (plane, _) = audit_policy();
+        let reopened = approval_engine(
+            SessionStore::connect(path).await.unwrap(),
+            Vec::new(),
+            plane,
+            None,
+        );
+        let grants = reopened.list_session_grants(session).await.unwrap();
+        if budget > uses {
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].1.remaining_budget, Some(budget - uses));
+        } else {
+            assert!(grants.is_empty());
+        }
+    }
 }

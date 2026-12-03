@@ -6,6 +6,18 @@ async function respondAndReload(context: CommandContext, respond: Promise<unknow
   context.store.setInteractions(await context.client.listInteractions())
 }
 
+async function respondToPermission(context: CommandContext, id: string, allowed: boolean): Promise<void> {
+  const group = context.store.state.interactions.find((interaction) => interaction.id === id)?.group
+  const response = group
+    ? context.client.respondInteraction(id, {
+        permissionGroup: allowed
+          ? { decision: "PERMISSION_GROUP_DECISION_ALLOW", scope: "APPROVAL_SCOPE_STEP" }
+          : { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" },
+      })
+    : context.client.respondPermission(id, allowed)
+  await respondAndReload(context, response)
+}
+
 export const permissionModeCommand: CommandSpec = {
   name: "/permissions",
   description: "Pick the session's permission mode (default, accept_edits, plan, dont_ask, bypass, bundle modes), or set one directly",
@@ -51,7 +63,7 @@ export const interactionCommands: CommandSpec[] = [
     complete: ({ words, current, head }, context) => words.length === 1 ? matchValues(head, current, context.interactions) : [],
     run: async (context, { args }) => {
       if (!args[0]) throw new Error("Usage: /approve <interaction id>")
-      await respondAndReload(context, context.client.respondPermission(args[0], true))
+      await respondToPermission(context, args[0], true)
     },
   },
   {
@@ -61,7 +73,7 @@ export const interactionCommands: CommandSpec[] = [
     complete: ({ words, current, head }, context) => words.length === 1 ? matchValues(head, current, context.interactions) : [],
     run: async (context, { args }) => {
       if (!args[0]) throw new Error("Usage: /deny <interaction id>")
-      await respondAndReload(context, context.client.respondPermission(args[0], false))
+      await respondToPermission(context, args[0], false)
     },
   },
   {

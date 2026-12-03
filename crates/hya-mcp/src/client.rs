@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use hya_child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
+use hya_child_io::writer::{self, WriterLane};
 use hya_child_io::{codec, io_tasks};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -17,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::http::{ClassicSseTransport, StreamableHttpTransport};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
@@ -79,9 +81,11 @@ pub enum McpError {
 impl From<codec::FrameError> for McpError {
     fn from(error: codec::FrameError) -> Self {
         match error {
+            error @ codec::FrameError::ReplyQueueFull => Self::Io(error.to_string()),
+            codec::FrameError::Closed => Self::Closed,
             codec::FrameError::Io(message) => Self::Io(message),
             codec::FrameError::Json(message) => Self::Json(message),
-            codec::FrameError::OversizedLine => Self::OversizedLine,
+            codec::FrameError::OversizedLine { .. } => Self::OversizedLine,
         }
     }
 }
@@ -104,29 +108,16 @@ enum Transport {
 }
 
 struct ClientInner {
-    writer: Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
+    writer: WriterLane,
     next_id: AtomicU64,
     pending: Pending,
-    reader_task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl ClientInner {
-    async fn send(&self, frame: &impl serde::Serialize) -> Result<(), McpError> {
-        let mut slot = self.writer.lock().await;
-        let mut writer = slot.take().ok_or(McpError::Closed)?;
-        // An interrupted write may leave a partial NDJSON frame on the wire.
-        // Drop the pipe in that case so a later request cannot extend it.
-        codec::write_frame(&mut writer, frame).await?;
-        *slot = Some(writer);
-        Ok(())
-    }
+    stop: CancellationToken,
+    stdio_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        if let Some(task) = self.reader_task.get_mut() {
-            task.abort();
-        }
+        self.stop.cancel();
     }
 }
 
@@ -189,15 +180,25 @@ impl McpClient {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let pending = Arc::new(PendingReplies::default());
-        let reader_task = spawn_reader(reader, Arc::clone(&pending));
+        let stop = CancellationToken::new();
+        let (writer, priority, writer_task) = writer::spawn(writer, stop.clone(), {
+            let stop = stop.clone();
+            let pending = pending.clone();
+            move |error| {
+                pending.close(Err(error.into()));
+                stop.cancel();
+            }
+        });
+        let reader_task = spawn_reader(reader, pending.clone(), priority, stop.clone());
         Self {
             closed: Arc::new(AtomicBool::new(false)),
             admission: Arc::default(),
             transport: Transport::Stdio(Arc::new(ClientInner {
-                writer: Mutex::new(Some(Box::new(writer))),
+                writer,
                 next_id: AtomicU64::new(1),
                 pending,
-                reader_task: Mutex::new(Some(reader_task)),
+                stop,
+                stdio_tasks: Mutex::new(vec![reader_task, writer_task]),
             })),
         }
     }
@@ -294,13 +295,13 @@ impl McpClient {
         self.closed.store(true, Ordering::Release);
         match &self.transport {
             Transport::Stdio(inner) => {
-                let mut task = inner.reader_task.lock().await;
-                if let Some(task) = task.as_mut() {
-                    task.abort();
-                    let _ = task.await;
-                }
-                task.take();
                 inner.pending.close(Err(McpError::Closed));
+                inner.stop.cancel();
+                let mut tasks = inner.stdio_tasks.lock().await;
+                while let Some(task) = tasks.last_mut() {
+                    let _ = task.await;
+                    tasks.pop();
+                }
             }
             Transport::ClassicSse(transport) => transport.shutdown().await,
             Transport::StreamableHttp(_) => {}
@@ -311,11 +312,8 @@ impl McpClient {
         self.closed.store(true, Ordering::Release);
         match &self.transport {
             Transport::Stdio(inner) => {
-                if let Ok(task) = inner.reader_task.try_lock()
-                    && let Some(task) = task.as_ref()
-                {
-                    task.abort();
-                }
+                inner.pending.close(Err(McpError::Closed));
+                inner.stop.cancel();
             }
             Transport::ClassicSse(transport) => transport.stop_now(),
             Transport::StreamableHttp(_) => {}
@@ -346,7 +344,7 @@ impl McpClient {
         match &self.transport {
             Transport::Stdio(inner) => {
                 let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-                inner.send(&message).await
+                inner.writer.send(&message).await.map_err(Into::into)
             }
             Transport::StreamableHttp(transport) => transport.notify(method, params).await,
             Transport::ClassicSse(transport) => transport.notify(method, params).await,
@@ -363,89 +361,117 @@ impl McpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, McpError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(McpError::Closed);
-        }
-        let _admission = self
-            .admission
-            .try_acquire(method)
-            .map_err(|_| McpError::Overloaded)?;
-        match &self.transport {
-            Transport::Stdio(inner) => {
-                let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
-                let request = JsonRpcRequest {
-                    jsonrpc: "2.0".to_string(),
-                    id,
-                    method: method.to_string(),
-                    params,
-                };
-                let operation = async {
+        let operation = async {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(McpError::Closed);
+            }
+            let _admission = self
+                .admission
+                .try_acquire(method)
+                .map_err(|_| McpError::Overloaded)?;
+            match &self.transport {
+                Transport::Stdio(inner) => {
+                    let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+                    let request = JsonRpcRequest {
+                        jsonrpc: "2.0".to_string(),
+                        id,
+                        method: method.to_string(),
+                        params,
+                    };
                     let (tx, rx) = oneshot::channel();
                     let _pending = inner.pending.register(id, tx).ok_or(McpError::Closed)?;
-                    inner.send(&request).await?;
-                    rx.await.map_err(|_| McpError::Closed)?
-                };
-                tokio::time::timeout(timeout, operation)
-                    .await
-                    .map_err(|_| McpError::Timeout {
-                        method: method.to_string(),
-                    })?
+                    inner
+                        .writer
+                        .request(&request, rx, usize::MAX, Into::into)
+                        .await
+                }
+                Transport::StreamableHttp(transport) => transport.call(method, params).await,
+                Transport::ClassicSse(transport) => transport.call(method, params).await,
             }
-            Transport::StreamableHttp(transport) => transport.call(method, params, timeout).await,
-            Transport::ClassicSse(transport) => transport.call(method, params, timeout).await,
-        }
+        };
+        tokio::time::timeout(timeout, operation)
+            .await
+            .map_err(|_| McpError::Timeout {
+                method: method.to_string(),
+            })?
     }
 }
 
-fn spawn_reader<R>(reader: R, pending: Pending) -> JoinHandle<()>
+fn spawn_reader<R>(
+    reader: R,
+    pending: Pending,
+    priority: WriterLane,
+    stop: CancellationToken,
+) -> JoinHandle<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
     io_tasks::spawn(async move {
-        let mut reader = BufReader::new(reader);
-        let mut buf = Vec::new();
-        loop {
-            match codec::read_bounded_line(&mut reader, &mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => {
-                    pending.close(Err(error.into()));
-                    return;
+        let result = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            result = read_frames(reader, &pending, &priority) => result,
+        };
+        pending.close(Err(result.err().unwrap_or(McpError::Closed)));
+        stop.cancel();
+    })
+}
+
+async fn read_frames(
+    reader: impl AsyncRead + Unpin,
+    pending: &Pending,
+    priority: &WriterLane,
+) -> Result<(), McpError> {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        match codec::read_bounded_line(&mut reader, &mut buf).await {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(codec::FrameError::OversizedLine { id, .. }) => {
+                if let Some(tx) = id.and_then(|id| pending.take(id)) {
+                    let _ = tx.send(Err(McpError::OversizedLine));
+                } else {
+                    tracing::warn!(
+                        ?id,
+                        "discarding oversized MCP frame without a pending reply"
+                    );
                 }
-            }
-            let value: Value = match serde_json::from_slice(buf.trim_ascii_end()) {
-                Ok(value) => value,
-                Err(error) => {
-                    pending.close(Err(McpError::Json(error.to_string())));
-                    return;
-                }
-            };
-            if value.get("method").is_some() && value.get("id").is_none() {
                 continue;
             }
-            let parsed = serde_json::from_value::<JsonRpcResponse>(value)
-                .map_err(|e| McpError::Json(e.to_string()));
-            let response = match parsed {
-                Ok(response) => response,
-                Err(err) => {
-                    pending.close(Err(err));
-                    return;
-                }
-            };
-            if let Some(tx) = pending.take(response.id) {
-                let result = match (response.result, response.error) {
-                    (Some(value), None) => Ok(value),
-                    (_, Some(error)) => Err(McpError::Rpc {
-                        code: error.code,
-                        message: error.message,
-                    }),
-                    (None, None) => Err(McpError::Closed),
-                };
-                let _ = tx.send(result);
-            }
+            Err(error) => return Err(error.into()),
         }
-        pending.close(Err(McpError::Closed));
-    })
+        let value: Value = serde_json::from_slice(buf.trim_ascii_end())
+            .map_err(|error| McpError::Json(error.to_string()))?;
+        if let Some(method) = value.get("method") {
+            if let Some(id) = value.get("id") {
+                if !id.is_string() && !id.is_i64() && !id.is_u64() {
+                    return Err(McpError::Json("invalid server request id".to_string()));
+                }
+                let reply = if method == "ping" {
+                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                } else {
+                    json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": "Method not found"}})
+                };
+                priority.try_reply(&reply)?;
+            }
+            continue;
+        }
+        let response: JsonRpcResponse =
+            serde_json::from_value(value).map_err(|error| McpError::Json(error.to_string()))?;
+        if let Some(tx) = pending.take(response.id) {
+            let result = match (response.result, response.error) {
+                (Some(value), None) => Ok(value),
+                (_, Some(error)) => Err(McpError::Rpc {
+                    code: error.code,
+                    message: error.message,
+                }),
+                (None, None) => Err(McpError::Closed),
+            };
+            let _ = tx.send(result);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -628,24 +654,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_unterminated_frame_fails_without_eof() {
+    async fn oversized_tail_id_fails_only_its_pipelined_mcp_call() {
         let (client_io, server_io) = duplex(8192);
         let (r, w) = tokio::io::split(client_io);
         let (sr, mut sw) = tokio::io::split(server_io);
         let client = McpClient::new(r, w);
         let server = tokio::spawn(async move {
-            BufReader::new(sr).lines().next_line().await.unwrap();
-            let _ = sw.write_all(&vec![b'x'; 1024 * 1024 + 1]).await;
-            std::future::pending::<()>().await;
+            let mut lines = BufReader::new(sr).lines();
+            let first: crate::protocol::JsonRpcRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let second: crate::protocol::JsonRpcRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let (big, peer) = if first.method == "big" {
+                (first, second)
+            } else {
+                (second, first)
+            };
+
+            sw.write_all(br#"{"jsonrpc":"2.0","result":{"id":9999,"text":""#)
+                .await
+                .unwrap();
+            sw.write_all(&vec![b'x'; 2_410_000]).await.unwrap();
+            sw.write_all(format!(r#"\"id\":99"}},"\u0069d":{}}}"#, big.id).as_bytes())
+                .await
+                .unwrap();
+            sw.write_all(b"\n").await.unwrap();
+            codec::write_frame(
+                &mut sw,
+                &json!({"jsonrpc":"2.0","id":peer.id,"result":true}),
+            )
+            .await
+            .unwrap();
+
+            let next: crate::protocol::JsonRpcRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            codec::write_frame(
+                &mut sw,
+                &json!({"jsonrpc":"2.0","id":next.id,"result":true}),
+            )
+            .await
+            .unwrap();
         });
-        let result = client.call("test", json!({}), Duration::from_secs(1)).await;
-        server.abort();
-        let _ = server.await;
-        assert!(matches!(result, Err(McpError::OversizedLine)), "{result:?}");
+        let deadline = Duration::from_secs(30);
+        let start = std::time::Instant::now();
+        let big = async {
+            let result = client.call("big", json!({}), deadline).await;
+            println!("MCP oversized tail-ID recovery: {:.2?}", start.elapsed());
+            result
+        };
+        let (big, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(big, client.call("peer", json!({}), deadline))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(big, Err(McpError::OversizedLine)), "{big:?}");
+        assert_eq!(peer.unwrap(), json!(true));
+        assert_eq!(
+            client
+                .call("next", json!({}), Duration::from_secs(3))
+                .await
+                .unwrap(),
+            json!(true)
+        );
+        server.await.unwrap();
+        client.shutdown().await;
     }
 
     #[tokio::test]
-    async fn demuxes_responses_by_id() {
+    async fn demuxes_responses_by_id_during_server_requests() {
         let (client_io, server_io) = duplex(4096);
         let (client_read, client_write) = tokio::io::split(client_io);
         let (server_read, mut server_write) = tokio::io::split(server_io);
@@ -656,6 +732,42 @@ mod tests {
             let second = lines.next_line().await.unwrap().unwrap();
             let first_req: JsonRpcRequest = serde_json::from_str(&first).unwrap();
             let second_req: JsonRpcRequest = serde_json::from_str(&second).unwrap();
+            // A server request may reuse a numeric ID of an in-flight client call.
+            let requests = [
+                ("ping", json!(first_req.id), json!({"result": {}})),
+                ("ping", json!("ping-id"), json!({"result": {}})),
+                (
+                    "roots/list",
+                    json!(second_req.id),
+                    json!({
+                        "error": {"code": -32601, "message": "Method not found"}
+                    }),
+                ),
+                (
+                    "roots/list",
+                    json!("roots-id"),
+                    json!({
+                        "error": {"code": -32601, "message": "Method not found"}
+                    }),
+                ),
+            ];
+            for (method, id, _) in &requests {
+                let request = json!({"jsonrpc":"2.0", "method":method, "id":id});
+                server_write
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            for (_, id, fields) in requests {
+                let response: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let mut expected = json!({"jsonrpc":"2.0", "id":id});
+                expected
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                assert_eq!(response, expected);
+            }
             let second_response =
                 json!({"jsonrpc":"2.0","id":second_req.id,"result":{"second":true}});
             let first_response = json!({"jsonrpc":"2.0","id":first_req.id,"result":{"first":true}});
@@ -671,6 +783,110 @@ mod tests {
         assert_eq!(first.unwrap(), json!({"first": true}));
         assert_eq!(second.unwrap(), json!({"second": true}));
         server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_wins_over_a_stalled_batch_flush() {
+        use std::time::Duration;
+
+        let (writer, peer_read) = duplex(256);
+        let (mut peer_write, reader) = duplex(256);
+        let client = McpClient::new(reader, writer);
+        let call = client.call("first", json!({}), Duration::from_secs(1));
+        let later = client.notify("later", json!("x".repeat(4096)));
+        let mut later = std::pin::pin!(later);
+        let mut call = std::pin::pin!(call);
+
+        // Poll both producers before the writer can form its batch.
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("request completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            result = &mut later => panic!("notification completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        let peer = async {
+            let mut lines = BufReader::new(peer_read).lines();
+            let request: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "first");
+            let reply = json!({"jsonrpc":"2.0", "id":request["id"], "result":true});
+            peer_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            // Keep the peer alive without reading the rest of the larger frame.
+            lines
+        };
+        let (result, _unread) = tokio::join!(call, peer);
+        assert_eq!(result.unwrap(), json!(true));
+        tokio::select! {
+            biased;
+            result = &mut later => panic!("later frame should still be blocked: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_preserve_broken_pipe_errors() {
+        let (writer, peer_read) = duplex(256);
+        let (_peer_write, reader) = duplex(256);
+        drop(peer_read);
+        let client = McpClient::new(reader, writer);
+        let (first, second) = tokio::join!(
+            client.notify("first", json!({})),
+            client.notify("second", json!("x".repeat(8192))),
+        );
+        for result in [first, second] {
+            assert!(
+                matches!(result, Err(McpError::Io(message)) if message.contains("broken pipe"))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_reply_queue_fails_pending_calls_without_waiting_for_stdin() {
+        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use tokio::io::AsyncReadExt;
+
+        let (writer, peer_read) = duplex(256);
+        let (mut peer_write, reader) = duplex(8192);
+        let client = McpClient::new(reader, writer);
+        let call = client.call("in-flight", json!({}), Duration::from_secs(1));
+        let mut peer_read = BufReader::new(peer_read);
+        let peer = async {
+            let mut line = String::new();
+            peer_read.read_line(&mut line).await.unwrap();
+            let request: JsonRpcRequest = serde_json::from_str(&line).unwrap();
+            let blocking = client.notify("block", json!("x".repeat(16_384)));
+            let mut blocking = std::pin::pin!(blocking);
+            tokio::select! {
+                biased;
+                result = &mut blocking => panic!("notification completed early: {result:?}"),
+                byte = peer_read.read_u8() => assert_eq!(byte.unwrap(), b'{'),
+            }
+
+            let mut burst = String::new();
+            for id in 0..=REQUEST_CAPACITY {
+                let ping = json!({"jsonrpc":"2.0", "method":"ping", "id":id});
+                burst.push_str(&format!("{ping}\n"));
+            }
+            let reply = json!({"jsonrpc":"2.0", "id":request.id, "result":true});
+            burst.push_str(&format!("{reply}\n"));
+            peer_write.write_all(burst.as_bytes()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(call, peer);
+        assert!(
+            matches!(result, Err(McpError::Io(message)) if message == "stdio reply queue full")
+        );
+        let Transport::Stdio(inner) = &client.transport else {
+            unreachable!()
+        };
+        assert_eq!(inner.pending.pending_count(), 0);
     }
 
     #[tokio::test]
@@ -768,35 +984,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn request_timeout_covers_waiting_for_stdio_writer() {
+    async fn slower_child_has_bounded_backpressure_and_cancellation_reclaims_pending() {
         use hya_child_io::rpc::REQUEST_CAPACITY;
 
-        let (_peer, reader) = duplex(1);
-        let client = McpClient::new(reader, tokio::io::sink());
+        let (client_io, peer_io) = duplex(1024);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (peer_read, mut peer_write) = tokio::io::split(peer_io);
+        let client = McpClient::new(reader, writer);
         let Transport::Stdio(inner) = &client.transport else {
             unreachable!()
         };
-        let writer_lock = inner.writer.lock().await;
-        let timeout = Duration::from_secs(1);
-        let requests = (0..REQUEST_CAPACITY).map(|_| client.call("blocked", json!({}), timeout));
-        let started = tokio::time::Instant::now();
-        let results = tokio::time::timeout(timeout * 2, futures::future::join_all(requests))
-            .await
-            .unwrap();
-        assert_eq!(started.elapsed(), timeout);
-        assert!(
-            results
-                .into_iter()
-                .all(|result| matches!(result, Err(McpError::Timeout { .. })))
+        let child = tokio::spawn(async move {
+            let mut lines = BufReader::new(peer_read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: JsonRpcRequest = serde_json::from_str(&line).unwrap();
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                let response = json!({"jsonrpc":"2.0", "id":request.id, "result":true});
+                if peer_write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut calls = tokio::task::JoinSet::new();
+        let mut overloaded = 0;
+        let mut peak = 0;
+        let mut arrivals = tokio::time::interval(Duration::from_millis(1));
+        for _ in 0..(REQUEST_CAPACITY * 12) {
+            arrivals.tick().await;
+            let client = client.clone();
+            calls.spawn(async move {
+                client
+                    .call(
+                        "work",
+                        json!({"input":"x".repeat(512)}),
+                        DEFAULT_CALL_TIMEOUT,
+                    )
+                    .await
+            });
+            tokio::task::yield_now().await;
+            let pending = inner.pending.pending_count();
+            assert!(pending <= REQUEST_CAPACITY);
+            peak = peak.max(pending);
+            while let Some(result) = calls.try_join_next() {
+                match result.unwrap() {
+                    Ok(value) => assert_eq!(value, json!(true)),
+                    Err(McpError::Overloaded) => overloaded += 1,
+                    Err(other) => panic!("unexpected error: {other}"),
+                }
+            }
+            assert!(calls.len() <= REQUEST_CAPACITY);
+        }
+        assert!(overloaded > REQUEST_CAPACITY);
+        calls.shutdown().await;
+        let remaining = inner.pending.pending_count();
+        assert_eq!(remaining, 0);
+        println!(
+            "3x slowdown: offered={}, overloaded={overloaded}, peak_pending={peak}, pending_after_cancel={remaining}",
+            REQUEST_CAPACITY * 12
         );
-        assert_eq!(inner.pending.pending_count(), 0);
-        assert!(client.admission.try_acquire("next").is_ok());
-        assert!(writer_lock.is_some());
+        assert_eq!(
+            client
+                .call("reclaimed", json!({}), DEFAULT_CALL_TIMEOUT)
+                .await
+                .unwrap(),
+            json!(true)
+        );
+        client.shutdown().await;
+        child.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn request_timeout_covers_a_partial_stdio_write() {
-        let (_peer, io) = duplex(1);
+        let (peer, io) = duplex(1);
+        let (peer_read, mut peer_write) = tokio::io::split(peer);
         let (reader, writer) = tokio::io::split(io);
         let client = McpClient::new(reader, writer);
         let Transport::Stdio(inner) = &client.transport else {
@@ -813,10 +1078,22 @@ mod tests {
         assert_eq!(started.elapsed(), timeout);
         assert_eq!(inner.pending.pending_count(), 0);
         assert!(client.admission.try_acquire("next").is_ok());
-        assert!(matches!(
-            client.call("next", json!({}), timeout).await,
-            Err(McpError::Closed)
-        ));
+        let peer = async {
+            let mut lines = BufReader::new(peer_read).lines();
+            for method in ["blocked", "next"] {
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request.method, method);
+                let reply = json!({"jsonrpc":"2.0", "id":request.id, "result":true});
+                peer_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (next, ()) = tokio::join!(client.call("next", json!({}), timeout), peer);
+        assert_eq!(next.unwrap(), json!(true));
+        assert_eq!(inner.pending.pending_count(), 0);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //! and last published source. Failed edits retain that source independently;
 //! only changed inputs or an explicit refresh retry preparation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use hya_engine::{
     CatalogScope, CoreError, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay,
 };
-use hya_tool::{PermissionModel, PermissionPlane};
+use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};
 use sha2::Digest as _;
 
 use crate::config::permissions_file::{path_for_config, runtime_roots_trust};
@@ -70,6 +70,13 @@ pub(crate) struct RuntimePermissions {
     mode_override: Option<PermissionModel>,
     global: PermissionPlane,
     published: Mutex<Arc<PermissionsFile>>,
+    remembered: tokio::sync::Mutex<RememberedSelectors>,
+}
+
+#[derive(Default)]
+struct RememberedSelectors {
+    global_snapshot: Option<Arc<PermissionsFile>>,
+    rules: HashMap<String, HashSet<(Action, String, bool)>>,
 }
 
 impl RuntimePermissions {
@@ -86,6 +93,7 @@ impl RuntimePermissions {
             mode_override,
             global,
             published: Mutex::new(snapshot),
+            remembered: tokio::sync::Mutex::default(),
         }
     }
 
@@ -119,8 +127,64 @@ impl RuntimePermissions {
         published.clone()
     }
 
-    fn update_scope(
+    pub(crate) async fn refresh_global(&self) -> anyhow::Result<Arc<PermissionsFile>> {
+        let mut remembered = self.remembered.lock().await;
+        let snapshot = self.refresh();
+        if remembered
+            .global_snapshot
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &snapshot))
+        {
+            self.publish_remembered(&mut remembered, &snapshot, "global", &[])
+                .await?;
+            remembered.global_snapshot = Some(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    async fn publish_remembered(
         &self,
+        installed: &mut RememberedSelectors,
+        snapshot: &PermissionsFile,
+        project: &str,
+        roots: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let next = snapshot
+            .remembered(roots)?
+            .into_iter()
+            .map(|rule| {
+                let (pattern, normalized) = rule.selector()?;
+                Ok((rule.action.clone(), pattern.to_owned(), normalized))
+            })
+            .collect::<anyhow::Result<HashSet<_>>>()?;
+        let previous = installed.rules.remove(project).unwrap_or_default();
+        for (action, pattern, normalized) in previous.difference(&next) {
+            self.global
+                .revoke_scoped(
+                    &saved_selector_scope(project, *normalized),
+                    action.clone(),
+                    pattern,
+                )
+                .await;
+        }
+        for (action, pattern, normalized) in next.difference(&previous) {
+            self.global
+                .grant_scoped(
+                    saved_selector_scope(project, *normalized),
+                    action.clone(),
+                    pattern,
+                )
+                .await;
+        }
+        if !next.is_empty() {
+            installed.rules.insert(project.to_owned(), next);
+        }
+        Ok(())
+    }
+
+    async fn update_scope(
+        &self,
+        key: &ScopeKey,
         slot: &mut Option<ScopedPermission>,
         snapshot: Arc<PermissionsFile>,
         roots: &[PathBuf],
@@ -135,6 +199,11 @@ impl RuntimePermissions {
         }
         let policy =
             compile_effective_policy(&snapshot, preset.as_deref(), roots, self.mode_override)?;
+        if let ScopeKey::Project(project) = key {
+            let mut remembered = self.remembered.lock().await;
+            self.publish_remembered(&mut remembered, &snapshot, &project.to_string(), roots)
+                .await?;
+        }
         let plane = match slot {
             Some(active) => {
                 active.plane.replace_policy(policy);
@@ -227,15 +296,15 @@ impl ProjectScopeRefresh {
         let Some(permissions) = &self.permissions else {
             return Ok(());
         };
-        permissions.refresh();
+        permissions.refresh_global().await?;
         let scopes: Vec<_> = self
             .scopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
+            .iter()
+            .map(|(key, state)| (key.clone(), state.clone()))
             .collect();
-        for scope in scopes {
+        for (key, scope) in scopes {
             let mut sources = scope.lock().await;
             let Some(slot) = &sources.policy else {
                 continue;
@@ -247,7 +316,9 @@ impl ProjectScopeRefresh {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            permissions.update_scope(&mut sources.policy, snapshot, &roots, preset)?;
+            permissions
+                .update_scope(&key, &mut sources.policy, snapshot, &roots, preset)
+                .await?;
         }
         Ok(())
     }
@@ -291,7 +362,11 @@ impl ProjectScopeRefresh {
         let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 2);
         // Split field borrows: the composed catalogs borrow `state.bundles`.
         let state = &mut *guard;
-        let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
+        let snapshot = match &self.permissions {
+            Some(permissions) => permissions.refresh_global().await,
+            None => self.permissions_snapshot(),
+        }
+        .map_err(invalid_permissions)?;
         let trust = runtime_roots_trust(&snapshot, all_roots);
         if trust.has_blocked {
             if let Some(permissions) = &self.permissions
@@ -299,7 +374,8 @@ impl ProjectScopeRefresh {
             {
                 let preset = active.preset.clone();
                 permissions
-                    .update_scope(&mut state.policy, snapshot, all_roots, preset)
+                    .update_scope(&key, &mut state.policy, snapshot, all_roots, preset)
+                    .await
                     .map_err(invalid_permissions)?;
             }
             runtime.drop_scope(&key);
@@ -374,11 +450,13 @@ impl ProjectScopeRefresh {
         if let Some(permissions) = &self.permissions {
             permissions
                 .update_scope(
+                    &key,
                     &mut state.policy,
                     snapshot,
                     all_roots,
                     inputs.permission_preset,
                 )
+                .await
                 .map_err(invalid_permissions)?;
         }
         let skill_roots_changed = state.skill_roots != skill_roots;
@@ -669,7 +747,10 @@ impl ProjectScopeRefresh {
         self.collect(runtime);
         if scope.roots().iter().all(|root| root.as_os_str().is_empty()) {
             if let Some(permissions) = &self.permissions {
-                permissions.refresh();
+                permissions
+                    .refresh_global()
+                    .await
+                    .map_err(invalid_permissions)?;
             }
             return Ok(false);
         }
@@ -1177,5 +1258,89 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["acme/missing"]
         );
+    }
+}
+
+#[cfg(test)]
+mod remembered_tests {
+    use super::*;
+    use hya_proto::SessionId;
+    use hya_tool::{GrantScope, Invocation, Mode, PermissionRules};
+
+    #[tokio::test]
+    async fn remembered_rules_refresh_compiled_sessions_and_survive_reopen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let file = dir.path().join("permissions.toml");
+        std::fs::write(&config, "schema_version = 3\n")?;
+        std::fs::write(&file, "schema_version = 1\nask = ['Bash']\n")?;
+        let roots = [dir.path().canonicalize()?];
+        let store = Arc::new(PermissionsStore::open(file.clone())?);
+        let (plane, _) = PermissionPlane::new(PermissionRules::default());
+        let snapshot = store.snapshot();
+        let plane = plane.with_policy(compile_effective_policy(&snapshot, None, &[], None)?);
+        let runtime = RuntimePermissions::new(store, None, None, plane, snapshot);
+        let project = hya_proto::ProjectId::new();
+        let key = ScopeKey::Project(project);
+        let mut slot = None;
+        runtime
+            .update_scope(&key, &mut slot, runtime.refresh(), &roots, None)
+            .await?;
+        let active = slot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("scope missing"))?;
+        let current = active
+            .plane
+            .with_permission_workdir(roots[0].clone())
+            .for_session(SessionId::new())
+            .with_grant_scope(GrantScope::Project(project.to_string()))
+            .compile_for_session(
+                &roots,
+                &[],
+                |mode| (0, mode, None),
+                |path| path.canonicalize().ok(),
+            );
+        let allowed = Invocation::command("bash", "git status --short");
+        let compound = Invocation::command("bash", "git status --short; git diff");
+        let (generation, snapshot) = current();
+        assert_eq!(snapshot.evaluate_invocation(&allowed).mode, Mode::Ask);
+
+        let rule = "Bash(git status *)";
+        crate::config::add_remembered_rule(
+            &config,
+            Some(&roots[0]),
+            Action::custom("bash_simple"),
+            rule,
+            "git status *",
+        )?;
+        runtime
+            .update_scope(&key, &mut slot, runtime.refresh(), &roots, None)
+            .await?;
+        let (updated, snapshot) = current();
+        assert!(updated > generation);
+        assert_eq!(snapshot.evaluate_invocation(&allowed).mode, Mode::Allow);
+        assert_eq!(snapshot.evaluate_invocation(&compound).mode, Mode::Ask);
+        assert!(std::fs::read_to_string(&file)?.contains(rule));
+        let reopened = PermissionsStore::open(file.clone())?.snapshot();
+        assert_eq!(reopened.schema_version, 1);
+        assert_eq!(
+            reopened.remembered(&roots)?[0].selector()?,
+            ("git status *", true)
+        );
+        assert!(reopened.remembered(&[])?.is_empty());
+
+        let rules = crate::config::list_permission_rules(&config)?;
+        let saved = rules
+            .iter()
+            .find(|entry| entry.rule == rule)
+            .ok_or_else(|| anyhow::anyhow!("saved rule missing"))?;
+        assert!(saved.remove(&config)?);
+        runtime
+            .update_scope(&key, &mut slot, runtime.refresh(), &roots, None)
+            .await?;
+        let (revoked, snapshot) = current();
+        assert!(revoked > updated);
+        assert_eq!(snapshot.evaluate_invocation(&allowed).mode, Mode::Ask);
+        Ok(())
     }
 }

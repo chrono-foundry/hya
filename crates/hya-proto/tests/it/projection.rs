@@ -631,6 +631,7 @@ fn tool_call_requested_and_part_provider_data_roundtrip_and_compat() {
                 call,
                 output: json!({"output": "ok"}),
                 time_ms: 5,
+                authorization: None,
             },
         ),
     ]);

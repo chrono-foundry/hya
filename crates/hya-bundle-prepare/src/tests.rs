@@ -9,6 +9,42 @@ use hya_bundle::{
 use crate::{package_closure, prepare_package};
 
 #[test]
+fn native_chat_params_scope_requires_the_resource_runtime_reads() {
+    let source = BundleSource::new(
+        "wrong-hook-resource",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/wrong-hook-resource, version: 1.0.0, publisher: acme }
+runtime: { kind: native, abi_version: 2, capabilities: [hooks] }
+resources:
+  hooks: [{ id: session.start, path: hooks.json }]
+"#
+                .as_slice(),
+            ),
+            SourceFile::new(
+                "hooks.json",
+                br#"{
+  "chat_params_scope": "full_history",
+  "hooks": [
+    {"event":"session.start","handler":{"kind":"native","target":"start"}},
+    {"event":"chat.params","handler":{"kind":"native","target":"adjust"}}
+  ]
+}"#
+                .as_slice(),
+            ),
+        ],
+    );
+    assert!(matches!(
+        prepare_package(source),
+        Err(BundleError::InvalidManifest { detail, .. })
+            if detail.contains("`chat_params_scope` requires the `chat.params` resource ID")
+    ));
+}
+
+#[test]
 fn standardized_v2_js_process_bundle_prepares_and_round_trips() -> Result<(), BundleError> {
     let source = BundleSource::new(
         "v2-js",
@@ -570,6 +606,18 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
 }
 
 #[test]
+fn tool_descriptor_effects_reject_unknown_fields() {
+    let descriptor = serde_json::json!({
+        "name": "inspect",
+        "description": "Inspect a document",
+        "effects": {"effect_class": "read_only", "read_paths": ["/path"]}
+    });
+    let error =
+        serde_json::from_value::<crate::source::SourceToolDescriptor>(descriptor).unwrap_err();
+    assert!(error.to_string().contains("unknown field `read_paths`"));
+}
+
+#[test]
 fn supports_managed_js_static_runtime_claude_agent_md_and_multi_tool_yaml()
 -> Result<(), BundleError> {
     // 1. Managed JS runtime + multi-tool tools.yaml + standalone agent with Claude Code `name:` & default role.
@@ -597,7 +645,7 @@ agents:
             SourceFile::new("src/index.ts", b"export const alpha = () => {};\n".as_slice()),
             SourceFile::new(
                 "tools/tools.yaml",
-                b"schema_version: 1\ntools:\n  - name: alpha\n    description: Alpha tool\n    permission: read_only\n  - name: beta\n    description: Beta tool\n    permission: tool\n"
+                b"schema_version: 1\ntools:\n  - name: alpha\n    description: Alpha tool\n    permission: read_only\n    effects: { effect_class: read_only, read_set: [/path] }\n  - name: beta\n    description: Beta tool\n    permission: tool\n"
                     .as_slice(),
             ),
             SourceFile::new(

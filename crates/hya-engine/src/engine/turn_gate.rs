@@ -36,6 +36,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
+use super::scoped_grants::{GrantLifetime, ScopedGrants};
 use crate::error::CoreError;
 
 tokio::task_local! {
@@ -49,7 +50,7 @@ tokio::task_local! {
 /// the cause recorded when the engine cancelled it.
 struct ActiveTurn {
     id: u64,
-    grant_lifetime: Arc<()>,
+    grant_lifetime: GrantLifetime,
     cancel: CancellationToken,
     cause: Option<FinishCause>,
     message: Option<MessageId>,
@@ -73,15 +74,17 @@ struct GateState {
 pub(crate) struct TurnGate {
     state: Mutex<GateState>,
     store: SessionStore,
+    grants: Arc<ScopedGrants>,
     next_id: AtomicU64,
     released: Notify,
 }
 
 impl TurnGate {
-    pub(crate) fn new(store: SessionStore) -> Self {
+    pub(super) fn new(store: SessionStore, grants: Arc<ScopedGrants>) -> Self {
         Self {
             state: Mutex::default(),
             store,
+            grants,
             next_id: AtomicU64::default(),
             released: Notify::new(),
         }
@@ -120,7 +123,7 @@ impl TurnGate {
             session,
             ActiveTurn {
                 id,
-                grant_lifetime: Arc::new(()),
+                grant_lifetime: self.grants.lifetime(session),
                 cancel: CancellationToken::new(),
                 cause: None,
                 message: None,
@@ -169,13 +172,15 @@ impl TurnGate {
         }
     }
 
-    pub(super) fn grant_lifetime(&self, session: SessionId) -> std::sync::Weak<()> {
-        self.state()
-            .active
-            .get(&session)
-            .map_or_else(std::sync::Weak::new, |turn| {
-                Arc::downgrade(&turn.grant_lifetime)
-            })
+    pub(super) fn grant_turn(
+        &self,
+        session: SessionId,
+        guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<(MessageId, std::sync::Weak<()>)> {
+        let state = self.state();
+        let turn = state.active.get(&session)?;
+        let held = tokio::sync::OwnedMutexGuard::mutex(guard);
+        Arc::ptr_eq(&turn.message_lock, held).then_some((turn.message?, turn.grant_lifetime.weak()))
     }
 
     pub(crate) fn is_active(&self, session: SessionId) -> bool {
@@ -580,7 +585,7 @@ mod tests {
             .await
             .expect("store")
             .with_projection_cache_budget(NonZeroUsize::new(4096).expect("budget"));
-        let gate = Arc::new(TurnGate::new(store.clone()));
+        let gate = Arc::new(TurnGate::new(store.clone(), Arc::default()));
         let active = SessionId::new();
         let next = SessionId::new();
         let lease = gate.try_acquire(active).expect("first turn");
@@ -616,6 +621,7 @@ mod tests {
     async fn bind_cancel_honors_recorded_cause_and_drain_before_old_token_fires() {
         let gate = Arc::new(TurnGate::new(
             SessionStore::connect_memory().await.expect("store"),
+            Arc::default(),
         ));
         let session = SessionId::new();
         let lease = gate.try_acquire(session).expect("acquire");

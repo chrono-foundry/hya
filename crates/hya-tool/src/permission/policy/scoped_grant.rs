@@ -24,7 +24,7 @@ pub enum ApprovalScope {
 pub enum MatchMode {
     /// Full normalized key equality.
     Key,
-    /// Canonical directory equality.
+    /// Canonical directory and effect class equality.
     ExactDirectory,
 }
 
@@ -70,10 +70,15 @@ impl ScopedGrant {
         }
     }
 
+    /// Exact approval identity, suitable for persisting a session grant.
+    pub fn selector(&self) -> &ApprovalGroupKey {
+        &self.key
+    }
+
     /// Compare capability identities without glob matching.
     #[must_use]
     pub fn matches(&self, key: &ApprovalGroupKey) -> bool {
-        if self.remaining_budget == Some(0) {
+        if self.remaining_budget == Some(0) || self.key.effect() != key.effect() {
             return false;
         }
         if self.match_mode == MatchMode::ExactDirectory || key.tool == "ExternalDir" {

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_engine::RuntimeSourceOwner;
-use hya_mcp::{McpServerConfig, PreparedMcpServer};
-use hya_tool::{Tool, ToolPermission};
+use hya_mcp::{McpServerConfig, McpToolExport, PreparedMcpServer};
+use hya_tool::ToolPermission;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -52,29 +52,35 @@ impl RuntimeSourceOwner for McpSourceOwner {
 }
 
 fn prepared_mcp_source(id: SourceId, server: PreparedMcpServer) -> PreparedSource {
-    let tools = server.tools();
+    let tools = server.tools_with_effects();
     let resources = server.resources();
-    let owner = Arc::new(McpSourceOwner(server));
-    let declaration_digest = digest_mcp_declaration(&tools, &resources);
+    let declaration_digest = digest_mcp_declaration(tools, &resources);
     let exports = tools
-        .into_iter()
-        .map(|tool| {
+        .iter()
+        .map(|(tool, effects)| {
             let declared_id = tool.name().to_string();
-            PreparedExport::tool(declared_id, Vec::new(), tool, ToolPermission::Mcp)
+            PreparedExport::tool(declared_id, Vec::new(), tool.clone(), ToolPermission::Mcp)
+                .with_effect_selector(effects.clone())
         })
         .collect();
+    let owner = Arc::new(McpSourceOwner(server));
     PreparedSource::new(id, declaration_digest, owner, exports).with_resources(resources)
 }
 
 fn digest_mcp_declaration(
-    tools: &[Arc<dyn Tool>],
+    tools: &[McpToolExport],
     resources: &BTreeMap<String, Value>,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"hya:mcp-declaration:v1\0");
-    for tool in tools {
+    for (tool, effects) in tools {
         if let Ok(schema) = serde_json::to_vec(&tool.schema()) {
             update_bytes(&mut digest, &schema);
+        }
+        if let Some(effects) = effects
+            && let Ok(encoded) = serde_json::to_vec(effects)
+        {
+            update_bytes(&mut digest, &encoded);
         }
     }
     if let Ok(encoded) = serde_json::to_vec(resources) {

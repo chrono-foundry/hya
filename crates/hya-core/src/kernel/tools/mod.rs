@@ -28,11 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hya_proto::ToolSchema;
+use hya_tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects};
 use hya_tool::handle::HandleError;
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
 use hya_tool::tool::obj_schema;
 use hya_tool::{
-    AliasVisibility, ProjectScope, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    AliasVisibility, ProjectScope, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
+    ToolRegistry,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -102,17 +104,45 @@ pub fn standard_registry() -> ToolRegistry {
         if is_reserved(name) {
             continue;
         }
-        let (permission, aliases): (ToolPermission, &[(&str, AliasVisibility)]) = match name {
-            "read" | "grep" | SKILL => (ToolPermission::ReadOnly, &[]),
-            BASH => (
-                ToolPermission::Command,
-                &[("shell", AliasVisibility::Hidden)],
-            ),
-            _ => (ToolPermission::Tool, &[]),
-        };
-        registry.register_builtin(tool, permission, aliases.iter().copied(), "hya/bare", None);
+        register_standard_tool(&registry, tool);
     }
     registry
+}
+
+/// Register a standard tool with its permission, aliases, and call effects.
+pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
+    let (permission, effect): (ToolPermission, fn(&Value, &Path) -> ToolCallEffects) =
+        match tool.name() {
+            "read" => (ToolPermission::ReadOnly, |input, workdir| {
+                ToolCallEffects::read_only().with_path(workdir, text_path(input), true, false)
+            }),
+            "grep" => (ToolPermission::ReadOnly, hya_tool::effects::grep_effects),
+            SKILL => (ToolPermission::ReadOnly, |_, _| {
+                ToolCallEffects::read_only()
+            }),
+            "write" => (ToolPermission::Tool, |input, workdir| {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(workdir, text_path(input), false, true)
+            }),
+            "edit" => (ToolPermission::Tool, |input, workdir| {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(workdir, text_path(input), true, true)
+            }),
+            BASH => (ToolPermission::Command, bash::call_effects),
+            name => unreachable!("no effects declaration for standard tool {name}"),
+        };
+    let aliases = (tool.name() == BASH).then_some(("shell", AliasVisibility::Hidden));
+    let effects: EffectsFn = Arc::new(effect);
+    registry.register_resolved_builtin(
+        ResolvedTool::new(tool, permission).with_effects(effects),
+        aliases,
+        "hya/bare",
+        None,
+    );
+}
+
+fn text_path(input: &Value) -> Option<&str> {
+    input.get("path").and_then(Value::as_str)
 }
 
 /// Schema of the `rewrite` tool, for a tool set the kernel loop intercepts it in.

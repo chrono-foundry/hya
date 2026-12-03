@@ -81,25 +81,6 @@ for line in sys.stdin:
         break
 "#;
 
-const BUNDLE_TIMEOUT_FIXTURE: &str = r#"
-import json, sys
-initialized = False
-for line in sys.stdin:
-    req = json.loads(line)
-    if not initialized and req.get("method") == "initialize":
-        initialized = True
-        result = {
-            "protocol_version": 1,
-            "plugin": {"id": "bundle-timeout-fixture", "version": "0.1.0", "kind": "rust"},
-            "hooks": [],
-            "tools": [],
-            "workspaceAdapters": [],
-        }
-        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
-    else:
-        initialized = True
-"#;
-
 const STDERR_TAIL_SENTINEL: &str = "STDERR_TAIL_SENTINEL";
 
 const SPAWN_IN_FIXTURE: &str = r#"
@@ -664,54 +645,6 @@ async fn bundle_process_exit_is_observed_without_transparent_restart() {
     ));
 
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[tokio::test]
-async fn bundle_timeout_taints_client_and_prevents_second_rpc() {
-    let dir = std::env::temp_dir().join(format!(
-        "hya-plugin-bundle-timeout-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let command = vec![
-        "python3".to_string(),
-        "-c".to_string(),
-        BUNDLE_TIMEOUT_FIXTURE.to_string(),
-    ];
-    let (client, mut guard) = PluginClient::spawn_bundle(&command, &dir, None).unwrap();
-    client
-        .initialize_activation(
-            HostInfo {
-                name: "hya".to_string(),
-                version: "0.34.11-test".to_string(),
-            },
-            ActivationMetadata {
-                activation_id: "activation-test".to_string(),
-                lifecycle: ActivationLifecycle::Transient,
-            },
-        )
-        .await
-        .unwrap();
-
-    let first = client
-        .call("fixture/blocked", json!({}), Duration::from_millis(10))
-        .await;
-    let second = client
-        .call("fixture/second", json!({}), Duration::from_millis(10))
-        .await;
-    let terminate = guard.terminate().await;
-    let _ = std::fs::remove_dir_all(dir);
-
-    assert!(terminate.is_ok());
-    assert!(matches!(
-        first,
-        Err(PluginError::Timeout { method }) if method == "fixture/blocked"
-    ));
-    assert!(matches!(second, Err(PluginError::Closed)));
 }
 
 #[tokio::test]

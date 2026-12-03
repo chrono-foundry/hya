@@ -545,6 +545,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
         consume()
         quitGuard.disarm()
         if (result.type === "move") store.setPromptIndex(shown.view.id, result.index)
+        else if (result.type === "subjects") controller.pagePromptMembers(shown.view.id, result.action)
         else {
           if (draft.trim()) {
             // The typed text was the answer: keep it in history, clear the input.
@@ -665,10 +666,12 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
         return
       }
       case "pageUp":
-      case "pageDown":
+      case "pageDown": {
         consume()
-        transcript?.page(action === "pageUp" ? -1 : 1)
+        const direction = action === "pageUp" ? -1 : 1
+        if (!shown?.view.group || value().trim() || !ui.pageApprovalDetails?.(direction)) transcript?.page(direction)
         return
+      }
       case "scrollTop":
         consume()
         transcript?.top()

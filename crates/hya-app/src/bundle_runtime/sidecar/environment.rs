@@ -193,10 +193,12 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                 if !contributions.workspace_adapters.is_empty() {
                     tracing::warn!(agent = %self.stable_agent_id, "ignoring unsupported bundle sidecar workspace adapters");
                 }
+                let adapter = Arc::new(PluginHostAdapter::new(host));
                 let hooks = self
                     .binding
-                    .sidecar_hook_view(&self.stable_agent_id, Arc::new(PluginHostAdapter::new(host)))
-                    .map_err(CoreError::bundle)?;
+                    .sidecar_hook_view(&self.stable_agent_id, adapter.clone())
+                    .map_err(CoreError::bundle)?
+                    .map(|entry| entry.with_chat_params_hook(adapter));
                 Ok(ActivationBindings { tools, hooks })
             },
         ).await?;

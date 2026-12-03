@@ -47,30 +47,47 @@ struct SavedGrants {
 }
 
 impl SavedGrants {
-    fn allows(&self, subject: &ResolvedSubject) -> bool {
-        subject
+    fn allows(&self, subject: &ResolvedSubject, matched: &mut impl FnMut(&str, &str)) -> bool {
+        if subject
             .exact
             .as_ref()
             .is_some_and(|key| self.exact.contains(key))
-            || self
-                .global
-                .grants(subject.action.clone(), &subject.resource)
-            || self
-                .scoped
-                .grants(subject.action.clone(), &subject.resource)
-            || self.allows_approved(subject)
-    }
-
-    fn allows_approved(&self, subject: &ResolvedSubject) -> bool {
-        let (exact, normalized) = self.selectors.split_at(2);
-        if exact
-            .iter()
-            .any(|rules| rules.grants(subject.action.clone(), &subject.resource))
         {
+            matched(
+                "saved",
+                &format!(
+                    "{}({})",
+                    subject.action.as_str(),
+                    subject.resource.pattern()
+                ),
+            );
             return true;
         }
+        if let Some(rule) = self
+            .global
+            .matching_grant(&subject.action, &subject.resource)
+            .or_else(|| {
+                self.scoped
+                    .matching_grant(&subject.action, &subject.resource)
+            })
+            .or_else(|| self.approved(subject))
+        {
+            report_resource_rule("saved", rule, matched);
+            return true;
+        }
+        false
+    }
+
+    fn approved(&self, subject: &ResolvedSubject) -> Option<&crate::Rule> {
+        let (exact, normalized) = self.selectors.split_at(2);
+        if let Some(rule) = exact
+            .iter()
+            .find_map(|rules| rules.matching_grant(&subject.action, &subject.resource))
+        {
+            return Some(rule);
+        }
         if normalized.iter().all(|rules| rules.rules.is_empty()) {
-            return false;
+            return None;
         }
         let selector = match subject.action {
             Action::Bash => subject
@@ -90,14 +107,20 @@ impl SavedGrants {
                 subject.resource.pattern().trim().to_owned(),
             )),
             _ => None,
-        };
-        selector.is_some_and(|(action, pattern)| {
-            normalized
-                .iter()
-                .flat_map(|rules| &rules.rules)
-                .any(|rule| rule.action.as_str() == action && rule.resource_pattern == pattern)
-        })
+        }?;
+        let (action, pattern) = selector;
+        normalized
+            .iter()
+            .flat_map(|rules| &rules.rules)
+            .find(|rule| rule.action.as_str() == action && rule.resource_pattern == pattern)
     }
+}
+
+fn report_resource_rule(tier: &str, rule: &crate::Rule, matched: &mut impl FnMut(&str, &str)) {
+    matched(
+        tier,
+        &format!("{}({})", rule.action.as_str(), rule.resource_pattern),
+    );
 }
 
 impl ResolvedSubject {
@@ -152,51 +175,77 @@ impl CompiledPermissionSnapshot {
     /// discriminants so the ABI plane can enforce them and dispatch asks.
     #[must_use]
     pub(crate) fn decide(&self, subject: &ResolvedSubject) -> Mode {
+        self.decide_with_rules(subject, |_, _| {})
+    }
+
+    pub(super) fn decide_with_rules(
+        &self,
+        subject: &ResolvedSubject,
+        mut matched: impl FnMut(&str, &str),
+    ) -> Mode {
         if self.trust == ProjectTrust::None {
             return Mode::Deny;
         }
         let mode = self.mode;
-        if let Some(decision) = self.policy.decision(mode, &subject.subjects) {
-            if self.grantable(subject, decision)
-                && (self.saved.allows_approved(subject) || self.matches_exact_toml_allow(subject))
-            {
-                return Mode::Allow;
+        if let Some(decision) =
+            self.policy
+                .decision_with_rules(mode, &subject.subjects, &mut matched)
+        {
+            if self.grantable(subject, decision) {
+                if let Some(rule) = self.saved.approved(subject) {
+                    report_resource_rule("saved", rule, &mut matched);
+                    return Mode::Allow;
+                }
+                if let Some(rule) = self.exact_toml_allow(subject) {
+                    matched("allow", &rule.selector);
+                    return Mode::Allow;
+                }
             }
             return self.own_call(subject, decision);
         }
         let fallback = mode.fallback(subject.read_only, subject.file_edit);
-        if fallback == Mode::Allow
-            || self.saved.allows(subject)
-            || (subject.resource_check
-                && self
-                    .resource_rules
-                    .grants(subject.action.clone(), &subject.resource))
-            || subject.subjects.iter().any(|subject| {
-                matches!(&subject.target, Target::Directory { canonical: Some(path), .. }
-                    if self.external_dirs.iter().any(|dir| path.starts_with(dir)))
-            })
-        {
+        if fallback == Mode::Allow || self.saved.allows(subject, &mut matched) {
             return Mode::Allow;
+        }
+        if subject.resource_check
+            && let Some(rule) = self
+                .resource_rules
+                .matching_grant(&subject.action, &subject.resource)
+        {
+            report_resource_rule("resource", rule, &mut matched);
+            return Mode::Allow;
+        }
+        for candidate in &subject.subjects {
+            if let Target::Directory {
+                canonical: Some(path),
+                ..
+            } = &candidate.target
+                && let Some(directory) = self.external_dirs.iter().find(|dir| path.starts_with(dir))
+            {
+                matched("additional_directory", &directory.to_string_lossy());
+                return Mode::Allow;
+            }
         }
         self.own_call(subject, fallback)
     }
 
-    fn matches_exact_toml_allow(&self, subject: &ResolvedSubject) -> bool {
+    fn exact_toml_allow(&self, subject: &ResolvedSubject) -> Option<&ParsedRule> {
         // The configured permission control writes concrete Tool, Skill and
         // MCP grants to the ordinary TOML allow list so the CLI can revoke them.
-        matches!(subject.action, Action::Tool | Action::Skill | Action::Mcp)
-            && self
-                .policy
-                .allow
-                .for_action(&subject.action)
-                .iter()
-                .any(|rule| {
-                    matches!(&rule.pattern, Pattern::Glob(glob) if glob.is_exact())
-                        && subject
-                            .subjects
-                            .iter()
-                            .any(|candidate| rule.matches_subject(candidate))
-                })
+        if !matches!(subject.action, Action::Tool | Action::Skill | Action::Mcp) {
+            return None;
+        }
+        self.policy
+            .allow
+            .for_action(&subject.action)
+            .iter()
+            .find(|rule| {
+                matches!(&rule.pattern, Pattern::Glob(glob) if glob.is_exact())
+                    && subject
+                        .subjects
+                        .iter()
+                        .any(|candidate| rule.matches_subject(candidate))
+            })
     }
 
     pub(super) fn grantable(&self, subject: &ResolvedSubject, decision: Mode) -> bool {
@@ -207,8 +256,12 @@ impl CompiledPermissionSnapshot {
                 && !self.policy.deny.matches(&subject.subjects))
     }
 
-    pub(super) fn bridge_mode(&self, bridge: &ResolvedSubject) -> Mode {
-        match self.decide(bridge) {
+    pub(super) fn bridge_mode(
+        &self,
+        bridge: &ResolvedSubject,
+        matched: impl FnMut(&str, &str),
+    ) -> Mode {
+        match self.decide_with_rules(bridge, matched) {
             Mode::Ask if self.policy.decision(self.mode, &bridge.subjects) != Some(Mode::Ask) => {
                 Mode::Allow
             }

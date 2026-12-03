@@ -116,6 +116,10 @@ mode = "with_tools"   # normal | with_tools | only
 - `with_tools`: offers `code-mode__run` alongside the agent's usual tools.
 - `only`: offers `code-mode__run` as the exclusive tool (with all other tools callable inside scripts via `tools.*`; direct model calls to hidden tools are refused).
 
+The host treats the outer `code-mode__run` call as exclusive. A script can
+dispatch tools from the agent's resource view, use the optional judge, and
+write a trace. Nested calls retain their own permission checks and tool limits.
+
 Configure the optional judge for `models.classify` in the `[tools.code.judge]`
 table in `config.toml`. When that table is omitted, Hya can read a deprecated
 `config.yml` from the Code Mode config directory or the legacy bundle config

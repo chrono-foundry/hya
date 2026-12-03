@@ -18,12 +18,14 @@ use hya_proto::{
     SessionKind, ToolCallId, ToolSchema,
 };
 use hya_provider::ReasoningEffort;
+use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
 use hya_tool::{
     Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
     ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::tool_completion::ToolHookContext;
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
@@ -32,6 +34,65 @@ use crate::category::{apply_agent_model_preference, resolve_configured_agent_mod
 use crate::hooks::HookChain;
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::ToolResultBatch;
+
+/// Reservations shared by the nested calls of one outer invocation.
+#[derive(Default)]
+pub(super) struct NestedEffects {
+    active: std::sync::Mutex<Vec<(ToolCallId, ToolCallEffects)>>,
+    changed: Notify,
+}
+
+impl NestedEffects {
+    async fn reserve(
+        &self,
+        call: ToolCallId,
+        cancel: &CancellationToken,
+        classify: impl Fn() -> ToolCallEffects,
+    ) -> Result<NestedReservation<'_>, ToolError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let changed = self.changed.notified();
+            {
+                let mut active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A previous call may have changed an inode or created a directory.
+                let effects = classify();
+                if !active.iter().any(|(_, held)| held.conflicts_with(&effects)) {
+                    active.push((call, effects));
+                    return Ok(NestedReservation {
+                        effects: self,
+                        call,
+                    });
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = changed => {}
+            }
+        }
+    }
+}
+
+struct NestedReservation<'a> {
+    effects: &'a NestedEffects,
+    call: ToolCallId,
+}
+
+impl Drop for NestedReservation<'_> {
+    fn drop(&mut self) {
+        self.effects
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(call, _)| *call != self.call);
+        self.effects.changed.notify_waiters();
+    }
+}
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -48,7 +109,9 @@ pub(super) struct TurnNestedTools {
     pub(super) external_dirs: Arc<[PathBuf]>,
     pub(super) workspace: super::roots::SessionWorkspace,
     pub(super) activation_hooks: Option<Arc<HookChain>>,
+    pub(super) before_hooks: Option<Arc<HookChain>>,
     pub(super) after_hooks: Option<Arc<HookChain>>,
+    pub(super) effects: NestedEffects,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
     /// Nested observations to commit with the calling tool's result.
@@ -113,11 +176,34 @@ impl NestedTools for TurnNestedTools {
             )));
         }
         self.release_leaf();
-        self.engine
-            .stream_governor
-            .check_leaf(&resolved, self.session, self.depth)
-            .inspect_err(|_| self.overloaded.store(true, Ordering::Relaxed))?;
         let call = ToolCallId::new();
+        let hook_context = ToolHookContext {
+            session: self.session,
+            message: self.message,
+            call,
+            tool: name,
+        };
+        let input = if let Some(hooks) = &self.before_hooks {
+            self.engine
+                .validate_actor_claim(self.actor_claim.as_ref())
+                .await
+                .map_err(core_error)?;
+            let rewritten = tokio::select! {
+                biased;
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                result = hook_context.apply_tool_execute_before_hooks(hooks, input) => result,
+            };
+            if self
+                .activation_hooks
+                .as_ref()
+                .is_some_and(|hooks| !hooks.is_healthy())
+            {
+                return Err(ToolError::Cancelled);
+            }
+            rewritten.map_err(|reason| ToolError::Other(format!("blocked by plugin: {reason}")))?
+        } else {
+            input
+        };
         let permission = self
             .engine
             .tool_call_permission(
@@ -137,17 +223,29 @@ impl NestedTools for TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
-        let capture = Box::pin(file_snapshot::FileCapture::full(
-            resolved.tool.name(),
-            &input,
-            self.binding.workdir(),
-        ))
-        .await;
         let input_for_after = self.after_hooks.as_ref().map(|_| input.clone());
         let mut input = input;
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
-        let result = loop {
+        let (result, capture, _reservation) = loop {
+            let reservation = self
+                .effects
+                .reserve(call, &ctx.cancel, || {
+                    let mut effects = resolved.call_effects(&input, self.binding.workdir());
+                    if effects.effect_class == EffectClass::WorkspaceWrite
+                        && !self.engine.post_write.is_empty()
+                    {
+                        effects.exclusivity = Exclusivity::Exclusive;
+                    }
+                    effects
+                })
+                .await?;
+            let capture = Box::pin(file_snapshot::FileCapture::full(
+                resolved.tool.name(),
+                &input,
+                self.binding.workdir(),
+            ))
+            .await;
             self.engine
                 .validate_actor_claim(self.actor_claim.as_ref())
                 .await
@@ -161,8 +259,10 @@ impl NestedTools for TurnNestedTools {
                 }) => result,
             };
             if let Some(result) = result {
-                break result;
+                break (result, capture, reservation);
             }
+            // Approval can wait for the user. Reacquire and recapture after it.
+            drop(reservation);
             (ctx.permission, generation) =
                 authorize_tool_call(&resolved, &input, &permission, self.message, call, false)
                     .await?;
@@ -204,23 +304,18 @@ impl NestedTools for TurnNestedTools {
             .map_or(Notices::Allowed, |output| resolved.tool.notices(output));
         let replacement = match (self.after_hooks.as_deref(), input_for_after) {
             (Some(hooks), Some(input)) => {
-                ToolHookContext {
-                    session: self.session,
-                    message: self.message,
-                    call,
-                    tool: name,
-                }
-                .apply_tool_execute_after_hooks(
-                    hooks,
-                    &staged_guard,
-                    input,
-                    &result,
-                    time_ms,
-                    // The calling program can discard this output.
-                    false,
-                    &ctx.cancel,
-                )
-                .await
+                hook_context
+                    .apply_tool_execute_after_hooks(
+                        hooks,
+                        &staged_guard,
+                        input,
+                        &result,
+                        time_ms,
+                        // The calling program can discard this output.
+                        false,
+                        &ctx.cancel,
+                    )
+                    .await
             }
             _ => None,
         };
@@ -552,25 +647,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn run_agent_blocks_private_agents_for_all_scope_callers() {
+    async fn nested_fixture(
+        dir: &std::path::Path,
+        tools: ToolRegistry,
+        permission: PermissionPlane,
+        provider: FakeProvider,
+    ) -> TurnNestedTools {
         let store = SessionStore::connect_memory().await.unwrap();
-        let provider = FakeProvider::scripted(vec![
-            FakeStep::Text("CHILD_OK".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]);
         let router = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-        let tools = ToolRegistry::default();
-        tools
-            .register_with_permission(Arc::new(DummyTaskTool), ToolPermission::Task)
-            .unwrap();
         let runtime = crate::test_support::runtime(tools);
-        let permission = PermissionPlane::new(PermissionRules::new(vec![hya_tool::Rule {
-            action: Action::Task,
-            resource_pattern: "*".to_string(),
-            mode: hya_tool::Mode::Allow,
-        }]))
-        .0;
         let engine = Arc::new(SessionEngine::new(
             store,
             router,
@@ -578,8 +663,6 @@ mod tests {
             permission.clone(),
             crate::EventBus::default(),
         ));
-        let dir = std::env::temp_dir().join(format!("hya-nested-private-{}", SessionId::new()));
-        std::fs::create_dir_all(&dir).unwrap();
         let session = engine
             .create(CreateSession {
                 parent: None,
@@ -591,12 +674,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let binding = runtime.bind_turn(&dir).unwrap();
+        let binding = runtime.bind_turn(dir).unwrap();
         let policy = engine
             .agent_resource_policy_for_binding(&binding, "hya-main")
             .unwrap();
         let resources = binding.compile_agent_resources(&policy).unwrap();
-        let nested = TurnNestedTools {
+        TurnNestedTools {
             engine: Arc::clone(&engine),
             binding,
             resources,
@@ -609,20 +692,171 @@ mod tests {
             actor_claim: None,
             external_dirs: Arc::from([]),
             workspace: super::super::roots::SessionWorkspace {
-                roots: vec![dir.clone()],
+                roots: vec![dir.to_owned()],
                 grant_scope: hya_tool::GrantScope::Session(session),
             },
             activation_hooks: None,
+            before_hooks: None,
             after_hooks: None,
+            effects: NestedEffects::default(),
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),
             base: ToolCtx::new(
-                dir.clone(),
+                dir.to_owned(),
                 permission,
                 tokio_util::sync::CancellationToken::new(),
             ),
             visibility: crate::hooks::ToolVisibilityOutcome::Preserve,
+        }
+    }
+
+    struct BlockingTool {
+        first_entered: Notify,
+        second_entered: Notify,
+        release_first: Notify,
+    }
+
+    #[async_trait]
+    impl Tool for BlockingTool {
+        fn name(&self) -> &str {
+            "probe_effects"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new(self.name()),
+                description: "probe nested tool execution".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+            }
+        }
+
+        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            if input["write"] == true {
+                std::fs::write(
+                    ctx.workdir.join(input["path"].as_str().unwrap()),
+                    b"updated",
+                )?;
+            }
+            if input["first"] == true {
+                self.first_entered.notify_one();
+                self.release_first.notified().await;
+            } else {
+                self.second_entered.notify_one();
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_dispatch_serializes_inode_aliases_and_admits_disjoint_reads() {
+        use hya_tool::{Mode, ResolvedTool, Rule};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real"), "data").unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("alias")).unwrap();
+        let probe = Arc::new(BlockingTool {
+            first_entered: Notify::new(),
+            second_entered: Notify::new(),
+            release_first: Notify::new(),
+        });
+        let tools = ToolRegistry::default();
+        tools
+            .register_resolved(
+                ResolvedTool::new(probe.clone(), ToolPermission::ReadOnly).with_effects(Arc::new(
+                    |input, workdir| {
+                        let write = input["write"] == true;
+                        let class = if write {
+                            EffectClass::WorkspaceWrite
+                        } else {
+                            EffectClass::ReadOnly
+                        };
+                        ToolCallEffects::new(class, Exclusivity::Concurrent).with_path(
+                            workdir,
+                            input["path"].as_str(),
+                            !write,
+                            write,
+                        )
+                    },
+                )),
+                &[],
+                None,
+            )
+            .unwrap();
+        let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+            Action::custom("tool"),
+            "*",
+            Mode::Allow,
+        )]))
+        .0;
+        let nested = nested_fixture(
+            dir.path(),
+            tools,
+            permission,
+            FakeProvider::scripted(vec![]),
+        )
+        .await;
+        let run_pair = |write, second_path| {
+            let nested = &nested;
+            let probe = &probe;
+            async move {
+                let first = nested.call(
+                    "probe_effects",
+                    json!({"first":true,"write":write,"path":"real"}),
+                );
+                let second = async {
+                    probe.first_entered.notified().await;
+                    nested
+                        .call("probe_effects", json!({"write":write,"path":second_path}))
+                        .await
+                };
+                let observe = async {
+                    let admission = if write {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    let overlapped =
+                        tokio::time::timeout(admission, probe.second_entered.notified())
+                            .await
+                            .is_ok();
+                    probe.release_first.notify_one();
+                    assert_eq!(overlapped, !write);
+                };
+                let (first, second, ()) = tokio::join!(first, second, observe);
+                first.unwrap();
+                second.unwrap();
+                if write {
+                    probe.second_entered.notified().await;
+                }
+            }
         };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            run_pair(true, "alias").await;
+            run_pair(false, "other").await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_agent_blocks_private_agents_for_all_scope_callers() {
+        let provider = FakeProvider::scripted(vec![
+            FakeStep::Text("CHILD_OK".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]);
+        let tools = ToolRegistry::default();
+        tools
+            .register_with_permission(Arc::new(DummyTaskTool), ToolPermission::Task)
+            .unwrap();
+        let permission = PermissionPlane::new(PermissionRules::new(vec![hya_tool::Rule {
+            action: Action::Task,
+            resource_pattern: "*".to_string(),
+            mode: hya_tool::Mode::Allow,
+        }]))
+        .0;
+        let dir = tempfile::tempdir().unwrap();
+        let nested = nested_fixture(dir.path(), tools, permission, provider).await;
 
         // `hya-main` has `CallerScope::All`, so private system agent `hya-title` must be refused.
         let denied = nested
@@ -655,7 +889,5 @@ mod tests {
             .expect("non-private agent should run");
         assert_eq!(allowed.status, "done");
         assert_eq!(allowed.report, "CHILD_OK");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -123,7 +123,7 @@ import { createBundlesController } from "./bundles"
 import { createModeSwitcher } from "./modes"
 import { setExtensionTrust } from "../commands/native"
 import { createProviderController } from "./providers"
-import { answerPrompt } from "./prompts"
+import { answerPrompt, pagePromptMembers } from "./prompts"
 import { revertReadOnlyStatus as readOnlyStatus, createRevertController } from "./revert"
 import { createRulesController } from "./rules"
 import { createSkillsController } from "./skills"
@@ -288,8 +288,9 @@ export function createController({ client, store, directory, remote: startedRemo
       sendNotification(outcome.ok ? "turnFinished" : "turnFailed", outcome.ok ? (store.state.selected?.title ?? "") : outcome.detail)
     },
   })
+  const rules = createRulesController({ store, client })
   const subscriptions = createSubscriptions({
-    store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession,
+    store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: rules.grantsChanged,
   })
   const { refreshMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
   const modes = createModeSwitcher({
@@ -810,7 +811,6 @@ export function createController({ client, store, directory, remote: startedRemo
     }
   }
 
-  const rules = createRulesController({ store, client })
   const reloader = createReloader({
     store, client, structure, preferencesPath, refreshExtensions, reloadTui,
     readSkills: () => readSkills(),
@@ -1324,6 +1324,7 @@ export function createController({ client, store, directory, remote: startedRemo
     /** Ctrl+D: quit and leave the session running; in a WebUI tab only a notice (commands/native.ts `toBackground`). */
     toBackground: () => toBackground({ store, client, actions }),
     answer,
+    pagePromptMembers: (id: string, action: "toggle" | "next") => void pagePromptMembers({ store, client }, id, action),
     findFiles,
     fileExists,
     /** The composer's chip table (composer/chips.ts). */

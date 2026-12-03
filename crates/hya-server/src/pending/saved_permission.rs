@@ -148,7 +148,7 @@ pub(crate) fn saved_row(remember: &RememberScope) -> Option<(String, String)> {
     }
 }
 
-/// Rule forms whose exact semantics require SQLite even with a TOML control.
+/// Global or Project scope for a standalone grouped approval.
 fn saved_project(remember: &RememberScope) -> String {
     saved_row(remember).map_or_else(|| GLOBAL_PROJECT.to_owned(), |(project, _)| project)
 }
@@ -414,6 +414,67 @@ mod tests {
             .await,
             "another session asks again"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_sqlite_rows_keep_their_single_call_decisions_in_compiled_snapshots() {
+        use hya_tool::{Invocation, Mode, PermissionPolicy, PermissionRuleSpec};
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (plane, requests, _owner) = bridge(&store);
+        for (id, project_id, action, resource) in [
+            ("psv_command", "global", "bash", "git status"),
+            (
+                "psv_project_web",
+                "prj_a",
+                "webfetch",
+                "https://example.test/docs",
+            ),
+        ] {
+            store
+                .save_permission(&SavedPermission {
+                    id: id.into(),
+                    project_id: project_id.into(),
+                    action: action.into(),
+                    resource: resource.into(),
+                    time_created_ms: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(requests.restore_saved(&plane, false).await.unwrap(), 2);
+        let plane = plane.with_policy(
+            PermissionPolicy::compile(PermissionRuleSpec {
+                deny: vec!["Bash(git push *)".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let invocation = |url: &str| {
+            Invocation::tool("webfetch", Mode::Ask)
+                .with_resource(Action::WebFetch, Resource::Url(url.into()))
+        };
+        for (project_id, web) in [("prj_a", Mode::Allow), ("prj_b", Mode::Ask)] {
+            let compiled = plane
+                .with_permission_workdir(std::env::current_dir().unwrap())
+                .for_session(SessionId::new())
+                .with_grant_scope(project(project_id))
+                .compile_for_session(&[], &[], |mode| (0, mode, None), |_| None);
+            let (_, snapshot) = compiled();
+            for (call, expected) in [
+                (Invocation::command("bash", "git status"), Mode::Allow),
+                (Invocation::command("bash", "git status --short"), Mode::Ask),
+                (Invocation::command("bash", "git push origin"), Mode::Deny),
+                (invocation("https://example.test/docs"), web),
+                (invocation("https://example.test/other"), Mode::Ask),
+            ] {
+                assert_eq!(
+                    snapshot.evaluate_invocation(&call).mode,
+                    expected,
+                    "{project_id}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -6,10 +6,10 @@
 //! the turn owns reaches a terminal status (a resident whose `task` call
 //! already returned outlives the turn; see [`open_turn_terminal_events`]). A process that died mid-turn breaks that
 //! invariant in its log; the next runtime owner repairs it here before any
-//! turn runs. The `open_assistant_message` index (maintained on append) names
-//! the sessions to repair, so the pass costs O(sessions left mid-turn), not a
-//! replay of every log.
+//! turn runs. `open_assistant_message` and the temporary-grant partial
+//! indexes identify candidates without scanning historical event rows.
 
+use hya_proto::permission::{PermissionGrantScope, PermissionRevocation};
 use hya_proto::{
     Envelope, Event, FinishCause, FinishReason, OwnerRunId, PartProjection, Projection, Role,
     SessionId, ToolPartState,
@@ -62,6 +62,7 @@ pub fn open_turn_terminal_events(
                     call: *call,
                     message_text: reason.to_string(),
                     value: Some(serde_json::json!({ "code": code })),
+                    authorization: None,
                 });
             }
         }
@@ -76,6 +77,26 @@ pub fn open_turn_terminal_events(
     }
     events
 }
+
+// Keep the predicates on each table in sync with migration 0006; the
+// positive sequence range visits only persisted rows in the partial index.
+const RECOVERY_SESSIONS: &str = r#"
+    SELECT session_id FROM open_assistant_message
+    UNION
+    SELECT grant_row.session_id FROM event_log grant_row INDEXED BY idx_event_log_temporary_grant_issue
+    WHERE grant_row.seq > 0
+      AND grant_row.payload GLOB '{"type":"permission_grant_issued",*'
+      AND json_extract(grant_row.payload, '$.grant.scope') IN ('call', 'step', 'turn')
+      AND NOT EXISTS (
+          SELECT 1 FROM event_log terminal INDEXED BY idx_event_log_permission_grant_end
+          WHERE terminal.session_id = grant_row.session_id AND terminal.seq > grant_row.seq
+            AND ((terminal.payload GLOB '{"type":"message_finished",*'
+                   AND json_extract(terminal.payload, '$.role') = 'assistant')
+                 OR terminal.payload GLOB '{"type":"permission_grant_revoked",*')
+            AND (terminal.payload GLOB '{"type":"message_finished",*'
+                 OR json_extract(terminal.payload, '$.grant.id')
+                    = json_extract(grant_row.payload, '$.grant.id'))
+      )"#;
 
 impl SessionStore {
     /// Startup crash recovery: close every assistant turn a dead process left
@@ -93,7 +114,7 @@ impl SessionStore {
         owner: OwnerRunId,
     ) -> Result<InterruptedTurnRecovery, StoreError> {
         self.require_runtime_owner(owner)?;
-        let keys = sqlx::query("SELECT DISTINCT session_id FROM open_assistant_message")
+        let keys = sqlx::query(RECOVERY_SESSIONS)
             .fetch_all(self.read_pool_checked()?)
             .await?
             .into_iter()
@@ -150,6 +171,26 @@ impl SessionStore {
             .any(|message| message.role == Role::Assistant && message.finish.is_none());
         let events = if has_open_message {
             open_turn_terminal_events(session, &projection, reason, code, Some(cause))
+        } else if cause == FinishCause::Interrupted {
+            projection
+                .session
+                .active_grants
+                .values()
+                .filter(|grant| {
+                    matches!(
+                        grant.scope,
+                        PermissionGrantScope::Call
+                            | PermissionGrantScope::Step
+                            | PermissionGrantScope::Turn
+                    )
+                })
+                .cloned()
+                .map(|grant| Event::PermissionGrantRevoked {
+                    session,
+                    grant,
+                    reason: PermissionRevocation::Expired,
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -165,5 +206,38 @@ impl SessionStore {
             .await?;
         tx.commit().await?;
         Ok(envelopes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn permission_recovery_searches_partial_indexes() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {RECOVERY_SESSIONS}"))
+            .fetch_all(store.read_pool_checked().unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("{plan}");
+        assert!(
+            plan.contains("SEARCH grant_row USING INDEX idx_event_log_temporary_grant_issue"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("SEARCH terminal USING INDEX idx_event_log_permission_grant_end"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN grant_row") && !plan.contains("SCAN terminal"),
+            "{plan}"
+        );
     }
 }

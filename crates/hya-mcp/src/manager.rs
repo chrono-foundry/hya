@@ -13,6 +13,8 @@ use crate::client::{ChildGuard, DEFAULT_CALL_TIMEOUT, McpClient, McpError};
 use crate::protocol::ToolsListResult;
 use crate::resource::{ResourceMap, load as load_resources};
 
+use hya_tool::effects::EffectSelector;
+
 /// User/config entry for one named MCP server (from `mcp:` in hya config).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +65,9 @@ pub enum McpStatus {
     },
 }
 
+/// A tool with the scheduling metadata advertised by its server.
+pub type McpToolExport = (Arc<dyn Tool>, Option<EffectSelector>);
+
 /// One connected MCP server: live client (stdio child or HTTP), namespaced
 /// tools, and best-effort resources.
 ///
@@ -72,7 +77,7 @@ pub struct PreparedMcpServer {
     name: String,
     _client: McpClient,
     _guard: Option<ChildGuard>,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<McpToolExport>,
     resources: ResourceMap,
 }
 
@@ -101,7 +106,13 @@ impl PreparedMcpServer {
     /// Namespaced tools registered from this server's `tools/list`.
     #[must_use]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.clone()
+        self.tools.iter().map(|(tool, _)| tool.clone()).collect()
+    }
+
+    /// Namespaced tools with their optional scheduling declarations.
+    #[must_use]
+    pub fn tools_with_effects(&self) -> &[McpToolExport] {
+        &self.tools
     }
 
     /// Best-effort `resources/list` map keyed `sanitized_server:sanitized_name`.
@@ -198,7 +209,10 @@ async fn prepare_connected(
     let tools = listed
         .tools
         .into_iter()
-        .filter_map(|tool| McpTool::try_new(&name, tool, client.clone(), timeout))
+        .filter_map(|tool| {
+            let effects = tool.effect_selector();
+            McpTool::try_new(&name, tool, client.clone(), timeout).map(|tool| (tool, effects))
+        })
         .collect();
     let resources = load_resources(&client, &name, timeout).await;
     Ok(PreparedMcpServer {

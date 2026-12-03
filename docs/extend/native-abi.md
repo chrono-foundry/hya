@@ -576,10 +576,21 @@ pub struct ExtensionPlanes {
 ## ABI identity, independent versioning, and source SDK
 
 The Native Runtime ABI evolves on its own SemVer track (`abi_version` in
-`versions.toml` and `hya_runtime_abi::ABI_SEMVER`, currently `2.0.0`),
+`versions.toml` and `hya_runtime_abi::ABI_SEMVER`, currently `2.1.0`),
 decoupled from the `hya` host release version. The four ABI boundary crates
 (`hya-proto`, `hya-provider`, `hya-runtime-abi`, `hya-tool`) declare
 `version-reference = "abi"`.
+
+ABI 2.1.0 adds `Event::PermissionBatchDecided`,
+`Event::PermissionGrantIssued`, `Event::PermissionGrantRevoked`, and
+`Event::PermissionGrantBudgetChanged`. Tool results and errors can carry final
+authorization, and `SessionProjection` exposes `pending_groups` and
+`active_grants`.
+Native bundles can match the events in their observer or projection reducer
+and use request ordinals and grant IDs to resolve audit attribution. The
+payload schemas and expiry rules are defined in
+[Permission decisions and grant audit](../architecture/events-and-storage.md#permission-decisions-and-grant-audit).
+Rebuild native bundles against the 2.1.0 SDK to load them on a 2.1.0 host.
 
 - **Contract lockfile (`abi-contract.lock`):** Records `abi_version`,
   `abi_semver`, the pinned `rust-toolchain.toml` channel,

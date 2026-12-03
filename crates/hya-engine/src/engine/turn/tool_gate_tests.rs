@@ -654,11 +654,23 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
         vec![FakeStep::Text("done".into())],
     ]);
     let tools = hya_tool::ToolRegistry::default();
+    let effect_inputs = Arc::new(Mutex::new(Vec::new()));
+    let recorded = effect_inputs.clone();
     tools
-        .register(Arc::new(hya_tool::NamedTool::new(
-            "edit",
-            Arc::new(ProbeTool),
-        )))
+        .register_resolved(
+            hya_tool::ResolvedTool::new(
+                Arc::new(hya_tool::NamedTool::new("edit", Arc::new(ProbeTool))),
+                hya_tool::ToolPermission::Tool,
+            )
+            .with_effects(Arc::new(move |input, workdir| {
+                recorded.lock().unwrap().push(input.clone());
+                use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(workdir, input["path"].as_str(), true, true)
+            })),
+            &[],
+            None,
+        )
         .unwrap();
     let (plane, mut asks) = PermissionPlane::new(PermissionRules::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -683,6 +695,7 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
     let approvals = async {
         let edit = asks.recv().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [before, vetoed]);
+        assert_eq!(*effect_inputs.lock().unwrap(), [json!({"path": path})]);
         assert_eq!(edit.action, Action::Edit);
         assert_eq!(edit.resource, Resource::Path(path.clone()));
         let id = edit.call_id;

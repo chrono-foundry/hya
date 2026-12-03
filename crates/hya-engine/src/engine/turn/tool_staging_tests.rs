@@ -13,7 +13,10 @@ use hya_runtime_abi::{
     HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult,
 };
-use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError};
+use hya_tool::effects::ToolCallEffects;
+use hya_tool::{
+    PermissionPlane, PermissionRules, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
@@ -129,7 +132,15 @@ async fn probe_engine(
         cross_target: OnceLock::new(),
     });
     let tools = hya_tool::ToolRegistry::default();
-    tools.register(Arc::clone(&probe) as Arc<dyn Tool>).unwrap();
+    // Each probe only stages its own operation's records during its body.
+    tools
+        .register_resolved(
+            ResolvedTool::new(probe.clone(), ToolPermission::Tool)
+                .with_effects(Arc::new(|_, _| ToolCallEffects::read_only())),
+            &[],
+            None,
+        )
+        .unwrap();
     if let Some(config) = config {
         tools.register(Arc::new(CodeModeTool::new(config))).unwrap();
     }
@@ -393,6 +404,137 @@ async fn code_mode_overlaps_nested_calls_with_distinct_operations_and_after_hook
     assert!(log.iter().any(|env| matches!(&env.event,
         Event::Extension { bundle, kind, payload, .. }
         if bundle == BUNDLE && kind == "ack" && payload["call"] == json!(parent))));
+}
+
+#[tokio::test]
+async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
+    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+
+    struct BeforeHook;
+
+    #[async_trait]
+    impl NativeHook for BeforeHook {
+        fn id(&self) -> &str {
+            "nested-before"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ToolExecuteBefore]
+        }
+
+        async fn tool_execute_before(
+            &self,
+            input: NativeToolBeforeInput,
+        ) -> Result<NativeToolBeforeOutcome, HostError> {
+            Ok(if input.tool != "echo_input" {
+                NativeToolBeforeOutcome::Continue { input: input.input }
+            } else if input.input["path"] == "veto" {
+                NativeToolBeforeOutcome::Veto {
+                    reason: "nested veto".into(),
+                }
+            } else {
+                NativeToolBeforeOutcome::Continue {
+                    input: json!({"path": "rewritten"}),
+                }
+            })
+        }
+    }
+
+    struct Echo(Arc<Mutex<Vec<Value>>>);
+
+    #[async_trait]
+    impl Tool for Echo {
+        fn name(&self) -> &str {
+            "echo_input"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name().into(),
+                description: "Echo effective input".into(),
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+                output_schema: None,
+            }
+        }
+
+        async fn execute(&self, _: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            self.0.lock().unwrap().push(input.clone());
+            Ok(input)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let classified = Arc::new(Mutex::new(Vec::new()));
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let seen = classified.clone();
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register_resolved(
+            ResolvedTool::new(Arc::new(Echo(executed.clone())), ToolPermission::ReadOnly)
+                .with_effects(Arc::new(move |input, workdir| {
+                    seen.lock().unwrap().push(input.clone());
+                    ToolCallEffects::read_only().with_path(
+                        workdir,
+                        input["path"].as_str(),
+                        true,
+                        false,
+                    )
+                })),
+            &[],
+            None,
+        )
+        .unwrap();
+    hya_code_mode::register(
+        &tools,
+        Arc::new(CodeModeTool::new(CodeModeConfig {
+            config_dir: dir.path().into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![FakeStep::ToolCall {
+            name: "code-mode__run".into(),
+            input: json!({"script": r#"
+                const rewritten = await tools.echo_input({path:"original"});
+                try {
+                    await tools.echo_input({path:"veto"});
+                    return "unexpected success";
+                } catch (error) {
+                    return {rewritten, veto: String(error)};
+                }
+            "#}),
+        }],
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let engine = SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        PermissionPlane::new(PermissionRules::default()).0,
+        EventBus::default(),
+    )
+    .with_hooks(Arc::new(BeforeHook));
+    let (session, agent) = root_session(&engine, "build").await;
+    engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(*classified.lock().unwrap(), [json!({"path":"rewritten"})]);
+    assert_eq!(*executed.lock().unwrap(), [json!({"path":"rewritten"})]);
+    let log = engine.replay(session).await.unwrap();
+    assert!(log.iter().any(
+        |entry| matches!(&entry.event, Event::ToolResult { output, .. }
+        if output.to_string().contains("nested veto"))
+    ));
 }
 
 struct PauseAfterStaging {

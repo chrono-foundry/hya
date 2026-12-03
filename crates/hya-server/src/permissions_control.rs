@@ -46,6 +46,15 @@ pub trait PermissionsControl: Send + Sync {
         pattern: &str,
     ) -> Result<(), String>;
 
+    /// Save a grouped selector with its original matching semantics.
+    async fn add_remembered_grant(
+        &self,
+        project_root: Option<&Path>,
+        action: Action,
+        rule: &str,
+        pattern: &str,
+    ) -> Result<(), String>;
+
     /// Remove a rule by ID and refresh live policy slots.
     async fn delete_rule(&self, id: &str) -> Result<bool, String>;
 }

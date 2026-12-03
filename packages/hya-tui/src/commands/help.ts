@@ -129,6 +129,9 @@ function composerRows(): HelpRow[] {
 const promptRows: HelpRow[] = [
   { group: "Prompts", keys: "Project Trust: Up / Down, Enter, Esc", description: "Choose Trust All or Limited to save in permissions.toml. Do not trust or Esc declines this opening. /trust none saves a block." },
   { group: "Prompts", keys: "1 / 2 / 3", description: "Permission prompt, input empty: allow once / always allow / deny" },
+  { group: "Prompts", keys: "1–6", description: "Grouped approval: step / turn / session / always (when offered) / deny / review individually" },
+  { group: "Prompts", keys: "PgUp / PgDn", description: "Grouped approval: scroll long patterns and subjects" },
+  { group: "Prompts", keys: "Space / x", description: "Grouped approval: toggle subjects / advance to the next page" },
   { group: "Prompts", keys: "1-9", description: "Question prompt, input empty: pick that option" },
   { group: "Prompts", keys: "Up / Down, Enter", description: "Move the highlighted option, choose it" },
   { group: "Prompts", keys: "text + Enter", description: "Question prompt: answer with the typed text" },

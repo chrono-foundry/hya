@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use hya_bundle::{
-    AgentRole, ApiMethod, ApiScope, BundleError, BundleIdentity, BundleToolPlane, CliCommand,
-    HandoffPolicy, ModelPolicy, ResourceView,
+    AgentRole, ApiMethod, ApiScope, BundleError, BundleIdentity, BundleToolPlane, ChatParamsScope,
+    CliCommand, HandoffPolicy, ModelPolicy, ResourceView,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -383,6 +383,9 @@ pub(crate) struct SourceToolDescriptor {
     #[allow(dead_code)]
     #[serde(default)]
     pub permission: Option<SourceToolPermission>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<hya_tool::effects::EffectSelector>,
     #[serde(default)]
     pub aliases: Vec<SourceToolDescriptorAlias>,
     #[allow(dead_code)]
@@ -470,6 +473,8 @@ pub(crate) struct SourceHookEntry {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourceHooksDescriptor {
+    #[serde(default)]
+    pub chat_params_scope: Option<ChatParamsScope>,
     #[serde(default)]
     pub schema_version: Option<u32>,
     pub hooks: Vec<SourceHookEntry>,

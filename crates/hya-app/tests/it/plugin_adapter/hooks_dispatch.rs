@@ -9,10 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_app::plugin_adapter::PluginHostAdapter;
 use hya_engine::hooks::{
-    NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput, NativeTextCompleteInput,
-    NativeToolBeforeInput, NativeToolBeforeOutcome,
+    ChatParamsContext, ChatParamsHook, ChatParamsState, NativeCommandBeforeInput,
+    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
+    NativeCompactionDecision, NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput,
+    NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
@@ -77,8 +77,10 @@ for line in sys.stdin:
             req["model"] = "evil/model"
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "poison"}}), flush=True)
         else:
-            req["model"] = "routed/" + p["agent"] + "/" + p["root_session"]
-            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": "continue", "request": req}}), flush=True)
+            model = "routed/" + p["agent"] + "/" + p["root_session"]
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": "continue", "request": {
+                  **req, "model": model, "messages": [], "tools": []
+              }}}), flush=True)
     elif method == "hook/compaction.before":
         if p["messagesTokenEstimate"] == 999:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "poison"}}), flush=True)
@@ -152,29 +154,31 @@ for line in sys.stdin:
     assert!(text.starts_with("draft ["));
 
     // chat.params lineage rewrite + JSON-RPC error fail-open.
-    let params = adapter
-        .chat_params(NativeChatParamsInput {
-            session,
-            root_session: root,
-            agent: Some(AgentName::new("explore")),
-            message: MessageId::new(),
-            params: hya_engine::chat_params_value(&wire_request("fake/model")),
-        })
-        .await
-        .unwrap();
-    assert_eq!(params["model"], format!("routed/explore/{root}"));
-
-    let params = adapter
-        .chat_params(NativeChatParamsInput {
-            session,
-            root_session: root,
-            agent: None,
-            message: MessageId::new(),
-            params: hya_engine::chat_params_value(&wire_request("fail/model")),
-        })
-        .await
-        .unwrap();
-    assert_eq!(params["model"], "fail/model");
+    for (model, agent, expected) in [
+        (
+            "fake/model",
+            Some(AgentName::new("explore")),
+            format!("routed/explore/{root}"),
+        ),
+        ("fail/model", None, "fail/model".into()),
+    ] {
+        let mut request = wire_request(model);
+        adapter
+            .patch_chat_params(
+                &ChatParamsContext {
+                    session,
+                    root_session: root,
+                    agent,
+                    message: MessageId::new(),
+                },
+                &mut ChatParamsState {
+                    request: &mut request,
+                    top_p: None,
+                },
+            )
+            .await;
+        assert_eq!(request.model.as_str(), expected);
+    }
 
     // compaction.before replace + JSON-RPC error fail-open to Proceed.
     assert_eq!(
@@ -408,7 +412,17 @@ for line in sys.stdin:
 
     let mut original = wire_request("test-model");
     original.temperature = Some(0.5);
-    let (guard_out, enrich_out) = tokio::join!(
+    let context = ChatParamsContext {
+        session: SessionId::new(),
+        root_session: SessionId::new(),
+        agent: None,
+        message: MessageId::new(),
+    };
+    let mut state = ChatParamsState {
+        request: &mut original,
+        top_p: None,
+    };
+    let (guard_out, ()) = tokio::join!(
         guard_adapter.tool_execute_before(NativeToolBeforeInput {
             session: SessionId::new(),
             message: MessageId::new(),
@@ -416,13 +430,7 @@ for line in sys.stdin:
             tool: "shell".into(),
             input: json!({"command": "rm -rf /"}),
         }),
-        enrich_adapter.chat_params(NativeChatParamsInput {
-            session: SessionId::new(),
-            root_session: SessionId::new(),
-            agent: None,
-            message: MessageId::new(),
-            params: hya_engine::chat_params_value(&original),
-        }),
+        enrich_adapter.patch_chat_params(&context, &mut state),
     );
 
     match guard_out.unwrap() {
@@ -436,9 +444,8 @@ for line in sys.stdin:
             panic!("safe guard timeout must veto, not continue");
         }
     }
-    let params = enrich_out.unwrap();
-    assert_eq!(params["temperature"], 0.5);
-    assert_eq!(params["model"], "test-model");
+    assert_eq!(original.temperature, Some(0.5));
+    assert_eq!(original.model.as_str(), "test-model");
 }
 
 /// A native hook and a JS (plugin host) hook on the same point share one

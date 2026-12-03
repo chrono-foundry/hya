@@ -139,3 +139,193 @@ fn config_resolves_and_validates_the_profile_permissions_file() -> anyhow::Resul
     );
     Ok(())
 }
+
+#[test]
+fn show_without_session_preserves_legacy_output() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let expected = serde_json::json!({
+        "default_mode": "default",
+        "bypass_ignores_deny": false,
+        "allow": [],
+        "ask": [],
+        "deny": [],
+        "additional_directories": [],
+        "trust": "limited",
+    });
+    assert_eq!(
+        json(home.path(), &["permissions", "show", "--json"])?,
+        expected
+    );
+    let human = success(home.path(), &["permissions", "show"])?;
+    let expected_human = "default_mode = \"default\"\nbypass_ignores_deny = false\n\
+        allow = []\nask = []\ndeny = []\nadditional_directories = []\ntrust = \"limited\"\n";
+    assert_eq!(String::from_utf8(human.stdout)?, expected_human);
+    Ok(())
+}
+
+#[tokio::test]
+async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::common::TestResult {
+    use hya_proto::permission::{
+        PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
+    };
+    use hya_proto::{AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind};
+    use hya_store::SessionStore;
+
+    let home = tempfile::tempdir()?;
+    let db = home.path().join("hya.db");
+    let db = db.to_str().ok_or("non-UTF-8 test database path")?;
+    let session = SessionId::new();
+    let first_id = PermissionRequestId::new();
+    let pattern = "git status *";
+    {
+        let store = SessionStore::connect(db).await?;
+        store
+            .append_event(
+                session,
+                &Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: AgentName::new("hya-bare"),
+                    model: ModelRef::new("hya/offline"),
+                    workdir: home.path().display().to_string(),
+                    project: None,
+                    kind: SessionKind::Project,
+                },
+            )
+            .await?;
+        let grants = (0..105).map(|n| Event::PermissionGrantIssued {
+            session,
+            grant: PermissionGrant {
+                id: if n == 0 {
+                    first_id
+                } else {
+                    PermissionRequestId::new()
+                }
+                .to_string(),
+                source: PermissionSource::User,
+                scope: PermissionGrantScope::Session,
+                pattern: pattern.into(),
+                snapshot_generation: 7,
+                binding: Some(PermissionGrantBinding {
+                    selector: serde_json::json!({
+                        "tool": "Bash", "pattern": pattern, "effect": "process_exec",
+                        "shell_prefix": true, "operation": null, "directory": null,
+                    }),
+                    roots: vec![],
+                    project: None,
+                }),
+                budget: Some(10),
+            },
+        });
+        store.append_events(session, grants.collect()).await?;
+        store
+            .append_event(
+                session,
+                &Event::PermissionGrantBudgetChanged {
+                    session,
+                    id: first_id.to_string(),
+                    budget: 4,
+                },
+            )
+            .await?;
+    }
+
+    let session = session.to_string();
+    let base = json(home.path(), &["permissions", "show", "--db", db, "--json"])?;
+    let show = |extra: &[&str]| -> anyhow::Result<Vec<Value>> {
+        let args = [
+            &[
+                "permissions",
+                "show",
+                "--json",
+                "--session",
+                &session,
+                "--db",
+                db,
+            ][..],
+            extra,
+        ]
+        .concat();
+        let mut output = json(home.path(), &args)?;
+        let grants = output
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected object"))?
+            .remove("active_grants")
+            .ok_or_else(|| anyhow::anyhow!("missing active grants"))?;
+        assert_eq!(output, base);
+        Ok(serde_json::from_value(grants)?)
+    };
+    let expected = |id: String| {
+        serde_json::json!({
+            "id": id, "session": session, "tool_or_effect": "Bash", "pattern": pattern,
+            "scope": "session", "remaining_budget": 4,
+        })
+    };
+    let offline = show(&[])?;
+    assert_eq!(offline.len(), 105);
+    assert!(offline.contains(&expected(first_id.to_string())));
+    let human = success(
+        home.path(),
+        &["permissions", "show", "--session", &session, "--db", db],
+    )?;
+    assert!(String::from_utf8(human.stdout)?.contains("active_grants = [{"));
+
+    let mut cmd = Command::new(crate::common::hya_bin());
+    cmd.current_dir(home.path())
+        .env_clear()
+        .env("HYA_HOME", home.path())
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
+        .args([
+            "--db",
+            db,
+            "--bare",
+            "--pure",
+            "--model",
+            "hya/offline",
+            "server",
+            "run",
+            "--bind",
+            "127.0.0.1:0",
+        ]);
+    let discovery = hya_store::database_paths(db)?
+        .ok_or("expected discovery path")?
+        .discovery;
+    let mut server =
+        crate::common::ForegroundServer::start(cmd, "hya server listening on ", Some(&discovery))?;
+    let live = show(&[])?;
+    assert_eq!(live.len(), 105);
+    let live_id = (first_id.as_uuid().as_u128() as u64).to_string();
+    assert!(live.contains(&expected(live_id.clone())));
+    assert_eq!(show(&["--backend", &server.url])?, live);
+    let plain_db = home.path().join("plain.txt");
+    std::fs::write(&plain_db, "not a SQLite database")?;
+    let url = server.url.clone();
+    let explicit = [
+        "permissions",
+        "show",
+        "--json",
+        "--session",
+        &session,
+        "--backend",
+        &url,
+        "--db",
+        plain_db.to_str().ok_or("non-UTF-8 path")?,
+    ];
+    let mut report = base.clone();
+    report["active_grants"] = Value::Array(live);
+    assert_eq!(json(home.path(), &explicit)?, report);
+    assert!(
+        hya_sdk::Sdk::for_local_daemon(&server.url, "")?
+            .revoke_session_grant(&session, &live_id)
+            .await?
+    );
+    assert_eq!(show(&[])?.len(), 104);
+
+    server.terminate()?;
+    let failed = run(home.path(), &explicit)?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8(failed.stderr)?.contains("file is not a database"));
+    assert_eq!(show(&["--backend", &server.url])?.len(), 104);
+    Ok(())
+}

@@ -74,6 +74,15 @@ pub fn run(_args: Vec<String>) -> Result<()> {
         .out_dir(&gen_dir)
         .build(&[".hya.v2"])
         .context("pbjson serde codegen")?;
+    // pbjson-build leaves a space before wrapping numeric field assignments.
+    let serde_path = gen_dir.join("hya.v2.serde.rs");
+    let serde_source = fs::read_to_string(&serde_path).context("read generated serde")?;
+    let mut clean = String::with_capacity(serde_source.len());
+    for line in serde_source.lines() {
+        clean.push_str(line.trim_end());
+        clean.push('\n');
+    }
+    fs::write(&serde_path, clean).context("normalize generated serde whitespace")?;
 
     let contract = parse_contract(&protos)?;
     write_grpc_adapter(

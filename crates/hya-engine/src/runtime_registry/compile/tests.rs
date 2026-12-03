@@ -1883,10 +1883,7 @@ fn bundle_sidecar_collision_requires_provider_safe_names_for_both_targets() {
         .agent_resource_policy_on_plane("sidecar-agent", AgentToolPlane::Full)
         .unwrap();
     let bundle_echo = format!("bundle:{bid}/tool/echo");
-    let sidecar = ResolvedTool {
-        tool: Arc::new(StubTool::noop(&bundle_echo)),
-        permission: ToolPermission::Tool,
-    };
+    let sidecar = ResolvedTool::new(Arc::new(StubTool::noop(&bundle_echo)), ToolPermission::Tool);
 
     match b.compile_agent_resources_with_sidecar_tools(&pol, std::slice::from_ref(&sidecar)) {
         Err(BundleError::InvalidManifest { detail, .. }) => {
@@ -1962,10 +1959,7 @@ fn captured_agent_resource_policy_retains_disjoint_bundle_tool_and_hook_ids() {
     assert_eq!(ap.canonical_hook_ids(), std::slice::from_ref(&ah));
     assert_eq!(bp.canonical_hook_ids(), std::slice::from_ref(&bh));
 
-    let sc = |name: &str| ResolvedTool {
-        tool: Arc::new(StubTool::noop(name)),
-        permission: ToolPermission::Tool,
-    };
+    let sc = |name: &str| ResolvedTool::new(Arc::new(StubTool::noop(name)), ToolPermission::Tool);
     let ac = b
         .compile_agent_resources_with_sidecar_tools(&ap, &[sc(&at)])
         .unwrap();
@@ -2113,10 +2107,7 @@ fn bundle_agent_view_with_sidecar_owner_reads_registered_scheme() {
     let c = b
         .compile_agent_resources_with_sidecar_tools(
             &b.agent_resource_policy("vecdb-lead").unwrap(),
-            &[ResolvedTool {
-                tool: owner.clone(),
-                permission: ToolPermission::Tool,
-            }],
+            &[ResolvedTool::new(owner.clone(), ToolPermission::Tool)],
         )
         .unwrap();
     let out = futures::executor::block_on(

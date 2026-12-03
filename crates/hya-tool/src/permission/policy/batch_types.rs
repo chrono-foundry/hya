@@ -11,23 +11,15 @@ use crate::{
     ToolPermission,
 };
 
-/// Static effect of a tool for the step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EffectClass {
-    ReadOnly,
-    WorkspaceWrite,
-    ProcessExec,
-    NetworkExternal,
-    SessionControl,
-    Irreversible,
-}
+pub use crate::effects::EffectClass;
 
 /// One approval identity. Compare keys by equality, including the private
 /// pattern kind which distinguishes a normalized shell prefix from exact text.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ApprovalGroupKey {
     pub tool: String,
     pub pattern: String,
+    pub(crate) effect: EffectClass,
     pub(crate) shell_prefix: bool,
     pub(crate) operation: Option<String>,
     pub(crate) directory: Option<std::ffi::OsString>,
@@ -101,6 +93,7 @@ pub(crate) struct Check {
     pub(crate) resolved_path: Option<PathBuf>,
     pub(crate) key: Option<ApprovalGroupKey>,
     pub(crate) grant: Option<GrantId>,
+    pub(crate) rules: SmallVec<[(String, std::sync::Arc<str>); 1]>,
     pub(crate) remember: Option<crate::RememberScope>,
 }
 

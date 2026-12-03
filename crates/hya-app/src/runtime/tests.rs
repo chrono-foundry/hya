@@ -1588,9 +1588,11 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
         "build",
         &[
             HookRegistration {
+                scope: Default::default(),
                 name: HookName::Event.into(),
             },
             HookRegistration {
+                scope: Default::default(),
                 name: HookName::Event.into(),
             },
         ],
@@ -1799,6 +1801,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let old_binding = rt.bind_turn(&turn_dir).unwrap();
     rt.publish_catalog(new_cat).unwrap();
     let echo = ToolInfo {
+        effects: None,
         name: "echo".into(),
         description: "sidecar echo".into(),
         input_schema: json!({"type": "object"}),
@@ -1826,6 +1829,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
         Err(CoreError::Invalid(_))
     ));
     let beta = ToolInfo {
+        effects: None,
         name: "beta".into(),
         description: "beta".into(),
         input_schema: json!({"type": "object"}),
@@ -1855,9 +1859,11 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let ord_binding = ord_rt.bind_turn(&turn_dir).unwrap();
     let regs = [
         HookRegistration {
+            scope: Default::default(),
             name: HookName::ToolExecuteBefore.into(),
         },
         HookRegistration {
+            scope: Default::default(),
             name: HookName::Event.into(),
         },
     ];
@@ -1891,6 +1897,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let (h_ho, p_ho) = prepared_sidecar_plugin(
         &[],
         &[HookRegistration {
+            scope: Default::default(),
             name: HookName::Event.into(),
         }],
     )
@@ -3401,4 +3408,196 @@ async fn silent_service_projection_pin_is_discovered_and_released() {
     stop.cancel();
     watcher.await.unwrap();
     assert!(!store.projection_cache_under_pressure());
+}
+
+#[tokio::test]
+async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use hya_api::v2 as pb;
+    use tower::ServiceExt as _;
+
+    let _env = StableEnvGuard::new();
+    let dir = tempfile::tempdir()?;
+    let config_path = dir.path().join("config.toml");
+    let permissions_path = dir.path().join("permissions.toml");
+    let original = "schema_version = 1\nask = ['Bash']\nallow = ['Write']\n";
+    let workspace = dir.path().join("workspace");
+    let external = dir.path().join("external");
+    std::fs::create_dir(&workspace)?;
+    std::fs::create_dir(&external)?;
+    let external = external.canonicalize()?;
+    let destination = external.join("output.txt");
+    let external_rule = format!("ExternalDir({})", external.display());
+    std::fs::write(&config_path, "schema_version = 3\n")?;
+    std::fs::write(&permissions_path, original)?;
+    let build = |scripts| async {
+        let mut runtime = offline_runtime(None, false, Arc::new(ProviderKinds::core()));
+        runtime.settings = config::EngineSettings::load_existing_at(&config_path)?;
+        runtime.settings.permissions_store = Some(Arc::new(config::PermissionsStore::open(
+            permissions_path.clone(),
+        )?));
+        runtime
+            .settings
+            .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
+        runtime.pure = true;
+        runtime.model = "fake".into();
+        runtime.router =
+            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)));
+        ServerEngine::build(SessionStore::connect_memory().await?, runtime)
+            .await?
+            .assemble(hya_server::HostPolicy::loopback())
+    };
+    let write = |content| {
+        vec![
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({ "path": destination, "content": content }),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ]
+    };
+    let mut scripts: Vec<_> = ["call", "step", "turn", "session", "persist", "persist"]
+        .into_iter()
+        .map(|label| {
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({ "command": format!("echo {label} sample") }),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ]
+        })
+        .collect();
+    scripts.push(write("first"));
+    let mut runtime = build(scripts).await?;
+    let engine = runtime.built.engine();
+    let mut agent = agent_base_with_model("fake", None);
+    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
+    agent.workdir = workspace;
+    let create = || CreateSession {
+        parent: None,
+        agent: agent.name.clone(),
+        model: agent.model.clone(),
+        workdir: agent.workdir.display().to_string(),
+        project: None,
+        kind: hya_proto::SessionKind::Project,
+    };
+    let session = engine.create(create()).await?;
+    engine
+        .admit_user_prompt(session, "run fixture".into())
+        .await?;
+    let router = hya_server::router(runtime.app_state().clone());
+    let approvals = async {
+        let mut ready = tokio::time::interval(Duration::from_millis(10));
+        for (scope, label) in [
+            ("CALL", "call"),
+            ("STEP", "step"),
+            ("TURN", "turn"),
+            ("SESSION", "session"),
+            ("ALWAYS", "persist"),
+            ("ALWAYS", "external"),
+        ] {
+            let interaction = loop {
+                ready.tick().await;
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/v2/interactions?session={session}"))
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert!(response.status().is_success());
+                let bytes = to_bytes(response.into_body(), 65536).await?;
+                let list: pb::ListInteractionsResponse = serde_json::from_slice(&bytes)?;
+                if let Some(interaction) = list.interactions.into_iter().next() {
+                    break interaction;
+                }
+            };
+            let (pattern, saved_rule) = if label == "external" {
+                (external.display().to_string(), external_rule.clone())
+            } else {
+                let pattern = format!("echo {label} *");
+                let rule = format!("Bash({pattern})");
+                (pattern, rule)
+            };
+            assert_eq!(interaction.group.unwrap().group_pattern, pattern);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v2/interactions/{}/respond", interaction.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "permissionGroup": {
+                                "decision": "PERMISSION_GROUP_DECISION_ALLOW",
+                                "scope": format!("APPROVAL_SCOPE_{scope}"),
+                            }})
+                            .to_string(),
+                        ))?,
+                )
+                .await?;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 65536).await?;
+            assert!(
+                status.is_success(),
+                "{status}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let response: pb::RespondInteractionResponse = serde_json::from_slice(&bytes)?;
+            assert!(response.applied);
+            let text = std::fs::read_to_string(&permissions_path)?;
+            if scope == "ALWAYS" {
+                assert!(text.contains(&saved_rule));
+            } else {
+                assert_eq!(text, original);
+            }
+        }
+        anyhow::Ok(())
+    };
+    let (turn, approvals) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            approvals
+        )
+    })
+    .await?;
+    approvals?;
+    turn?;
+    let log = engine.store().replay(session).await?;
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        7
+    );
+    assert!(
+        engine
+            .store()
+            .list_saved_permissions(None)
+            .await?
+            .is_empty()
+    );
+    let rules = config::list_permission_rules(&config_path)?;
+    assert!(rules.iter().any(|row| row.rule == "Bash(echo persist *)"));
+    assert!(rules.iter().any(|row| row.rule == external_rule));
+    assert_eq!(std::fs::read_to_string(&destination)?, "first");
+    runtime.drain(hya_server::ShutdownReason::Stop, || {}).await;
+    runtime.finish_shutdown().await?;
+    let mut reopened = build(vec![write("after reload")]).await?;
+    let engine = reopened.built.engine();
+    let session = engine.create(create()).await?;
+    engine
+        .admit_user_prompt(session, "reuse approval".into())
+        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await??;
+    assert_eq!(std::fs::read_to_string(&destination)?, "after reload");
+    reopened
+        .drain(hya_server::ShutdownReason::Stop, || {})
+        .await;
+    reopened.finish_shutdown().await?;
+    Ok(())
 }

@@ -506,12 +506,11 @@ impl TurnBinding {
                                     })
                                 })
                         })
-                        .map(|export| ResolvedTool {
-                            tool: Arc::new(NamedTool::new(
-                                canonical_id.clone(),
-                                export.tool.clone(),
-                            )),
-                            permission: export.permission,
+                        .map(|export| {
+                            let mut resolved = export.resolved_tool();
+                            resolved.tool =
+                                Arc::new(NamedTool::new(canonical_id.clone(), resolved.tool));
+                            resolved
                         });
                     if let Some(resolved) = sidecar_tools_by_name
                         .get(canonical_id)
@@ -560,13 +559,7 @@ impl TurnBinding {
                                 name,
                             });
                         }
-                        tools.insert(
-                            name.clone(),
-                            ResolvedTool {
-                                tool: export.tool.clone(),
-                                permission: export.permission,
-                            },
-                        );
+                        tools.insert(name.clone(), export.resolved_tool());
                         expanded_names.insert(name);
                     }
                     mcp_expansions.insert(public_name.clone(), expanded_names);
@@ -672,13 +665,9 @@ impl TurnBinding {
                 Arc::clone(&self.place.uri_schemes),
             ));
             schemas.push(uri_read.schema());
-            tools.insert(
-                "read".to_string(),
-                ResolvedTool {
-                    tool: uri_read,
-                    permission: resolved.permission,
-                },
-            );
+            let mut resolved = resolved.clone();
+            resolved.tool = uri_read;
+            tools.insert("read".to_string(), resolved);
         }
 
         for name in &policy.advertise {
@@ -737,8 +726,8 @@ impl TurnBinding {
         let dispatch = SchemeDispatch::new(handlers);
         let wrapped = tools
             .into_iter()
-            .map(|(public_name, resolved)| {
-                let tool: Arc<dyn Tool> = match resolved.tool.name() {
+            .map(|(public_name, mut resolved)| {
+                resolved.tool = match resolved.tool.name() {
                     "read" => Arc::new(SchemeReadTool::new(
                         Arc::clone(&resolved.tool),
                         dispatch.clone(),
@@ -749,13 +738,7 @@ impl TurnBinding {
                     )),
                     _ => resolved.tool,
                 };
-                (
-                    public_name,
-                    ResolvedTool {
-                        tool,
-                        permission: resolved.permission,
-                    },
-                )
+                (public_name, resolved)
             })
             .collect();
         tools = wrapped;

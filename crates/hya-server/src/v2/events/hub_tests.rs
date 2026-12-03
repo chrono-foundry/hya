@@ -254,6 +254,7 @@ async fn routing_distinguishes_roots_own_sessions_ancestors_and_globals() {
             message_id: None,
             call_id: None,
             tool: None,
+            group: None,
         }),
         PendingEvent::Resolved {
             session: Some(child),
@@ -611,6 +612,7 @@ async fn notice_source_resync_discards_an_ask_whose_resolution_was_lost() {
                 message_id: None,
                 call_id: None,
                 tool: None,
+                group: None,
             },
         ));
     probe.wait_for(1).await;

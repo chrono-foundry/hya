@@ -1,19 +1,14 @@
 /**
- * The Saved Rules view (`/rules`, docs/tui.md "Saved Rules"): pure state and
- * keys over `GET /v2/permissions/rules` / `DELETE /v2/permissions/rules/{id}`
- * (components/RulesView.tsx renders it; app/rules.ts owns the calls).
- *
- * One screen: the saved rules, newest first as the server returns them.
- * `d` asks to confirm, Enter deletes; `r` refreshes; Esc closes. While a call
- * runs (`busy`) Esc cancels it.
+ * State and keys for /rules. Saved rules require confirmation before
+ * deletion. Active grants are revoked immediately.
  */
-import type { ProjectInfo, SavedRule } from "../client"
+import type { ProjectInfo, SavedRule, SessionGrant } from "../client"
 import { relativeTime } from "./catalog"
 import type { KeyLike } from "../keys/bindings"
 import { truncate } from "./format"
 
 export interface RulesBusy {
-  kind: "refresh" | "delete"
+  kind: "refresh" | "delete" | "revoke"
   label: string
   startedAt: number
 }
@@ -24,10 +19,12 @@ export interface RulesNotice {
 }
 
 export interface RulesViewState {
-  /** Highlighted rule id. */
+  /** Highlighted row key. */
   rule: string | undefined
   filter: string
   filtering: boolean
+  grantSession?: string
+  grants?: readonly SessionGrant[]
   /** Set while `d` asks to confirm a delete. */
   confirm?: string
   busy?: RulesBusy
@@ -41,6 +38,7 @@ export type RulesViewOutcome =
   | { type: "cancelBusy" }
   | { type: "refresh" }
   | { type: "delete"; rule: string }
+  | { type: "revoke"; grant: SessionGrant }
 
 export interface RulesKeyRow {
   keys: string
@@ -50,7 +48,7 @@ export interface RulesKeyRow {
 
 export const rulesKeyRows: readonly RulesKeyRow[] = [
   { keys: "Up / Down", description: "Move the highlight over rules", hint: "↑↓ move" },
-  { keys: "d", description: "Ask to delete the highlighted rule", hint: "d delete" },
+  { keys: "d", description: "Revoke the highlighted grant immediately, or confirm deletion of a saved rule", hint: "d delete/revoke" },
   { keys: "Enter", description: "Confirm a pending delete" },
   { keys: "r", description: "Refresh the rule list", hint: "r refresh" },
   { keys: "/", description: "Filter by rule text, bucket, or scope; Enter keeps the filter, Esc clears it", hint: "/ filter" },
@@ -122,20 +120,34 @@ function matches(haystack: string, filter: string): boolean {
   return words.every((word) => text.includes(word))
 }
 
-/** The rules shown now, filtered by rule text, bucket, or scope. */
-export function shownRules(view: Pick<RulesViewState, "filter">, rules: readonly SavedRule[]): SavedRule[] {
-  if (!view.filter) return [...rules]
-  return rules.filter((rule) => matches(`${ruleText(rule)}\n${ruleBucket(rule)}\n${ruleProjectLabel(rule)}\n${rule.projectPath ?? ""}`, view.filter))
+export type RuleRow = SavedRule | SessionGrant
+
+export function rulesRowId(row: RuleRow): string {
+  return "session" in row ? `grant:${row.id}` : row.id
+}
+
+export function grantLine(grant: SessionGrant): string {
+  const scope = grant.scope?.slice("APPROVAL_SCOPE_".length).toLowerCase() ?? "session"
+  const budget = grant.remainingBudget === undefined ? "unlimited" : `${grant.remainingBudget} left`
+  return `${scope} · ${budget} · ${grant.toolOrEffect}${grant.pattern ? `(${grant.pattern})` : ""}`
+}
+
+export function shownRules(view: Pick<RulesViewState, "filter" | "grants">, rules: readonly SavedRule[]): RuleRow[] {
+  const rows = [...(view.grants ?? []), ...rules]
+  if (!view.filter) return rows
+  return rows.filter((row) => matches("session" in row
+    ? grantLine(row)
+    : `${ruleText(row)}\n${ruleBucket(row)}\n${ruleProjectLabel(row)}\n${row.projectPath ?? ""}`, view.filter))
 }
 
 export function initialRulesView(rules: readonly SavedRule[]): RulesViewState {
-  return { rule: shownRules({ filter: "" }, rules)[0]?.id, filter: "", filtering: false }
+  return { rule: rules[0]?.id, filter: "", filtering: false }
 }
 
 /** Keep the highlight on its row after a reload (the first shown row when it is gone). */
 export function settleRulesView(view: RulesViewState, rules: readonly SavedRule[]): RulesViewState {
   const rows = shownRules(view, rules)
-  return rows.some((row) => row.id === view.rule) || !rows.length ? view : { ...view, rule: rows[0]!.id }
+  return rows.some((row) => rulesRowId(row) === view.rule) || !rows.length ? view : { ...view, rule: rulesRowId(rows[0]!) }
 }
 
 const printable = (key: KeyLike): boolean => !key.ctrl && !key.meta && key.sequence.length === 1 && key.sequence >= " " && key.sequence !== "\x7f"
@@ -144,8 +156,8 @@ const isEnter = (key: KeyLike): boolean => !key.meta && (key.name === "return" |
 function move(view: RulesViewState, rules: readonly SavedRule[], step: number): RulesViewState {
   const rows = shownRules(view, rules)
   if (!rows.length) return view
-  const at = rows.findIndex((row) => row.id === view.rule)
-  return { ...view, rule: rows[(at + step + rows.length) % rows.length]!.id }
+  const at = rows.findIndex((row) => rulesRowId(row) === view.rule)
+  return { ...view, rule: rulesRowId(rows[(at + step + rows.length) % rows.length]!) }
 }
 
 /** One key while the Saved Rules view is open. */
@@ -173,7 +185,10 @@ export function rulesViewKey(view: RulesViewState, key: KeyLike, rules: readonly
   if (key.sequence === "r") return { type: "refresh" }
   if (key.sequence === "d") {
     if (!view.rule) return { type: "update", view: { ...view, notice: { tone: "info", text: "No rule selected" } } }
-    return { type: "update", view: { ...view, notice: undefined, confirm: view.rule } }
+    const row = shownRules(view, rules).find((candidate) => rulesRowId(candidate) === view.rule)
+    if (!row) return { type: "none" }
+    if ("session" in row) return { type: "revoke", grant: row }
+    return { type: "update", view: { ...view, notice: undefined, confirm: row.id } }
   }
   return { type: "none" }
 }

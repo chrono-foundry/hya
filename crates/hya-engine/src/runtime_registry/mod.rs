@@ -313,21 +313,15 @@ impl RuntimeRegistry {
         let tools = if needs_skill || needs_bash {
             let builder = ToolRegistry::from_snapshot(&tools);
             if needs_skill {
-                builder.register_builtin(
+                crate::kernel::tools::register_standard_tool(
+                    &builder,
                     crate::kernel::tools::skill_tool(),
-                    ToolPermission::ReadOnly,
-                    [],
-                    "hya/bare",
-                    None,
                 );
             }
             if needs_bash {
-                builder.register_builtin(
+                crate::kernel::tools::register_standard_tool(
+                    &builder,
                     crate::kernel::tools::bash_tool(),
-                    ToolPermission::Command,
-                    [("shell", hya_tool::AliasVisibility::Hidden)],
-                    "hya/bare",
-                    None,
                 );
             }
             builder.snapshot()

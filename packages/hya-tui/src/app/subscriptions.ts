@@ -17,6 +17,7 @@ interface SubscriptionOptions {
   refreshProjects: () => Promise<void>
   refreshVcs: () => Promise<void>
   newSession: () => Promise<void>
+  grantsChanged: (session?: string) => void
 }
 
 /** Overlay flush interval: coalesces stream deltas into one render per display frame. */
@@ -29,7 +30,7 @@ const refreshMaxWaitMs = 400
 const globalRetryMs = 800
 const globalRetryMaxMs = 15_000
 
-export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession }: SubscriptionOptions) {
+export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged }: SubscriptionOptions) {
 
   let streamAbort: AbortController | undefined
   let globalAbort: AbortController | undefined
@@ -166,6 +167,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       projectsRefreshLater.schedule()
       return
     }
+    if (event.sessionGrantChanged) return // The global stream updates /rules.
     const effect = store.applyEvent(event)
     if (event.extensionEvent && (effect.durable || !event.seq)) {
       sessionDue = true
@@ -299,6 +301,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   async function onGlobalFrame(frame: StreamFrame): Promise<void> {
     if (backend.onStopping(frame.event)) return
     if (frame.resync) {
+      grantsChanged()
       // Recover list, ask, and extension-state frames lost in the gap.
       await Promise.allSettled([
         client.listSessions().then((rows) => store.setSessions(rows)),
@@ -318,6 +321,10 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     // Live, no seq, empty `session`: the Project list (or a Project's `busy`) changed.
     if (event.projectsUpdated) {
       projectsRefreshLater.schedule()
+      return
+    }
+    if (event.sessionGrantChanged?.grant) {
+      grantsChanged(event.sessionGrantChanged.grant.session)
       return
     }
     const sessionId = event.session
@@ -402,6 +409,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
             // A remote that was offline when it was entered: its catalogs now.
             const catalog = backend.refreshStaleCatalog()
             if (catalog) await catalog
+            grantsChanged()
             // Asks and extension updates before this subscription are not replayed here.
             await Promise.allSettled([refreshInteractions(), refreshSession()])
           })

@@ -1,6 +1,6 @@
 # `hya.v2` Protocol Overview
 
-Every client—Hya's own TUI (`packages/hya-tui`), the browser WebUI, code editors via [`hya acp`](../guide/editor-integration.md), headless CLI commands routed through the daemon, and your own custom scripts or apps—talks to the Hya server over one clean-sheet unified contract: **`hya.v2`** (15 services, 95 RPCs, defined in `proto/hya/v2/`).
+Every client—Hya's own TUI (`packages/hya-tui`), the browser WebUI, code editors via [`hya acp`](../guide/editor-integration.md), headless CLI commands routed through the daemon, and your own custom scripts or apps—talks to the Hya server over one clean-sheet unified contract: **`hya.v2`** (15 services, 100 RPCs, defined in `proto/hya/v2/`).
 
 Both protocols are served **on the exact same port** (`hya server run --bind 127.0.0.1:8080`):
 - **HTTP/JSON + Server-Sent Events (SSE) + WebSocket** under `/v2/*` (see **[OpenAPI Schema](openapi.json)** and **[Generated API Reference](api-reference.md)**).
@@ -123,6 +123,71 @@ curl -sS -X POST http://127.0.0.1:8080/v2/interactions/perm_.../respond \
 ```
 
 Set `"persist": true` for *Always allow* (saved in `/v2/permissions/rules`).
+
+#### Grouped permission approvals
+
+A model step can park many calls against the same normalized permission
+pattern. The server publishes one prompt per group so clients can inspect
+and answer the shared decision. A permission interaction with a `group`
+advertises an opaque `groupKey`, verbatim `groupPattern`, `effectClass`,
+`memberCount`, up to three `sampleMembers`, and `availableScopes`.
+The effect classes are `read_only`, `workspace_write`, `process_exec`,
+`network_external`, `session_control`, and `irreversible`. The legacy
+`payload` still describes the first waiting member.
+Calls of different effect classes get separate groups, including calls
+that ask to access the same external directory. Temporary grants match the
+group's effect class as well as its capability.
+
+List members in request order using `page.limit` (default 50, maximum 500)
+and `page.cursor` (the preceding response's `page.nextCursor`). For example,
+after reading the prompt ID into `request`, inspect the group and let at most
+five executions use a session grant.
+
+```sh
+base=http://127.0.0.1:8080
+curl -sS "$base/v2/interactions/$request/members?page.limit=25"
+curl -sS -X POST "$base/v2/interactions/$request/respond" \
+  -H 'content-type: application/json' \
+  -d '{"permissionGroup":{"decision":"PERMISSION_GROUP_DECISION_ALLOW","scope":"APPROVAL_SCOPE_SESSION","budget":5}}'
+curl -sS "$base/v2/permissions/grants?session=$session"
+curl -sS -X DELETE "$base/v2/permissions/grants/$grant?session=$session"
+```
+
+| `hya.v2.Interactions` RPC | Request and response |
+| --- | --- |
+| `ListInteractionMembers` | `request: string`, `page: PageRequest` → `members: PermissionGroupMember[]`, `page: PageInfo`. Members have `id`, `messageId`, `callId`, `action`, `resource`, `tool` (strings) and `input` (optional protobuf `Struct`). |
+| `RespondInteraction` | `request: string`, `permissionGroup: PermissionGroupResponse` (oneof) → `applied: bool`. The group response contains `decision: PermissionGroupDecision`, `scope: ApprovalScope`, `budget: optional uint32`. |
+| `ListSessionGrants` | `session: string`, `page: PageRequest` → `grants: SessionGrant[]`, `page: PageInfo`. A grant has `id`, `session`, `toolOrEffect`, `pattern` (strings) and `remainingBudget: optional uint32`. |
+| `RevokeSessionGrant` | `session: string`, `grant: string` → `revoked: bool`. An absent grant returns false. |
+
+`ALLOW` requires one advertised scope. `CALL` answers only the first member
+and accepts an omitted budget or 1. `STEP`, `TURN`, and `SESSION` authorize
+matching calls for the named lifetime. Their optional positive budget is
+charged at execution start. Remaining calls can prompt again after the
+budget is exhausted. Each repark gets a new prompt without adding members
+to a prompt the client has already seen. `ALWAYS` uses the saved-rule path
+and takes no budget. Read-only external-directory prompts omit `ALWAYS`
+because saved directory rules also apply to writes.
+Use `PERMISSION_GROUP_DECISION_DENY_GROUP` to reject all waiting members
+or `PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL` to replace the group with
+individual prompts. Both decisions omit scope and budget. The generated
+[API reference](api-reference.md) defines the full schemas and enum values.
+
+A legacy reply with `persist: false` still answers only the first member.
+The stream sends `interactionResolved` for the answered ID and a new
+`permissionRequested` with a fresh interaction ID if members remain.
+Clients should page the group again using the new ID. In Rust, use
+`Sdk::respond_permission_group(&interaction, response)`, which checks for
+the typed group before sending a grouped reply.
+
+Session grants are process-local and belong to the issuing session.
+`StreamEvent.sessionGrantChanged` carries `grant: SessionGrant` and
+`change: SessionGrantChange` (enum values `SESSION_GRANT_CHANGE_CREATED`,
+`SESSION_GRANT_CHANGE_REVOKED`, and `SESSION_GRANT_CHANGE_EXHAUSTED`). It
+has sequence zero and is delivered on live SSE and gRPC streams, including
+the interaction-only global stream.
+After reconnecting or receiving a resync, call `ListSessionGrants` for the
+current state.
 
 ---
 

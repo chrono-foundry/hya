@@ -629,6 +629,7 @@ hya trust <PATH> <none|limited|all>
 hya trust show [PATH]
 hya trust list [--json]
 hya permissions show [--dir PATH] [--profile NAME] [--json]
+hya permissions show --session ID [--backend URL] [--db PATH] [--dir PATH] [--json]
 hya permissions list [--json]
 hya permissions add <allow|ask|deny> RULE [--project PATH]
 hya permissions revoke ID_OR_RULE [--project PATH]
@@ -655,6 +656,24 @@ its scope and bucket.
 | `hya permissions list --json` | Array of `{id: string, scope: string, bucket: "allow" \| "ask" \| "deny", rule: string}` entries for global and Project rules. `scope` is `global` or a canonical root path. |
 | `hya permissions show --json` | Object with `default_mode` (string), `bypass_ignores_deny` (boolean), `allow`, `ask`, `deny`, and `additional_directories` (string arrays), and effective `trust` (`none`, `limited`, or `all`). |
 
+With `--session ID`, `show` adds an `active_grants` array to the configured
+permission report. The CLI pages `ListSessionGrants` on the daemon for
+`--db PATH` or on the URL supplied by `--backend`. If it cannot connect, it
+opens the local database read-only and reads the folded grant records. A
+backend API error is reported to the caller. After a successful explicit
+`--backend` query, the CLI can display grants even if it cannot read local
+Project metadata. The `--dir` and `--profile` options still select the local
+configuration shown in the other fields.
+
+Each row contains `id` and `session` (strings), `tool_or_effect` (string or
+null if absent from the durable record), `pattern` (string), `scope`
+(`step`, `turn`, or `session`), and `remaining_budget` (unsigned 32-bit
+integer or null for unlimited). A live ID is the grant RPC ID. An offline
+ID is the durable audit ID, and the budget is the last committed balance.
+An empty result prints an empty array. Human output prints the array on
+an `active_grants = …` line.
+
 See the [v2 API reference](../protocol/api-reference.md) for the
 `Project.GetProjectTrust`, `Project.SetProjectTrust`, and
-`Interactions.ListSavedRules` and `Interactions.DeleteSavedRule` contracts.
+`Interactions.ListSavedRules`, `Interactions.DeleteSavedRule`, and
+`Interactions.ListSessionGrants` contracts.

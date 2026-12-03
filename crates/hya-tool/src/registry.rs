@@ -4,6 +4,7 @@
 //! sit inside the Native ABI v2 source digest.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use hya_proto::{ToolName, ToolSchema};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::effects::{EffectSelector, EffectsFn, ToolCallEffects};
 use crate::permission::{Action, Invocation, Mode, Resource};
 use crate::tool::{Tool, ToolError, is_reserved_kernel_tool};
 
@@ -129,9 +131,75 @@ pub struct ResolvedTool {
     pub tool: Arc<dyn Tool>,
     /// How the engine builds the pre-execution [`Invocation`].
     pub permission: ToolPermission,
+    effects: Option<EffectsFn>,
+    /// Temporary snapshot limit for ABI v2 hashline readers.
+    hashline_reader: bool,
 }
 
 impl ResolvedTool {
+    /// Create a resolved tool with permission-derived fallback effects.
+    #[must_use]
+    pub fn new(tool: Arc<dyn Tool>, permission: ToolPermission) -> Self {
+        Self {
+            tool,
+            permission,
+            effects: None,
+            hashline_reader: false,
+        }
+    }
+
+    /// Attach a host-provided effects function.
+    #[must_use]
+    pub fn with_effects(mut self, effects: EffectsFn) -> Self {
+        self.effects = Some(effects);
+        self
+    }
+
+    /// Attach effects declared in a tool descriptor.
+    #[must_use]
+    pub fn with_effect_selector(self, selector: Option<EffectSelector>) -> Self {
+        match selector {
+            Some(selector) => self.with_effects(Arc::new(move |input, workdir| {
+                selector.resolve(input, workdir)
+            })),
+            None => self,
+        }
+    }
+
+    /// Whether this registration provides explicit call effects.
+    #[must_use]
+    pub fn has_declared_effects(&self) -> bool {
+        self.effects.is_some()
+    }
+
+    /// Mark an ABI v2 hashline reader as sharing the temporary session cap.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hashline_reader(mut self) -> Self {
+        self.hashline_reader = true;
+        self
+    }
+
+    /// Whether this tool counts toward the ABI v2 hashline reader limit.
+    #[must_use]
+    pub fn is_hashline_reader(&self) -> bool {
+        self.hashline_reader
+    }
+
+    /// Compute effects from the effective arguments of the call.
+    #[must_use]
+    pub fn call_effects(&self, input: &Value, workdir: &Path) -> ToolCallEffects {
+        let mut effects = match &self.effects {
+            Some(effects) => effects(input, workdir),
+            None => ToolCallEffects::for_permission(self.permission),
+        };
+        if self.tool.ends_turn() || self.permission == ToolPermission::Task {
+            effects.barrier = true;
+            effects.exclusivity = crate::effects::Exclusivity::Exclusive;
+        }
+        effects
+    }
+
     /// Build the invocation subject(s) used by [`crate::PermissionPlane::authorize`].
     ///
     /// # Errors
@@ -239,7 +307,7 @@ impl ToolRegistry {
         permission: ToolPermission,
         aliases: &[String],
     ) -> Result<(), DuplicateName> {
-        self.register_with_permission_and_aliases_and_identity(tool, permission, aliases, None)
+        self.register_resolved(ResolvedTool::new(tool, permission), aliases, None)
     }
 
     /// Register a tool with aliases and an explicit dispatch-identity digest.
@@ -253,22 +321,17 @@ impl ToolRegistry {
         aliases: &[String],
         identity: [u8; 32],
     ) -> Result<(), DuplicateName> {
-        self.register_with_permission_and_aliases_and_identity(
-            tool,
-            permission,
-            aliases,
-            Some(identity),
-        )
+        self.register_resolved(ResolvedTool::new(tool, permission), aliases, Some(identity))
     }
 
-    fn register_with_permission_and_aliases_and_identity(
+    /// Register a resolved tool and share its metadata with its aliases.
+    pub fn register_resolved(
         &self,
-        tool: Arc<dyn Tool>,
-        permission: ToolPermission,
+        resolved: ResolvedTool,
         aliases: &[String],
         identity: Option<[u8; 32]>,
     ) -> Result<(), DuplicateName> {
-        let name = tool.name().to_string();
+        let name = resolved.tool.name().to_string();
         if is_reserved_kernel_tool(&name) {
             return Err(DuplicateName { name });
         }
@@ -289,7 +352,6 @@ impl ToolRegistry {
                 });
             }
         }
-        let resolved = ResolvedTool { tool, permission };
         inner.tools.insert(name.clone(), resolved.clone());
         for alias in aliases {
             inner.aliases.insert(alias.clone(), resolved.clone());
@@ -399,19 +461,30 @@ impl ToolRegistry {
         origin: &'static str,
         prompt: Option<&str>,
     ) {
-        let name = tool.name().to_string();
+        self.register_resolved_builtin(
+            ResolvedTool::new(tool, permission),
+            aliases,
+            origin,
+            prompt,
+        );
+    }
+
+    #[doc(hidden)]
+    #[allow(deprecated, reason = "Preserve advertising for legacy public aliases")]
+    pub fn register_resolved_builtin<'a>(
+        &self,
+        resolved: ResolvedTool,
+        aliases: impl IntoIterator<Item = (&'a str, AliasVisibility)>,
+        origin: &'static str,
+        prompt: Option<&str>,
+    ) {
+        let name = resolved.tool.name().to_string();
         assert!(
             !is_reserved_kernel_tool(&name),
             "built-in tool `{name}` is reserved for the kernel and cannot be registered"
         );
         let mut inner = self.write();
-        let replaced = inner.tools.insert(
-            name.clone(),
-            ResolvedTool {
-                tool: Arc::clone(&tool),
-                permission,
-            },
-        );
+        let replaced = inner.tools.insert(name.clone(), resolved.clone());
         assert!(
             replaced.is_none(),
             "duplicate built-in tool name `{name}` in the fixed builtin list"
@@ -428,13 +501,7 @@ impl ToolRegistry {
                 !is_reserved_kernel_tool(alias),
                 "built-in alias `{alias}` is reserved for the kernel and cannot be registered"
             );
-            let replaced = inner.aliases.insert(
-                alias.to_string(),
-                ResolvedTool {
-                    tool: Arc::clone(&tool),
-                    permission,
-                },
-            );
+            let replaced = inner.aliases.insert(alias.to_string(), resolved.clone());
             assert!(
                 replaced.is_none() && !inner.tools.contains_key(alias),
                 "duplicate built-in tool alias `{alias}`"
@@ -487,7 +554,14 @@ fn maps_match(left: &HashMap<String, ResolvedTool>, right: &HashMap<String, Reso
     left.len() == right.len()
         && left.iter().all(|(name, left)| {
             right.get(name).is_some_and(|right| {
-                left.permission == right.permission && Arc::ptr_eq(&left.tool, &right.tool)
+                left.permission == right.permission
+                    && Arc::ptr_eq(&left.tool, &right.tool)
+                    && left.hashline_reader == right.hashline_reader
+                    && match (&left.effects, &right.effects) {
+                        (None, None) => true,
+                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                        _ => false,
+                    }
             })
         })
 }

@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use hya_proto::{MessageId, PermissionRequestId, SessionId, ToolCallId};
-use hya_tool::permission_batch::ApprovalGroupKey;
+use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
 use hya_tool::{AskRequest, Decision};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    PendingEvent, PendingPermission, PermissionRequests, tool_call_args, tool_correlation,
-};
+use super::{PendingPermission, PermissionRequests, tool_call_args, tool_correlation};
 
 const MAX_PENDING_GROUPS: usize = 32;
 const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or batch the requests, for example by working in one directory.";
@@ -15,9 +13,18 @@ const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or ba
 #[derive(Default)]
 pub(super) struct Group {
     pub(super) key: Option<ApprovalGroupKey>,
+    pub(super) effect: Option<EffectClass>,
+    // A typed prompt's published membership cannot gain late reparks.
+    pub(super) published: bool,
     pub(super) member_id: Option<PermissionRequestId>,
     pub(super) finished: Option<CancellationToken>,
     pub(super) followers: VecDeque<PendingPermission>,
+}
+
+impl Group {
+    fn is_split(&self) -> bool {
+        self.finished.is_some() && self.effect.is_none()
+    }
 }
 
 type BatchCall = (SessionId, MessageId, ToolCallId);
@@ -42,7 +49,7 @@ impl PermissionRequests {
     pub(super) async fn entry(
         &self,
         req: AskRequest,
-        key: Option<ApprovalGroupKey>,
+        key: ApprovalGroupKey,
         finished: Option<CancellationToken>,
     ) -> PendingPermission {
         let (message_id, call_id) = tool_correlation(&self.store, &req).await;
@@ -50,6 +57,7 @@ impl PermissionRequests {
             (Some(session), Some(call)) => tool_call_args(&self.store, session, call).await,
             _ => None,
         };
+        let effect = finished.as_ref().map(|_| key.effect());
         PendingPermission {
             session: req.session,
             message_id,
@@ -60,7 +68,8 @@ impl PermissionRequests {
             remember: req.remember,
             reply: req.reply,
             group: Group {
-                key,
+                key: Some(key),
+                effect,
                 member_id: Some(req.id),
                 finished,
                 ..Group::default()
@@ -86,7 +95,7 @@ impl PermissionRequests {
             }
             let id = ask.request.id.to_string();
             let entry = self
-                .entry(ask.request, Some(ask.key), Some(finished.clone()))
+                .entry(ask.request, ask.key, Some(finished.clone()))
                 .await;
             entries.push((id, entry));
         }
@@ -137,11 +146,10 @@ impl PermissionRequests {
                 .collect();
         }
         if let Some(session) = entries.first().and_then(|(_, entry)| entry.session) {
-            let mut keys: HashSet<_> = pending
-                .values()
-                .filter(|entry| entry.session == Some(session))
-                .filter_map(|entry| entry.group.key.clone())
-                .collect();
+            let mut keys = pending_keys(&pending, session)
+                .cloned()
+                .collect::<HashSet<_>>();
+            let mut new_heads = Vec::new();
             let mut entries = entries.into_iter().peekable();
             while let Some(first) = entries.next() {
                 let call = first.1.call_id;
@@ -166,8 +174,18 @@ impl PermissionRequests {
                 }
                 keys.extend(extra);
                 for (id, entry) in members {
-                    self.insert(&mut pending, id, entry);
+                    if self.insert(&mut pending, &id, entry) {
+                        new_heads.push(id);
+                    }
                 }
+            }
+            for id in new_heads {
+                self.publish_requested(
+                    &id,
+                    pending
+                        .get_mut(&id)
+                        .unwrap_or_else(|| unreachable!("new group head")),
+                );
             }
         }
         let _ = published.send(());
@@ -176,36 +194,46 @@ impl PermissionRequests {
     pub(super) fn insert(
         &self,
         pending: &mut BTreeMap<String, PendingPermission>,
-        id: String,
+        id: &str,
         entry: PendingPermission,
-    ) {
+    ) -> bool {
         if entry.closed() {
-            return;
+            return false;
         }
         if let Some(session) = entry.session {
-            let mut count = 0;
+            // The batch path checks the cap for all checks of a call together.
+            if entry.group.finished.is_none()
+                && let Some(key) = &entry.group.key
+            {
+                let keys = pending_keys(pending, session).collect::<HashSet<_>>();
+                if !keys.contains(key) && keys.len() >= MAX_PENDING_GROUPS {
+                    let _ = entry.reply.send(cap_denial());
+                    return false;
+                }
+            }
             for head in pending
                 .values_mut()
                 .filter(|head| head.session == Some(session))
             {
-                count += 1;
+                if head.group.is_split() {
+                    continue;
+                }
                 if entry.group.key.is_some()
                     && entry.group.key == head.group.key
-                    && (entry.group.finished.is_some()
-                        || head.remember == entry.remember && head.action == entry.action)
+                    && entry.group.finished.is_some() == head.group.finished.is_some()
+                    && if entry.group.finished.is_some() {
+                        !head.group.published
+                    } else {
+                        head.remember == entry.remember && head.action == entry.action
+                    }
                 {
                     head.group.followers.push_back(entry);
-                    return;
+                    return false;
                 }
             }
-            if count >= MAX_PENDING_GROUPS {
-                let _ = entry.reply.send(cap_denial());
-                return;
-            }
         }
-        let asked = PendingEvent::PermissionRequested(self.view(&id, &entry));
-        pending.insert(id, entry);
-        let _ = self.events.send(asked);
+        pending.insert(id.to_owned(), entry);
+        true
     }
 
     pub(super) fn prune(&self, pending: &mut BTreeMap<String, PendingPermission>) {
@@ -370,12 +398,21 @@ impl PermissionRequests {
         followers.retain(|entry| !entry.closed());
         if let Some(mut next) = followers.pop_front() {
             let id = PermissionRequestId::new().to_string();
-            let asked = PendingEvent::PermissionRequested(self.view(&id, &next));
             next.group.followers = followers;
+            self.publish_requested(&id, &mut next);
             pending.insert(id, next);
-            let _ = self.events.send(asked);
         }
     }
+}
+
+fn pending_keys(
+    pending: &BTreeMap<String, PendingPermission>,
+    session: SessionId,
+) -> impl Iterator<Item = &ApprovalGroupKey> {
+    pending
+        .values()
+        .filter(move |entry| entry.session == Some(session) && !entry.group.is_split())
+        .filter_map(|entry| entry.group.key.as_ref())
 }
 
 fn for_waiter(group: &Group, decision: Decision) -> Decision {

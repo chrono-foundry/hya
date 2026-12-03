@@ -20,6 +20,8 @@ use hya_proto::SessionId;
 
 const NOTICE_CAPACITY: usize = 256;
 const ENGINE_BATCH: usize = 64;
+const SOURCE_COUNT: usize = 7;
+const SESSION_GRANTS_SOURCE: usize = 6;
 const SESSION_WORKERS: usize = 4;
 const GLOBAL_WORKER: usize = SESSION_WORKERS;
 const SIDEBAR_WORKER: usize = SESSION_WORKERS + 1;
@@ -107,7 +109,7 @@ impl FrameHub {
             .sources
             .get()
             .and_then(Weak::upgrade)
-            .map_or([u64::MAX; 6], |sources| sources.tails());
+            .map_or([u64::MAX; SOURCE_COUNT], |sources| sources.tails());
         let subscriber = Arc::new(Subscriber {
             tails,
             since_seq,
@@ -297,7 +299,7 @@ impl Drop for Subscription {
 }
 
 struct Subscriber {
-    tails: [u64; 6],
+    tails: [u64; SOURCE_COUNT],
     since_seq: u64,
     inbox: Mutex<Inbox>,
 }
@@ -498,10 +500,11 @@ struct Sources {
     catalogs: Source<Value>,
     projects: Source<()>,
     sessions: Source<crate::session_list::SessionListNotice>,
+    session_grants: Source<hya_engine::engine::SessionGrantChange>,
 }
 
 impl Sources {
-    fn tails(&self) -> [u64; 6] {
+    fn tails(&self) -> [u64; SOURCE_COUNT] {
         [
             self.bus.tail(),
             self.permissions.tail(),
@@ -509,6 +512,7 @@ impl Sources {
             self.catalogs.tail(),
             self.projects.tail(),
             self.sessions.tail(),
+            self.session_grants.tail(),
         ]
     }
 }
@@ -569,6 +573,8 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
     let (catalogs, mut catalog_wake) = Source::new(st.catalog_updates.subscribe());
     let (projects, mut project_wake) = Source::new(st.projects_updates.subscribe());
     let (sessions, mut session_wake) = Source::new(st.session_list.subscribe());
+    let (session_grants, mut session_grant_wake) =
+        Source::new(st.engine.subscribe_session_grants());
     let sources = Arc::new(Sources {
         bus,
         permissions,
@@ -576,6 +582,7 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
         catalogs,
         projects,
         sessions,
+        session_grants,
     });
     assert!(
         st.frames.sources.set(Arc::downgrade(&sources)).is_ok(),
@@ -625,6 +632,13 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
                 (index, received) = sources.questions.recv(&mut question_wake) => match received {
                     Ok(event) => route_interaction(&state.frames, &tree, 2, index, event),
                     Err(RecvError::Lagged(_)) => state.frames.interaction_gap(2, index),
+                    Err(RecvError::Closed) => break,
+                },
+                (index, received) = sources.session_grants.recv(&mut session_grant_wake) => match received {
+                    Ok(change) => route_interaction(
+                        &state.frames, &tree, SESSION_GRANTS_SOURCE, index, PendingEvent::SessionGrantChanged(change),
+                    ),
+                    Err(RecvError::Lagged(_)) => state.frames.interaction_gap(SESSION_GRANTS_SOURCE, index),
                     Err(RecvError::Closed) => break,
                 },
                 (index, received) = sources.catalogs.recv(&mut catalog_wake) => match received {
@@ -1032,6 +1046,7 @@ fn route_interaction(
         PendingEvent::PermissionRequested(view) => view.session,
         PendingEvent::QuestionRequested(view) => Some(view.session),
         PendingEvent::Resolved { session, .. } => *session,
+        PendingEvent::SessionGrantChanged(change) => Some(change.session),
     };
     let Some(session) = session else {
         hub.notice(source, index, true, || interaction_frame(event));

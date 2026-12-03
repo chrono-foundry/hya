@@ -1,4 +1,6 @@
 use super::*;
+use hya_tool::ResolvedTool;
+use hya_tool::effects::EffectSelector;
 
 mod claims;
 
@@ -37,6 +39,11 @@ pub struct RuntimeSourceId {
 /// Connection owner retained by a published runtime source.
 /// Shutdown stops and joins connection tasks even while bindings retain the source.
 pub trait RuntimeSourceOwner: Send + Sync {
+    /// Host-side chat-params dispatcher for retained process hooks.
+    fn chat_params_hook(&self) -> Option<&dyn crate::hooks::ChatParamsHook> {
+        None
+    }
+
     /// Static sources have no connection work to stop.
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
@@ -53,6 +60,7 @@ pub struct RuntimeSourceExport {
     pub(super) aliases: Vec<String>,
     pub(super) tool: Arc<dyn Tool>,
     pub(super) permission: ToolPermission,
+    effects: Option<EffectSelector>,
 }
 
 /// Published bundle/MCP/plugin source with tools, Skills, and opaque resources.
@@ -256,13 +264,11 @@ impl RuntimeCandidate {
                     .cloned()
                     .collect::<Vec<_>>();
                 let identity = runtime_source_dispatch_identity(&source, export)?;
-                self.tools
-                    .register_with_permission_and_aliases_and_dispatch_identity(
-                        export.tool.clone(),
-                        export.permission,
-                        &registered_aliases,
-                        identity,
-                    )?;
+                self.tools.register_resolved(
+                    export.resolved_tool(),
+                    &registered_aliases,
+                    Some(identity),
+                )?;
             }
             let mut skill_ids = BTreeSet::new();
             for skill in &source.skills {
@@ -442,7 +448,20 @@ impl RuntimeSourceExport {
             aliases,
             tool,
             permission,
+            effects: None,
         }
+    }
+
+    /// Attach the optional scheduling declaration without changing permission.
+    #[must_use]
+    pub fn with_effect_selector(mut self, effects: Option<EffectSelector>) -> Self {
+        self.effects = effects;
+        self
+    }
+
+    pub(super) fn resolved_tool(&self) -> ResolvedTool {
+        ResolvedTool::new(self.tool.clone(), self.permission)
+            .with_effect_selector(self.effects.clone())
     }
 }
 impl RuntimeSourceSkill {
@@ -674,6 +693,7 @@ fn sources_match(
                                 && left.canonical_name == right.canonical_name
                                 && left.aliases == right.aliases
                                 && left.permission == right.permission
+                                && left.effects == right.effects
                                 && Arc::ptr_eq(&left.tool, &right.tool)
                         })
             })

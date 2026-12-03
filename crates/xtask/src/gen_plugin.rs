@@ -100,6 +100,11 @@ fn serde_attrs(attrs: &[Attribute]) -> Result<Serde> {
                 out.skip = true;
             } else if meta.path.is_ident("flatten") {
                 out.flatten = true;
+            } else if meta.path.is_ident("deserialize_with") {
+                let name = meta.value()?.parse::<LitStr>()?;
+                if name.value() != "present" {
+                    return Err(meta.error("unsupported wire deserializer"));
+                }
             } else if meta.path.is_ident("alias") {
                 let _ = meta.value()?.parse::<LitStr>()?;
             } else if !(meta.path.is_ident("transparent")
@@ -249,6 +254,7 @@ impl Generator {
                         self.ty(args[0])?,
                         self.ty(args[1])?
                     )),
+                    "Cow" | "Box" => self.ty(args[0]),
                     "Option" => Ok(format!("{} | null", self.ty(args[0])?)),
                     _ => {
                         self.pending.insert(name.clone());
@@ -341,6 +347,7 @@ impl Generator {
                         "(Array.isArray({value}) && {value}.every((item: unknown) => {}))",
                         self.guard(args[0], "item")?
                     ),
+                    "Cow" | "Box" => self.guard(args[0], value)?,
                     "Option" => format!("({value} === null || {})", self.guard(args[0], value)?),
                     "BTreeMap" | "HashMap" => format!(
                         "(isRecord({value}) && Object.entries({value}).every(([key, item]) => {} && {}))",

@@ -171,3 +171,159 @@ async fn recovery_requires_the_runtime_owner_claim() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
+    use hya_proto::Projection;
+    use hya_proto::permission::{
+        PermissionBatch, PermissionGrant, PermissionGrantScope, PermissionGroup, PermissionSource,
+    };
+
+    let path = temp_db();
+    let open = SessionId::new();
+    let done = SessionId::new();
+    {
+        let store = SessionStore::connect(&path)
+            .await
+            .unwrap()
+            .with_projection_snapshot_interval(1);
+        store.claim_runtime_owner(OwnerRunId::new()).unwrap();
+        for (session, event) in crashed_log(open, done) {
+            store.append_event(session, &event).await.unwrap();
+        }
+        let legacy = store.replay(open).await.unwrap();
+        let old = Projection::from_events(&legacy);
+        assert!(old.session.pending_groups.is_empty());
+        assert!(old.session.active_grants.is_empty());
+        let Event::ToolCallRequested { message, call, .. } = legacy.last().unwrap().event else {
+            panic!("test log has a pending call");
+        };
+        let mut events = vec![Event::PermissionBatchDecided {
+            session: open,
+            message,
+            batch: Box::new(PermissionBatch {
+                snapshot_generation: 17,
+                step: 0,
+                first_call: call,
+                settled: false,
+                closes_step: false,
+                allowed_count: 0,
+                denied_count: 0,
+                pending_count: 1,
+                denied_calls: Vec::new(),
+                attribution: Vec::new(),
+                groups: vec![PermissionGroup {
+                    key: "group".into(),
+                    pattern: "sleep".into(),
+                }],
+                closed_groups: Vec::new(),
+            }),
+        }];
+        for (id, scope) in [
+            ("step", PermissionGrantScope::Step),
+            ("turn", PermissionGrantScope::Turn),
+            ("session", PermissionGrantScope::Session),
+        ] {
+            events.push(Event::PermissionGrantIssued {
+                session: open,
+                grant: PermissionGrant {
+                    id: id.into(),
+                    scope,
+                    source: PermissionSource::User,
+                    pattern: "sleep".into(),
+                    snapshot_generation: 17,
+                    binding: None,
+                    budget: Some(2),
+                },
+            });
+        }
+        let notice = MessageId::new();
+        events.push(Event::MessageStarted {
+            session: open,
+            message: notice,
+            role: Role::System,
+            agent: None,
+            model: None,
+        });
+        events.push(Event::MessageFinished {
+            session: open,
+            message: notice,
+            role: Role::System,
+            finish: FinishReason::Stop,
+            tokens: None,
+            cause: None,
+        });
+        let Event::PermissionGrantIssued { grant, .. } = &events[2] else {
+            panic!("turn grant")
+        };
+        store
+            .append_events(
+                done,
+                vec![Event::PermissionGrantIssued {
+                    session: done,
+                    grant: grant.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .read_projection(done)
+                .await
+                .unwrap()
+                .session
+                .active_grants
+                .contains_key("turn")
+        );
+        store.append_events(open, events).await.unwrap();
+        let folded = store.read_projection(open).await.unwrap();
+        assert_eq!(folded.session.pending_groups["group"], "sleep");
+        assert_eq!(folded.session.active_grants.len(), 3);
+        assert_eq!(
+            Projection::decode_snapshot(&folded.encode_snapshot().unwrap()).unwrap(),
+            Projection::from_events(&store.replay(open).await.unwrap()),
+        );
+    }
+
+    let store = SessionStore::connect(&path).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    assert_eq!(
+        store
+            .recover_interrupted_turns(owner)
+            .await
+            .unwrap()
+            .messages,
+        1
+    );
+    let recovered = store.read_projection(open).await.unwrap();
+    assert_eq!(
+        recovered,
+        Projection::from_events(&store.replay(open).await.unwrap())
+    );
+    assert!(recovered.session.pending_groups.is_empty());
+    assert_eq!(
+        recovered.session.active_grants.keys().collect::<Vec<_>>(),
+        ["session"]
+    );
+    assert!(
+        store
+            .read_projection(done)
+            .await
+            .unwrap()
+            .session
+            .active_grants
+            .is_empty()
+    );
+    let replay = store.replay(done).await.unwrap();
+    assert!(replay.iter().any(|entry| matches!(&entry.event,
+        Event::PermissionGrantRevoked { grant, reason: hya_proto::permission::PermissionRevocation::Expired, .. }
+        if grant.id == "turn"
+    )));
+    assert_eq!(
+        store.recover_interrupted_turns(owner).await.unwrap().events,
+        0
+    );
+    drop(store);
+    remove_db(&path);
+}

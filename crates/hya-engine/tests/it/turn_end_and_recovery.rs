@@ -1460,6 +1460,7 @@ async fn stale_claim_fences_tool_and_child_mutations() {
             call: ToolCallId::new(),
             output: json!({"stale": true}),
             time_ms: 1,
+            authorization: None,
         },
         Event::Extension {
             session: root,
@@ -1487,6 +1488,7 @@ async fn stale_claim_fences_tool_and_child_mutations() {
                 call: ToolCallId::new(),
                 output: json!({"current": true}),
                 time_ms: 1,
+                authorization: None,
             },
         )
         .await

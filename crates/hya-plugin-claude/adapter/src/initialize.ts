@@ -28,7 +28,7 @@ export async function handleInitialize(
   if (!params.ok) {
     return {
       response: errorResponse(request.id, ERROR_CODES.INVALID_PARAMS, params.message),
-      shouldExit: false,
+      ok: false,
     }
   }
   if (context.bundledTranslation !== undefined) {
@@ -57,7 +57,7 @@ export async function handleInitialize(
         ERROR_CODES.INVALID_PARAMS,
         error instanceof Error ? error.message : String(error),
       ),
-      shouldExit: false,
+      ok: false,
     }
   }
   const translation = translatePlugin(source.dir)
@@ -89,7 +89,7 @@ function initializeResponse(
       })),
       workspaceAdapters: [],
     }),
-    shouldExit: false,
+    ok: true,
   }
 }
 

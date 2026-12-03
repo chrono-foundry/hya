@@ -163,6 +163,7 @@ fn synthetic_context(kb: usize, agent: &AgentName, model: &ModelRef) -> Vec<Even
                 call,
                 output: json!({ "content": source }),
                 time_ms: 1,
+                authorization: None,
             },
             Event::StepStarted {
                 session,

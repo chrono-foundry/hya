@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::btree_map;
 use std::mem::{size_of, size_of_val};
 
+use hya_proto::permission::PermissionGrant;
 use hya_proto::{
     Envelope, Event, FileState, MessageId, MessageProjection, PartProjection, Projection,
     ProjectionReducerRegistry, RevertProjection, SessionProjection, TodoItem, ToolPartState,
@@ -195,11 +196,34 @@ fn binding_bytes(session: &SessionProjection) -> usize {
         + optional_string(&session.title)
 }
 
+fn permission_bytes(session: &SessionProjection) -> usize {
+    btree_storage::<String, String>(session.pending_groups.len())
+        + session
+            .pending_groups
+            .iter()
+            .map(|(key, pattern)| key.capacity() + pattern.capacity())
+            .sum::<usize>()
+        + btree_storage::<String, PermissionGrant>(session.active_grants.len())
+        + session
+            .active_grants
+            .iter()
+            .map(|(key, grant)| {
+                key.capacity()
+                    + grant.id.capacity()
+                    + grant.pattern.capacity()
+                    + grant.binding.as_ref().map_or(0, |binding| {
+                        json_bytes(&binding.selector) + vec_bytes(&binding.roots, json_bytes)
+                    })
+            })
+            .sum::<usize>()
+}
+
 pub(crate) fn projection_bytes(projection: &Projection) -> usize {
     let session = &projection.session;
     size_of_val(projection)
         + 2 * size_of::<usize>()
         + binding_bytes(session)
+        + permission_bytes(session)
         + optional_json(&session.metadata)
         + todos_bytes(&session.todos)
         + vec_bytes(&session.messages, message_bytes)
@@ -277,6 +301,17 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
     let message = message.and_then(|id| session.messages.iter().rev().find(|row| row.id == id));
     vec_storage(&session.messages)
         + message.map_or(0, message_bytes)
+        + match event {
+            Event::PermissionBatchDecided { .. }
+            | Event::PermissionGrantIssued { .. }
+            | Event::PermissionGrantRevoked { .. }
+            | Event::PermissionGrantBudgetChanged { .. }
+            | Event::StepStarted { .. }
+            | Event::StepFinished { .. }
+            | Event::Error { .. }
+            | Event::MessageFinished { .. } => permission_bytes(session),
+            _ => 0,
+        }
         + match event {
             Event::SessionCreated { .. }
             | Event::InitialContextRecorded { .. }
@@ -604,6 +639,7 @@ mod tests {
                 call,
                 output: Value::String("output".into()),
                 time_ms: 0,
+                authorization: None,
             },
             Event::ToolError {
                 session,
@@ -612,6 +648,7 @@ mod tests {
                 call,
                 message_text: "failed".into(),
                 value: None,
+                authorization: None,
             },
         ]
         .into_iter()

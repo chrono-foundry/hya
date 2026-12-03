@@ -145,7 +145,11 @@ class Editor:
                     for _ in range(2):
                         self.send(method="session/cancel", params={"sessionId": session})
                 else:
-                    self.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": action}})
+                    # Grouped asks offer scoped ids; answer with the first option of the same kind.
+                    kind = "allow_once" if action == "allow" else "reject_once"
+                    choice = next(o["optionId"] for o in frame["params"]["options"]
+                                  if o["optionId"] == action or o["kind"] == kind)
+                    self.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": choice}})
             elif frame.get("method") == "$/cancel_request":
                 assert asked and action == "cancel", frame
                 self.send(id=frame["params"]["requestId"], result={"outcome": {"outcome": "cancelled"}})
@@ -254,9 +258,10 @@ async def reopen(binary, db, first):
                 updates.append(frame["params"]["update"])
             elif frame.get("method") == "session/request_permission":
                 options = [o["optionId"] for o in frame["params"]["options"]]
-                assert options == ["allow", "always", "deny"], frame
+                assert options == ["allow_step", "allow_turn", "allow_session", "allow_always",
+                                   "deny_group"], frame
                 asked = True
-                c.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": "always"}})
+                c.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": "allow_always"}})
             else:
                 assert frame.get("id") == req and frame["result"]["stopReason"] == "end_turn", frame
                 break

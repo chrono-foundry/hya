@@ -139,6 +139,23 @@ impl PermissionsControl for PermissionsManager {
             .map_err(diagnostic)
     }
 
+    async fn add_remembered_grant(
+        &self,
+        project_root: Option<&Path>,
+        action: Action,
+        rule: &str,
+        pattern: &str,
+    ) -> Result<(), String> {
+        config::add_remembered_rule(self.config(), project_root, action, rule, pattern)
+            .map_err(diagnostic)?;
+        self.engine.invalidate_catalog_inputs();
+        self.refresh
+            .catalogs
+            .refresh_permission_slots()
+            .await
+            .map_err(diagnostic)
+    }
+
     async fn delete_rule(&self, id: &str) -> Result<bool, String> {
         let Some(row) = config::list_permission_rules(self.config())
             .map_err(diagnostic)?
@@ -147,13 +164,7 @@ impl PermissionsControl for PermissionsManager {
         else {
             return Ok(false);
         };
-        let root = match &row.scope {
-            PermissionRuleScope::Global => None,
-            PermissionRuleScope::Project(root) => Some(root.as_path()),
-        };
-        let removed =
-            config::remove_permission_rule(self.config(), root, Some(row.bucket), &row.rule)
-                .map_err(diagnostic)?;
+        let removed = row.remove(self.config()).map_err(diagnostic)?;
         self.engine.invalidate_catalog_inputs();
         self.refresh
             .catalogs

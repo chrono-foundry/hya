@@ -265,6 +265,7 @@ mod tests {
         let tool = McpTool::try_new(
             "echo",
             ToolInfo {
+                annotations: None,
                 name: "ping".to_string(),
                 description: "Ping".to_string(),
                 input_schema: json!({ "type": "object" }),
@@ -328,6 +329,7 @@ mod tests {
             McpTool::try_new(
                 "echo",
                 ToolInfo {
+                    annotations: None,
                     name: "bad".to_string(),
                     description: String::new(),
                     input_schema: json!({ "type": "string" }),

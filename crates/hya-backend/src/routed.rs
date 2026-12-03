@@ -286,18 +286,38 @@ impl Asks {
             {
                 continue;
             }
-            let response = if interaction.r#type == pb::InteractionType::Question as i32 {
-                pb::respond_interaction_request::Response::Question(pb::QuestionResponse {
-                    answer: String::new(),
-                    rejected: true,
-                })
+            use pb::respond_interaction_request::Response;
+            if interaction.group.is_some() {
+                if let Err(error) = sdk
+                    .respond_permission_group(
+                        &interaction,
+                        pb::PermissionGroupResponse {
+                            decision: pb::PermissionGroupDecision::DenyGroup as i32,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "hya: could not deny permission group {}: {error}",
+                        interaction.id
+                    );
+                    continue;
+                }
             } else {
-                pb::respond_interaction_request::Response::Permission(pb::PermissionResponse {
-                    allowed: false,
-                    persist: false,
-                })
-            };
-            let _ = sdk.respond_interaction(&interaction.id, response).await;
+                let response = if interaction.r#type == pb::InteractionType::Question as i32 {
+                    Response::Question(pb::QuestionResponse {
+                        answer: String::new(),
+                        rejected: true,
+                    })
+                } else {
+                    Response::Permission(pb::PermissionResponse {
+                        allowed: false,
+                        persist: false,
+                    })
+                };
+                let _ = sdk.respond_interaction(&interaction.id, response).await;
+            }
             self.answered.insert(interaction.id);
         }
     }
@@ -383,6 +403,15 @@ async fn reject_asks_until_cancelled(sdk: &Sdk, asks: &mut Asks) -> std::convert
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::Path,
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
     #[tokio::test]
     async fn daemon_client_bypasses_environment_proxies() -> anyhow::Result<()> {
         // A subprocess isolates proxy variables from the other HTTP tests.
@@ -424,6 +453,86 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(2), sdk.get_session("local")).await;
         server.abort();
         assert_eq!(response??.id, "local");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routed_rejects_a_pending_group_in_one_rpc() -> anyhow::Result<()> {
+        assert_group_denial(false).await
+    }
+
+    #[tokio::test]
+    async fn routed_retries_a_group_denial_after_a_failed_post() -> anyhow::Result<()> {
+        assert_group_denial(true).await
+    }
+
+    async fn assert_group_denial(fail_first: bool) -> anyhow::Result<()> {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/v2/interactions",
+                get(|| async {
+                    Json(pb::ListInteractionsResponse {
+                        interactions: vec![pb::Interaction {
+                            id: "group".into(),
+                            session: "root".into(),
+                            r#type: pb::InteractionType::Permission as i32,
+                            group: Some(pb::PermissionGroupInfo {
+                                member_count: 2560,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/interactions/:id/respond",
+                post({
+                    let replies = Arc::clone(&replies);
+                    move |Path(id): Path<String>,
+                          Json(reply): Json<pb::RespondInteractionRequest>| {
+                        let replies = Arc::clone(&replies);
+                        async move {
+                            let mut replies = replies.lock().await;
+                            replies.push((id, reply.response));
+                            if fail_first && replies.len() == 1 {
+                                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            Ok(Json(pb::RespondInteractionResponse { applied: true }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sdk = Sdk::new(format!("http://{}", listener.local_addr()?), "");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut asks = Asks::new("root".into());
+        asks.reject_pending(&sdk).await;
+        assert_eq!(asks.answered.contains("group"), !fail_first);
+        asks.reject_pending(&sdk).await;
+        assert!(asks.answered.contains("group"));
+        asks.reject_pending(&sdk).await;
+        server.abort();
+        let _ = server.await;
+
+        let replies = replies.lock().await;
+        assert_eq!(replies.len(), if fail_first { 2 } else { 1 });
+        for reply in replies.iter() {
+            assert_eq!(
+                reply,
+                &(
+                    "group".into(),
+                    Some(pb::respond_interaction_request::Response::PermissionGroup(
+                        pb::PermissionGroupResponse {
+                            decision: pb::PermissionGroupDecision::DenyGroup as i32,
+                            ..Default::default()
+                        }
+                    ))
+                )
+            );
+        }
         Ok(())
     }
 }

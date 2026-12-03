@@ -1,23 +1,20 @@
 /**
- * The permission / question prompt docked above the status line
- * (state/prompts.ts, docs/tui.md "Permission and question prompts"): the
- * oldest pending ask of the open session's tree, one at a time (`1 of N`).
- * A permission shows its title, who asks, and the waiting call's details
- * (like its tool card), then `1 Allow once`, `2 Always allow` (with what it
- * covers), `3 Deny`. A question shows its header and text, its options,
- * `Other…` (typed into the input), and `Reject`. Keys are handled by the
- * composer (components/Composer.tsx); a click on an option chooses it.
+ * Shows the oldest permission or question for the open session tree.
+ * Composer routes the keys and a click chooses an option.
  */
-import { Show, For } from "solid-js"
+import type { ScrollBoxRenderable } from "@opentui/core"
+import { createEffect, For, on, onCleanup, Show } from "solid-js"
 import { useApp } from "../app/context"
 import { effectiveMode, modeDisplay } from "../state/modes"
 import { currentPrompt, type PromptView } from "../state/prompts"
+import { pageStep } from "../state/scroll"
 import { colors } from "../theme"
 import { toneColor } from "./MessageView"
 
 /** The hint row; a permission prompt's ends with the permission mode, after the id so a narrow box clips the mode, not the id. */
 function hint(view: PromptView, draft: boolean, mode: string): string {
-  const count = view.options.length
+  if (view.group && !draft) return "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details"
+  const count = view.group ? 6 : view.options.length
   if (draft) {
     return view.kind === "question"
       ? `Enter sends the input as the answer · ${view.id}`
@@ -26,6 +23,40 @@ function hint(view: PromptView, draft: boolean, mode: string): string {
   return view.kind === "question"
     ? `1-${count} or ↑↓ Enter · type an answer + Enter · Esc rejects · ${view.id}`
     : `1-${count} or ↑↓ Enter · Esc denies · ${view.id} · mode ${mode}`
+}
+
+function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["group"]> }) {
+  const { ui } = useApp()
+  let scroll: ScrollBoxRenderable | undefined
+  const page = (direction: -1 | 1): boolean => {
+    if (!scroll || scroll.scrollHeight <= scroll.viewport.height) return false
+    scroll.scrollBy(direction * pageStep(scroll.viewport.height))
+    return true
+  }
+  ui.pageApprovalDetails = page
+  onCleanup(() => { if (ui.pageApprovalDetails === page) delete ui.pageApprovalDetails })
+  createEffect(on([() => props.view.id, () => props.group.subjectsLabel], () => {
+    if (scroll) scroll.scrollTop = 0
+  }))
+  return (
+    <scrollbox
+      ref={(element: ScrollBoxRenderable) => { scroll = element }}
+      width="100%"
+      height={2 + props.view.body.length}
+      flexShrink={0}
+      scrollX={false}
+    >
+      <text width="100%" wrapMode="char" fg={colors.fg}>{props.group.pattern || " "}</text>
+      <text height={1} wrapMode="none" fg={colors.muted}>{props.group.subjectsLabel}</text>
+      <Show when={props.view.body.length > 0}>
+        <box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}>
+          <For each={props.view.body}>
+            {(line) => <text width="100%" wrapMode="char" fg={toneColor(line.tone)}>{line.text}</text>}
+          </For>
+        </box>
+      </Show>
+    </scrollbox>
+  )
 }
 
 export function PromptDock() {
@@ -48,19 +79,24 @@ export function PromptDock() {
             <text height={1} wrapMode="none" fg={colors.warning}>{heading()}</text>
             <text height={1} wrapMode="none">
               <b style={{ fg: colors.fg }}>{view().headline}</b>
+              <Show when={view().group}>{(group) => <span style={{ fg: colors.warning }}>{` · [${group().effect}]`}</span>}</Show>
             </text>
             <text height={1} wrapMode="none" fg={colors.muted}>{`asked by ${view().asker}`}</text>
-            <Show when={view().body.length > 0}>
-              <box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}>
-                <For each={view().body}>
-                  {(line) => <text width="100%" height={1} wrapMode="none" fg={toneColor(line.tone)}>{line.text || " "}</text>}
-                </For>
-              </box>
+            <Show when={view().group} fallback={
+              <Show when={view().body.length > 0}>
+                <box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}>
+                  <For each={view().body}>
+                    {(line) => <text width="100%" height={1} wrapMode="none" fg={toneColor(line.tone)}>{line.text || " "}</text>}
+                  </For>
+                </box>
+              </Show>
+            }>
+              {(group) => <GroupDetails view={view()} group={group()} />}
             </Show>
             <For each={view().options}>
               {(option, row) => (
                 <text height={1} wrapMode="none" onMouseDown={() => controller.answer(shown().interaction, option.choice)}>
-                  <span style={{ fg: row() === index() ? colors.focus : colors.fg }}>{`${row() === index() ? "▸" : " "} ${row() + 1}  ${option.label}`}</span>
+                  <span style={{ fg: row() === index() ? colors.focus : colors.fg }}>{`${row() === index() ? "▸" : " "} ${option.digit ?? row() + 1}  ${option.label}`}</span>
                   <span style={{ fg: colors.muted }}>{option.detail ? `  ${option.detail}` : ""}</span>
                 </text>
               )}

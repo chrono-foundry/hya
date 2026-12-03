@@ -77,65 +77,8 @@ impl ModelFailureClass {
     }
 }
 
-/// JSON shape of a completion request on `chat.params` (`params`).
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ChatParamsWire {
-    model: hya_proto::ModelRef,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    messages: Vec<hya_proto::Message>,
-    #[serde(default)]
-    tools: Vec<hya_proto::ToolSchema>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    max_output_tokens: Option<u32>,
-    #[serde(default)]
-    reasoning: Option<String>,
-    #[serde(default)]
-    headers: std::collections::BTreeMap<String, String>,
-}
-
-/// Encode a completion request as the `chat.params` payload.
-#[must_use]
-pub fn chat_params_value(request: &hya_provider::CompletionRequest) -> serde_json::Value {
-    serde_json::to_value(ChatParamsWire {
-        model: request.model.clone(),
-        system: request.system.clone(),
-        messages: request.messages.clone(),
-        tools: request.tools.clone(),
-        temperature: request.temperature,
-        max_output_tokens: request.max_output_tokens,
-        reasoning: request.reasoning.map(|r| r.as_str().to_string()),
-        headers: request.headers.clone(),
-    })
-    .unwrap_or(serde_json::Value::Null)
-}
-
-/// Apply a `chat.params` payload to `request`; a payload that does not
-/// decode leaves the request unchanged.
-pub fn apply_chat_params(request: &mut hya_provider::CompletionRequest, value: serde_json::Value) {
-    let Ok(wire) = serde_json::from_value::<ChatParamsWire>(value) else {
-        tracing::warn!("chat.params hooks returned an undecodable request; keeping the original");
-        return;
-    };
-    request.model = wire.model;
-    request.system = wire.system;
-    request.messages = wire.messages;
-    request.tools = wire.tools;
-    request.temperature = wire.temperature;
-    request.max_output_tokens = wire.max_output_tokens;
-    if let Some(reasoning) = wire
-        .reasoning
-        .as_deref()
-        .and_then(hya_provider::ReasoningEffort::parse)
-    {
-        request.reasoning = Some(reasoning);
-    }
-    request.headers = wire.headers;
-}
-
+mod chat_params;
+pub use chat_params::{ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState};
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

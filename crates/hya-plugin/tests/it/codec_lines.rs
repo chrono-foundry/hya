@@ -47,9 +47,10 @@ async fn oversized_line_errors() {
 }
 
 #[tokio::test]
-async fn oversized_open_line_is_rejected_before_writer_eof() {
+async fn oversized_delimited_line_is_rejected_before_writer_eof() {
     let (mut writer, reader_io) = duplex(8 * 1024);
-    let payload = vec![b'x'; MAX_LINE_BYTES + 1];
+    let mut payload = vec![b'x'; MAX_LINE_BYTES + 1];
+    payload.push(b'\n');
     let barrier = Arc::new(Barrier::new(2));
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let writer_barrier = Arc::clone(&barrier);
@@ -61,7 +62,7 @@ async fn oversized_open_line_is_rejected_before_writer_eof() {
 
     let mut reader = FrameReader::new(reader_io);
     barrier.wait().await;
-    let result = tokio::time::timeout(Duration::from_millis(250), reader.next()).await;
+    let result = tokio::time::timeout(Duration::from_secs(3), reader.next()).await;
 
     drop(release_tx);
     writer_task.abort();

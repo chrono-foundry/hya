@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_engine::SessionEngine;
+use hya_engine::hooks::{HookChain, HookEntry};
 use hya_runtime_abi::{
     HostRuntime, NativeBundleApiHandler, NativeRegistrations, NativeService, ProjectionReducer,
     ScopedHostRuntime,
@@ -17,6 +18,7 @@ use crate::host_runtime::AppHostRuntime;
 #[derive(Default)]
 pub(crate) struct NativeInstall {
     pub(crate) registrations: NativeRegistrations,
+    pub(crate) hooks: HookChain,
     apis: BTreeMap<String, Vec<Arc<dyn NativeBundleApiHandler>>>,
     reducers: Vec<(String, Arc<dyn ProjectionReducer>)>,
     services: Vec<(String, Arc<dyn NativeService>)>,
@@ -28,9 +30,11 @@ impl NativeInstall {
     pub(crate) fn add(
         &mut self,
         host: &AppHostRuntime,
-        bundle_id: &str,
+        bundle: &hya_bundle::Bundle,
         regs: NativeRegistrations,
-    ) {
+    ) -> Result<(), hya_bundle::BundleError> {
+        let bundle_id = bundle.identity().id.as_str();
+        let scope = hya_bundle::native_chat_params_scope(bundle)?;
         let NativeRegistrations {
             tools: _,
             rewriters,
@@ -58,7 +62,10 @@ impl NativeInstall {
             ),
         );
         self.registrations.rewriters.extend(rewriters);
-        self.registrations.hooks.extend(hooks);
+        for hook in hooks {
+            self.hooks
+                .push(HookEntry::new(hook).with_chat_params_scope(scope));
+        }
         self.registrations
             .uri_schema_handlers
             .extend(uri_schema_handlers);
@@ -79,6 +86,7 @@ impl NativeInstall {
             .extend(post_write_normalizers);
         host.register_drivers(bundle_id, drivers);
         host.declare_hook_points(bundle_id, &hook_points);
+        Ok(())
     }
 
     /// Register projection reducers and BundleApi handlers with the engine.
@@ -144,6 +152,149 @@ mod tests {
     use hya_store::SessionStore;
     use hya_tool::{PermissionPlane, PermissionRules};
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn prepared_native_chat_scope_reaches_hook_and_unchanged_arrays_stay_in_place() {
+        use hya_bundle::{BundleSource, SourceFile};
+        use hya_engine::hooks::{ChatParamsContext, ChatParamsScope};
+        use hya_proto::{MessageId, SessionId, ToolSchema};
+        use hya_runtime_abi::{HookPoint, NativeChatParamsInput, NativeHook};
+
+        struct Inspect(ChatParamsScope);
+        #[async_trait::async_trait]
+        impl NativeHook for Inspect {
+            fn id(&self) -> &str {
+                "inspect-chat"
+            }
+
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::ChatParams]
+            }
+
+            async fn chat_params(
+                &self,
+                mut input: NativeChatParamsInput,
+            ) -> Result<Value, HostError> {
+                let messages = input
+                    .params
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(Vec::len);
+                let tools = input
+                    .params
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(Vec::len);
+                assert_eq!(
+                    (messages, tools),
+                    match self.0 {
+                        ChatParamsScope::ParamsOnly => (None, None),
+                        ChatParamsScope::LastMessage => (Some(1), None),
+                        ChatParamsScope::FullHistory => (Some(200), Some(1)),
+                    }
+                );
+                input.params["system"] = Value::String("rewritten".into());
+                Ok(input.params)
+            }
+        }
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let host = AppHostRuntime::new(
+            store,
+            hya_proto::OwnerRunId::new(),
+            "config.toml".into(),
+            Arc::new(ProviderRouter::new()),
+            hya_engine::AgentSpec {
+                name: "test".into(),
+                model: "offline/echo".into(),
+                system_prompt: String::new(),
+                workdir: ".".into(),
+                reasoning: None,
+            },
+            Arc::new(hya_engine::CategoryRegistry::default()),
+        );
+        for (id, path, scope_metadata, scope) in [
+            (
+                "hya/workspace-files",
+                "hook.yaml",
+                "",
+                ChatParamsScope::ParamsOnly,
+            ),
+            (
+                "acme/last",
+                "hook.yaml",
+                "chat_params_scope: last_message\n",
+                ChatParamsScope::LastMessage,
+            ),
+            ("acme/full", "hook.json", "", ChatParamsScope::FullHistory),
+        ] {
+            let manifest = format!(
+                "kind: Bundle
+schema_version: 2
+identity: {{ id: {id}, version: 1.0.0, publisher: {} }}
+runtime: {{ kind: native, abi_version: 2, capabilities: [hooks] }}
+resources:
+  hooks: [{{ id: chat.params, path: {path} }}]
+",
+                id.split('/').next().unwrap(),
+            );
+            let descriptor = if path.ends_with(".json") {
+                serde_json::json!({
+                    "chat_params_scope": "full_history",
+                    "hooks": [{"event": "chat.params", "handler": {"kind": "native", "target": "inspect-chat"}}],
+                }).to_string()
+            } else {
+                format!(
+                    "{scope_metadata}hooks:\n  - event: chat.params\n    handler: {{ kind: native, target: inspect-chat }}\n"
+                )
+            };
+            let catalog = hya_bundle_prepare::prepare_package(BundleSource::new(
+                id,
+                vec![
+                    SourceFile::new("bundle.yaml", manifest.into_bytes()),
+                    SourceFile::new(path, descriptor.into_bytes()),
+                ],
+            ))
+            .unwrap();
+            let mut install = NativeInstall::default();
+            install
+                .add(
+                    &host,
+                    &catalog.bundles()[0],
+                    NativeRegistrations {
+                        hooks: vec![Arc::new(Inspect(scope))],
+                        ..NativeRegistrations::default()
+                    },
+                )
+                .unwrap();
+
+            let mut request = crate::read_in_code_tests::context(640_000);
+            request.tools.push(ToolSchema {
+                name: "read".into(),
+                description: "Read a file".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+            });
+            let messages = request.messages.as_ptr();
+            let tools = request.tools.as_ptr();
+            let session = SessionId::new();
+            install
+                .hooks
+                .chat_params(
+                    ChatParamsContext {
+                        session,
+                        root_session: session,
+                        agent: None,
+                        message: MessageId::new(),
+                    },
+                    &mut request,
+                )
+                .await;
+            assert_eq!(request.system.as_deref(), Some("rewritten"));
+            assert_eq!(request.messages.as_ptr(), messages);
+            assert_eq!(request.tools.as_ptr(), tools);
+        }
+    }
 
     struct DummyReducer(&'static str);
 

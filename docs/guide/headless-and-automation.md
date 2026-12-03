@@ -142,3 +142,15 @@ enable = ["hya/loop"]
 ## Permissions in headless runs
 
 Headless commands, including `--bare`, use the active permission policy. Configure explicit `allow` rules in `permissions.toml` for unattended builds and tests. In a disposable CI container or VM, `--yolo` selects `bypass` and skips prompts while honoring denials by default. See [Projects, permissions, and trust](projects-and-permissions.md).
+
+When an owning daemon handles a routed `hya exec` run, the CLI declines any
+grouped approval that still needs a user decision. It sends one
+`RespondInteraction` call per group with `permissionGroup.decision` set to
+`PERMISSION_GROUP_DECISION_DENY_GROUP`. For example, if 100 related calls
+match one pending group, the CLI rejects them together. To run those calls
+unattended, add the required allow rule before invoking `hya exec`:
+
+```sh
+hya permissions add allow 'Bash(git status)' --project .
+hya exec 'Run git status and summarize the working tree'
+```

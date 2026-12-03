@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Envelope, Event};
+use crate::permission::PermissionGrantScope;
 
 pub use extension::{ProjectionReducer, ProjectionReducerRegistry};
 pub use session::{
@@ -169,7 +170,39 @@ impl Projection {
                 model,
                 ..
             } => self.apply_message_started(message, role, agent, model),
-            Event::StepStarted { message, .. } => self.apply_step_started(message),
+            Event::StepStarted { message, .. } => {
+                self.expire_step_permissions();
+                self.apply_step_started(message);
+            }
+            Event::StepFinished { .. } => self.expire_step_permissions(),
+            Event::PermissionBatchDecided { batch, .. } => {
+                if batch.closes_step {
+                    self.expire_step_permissions();
+                }
+                for group in &batch.groups {
+                    self.session
+                        .pending_groups
+                        .insert(group.key.clone(), group.pattern.clone());
+                }
+                for key in &batch.closed_groups {
+                    self.session.pending_groups.remove(key);
+                }
+            }
+            Event::PermissionGrantIssued { grant, .. } => {
+                if grant.scope != PermissionGrantScope::Always {
+                    self.session
+                        .active_grants
+                        .insert(grant.id.clone(), grant.clone());
+                }
+            }
+            Event::PermissionGrantBudgetChanged { id, budget, .. } => {
+                if let Some(grant) = self.session.active_grants.get_mut(id) {
+                    grant.budget = Some(*budget);
+                }
+            }
+            Event::PermissionGrantRevoked { grant, .. } => {
+                self.session.active_grants.remove(&grant.id);
+            }
             Event::TurnBindingRecorded {
                 message,
                 generation,
@@ -183,11 +216,23 @@ impl Projection {
             } => self.apply_user_prompt_context_recorded(message, files, agents),
             Event::MessageFinished {
                 message,
+                role,
                 finish,
                 tokens,
                 cause,
                 ..
-            } => self.apply_message_finished(message, finish, tokens, cause),
+            } => {
+                if *role == crate::Role::Assistant {
+                    self.session.pending_groups.clear();
+                    self.session.active_grants.retain(|_, grant| {
+                        matches!(
+                            grant.scope,
+                            PermissionGrantScope::Session | PermissionGrantScope::Always
+                        )
+                    });
+                }
+                self.apply_message_finished(message, finish, tokens, cause);
+            }
             Event::FilesChanged {
                 message,
                 call,
@@ -281,12 +326,7 @@ impl Projection {
             } => self.apply_context_compacted(marker, to_message, step_cut),
             Event::TextEnd { .. }
             | Event::ToolInputDelta { .. }
-            | Event::CommandExecuted { .. }
-            | Event::StepFinished { .. }
-            | Event::Error {
-                failed_message: None,
-                ..
-            } => {}
+            | Event::CommandExecuted { .. } => {}
             Event::SessionForked {
                 source,
                 before_message,
@@ -296,11 +336,16 @@ impl Projection {
                 self.session.forked_before = *before_message;
             }
             Event::Error {
-                failed_message: Some(message),
+                failed_message,
                 code,
                 message: text,
                 ..
-            } => self.apply_error(message, code, text),
+            } => {
+                self.session.pending_groups.clear();
+                if let Some(message) = failed_message {
+                    self.apply_error(message, code, text);
+                }
+            }
             // Billed stays billed: session totals only ever grow.
             Event::UsageRecorded {
                 message,
