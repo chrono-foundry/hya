@@ -124,6 +124,11 @@ A model-level `compat` table can override provider defaults. See the
 [configuration reference](../reference/configuration.md#provider-and-model-declarations-modelstoml)
 for all fields.
 
+For Kimi K3 over Chat Completions, select `--effort max` with
+`--model local/moonshotai/Kimi-K3`. Hya sends `"reasoning_effort": "max"`,
+which lets Kimi K3 use its native highest reasoning level. Hya also accepts
+`xhigh` for this model and sends the same Kimi K3 request value.
+
 ---
 
 ## Where provider kinds come from

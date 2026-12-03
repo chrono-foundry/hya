@@ -147,6 +147,14 @@ impl Protocol for OpenAiChatProtocol {
             .reasoning
             .and_then(|e| e.openai_label(req.model.as_str()))
         {
+            let model_name = req.model.as_str().rsplit('/').next();
+            let label = if label == "xhigh"
+                && model_name.is_some_and(|name| name.eq_ignore_ascii_case("kimi-k3"))
+            {
+                "max"
+            } else {
+                label
+            };
             body["reasoning_effort"] = json!(label);
         }
         Ok(body)
