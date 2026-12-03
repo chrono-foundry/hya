@@ -1,1063 +1,302 @@
 <!doctype html>
-<html
-  lang="zh-CN"
-  data-title-zh="Hya · Agent built for the long horizon"
-  data-title-en="Hya · Agent built for the long horizon"
->
+<html lang="zh-CN" data-lang="zh">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="text-scale" content="scale" />
-  <meta name="color-scheme" content="light dark" />
-  <script>
-    (() => {
-      const root = document.documentElement;
-      let stored = null;
-      try { stored = localStorage.getItem("hya:theme"); } catch {}
-      document.querySelector('meta[name="color-scheme"]').content =
-        stored === "light" || stored === "dark" ? stored : "light dark";
-
-      let lang = "";
-      try {
-        const q = new URLSearchParams(window.location.search).get("lang");
-        if (q === "en" || q === "zh") {
-          lang = q;
-          localStorage.setItem("hya:lang", q);
-        } else {
-          lang = localStorage.getItem("hya:lang") || "";
-        }
-      } catch {}
-      if (lang !== "en" && lang !== "zh") {
-        const langs = navigator.languages?.length ? navigator.languages : [navigator.language || ""];
-        lang = langs.some((l) => /^zh\b/i.test(l)) ? "zh" : "en";
-      }
-      root.dataset.lang = lang;
-      root.lang = lang === "zh" ? "zh-CN" : "en";
-      const t = lang === "en" ? root.dataset.titleEn : root.dataset.titleZh;
-      if (t) document.title = t;
-    })();
-  </script>
-
-  <title>Hya · Agent built for the long horizon</title>
-  <meta
-    name="description"
-    content="Agent built for the long horizon — verified at every step, modular by design, work in swarm. 专为长程工程任务设计的开源多智能体编码运行时。"
-    data-desc-zh="Agent built for the long horizon — verified at every step, modular by design, work in swarm. 专为长程工程任务设计的开源多智能体编码运行时。"
-    data-desc-en="Agent built for the long horizon — verified at every step, modular by design, work in swarm."
-  />
-  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
-  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon.png" />
-  <link rel="apple-touch-icon" href="assets/hya-mark.png" />
-  <meta name="theme-color" content="#0b1019" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)" />
-
-  <script type="speculationrules">
-    {
-      "prefetch": [
-        {
-          "tag": "hya-docs-prefetch",
-          "where": { "href_matches": "/*docs/*" },
-          "eagerness": "moderate"
-        }
-      ]
-    }
-  </script>
-
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    rel="stylesheet"
-    href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600..800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
-  />
-  <link rel="stylesheet" href="style.css" />
-  <script src="main.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="text-scale" content="scale">
+<meta name="color-scheme" content="light dark">
+<title>Hya · Agent built for the long horizon</title>
+<meta name="description" content="Agent built for the long horizon — verified at every step, modular by design, work in swarm. 专为长程工程任务设计的开源多智能体编码运行时。">
+<script>
+  (() => {
+    const r = document.documentElement;
+    let lang = '';
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      lang = q === 'en' || q === 'zh' ? q : localStorage.getItem('hya:lang') || '';
+      if (q === lang) localStorage.setItem('hya:lang', q);
+    } catch {}
+    if (lang !== 'en' && lang !== 'zh') lang = (navigator.languages || [navigator.language]).some(l => /^zh\b/i.test(l)) ? 'zh' : 'en';
+    r.dataset.lang = lang; r.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    let theme = null;
+    try { theme = localStorage.getItem('hya:theme'); } catch {}
+    if (theme === 'light' || theme === 'dark') r.dataset.theme = theme;
+  })();
+</script>
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/hya-mark.png">
+<meta name="theme-color" content="#070b12" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)">
+<script type="speculationrules">
+  { "prefetch": [{ "tag": "hya-docs-prefetch", "where": { "href_matches": "/*docs/*" }, "eagerness": "moderate" }] }
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="style.css">
+<script src="main.js" defer></script>
+<script src="gpu.js" defer></script>
+<script src="scene.js" defer></script>
+<script src="pager.js" defer></script>
 </head>
-
 <body>
-  <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden;pointer-events:none">
-    <defs>
-      <linearGradient id="hya-crest-grad" x1="96" y1="30" x2="160" y2="226" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" style="stop-color: var(--logo-crest-top)" />
-        <stop offset="100%" style="stop-color: var(--logo-crest-bot)" />
-      </linearGradient>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="crest" x1="96" y1="30" x2="160" y2="226" gradientUnits="userSpaceOnUse">
+      <stop offset="0" style="stop-color: var(--crest-top)"/><stop offset="1" style="stop-color: var(--crest-bot)"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="0 0 256 256">
+      <path d="M64 30 107.5 81h41L192 30l21.5 87 9.5 17-95 92-95-92 9.5-17Z" fill="url(#crest)"/>
+      <path d="m68 110 13-13 34 34-34 34-13-13 21-21Z M99 165l19-19h35l-19 19Z" fill="var(--sym-main)"/>
+      <path d="m145 165 19-19h22l-19 19Z" fill="var(--sym-mod)"/>
+    </symbol>
+    <symbol id="lockup" viewBox="0 0 448 202">
+      <g transform="translate(-2 0) scale(.76)">
+        <path d="M64 30 107.5 81h41L192 30l21.5 87 9.5 17-95 92-95-92 9.5-17Z" fill="url(#crest)"/>
+        <path d="m68 110 13-13 34 34-34 34-13-13 21-21Z M99 165l19-19h35l-19 19Z" fill="var(--sym-main)"/>
+        <path d="m145 165 19-19h22l-19 19Z" fill="var(--sym-mod)"/>
+      </g>
+      <g transform="translate(202 52)" fill="var(--wordmark)" fill-rule="evenodd">
+        <path d="M0 0h15.5v42.5h41V0H72v100H56.5V55.5h-41V100H0Z"/>
+        <path d="M82 27h16l17.2 51.5h2.6L134.5 27H150l-33 88c-3.34 8.9-8.2 12-17.2 12h-5.3v-12.5h4.7c4.3 0 6.6-1.7 8.4-6.7l2.6-7.6Z"/>
+        <path d="M206.5 27H221v73h-14.5V89.5c-5.7 8-14.3 12-24.7 12-18 0-29.8-15.3-29.8-38s11.8-38 29.8-38c10.4 0 19 4 24.7 12Zm-.5 21c-3.8-6.8-10.8-9.8-19.5-9.8-12 0-19.3 9.8-19.3 25.3s7.3 25.3 19.3 25.3c8.7 0 15.7-3 19.5-9.8Z"/>
+      </g>
+    </symbol>
+  </defs>
+</svg>
 
-      <symbol id="hya-brand-mark" viewBox="0 0 256 256">
-        <path d="M 64.00 30.00 L 107.50 81.00 L 148.50 81.00 L 192.00 30.00 L 213.50 117.00 L 223.00 134.00 L 128.00 226.00 L 33.00 134.00 L 42.50 117.00 Z" fill="url(#hya-crest-grad)"/>
-        <path d="M 68.00 110.00 L 81.00 97.00 L 115.00 131.00 L 81.00 165.00 L 68.00 152.00 L 89.00 131.00 Z" fill="var(--logo-sym-main)"/>
-        <path d="M 99.00 165.00 L 118.00 146.00 L 153.00 146.00 L 134.00 165.00 Z" fill="var(--logo-sym-main)"/>
-        <path d="M 145.00 165.00 L 164.00 146.00 L 186.00 146.00 L 167.00 165.00 Z" fill="var(--logo-sym-mod)"/>
-      </symbol>
+<a class="skip" href="#main"><span data-zh>跳至正文</span><span data-en>Skip to content</span></a>
 
-      <symbol id="hya-brand-lockup" viewBox="0 0 448 202">
-        <g transform="translate(-2.0, 0.0) scale(0.76)">
-          <path d="M 64.00 30.00 L 107.50 81.00 L 148.50 81.00 L 192.00 30.00 L 213.50 117.00 L 223.00 134.00 L 128.00 226.00 L 33.00 134.00 L 42.50 117.00 Z" fill="url(#hya-crest-grad)"/>
-          <path d="M 68.00 110.00 L 81.00 97.00 L 115.00 131.00 L 81.00 165.00 L 68.00 152.00 L 89.00 131.00 Z" fill="var(--logo-sym-main)"/>
-          <path d="M 99.00 165.00 L 118.00 146.00 L 153.00 146.00 L 134.00 165.00 Z" fill="var(--logo-sym-main)"/>
-          <path d="M 145.00 165.00 L 164.00 146.00 L 186.00 146.00 L 167.00 165.00 Z" fill="var(--logo-sym-mod)"/>
-        </g>
-        <g transform="translate(202.0, 52.0)" fill="var(--logo-wordmark)" fill-rule="evenodd">
-          <path d="M 0 0 L 15.5 0 L 15.5 42.5 L 56.5 42.5 L 56.5 0 L 72 0 L 72 100 L 56.5 100 L 56.5 55.5 L 15.5 55.5 L 15.5 100 L 0 100 Z"/>
-          <path d="M 82.0 27.0 L 98.0 27.0 L 115.2 78.5 L 117.8 78.5 L 134.5 27.0 L 150.0 27.0 L 117.0 115.0 C 113.66 123.90, 108.8 127.0, 99.8 127.0 L 94.5 127.0 L 94.5 114.5 L 99.2 114.5 C 103.5 114.5, 105.8 112.8, 107.6 107.8 L 110.2 100.2 Z"/>
-          <path d="M 206.5 27.0 L 221.0 27.0 L 221.0 100.0 L 206.5 100.0 L 206.5 89.5 C 200.8 97.5, 192.2 101.5, 181.8 101.5 C 163.8 101.5, 152.0 86.2, 152.0 63.5 C 152.0 40.8, 163.8 25.5, 181.8 25.5 C 192.2 25.5, 200.8 29.5, 206.5 37.5 Z M 206.0 48.0 C 202.2 41.2, 195.2 38.2, 186.5 38.2 C 174.5 38.2, 167.2 48.0, 167.2 63.5 C 167.2 79.0, 174.5 88.8, 186.5 88.8 C 195.2 88.8, 202.2 85.8, 206.0 79.0 Z"/>
-        </g>
-      </symbol>
-    </defs>
-  </svg>
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="logo" href="#top" aria-label="Hya"><svg viewBox="0 0 448 202"><use href="#lockup"/></svg></a>
+    <nav aria-label="Primary">
+      <ul>
+        <li><a href="#horizon"><span data-zh>长程</span><span data-en>Long horizon</span></a></li>
+        <li><a href="#verified"><span data-zh>可验证</span><span data-en>Verified</span></a></li>
+        <li><a href="#modular"><span data-zh>模块化</span><span data-en>Modular</span></a></li>
+        <li><a href="#swarm">Swarm</a></li>
+        <li><a href="docs/"><span data-zh>文档</span><span data-en>Docs</span></a></li>
+        <li><a href="https://github.com/chrono-foundry/hya">GitHub</a></li>
+      </ul>
+    </nav>
+    <div class="nav-tools">
+      <button class="icon" type="button" id="lang" aria-label="Switch language"><span data-zh>EN</span><span data-en>中</span></button>
+      <button class="icon" type="button" id="theme" aria-label="Toggle theme"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg></button>
+      <a class="btn lit" href="#install"><span data-zh>安装</span><span data-en>Install</span></a>
+    </div>
+  </div>
+</header>
 
-  <header class="site-header">
-    <a href="#main-title" class="skip-link visually-hidden">
-      <span data-zh>跳至正文</span><span data-en>Skip to main content</span>
-    </a>
-    <div class="sticky-nav">
-      <div class="sticky-nav-inner">
-        <a href="./" class="sticky-nav-logo" aria-current="page">
-          <svg viewBox="0 0 448 202" aria-hidden="true"><use href="#hya-brand-lockup"/></svg>
-          <span class="visually-hidden"><span data-zh>Hya 首页</span><span data-en>Hya home</span></span>
-        </a>
-
-        <div class="nav-right">
-          <nav aria-label="主菜单" data-aria-zh="主菜单" data-aria-en="Primary">
-            <ul class="nav-links">
-              <li>
-                <a href="docs/" class="sticky-nav-page-link">
-                  <span data-zh>文档</span><span data-en>Documentation</span>
-                </a>
-              </li>
-              <li>
-                <a href="https://github.com/chrono-foundry/hya" class="sticky-nav-page-link">GitHub</a>
-              </li>
-            </ul>
-          </nav>
-
-          <span class="nav-divider" aria-hidden="true"></span>
-
-          <button
-            id="lang-trigger"
-            type="button"
-            class="nav-icon-button lang-trigger"
-            aria-haspopup="menu"
-            aria-expanded="false"
-            aria-label="选择语言"
-            data-aria-zh="选择语言"
-            data-aria-en="Choose language"
-            commandfor="lang-menu"
-            command="toggle-popover"
-          >
-            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m5 8 6 6" /><path d="m4 14 6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="m22 22-5-10-5 10" /><path d="M14 18h6" />
-            </svg>
-          </button>
-          <div id="lang-menu" class="lang-menu" popover="auto">
-            <div focusgroup="menu nomemory" aria-labelledby="lang-trigger">
-              <div role="group" aria-label="语言" data-aria-zh="语言" data-aria-en="Language">
-                <button type="button" role="menuitemradio" aria-checked="true" data-lang-option="zh" lang="zh-CN">简体中文</button>
-                <button type="button" role="menuitemradio" aria-checked="false" data-lang-option="en" lang="en">English</button>
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="nav-icon-button"
-            data-theme-toggle
-            aria-label="切换主题"
-            data-aria-zh="切换主题"
-            data-aria-en="Switch theme"
-          >
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20V2Z"/><path fill-rule="evenodd" d="M12 0a12 12 0 1 1 0 24 12 12 0 0 1 0-24Zm0 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z"/></svg>
-          </button>
+<main id="main">
+  <!-- Hero: a 3D floor running to the horizon, the swarm at work on it (WebGPU, Canvas 2D fallback) -->
+  <section class="hero" id="top" aria-labelledby="slogan">
+    <canvas id="runway-gpu" aria-hidden="true"></canvas>
+    <canvas id="runway" aria-hidden="true"></canvas>
+    <div class="wrap hero-copy">
+      <h1 id="slogan" lang="en">
+        <span class="s1">Agent built for the <em>long&nbsp;horizon</em>&nbsp;—</span>
+        <span class="s2"><span class="ph"><em>verified</em> at every step,</span> <span class="ph"><em>modular</em> by design,</span> <span class="ph">work in <em>swarm</em>.</span></span>
+      </h1>
+      <div class="install" data-tabs>
+        <div class="tabs" role="tablist" aria-label="Install">
+          <button role="tab" aria-selected="true" data-tab="0">macOS · Linux</button>
+          <button role="tab" aria-selected="false" data-tab="1"><span data-zh>源码安装</span><span data-en>From source</span></button>
+          <button role="tab" aria-selected="false" data-tab="2"><span data-zh>升级</span><span data-en>Update</span></button>
+        </div>
+        <div class="cmd">
+          <code data-panel="0">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</code>
+          <code data-panel="1" hidden>git clone https://github.com/chrono-foundry/hya &amp;&amp; cd hya &amp;&amp; ./install.sh --prefix "$HOME/.local"</code>
+          <code data-panel="2" hidden>hya update</code>
+          <button type="button" class="copy" data-copy><span data-zh>复制</span><span data-en>Copy</span></button>
         </div>
       </div>
     </div>
-  </header>
+    <ol class="clauses wrap" aria-label="Chapters">
+      <li><a href="#horizon"><b>01</b><span data-zh>长程</span><span data-en>Long horizon</span></a></li>
+      <li><a href="#verified"><b>02</b><span data-zh>每一步可验证</span><span data-en>Verified at every step</span></a></li>
+      <li><a href="#modular"><b>03</b><span data-zh>模块化设计</span><span data-en>Modular by design</span></a></li>
+      <li><a href="#swarm"><b>04</b><span data-zh>协同作战</span><span data-en>Work in swarm</span></a></li>
+      <li class="pause-li"><button type="button" class="pause" id="pause" aria-pressed="false"><span data-zh>暂停动效</span><span data-en>Pause motion</span></button></li>
+    </ol>
+  </section>
 
-  <main class="page-shell">
-    <!-- ================= Hero ================= -->
-    <section class="hero">
-      <div class="hero-heading-group">
-        <svg class="hero-logo" viewBox="0 0 448 202" role="img" aria-label="Hya">
-          <use href="#hya-brand-lockup"/>
-        </svg>
-
-        <h1 id="main-title" class="hero-subtitle" lang="en" tabindex="-1">
-          <span class="hero-subtitle-line">Agent built for the <span class="hero-subtitle-accent">long horizon</span> —</span>
-          <span class="hero-subtitle-line"><span class="hero-subtitle-accent">verified</span> at every step, <span class="hero-subtitle-accent">modular</span> by design, work in <span class="hero-subtitle-accent">swarm</span>.</span>
-        </h1>
-      </div>
-
-      <div class="tab-box" data-tabs>
-        <div
-          class="tab-list"
-          role="tablist"
-          focusgroup="tablist nomemory"
-          aria-label="安装命令"
-          data-aria-zh="安装命令"
-          data-aria-en="Install commands"
-        >
-          <button
-            class="tab"
-            type="button"
-            role="tab"
-            id="install-tab-a"
-            aria-selected="true"
-            tabindex="0"
-            focusgroupstart
-            data-tab="a"
-          >macOS · Linux</button>
-          <button
-            class="tab"
-            type="button"
-            role="tab"
-            id="install-tab-b"
-            aria-selected="false"
-            tabindex="-1"
-            data-tab="b"
-          >
-            <span data-zh>源码安装</span><span data-en>From source</span>
-          </button>
-          <button
-            class="tab"
-            type="button"
-            role="tab"
-            id="install-tab-c"
-            aria-selected="false"
-            tabindex="-1"
-            data-tab="c"
-          >
-            <span data-zh>升级</span><span data-en>Update</span>
-          </button>
+  <!-- 01 · Long horizon: context is (m, g, w); compaction only spills what is spent from m -->
+  <section class="chapter horizon" id="horizon" aria-labelledby="h-horizon">
+    <div class="pin">
+      <div class="wrap split">
+        <div>
+          <p class="label"><b>01</b> Long horizon</p>
+          <h2 id="h-horizon"><span data-zh>只清用过的，<br>不碰要紧的。</span><span data-en>Compaction drops what's spent.<br>Never what matters.</span></h2>
+          <ol class="steps">
+            <li data-step="0"><span data-zh>上下文分三份：<b class="cm">m</b> 是对话记录，<b class="cg">g</b> 是完成标准（待办清单），<b class="cw">w</b> 是工作区文件观察。三份分开存，各管各的。</span><span data-en>Context is three parts: <b class="cm">m</b>, the transcript; <b class="cg">g</b>, the completion criteria (your todo list); <b class="cw">w</b>, what happened to files on disk. Each is kept on its own.</span></li>
+            <li data-step="1"><span data-zh><b class="cm">m</b> 逼近 80% 时，工具调用和执行 trace 被清出窗口，转存到 <code>artifact://</code>，需要时还能读回；留下的是一份压缩后的状态，和你的 prompt 原文。</span><span data-en>When <b class="cm">m</b> nears 80%, tool calls and their traces leave the window, spilled to <code>artifact://</code> and readable on demand. What stays is a compacted state and your prompts, word for word.</span></li>
+            <li data-step="2"><span data-zh><b class="cg">g</b> 从不参与压缩，跨过每一次压缩原样延续；<b class="cw">w</b> 在窗口之外记账，不占一个 token。</span><span data-en><b class="cg">g</b> never enters the cut and is carried across every compaction intact; <b class="cw">w</b> is tracked outside the window and costs no tokens.</span></li>
+          </ol>
         </div>
-
-        <div class="tab-row">
-          <div class="tab-panels">
-            <div
-              class="tab-panel"
-              role="tabpanel"
-              id="install-panel-a"
-              aria-labelledby="install-tab-a"
-              tabindex="0"
-              data-panel="a"
-            >
-              <code id="install-cmd-a">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</code>
-            </div>
-            <div
-              class="tab-panel"
-              role="tabpanel"
-              id="install-panel-b"
-              aria-labelledby="install-tab-b"
-              hidden="until-found"
-              data-panel="b"
-            >
-              <code id="install-cmd-b">git clone https://github.com/chrono-foundry/hya &amp;&amp; cd hya &amp;&amp; ./install.sh --prefix "$HOME/.local"</code>
-            </div>
-            <div
-              class="tab-panel"
-              role="tabpanel"
-              id="install-panel-c"
-              aria-labelledby="install-tab-c"
-              hidden="until-found"
-              data-panel="c"
-            >
-              <code id="install-cmd-c">hya update</code>
-            </div>
+        <figure class="panel timeline" aria-label="Six hours of one session: the transcript m grows and is compacted, the todo list g carries through every compaction, file observations w stay outside the window">
+          <div class="panel-bar"><span>session · q3-audit · context = (m, g, w)</span><span class="live"><i></i>hya serve</span></div>
+          <div class="stats">
+            <div><small><span data-zh>已运行</span><span data-en>elapsed</span></small><b id="t-elapsed">0:00:00</b></div>
+            <div><small><span data-zh>事件</span><span data-en>events</span></small><b id="t-events">0</b></div>
+            <div><small><span data-zh>压缩</span><span data-en>compactions</span></small><b id="t-shakes">0</b></div>
+            <div><small>→ artifact://</small><b id="t-spilled">0</b></div>
           </div>
-
-          <span class="copy-wrap">
-            <button
-              type="button"
-              class="button copy-button"
-              command="--copy"
-              commandfor="install-cmd-a"
-              data-copy
-            >
-              <svg class="line-icon copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              <svg class="line-icon check-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
-              <span data-zh>复制</span><span data-en>Copy</span>
-            </button>
-            <span class="copy-tip" role="status"></span>
-          </span>
-        </div>
-      </div>
-
-      <a
-        href="#long-horizon-context"
-        class="hero-scroll-cue"
-        aria-label="向下滚动查看详情"
-        data-aria-zh="向下滚动查看详情"
-        data-aria-en="Scroll down"
-      >
-        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
-      </a>
-    </section>
-
-    <!-- ================= Story ================= -->
-    <div class="story-grid">
-      <div class="stage">
-        <figure class="figure-frame">
-          <figcaption class="figure-caption">
-            <div class="figure-caption-left">
-              <span class="win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="stage-title-text" data-stage-title>hya · Q3 feedback audit</span>
-            </div>
-          </figcaption>
-
-          <div class="media-frame" data-stage-media>
-            <div class="media-content">
-              <div class="hya-tui" lang="en" data-tui-anim="context" data-phase="4">
-                <div class="hya-tui-workspace">
-                  <div class="tui-pane tui-if-xl-w">
-                    <span class="tui-pane-title">Projects</span>
-                    <div><span class="t-focus">▸ </span><span class="t-warn">● </span><span class="t-focus">q3-audit</span> <span class="t-muted">(2)</span></div>
-                    <div class="tui-rule" aria-hidden="true"></div>
-                    <div><span>    </span><span class="t-fg">billing-core</span> <span class="t-muted">(3)</span></div>
-                    <div class="tui-rule" aria-hidden="true"></div>
-                    <div><span>    </span><span class="t-fg">docs-site</span> <span class="t-muted">(1)</span></div>
-                    <div class="tui-rule tui-if-lg-h" aria-hidden="true"></div>
-                    <div class="tui-if-lg-h"><span>    </span><span class="t-fg">shared-sdk</span> <span class="t-muted">(2)</span></div>
-                  </div>
-
-                  <div class="tui-col">
-                    <div class="tui-scroll">
-                      <div class="tui-user">Audit Q3 support tickets, group recurring root causes, and keep billing edge cases separate</div>
-
-                      <div class="tui-assistant on-p12">
-                        <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · anthropic/claude-sonnet-4-6</span></div>
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">bash</div>
-                          <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>410ms</span></div>
-                          <div class="tui-tool-args">wc -l data/q3-tickets/*.jsonl · 18,420 ticket rows scanned</div>
-                        </div>
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">grep</div>
-                          <div class="tui-tool-head"><span><span class="t-ok">✓</span> 312 matches</span><span>190ms</span></div>
-                          <div class="tui-tool-args">pattern: "timeout|502|retry|proration" · data/q3-tickets/</div>
-                          <div class="tui-tool-body tui-if-md-h">
-                            <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                            <div class="t-muted">tickets-07.jsonl:412 │ 502 upstream gateway retry after 15000ms</div>
-                            <div class="t-muted">tickets-08.jsonl:908 │ annual proration credit mismatch (-$14.20)</div>
-                            <div class="t-muted">… +310 raw log lines in context</div>
-                          </div>
-                        </div>
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">todo</div>
-                          <div class="tui-tool-head"><span><span class="t-ok">✓</span> 4 items · 2 completed</span><span>3ms</span></div>
-                          <div class="tui-tool-body">
-                            <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                            <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback and group recurring issues</div>
-                            <div class="t-muted"><span class="t-ok">✓</span> Save summary counts to notes/counts.json</div>
-                            <div class="t-fg"><span class="t-muted">◐</span> Cross-check edge cases and draft findings</div>
-                            <div class="t-fg"><span class="t-muted">○</span> Write final action list</div>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div class="tui-divider on-p34">── context compacted · 14 messages · rewrite ──</div>
-
-                      <div class="tui-assistant on-p34">
-                        <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · anthropic/claude-sonnet-4-6</span></div>
-
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">todo</div>
-                          <div class="tui-tool-head">
-                            <span class="on-p3"><span class="t-ok">✓</span> 4 items · 2 completed</span>
-                            <span class="on-p4"><span class="t-ok">✓</span> 4 items · 3 completed</span>
-                            <span>3ms</span>
-                          </div>
-                          <div class="tui-tool-body">
-                            <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                            <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback and group recurring issues</div>
-                            <div class="t-muted"><span class="t-ok">✓</span> Save summary counts to notes/counts.json</div>
-                            <div class="on-p3 t-fg"><span class="t-muted">◐</span> Cross-check edge cases and draft findings</div>
-                            <div class="on-p4 t-muted"><span class="t-ok">✓</span> Cross-check edge cases and draft findings</div>
-                            <div class="on-p3 t-fg"><span class="t-muted">○</span> Write final action list</div>
-                            <div class="on-p4 t-fg"><span class="t-muted">◐</span> Write final action list</div>
-                          </div>
-                        </div>
-
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">read</div>
-                          <div class="tui-tool-head">
-                            <span class="on-p3"><span class="tui-spin t-muted" aria-hidden="true"></span></span>
-                            <span class="on-p4"><span class="t-ok">✓</span></span>
-                            <span>4ms</span>
-                          </div>
-                          <div class="tui-tool-args">notes/brief.md · lines 1-36 (reloaded external edit)</div>
-                          <div class="tui-tool-body tui-if-md-h on-p4">
-                            <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                            <div class="t-ok">+ Scope rule 1: isolate annual invoice proration credits</div>
-                            <div class="t-ok">+ Scope rule 2: tag SSO clock-skew retries (&gt; 30s)</div>
-                          </div>
-                        </div>
-
-                        <div class="tui-tool tui-if-lg-h on-p4">
-                          <div class="tui-tool-name">edit</div>
-                          <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>6ms</span></div>
-                          <div class="tui-tool-args">reports/q3-findings.md · +9 -2</div>
-                        </div>
-
-                        <div class="tui-reply on-p4">Picked up your external edit to <code>brief.md</code>. Moving straight to the final action list with a clean 18% window.</div>
-                      </div>
-                    </div>
-
-                    <div class="tui-bottom">
-                      <div class="tui-working on-p2"><span class="tui-spin" aria-hidden="true"></span> 0:06 · Running rewrite · Esc to interrupt</div>
-                      <div class="tui-working on-p3"><span class="tui-spin" aria-hidden="true"></span> 0:02 · Running read notes/brief.md · Esc to interrupt</div>
-                      <div class="tui-dock-row on-p123"><span class="t-muted">◐</span> <span class="t-fg">Cross-check edge cases and draft findings</span></div>
-                      <div class="tui-dock-row on-p4"><span class="t-muted">◐</span> <span class="t-fg">Write final action list</span></div>
-                      <div class="tui-composer-box">
-                        <span><span class="t-cursor"></span><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                      </div>
-                      <div class="tui-statusline tui-hide-lg-w">
-                        <span class="on-p12"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> <span class="t-warn">ctx ━━━━─ 82%</span></span>
-                        <span class="on-p3"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 16%</span>
-                        <span class="on-p4"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 18%</span>
-                        <span>Q3 feedback audit</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="tui-col tui-col-start tui-if-lg-w">
-                    <div class="tui-pane">
-                      <span class="tui-pane-title">Sessions</span>
-                      <div class="t-fg">▸ 1. Q3 feedback audit</div>
-                      <div class="t-muted">   hya-main · running</div>
-                      <div class="tui-rule" aria-hidden="true"></div>
-                      <div class="t-fg">  2. Raw CSV ingest</div>
-                      <div class="t-muted">   hya-main · archived</div>
-                    </div>
-
-                    <div class="tui-passive-pane">
-                      <div class="tui-passive-title">Todos</div>
-                      <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback</div>
-                      <div class="t-muted"><span class="t-ok">✓</span> Save summary counts</div>
-                      <div class="on-p123 t-fg"><span class="t-muted">◐</span> Cross-check edge cases</div>
-                      <div class="on-p4 t-muted"><span class="t-ok">✓</span> Cross-check edge cases</div>
-                      <div class="on-p123 t-fg"><span class="t-muted">○</span> Write final action list</div>
-                      <div class="on-p4 t-fg"><span class="t-muted">◐</span> Write final action list</div>
-                    </div>
-
-                    <div class="tui-passive-pane">
-                      <div class="tui-passive-title">Context</div>
-                      <div class="tui-kv"><span class="t-muted">Mode</span><span class="t-fg">manual</span></div>
-                      <div class="tui-kv"><span class="t-muted">Session</span><span class="t-fg">Q3 feedback audit</span></div>
-                      <div class="tui-kv"><span class="t-muted">Agent</span><span class="t-fg">hya-main</span></div>
-                      <div class="tui-kv"><span class="t-muted">Model</span><span class="t-fg">anthropic/claude-sonnet-4-6</span></div>
-                      <div class="tui-kv on-p12"><span class="t-muted">Messages</span><span class="t-fg">18</span></div>
-                      <div class="tui-kv on-p34"><span class="t-muted">Messages</span><span class="t-fg">5</span></div>
-                      <div class="tui-kv on-p12"><span class="t-muted">Context</span><span class="t-warn">82% · 164k/200k</span></div>
-                      <div class="tui-kv on-p3"><span class="t-muted">Context</span><span class="t-fg">16% · 32k/200k</span></div>
-                      <div class="tui-kv on-p4"><span class="t-muted">Context</span><span class="t-fg">18% · 36k/200k</span></div>
-                      <div class="tui-kv"><span class="t-muted">Dir</span><span class="t-fg">…/q3-audit</span></div>
-                      <div class="tui-kv"><span class="t-muted">Branch</span><span class="t-fg">main</span></div>
-                      <div class="tui-kv on-p123"><span class="t-muted">Todos</span><span class="t-fg">2/4</span></div>
-                      <div class="tui-kv on-p4"><span class="t-muted">Todos</span><span class="t-fg">3/4</span></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
+          <div class="chart-wrap">
+            <svg class="chart" viewBox="0 0 600 200" preserveAspectRatio="none" aria-hidden="true">
+              <defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="h-bg"/><line x1="0" y1="0" x2="0" y2="6" class="h-ln"/></pattern></defs>
+              <line class="thr" x1="0" x2="600" y1="40" y2="40"/>
+              <path id="a-stale" class="a-stale"/><path id="a-state" class="a-state"/><path id="a-prompt" class="a-prompt"/><path id="a-g" class="a-g"/>
+              <g id="t-marks"></g>
+              <line id="t-now" class="now" y1="0" y2="200"/>
+            </svg>
+            <span class="thr-l">80% · shake</span>
+            <div class="lane-l"><span class="cm">m</span><span class="cg">g</span></div>
+          </div>
+          <div class="wlane"><span class="cw">w</span><svg viewBox="0 0 600 20" preserveAspectRatio="none" aria-hidden="true"><g id="w-ticks"></g></svg><small><span data-zh>窗口外 · 0 token</span><span data-en>outside window · 0 tokens</span></small></div>
+          <div class="now-b">
+            <div class="window" aria-hidden="true"><b class="seg g" id="seg-g"></b><b class="seg p" id="seg-p"></b><b class="seg k" id="seg-k"></b><b class="seg s" id="seg-s"></b><i class="mark80"></i></div>
+            <ul class="parts">
+              <li><span class="sw g"></span><span><b class="cg">g</b> todo · <b id="p-todo">Pull Q3 feedback</b></span><span class="ok" id="p-g"><span data-zh>原样延续</span><span data-en>carried intact</span></span></li>
+              <li><span class="sw p"></span><span><b class="cm">m</b> <span data-zh>你的 prompt</span><span data-en>your prompts</span></span><span class="ok"><span data-zh>逐字保留</span><span data-en>kept verbatim</span></span></li>
+              <li><span class="sw k"></span><span><b class="cm">m</b> <span data-zh>压缩后的状态</span><span data-en>compacted state</span></span><span class="ok"><span data-zh>保留 · 每次压缩刷新</span><span data-en>kept · refreshed per compaction</span></span></li>
+              <li><span class="sw s"></span><span><b class="cm">m</b> <span data-zh>工具调用 + trace</span><span data-en>tool calls + traces</span></span><span class="mu" id="p-s">0 → artifact://</span></li>
+              <li><span class="sw w"></span><span><b class="cw">w</b> <span data-zh>文件变化</span><span data-en>file changes</span> · <b id="p-w">0</b></span><span class="mu"><span data-zh>窗口外</span><span data-en>out of window</span></span></li>
+            </ul>
           </div>
         </figure>
       </div>
-
-      <div class="story-sections">
-        <!-- 01 -->
-        <section
-          class="section"
-          id="long-horizon-context"
-          tabindex="-1"
-          data-title="hya · Q3 feedback audit"
-        >
-          <template class="section-media">
-            <div class="hya-tui" lang="en" data-tui-anim="context" data-phase="4">
-              <div class="hya-tui-workspace">
-                <div class="tui-pane tui-if-xl-w">
-                  <span class="tui-pane-title">Projects</span>
-                  <div><span class="t-focus">▸ </span><span class="t-warn">● </span><span class="t-focus">q3-audit</span> <span class="t-muted">(2)</span></div>
-                  <div class="tui-rule" aria-hidden="true"></div>
-                  <div><span>    </span><span class="t-fg">billing-core</span> <span class="t-muted">(3)</span></div>
-                  <div class="tui-rule" aria-hidden="true"></div>
-                  <div><span>    </span><span class="t-fg">docs-site</span> <span class="t-muted">(1)</span></div>
-                  <div class="tui-rule tui-if-lg-h" aria-hidden="true"></div>
-                  <div class="tui-if-lg-h"><span>    </span><span class="t-fg">shared-sdk</span> <span class="t-muted">(2)</span></div>
-                </div>
-
-                <div class="tui-col">
-                  <div class="tui-scroll">
-                    <div class="tui-user">Audit Q3 support tickets, group recurring root causes, and keep billing edge cases separate</div>
-
-                    <div class="tui-assistant on-p12">
-                      <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · anthropic/claude-sonnet-4-6</span></div>
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">bash</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>410ms</span></div>
-                        <div class="tui-tool-args">wc -l data/q3-tickets/*.jsonl · 18,420 ticket rows scanned</div>
-                      </div>
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">grep</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span> 312 matches</span><span>190ms</span></div>
-                        <div class="tui-tool-args">pattern: "timeout|502|retry|proration" · data/q3-tickets/</div>
-                        <div class="tui-tool-body tui-if-md-h">
-                          <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                          <div class="t-muted">tickets-07.jsonl:412 │ 502 upstream gateway retry after 15000ms</div>
-                          <div class="t-muted">tickets-08.jsonl:908 │ annual proration credit mismatch (-$14.20)</div>
-                          <div class="t-muted">… +310 raw log lines in context</div>
-                        </div>
-                      </div>
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">todo</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span> 4 items · 2 completed</span><span>3ms</span></div>
-                        <div class="tui-tool-body">
-                          <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                          <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback and group recurring issues</div>
-                          <div class="t-muted"><span class="t-ok">✓</span> Save summary counts to notes/counts.json</div>
-                          <div class="t-fg"><span class="t-muted">◐</span> Cross-check edge cases and draft findings</div>
-                          <div class="t-fg"><span class="t-muted">○</span> Write final action list</div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="tui-divider on-p34">── context compacted · 14 messages · rewrite ──</div>
-
-                    <div class="tui-assistant on-p34">
-                      <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · anthropic/claude-sonnet-4-6</span></div>
-
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">todo</div>
-                        <div class="tui-tool-head">
-                          <span class="on-p3"><span class="t-ok">✓</span> 4 items · 2 completed</span>
-                          <span class="on-p4"><span class="t-ok">✓</span> 4 items · 3 completed</span>
-                          <span>3ms</span>
-                        </div>
-                        <div class="tui-tool-body">
-                          <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                          <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback and group recurring issues</div>
-                          <div class="t-muted"><span class="t-ok">✓</span> Save summary counts to notes/counts.json</div>
-                          <div class="on-p3 t-fg"><span class="t-muted">◐</span> Cross-check edge cases and draft findings</div>
-                          <div class="on-p4 t-muted"><span class="t-ok">✓</span> Cross-check edge cases and draft findings</div>
-                          <div class="on-p3 t-fg"><span class="t-muted">○</span> Write final action list</div>
-                          <div class="on-p4 t-fg"><span class="t-muted">◐</span> Write final action list</div>
-                        </div>
-                      </div>
-
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">read</div>
-                        <div class="tui-tool-head">
-                          <span class="on-p3"><span class="tui-spin t-muted" aria-hidden="true"></span></span>
-                          <span class="on-p4"><span class="t-ok">✓</span></span>
-                          <span>4ms</span>
-                        </div>
-                        <div class="tui-tool-args">notes/brief.md · lines 1-36 (reloaded external edit)</div>
-                        <div class="tui-tool-body tui-if-md-h on-p4">
-                          <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                          <div class="t-ok">+ Scope rule 1: isolate annual invoice proration credits</div>
-                          <div class="t-ok">+ Scope rule 2: tag SSO clock-skew retries (&gt; 30s)</div>
-                        </div>
-                      </div>
-
-                      <div class="tui-tool tui-if-lg-h on-p4">
-                        <div class="tui-tool-name">edit</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>6ms</span></div>
-                        <div class="tui-tool-args">reports/q3-findings.md · +9 -2</div>
-                      </div>
-
-                      <div class="tui-reply on-p4">Picked up your external edit to <code>brief.md</code>. Moving straight to the final action list with a clean 18% window.</div>
-                    </div>
-                  </div>
-
-                  <div class="tui-bottom">
-                    <div class="tui-working on-p2"><span class="tui-spin" aria-hidden="true"></span> 0:06 · Running rewrite · Esc to interrupt</div>
-                    <div class="tui-working on-p3"><span class="tui-spin" aria-hidden="true"></span> 0:02 · Running read notes/brief.md · Esc to interrupt</div>
-                    <div class="tui-dock-row on-p123"><span class="t-muted">◐</span> <span class="t-fg">Cross-check edge cases and draft findings</span></div>
-                    <div class="tui-dock-row on-p4"><span class="t-muted">◐</span> <span class="t-fg">Write final action list</span></div>
-                    <div class="tui-composer-box">
-                      <span><span class="t-cursor"></span><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                    </div>
-                    <div class="tui-statusline tui-hide-lg-w">
-                      <span class="on-p12"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> <span class="t-warn">ctx ━━━━─ 82%</span></span>
-                      <span class="on-p3"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 16%</span>
-                      <span class="on-p4"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 18%</span>
-                      <span>Q3 feedback audit</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="tui-col tui-col-start tui-if-lg-w">
-                  <div class="tui-pane">
-                    <span class="tui-pane-title">Sessions</span>
-                    <div class="t-fg">▸ 1. Q3 feedback audit</div>
-                    <div class="t-muted">   hya-main · running</div>
-                    <div class="tui-rule" aria-hidden="true"></div>
-                    <div class="t-fg">  2. Raw CSV ingest</div>
-                    <div class="t-muted">   hya-main · archived</div>
-                  </div>
-
-                  <div class="tui-passive-pane">
-                    <div class="tui-passive-title">Todos</div>
-                    <div class="t-muted"><span class="t-ok">✓</span> Pull Q3 feedback</div>
-                    <div class="t-muted"><span class="t-ok">✓</span> Save summary counts</div>
-                    <div class="on-p123 t-fg"><span class="t-muted">◐</span> Cross-check edge cases</div>
-                    <div class="on-p4 t-muted"><span class="t-ok">✓</span> Cross-check edge cases</div>
-                    <div class="on-p123 t-fg"><span class="t-muted">○</span> Write final action list</div>
-                    <div class="on-p4 t-fg"><span class="t-muted">◐</span> Write final action list</div>
-                  </div>
-
-                  <div class="tui-passive-pane">
-                    <div class="tui-passive-title">Context</div>
-                    <div class="tui-kv"><span class="t-muted">Mode</span><span class="t-fg">manual</span></div>
-                    <div class="tui-kv"><span class="t-muted">Session</span><span class="t-fg">Q3 feedback audit</span></div>
-                    <div class="tui-kv"><span class="t-muted">Agent</span><span class="t-fg">hya-main</span></div>
-                    <div class="tui-kv"><span class="t-muted">Model</span><span class="t-fg">anthropic/claude-sonnet-4-6</span></div>
-                    <div class="tui-kv on-p12"><span class="t-muted">Messages</span><span class="t-fg">18</span></div>
-                    <div class="tui-kv on-p34"><span class="t-muted">Messages</span><span class="t-fg">5</span></div>
-                    <div class="tui-kv on-p12"><span class="t-muted">Context</span><span class="t-warn">82% · 164k/200k</span></div>
-                    <div class="tui-kv on-p3"><span class="t-muted">Context</span><span class="t-fg">16% · 32k/200k</span></div>
-                    <div class="tui-kv on-p4"><span class="t-muted">Context</span><span class="t-fg">18% · 36k/200k</span></div>
-                    <div class="tui-kv"><span class="t-muted">Dir</span><span class="t-fg">…/q3-audit</span></div>
-                    <div class="tui-kv"><span class="t-muted">Branch</span><span class="t-fg">main</span></div>
-                    <div class="tui-kv on-p123"><span class="t-muted">Todos</span><span class="t-fg">2/4</span></div>
-                    <div class="tui-kv on-p4"><span class="t-muted">Todos</span><span class="t-fg">3/4</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </template>
-
-          <span class="section-kicker">01</span>
-          <h2 class="section-title">
-            <span data-zh>不靠摘要硬撑的结构化记忆</span>
-            <span data-en>Structured memory without lossy summaries</span>
-          </h2>
-
-          <dl class="plain-defs" data-zh>
-            <div>
-              <dt>对话</dt>
-              <dd>只认工具结果和你的原话，模型自己说的只算计划。</dd>
-            </div>
-            <div>
-              <dt>目标</dt>
-              <dd>待办清单单独存着，记录做到哪一步、还剩什么。</dd>
-            </div>
-            <div>
-              <dt>文件</dt>
-              <dd>后台记录本地文件有没有变动，平时不放进对话占地方。</dd>
-            </div>
-          </dl>
-
-          <dl class="plain-defs" data-en>
-            <div>
-              <dt>Chat</dt>
-              <dd>Only tool output and your prompts count as fact. Model text on its own is just a plan.</dd>
-            </div>
-            <div>
-              <dt>Goals</dt>
-              <dd>The checklist lives outside the chat, tracking where things stand and what's left.</dd>
-            </div>
-            <div>
-              <dt>Files</dt>
-              <dd>Local file changes are tracked in the background instead of eating up context.</dd>
-            </div>
-          </dl>
-
-          <p data-zh>做完一阶段，它可以主动清掉前面的过程继续做。窗口满了需要压缩时，你的原话和待办清单原样保留，不会被重编成走样的摘要。</p>
-          <p data-en>Once a phase wraps up, Hya can clear out earlier legwork and keep going with a clean window. And when context runs tight, your original prompts and checklist stay word for word instead of getting boiled down into a vague summary.</p>
-
-          <div class="actions">
-            <a class="button" href="docs/guide/context-and-memory/">
-              <span data-zh>了解详情</span><span data-en>How context works</span>
-              <span aria-hidden="true">→</span>
-            </a>
-          </div>
-        </section>
-
-        <!-- 02 -->
-        <section
-          class="section"
-          id="multiagent"
-          tabindex="-1"
-          data-title="hya · fix/auth"
-        >
-          <template class="section-media">
-            <div class="hya-tui" lang="en" data-tui-anim="pack" data-phase="4">
-              <div class="hya-tui-split">
-                <div class="tui-col">
-                  <div class="tui-scroll">
-                    <div class="tui-user">Track down the intermittent login timeout, fix it, and add a regression test</div>
-                    <div class="tui-assistant">
-                      <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · openai/gpt-5.4</span></div>
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">task</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span> 2 subagents</span><span>16ms</span></div>
-                        <div class="tui-tool-body">
-                          <div class="t-fg">scout · trace gateway and pool logs</div>
-                          <div class="on-p1"><span class="tui-spin t-muted" aria-hidden="true"></span> <span class="t-muted">running</span> <span class="t-muted">  ↳ grep connectWithBackoff · src/auth/</span></div>
-                          <div class="on-p234"><span class="t-ok">✓ done</span> <span class="t-muted">  ↳ Redis reconnect loop has no upper timeout</span></div>
-                          <div class="t-muted">click to view · /open hysec_01j9scout</div>
-                        </div>
-                        <div class="tui-tool-body">
-                          <div class="t-fg">builder · cap reconnect timeout and add tests</div>
-                          <div class="on-p1"><span class="tui-spin t-muted" aria-hidden="true"></span> <span class="t-muted">running</span> <span class="t-muted">  ↳ reading src/auth/session.ts</span></div>
-                          <div class="on-p23"><span class="tui-spin t-muted" aria-hidden="true"></span> <span class="t-muted">running</span> <span class="t-muted">  ↳ bun test auth/session.test.ts</span></div>
-                          <div class="on-p4"><span class="t-ok">✓ done</span> <span class="t-muted">  ↳ Capped retry budget · 24 passed, 0 failed</span></div>
-                          <div class="t-muted">click to view · /open hysec_01j9build</div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="tui-user on-p34">Also check if the cache client shares that retry helper</div>
-                    <div class="tui-assistant on-p34">
-                      <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · openai/gpt-5.4</span></div>
-                      <div class="tui-tool">
-                        <div class="tui-tool-name">task</div>
-                        <div class="tui-tool-head"><span><span class="t-ok">✓</span> resumed hysec_01j9scout</span><span>9ms</span></div>
-                        <div class="tui-tool-body">
-                          <div class="t-fg">scout · inspect cache retry helper from prior handoff</div>
-                          <div class="on-p3"><span class="tui-spin t-muted" aria-hidden="true"></span> <span class="t-muted">running</span> <span class="t-muted">  ↳ reading src/cache/client.ts</span></div>
-                          <div class="on-p4"><span class="t-ok">✓ done</span> <span class="t-muted">  ↳ Same helper at src/cache/client.ts:84</span></div>
-                        </div>
-                      </div>
-                      <div class="tui-reply on-p4 tui-if-md-h">Both <code>auth</code> and <code>cache</code> retry helpers are now capped at <code>3000ms</code>; regression suite passed.</div>
-                    </div>
-                  </div>
-                  <div class="tui-bottom">
-                    <div class="tui-working on-p1"><span class="tui-spin" aria-hidden="true"></span> 0:04 · Waiting for subagent scout · Esc to interrupt</div>
-                    <div class="tui-working on-p2"><span class="tui-spin" aria-hidden="true"></span> 0:09 · Waiting for subagent builder · Esc to interrupt</div>
-                    <div class="tui-working on-p3"><span class="tui-spin" aria-hidden="true"></span> 0:02 · Waiting for subagent scout · Esc to interrupt</div>
-                    <div class="tui-composer-box tui-focus-on-p2">
-                      <span class="on-p1"><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                      <span class="on-p2"><span class="tui-type t-fg">Also check if the cache client shares that retry helper</span><span class="t-cursor"></span></span>
-                      <span class="on-p34"><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                    </div>
-                    <div class="tui-statusline">
-                      <span><span class="t-fg">gpt-5.4 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ fix/auth <span class="t-border">·</span> ctx ━──── 26%</span>
-                      <span>Fix login timeout</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="tui-pane tui-pane-between tui-focus-except-p2 tui-if-md-w">
-                  <span class="tui-pane-title">Subagents</span>
-                  <div class="tui-scroll tui-scroll-tight">
-                    <div class="on-p1">
-                      <div class="t-focus">▸ scout · running</div>
-                      <div class="t-muted">  grep connectWithBackoff</div>
-                    </div>
-                    <div class="on-p24">
-                      <div class="t-focus">▸ scout · done · archived</div>
-                      <div class="t-muted">  main/hya-scout-skade · handoff</div>
-                    </div>
-                    <div class="on-p3">
-                      <div class="t-focus">▸ scout · running</div>
-                      <div class="t-muted">  resumed · src/cache/client.ts</div>
-                    </div>
-
-                    <div class="on-p123">
-                      <div class="t-fg">  builder · running</div>
-                      <div class="t-muted">  bun test auth/session.test.ts</div>
-                    </div>
-                    <div class="on-p4">
-                      <div class="t-fg">  builder · done · archived</div>
-                      <div class="t-muted">  main/hya-builder-vidar · handoff</div>
-                    </div>
-
-                    <div class="tui-if-md-h">
-                      <div class="on-p123">
-                        <div class="t-fg">  verifier · idle · archived</div>
-                        <div class="t-muted">  main/hya-verifier-tyr · queued</div>
-                      </div>
-                      <div class="on-p4">
-                        <div class="t-fg">  verifier · done · archived</div>
-                        <div class="t-muted">  24 passed · 0 failed</div>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="t-muted tui-pane-foot">
-                    ↑↓ preview · Enter pin · n new · x interrupt · s steer · d archive
-                  </div>
-                </div>
-
-                <div class="tui-passive-pane tui-viewer-pane tui-if-xl-w">
-                  <div class="tui-passive-title">Subagent · pane-8 · following</div>
-                  <div class="tui-scroll tui-scroll-tight">
-                    <div class="t-muted on-p13">hya-scout · hysec_01j9scout · running</div>
-                    <div class="t-muted on-p24">hya-scout · hysec_01j9scout · archived</div>
-                    <div class="tui-tool">
-                      <div class="tui-tool-name">read</div>
-                      <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>4ms</span></div>
-                      <div class="tui-tool-args">src/auth/redisPool.ts · lines 118-146</div>
-                      <div class="tui-tool-body tui-if-md-h">
-                        <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                        <div class="t-muted">128 │ while (!this.ready) &#123;</div>
-                        <div class="t-warn">129 │   await sleep(nextBackoffMs)</div>
-                        <div class="t-muted">130 │ &#125; // missing deadline</div>
-                      </div>
-                    </div>
-                    <div class="tui-reply on-p234">Handoff 1: <code>connectWithBackoff()</code> has no deadline on primary failover.</div>
-                    <div class="tui-divider on-p34">resumed from handoff (generation 1)</div>
-                    <div class="tui-tool on-p34">
-                      <div class="tui-tool-name">grep</div>
-                      <div class="tui-tool-head">
-                        <span class="on-p3"><span class="tui-spin t-muted" aria-hidden="true"></span></span>
-                        <span class="on-p4"><span class="t-ok">✓</span> 2 matches</span>
-                        <span>3ms</span>
-                      </div>
-                      <div class="tui-tool-args">connectWithBackoff · src/cache/client.ts:84</div>
-                    </div>
-                    <div class="tui-reply on-p4 tui-if-lg-h">Handoff 2: <code>src/cache/client.ts:84</code> imports the same helper.</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </template>
-
-          <span class="section-kicker">02</span>
-          <h2 class="section-title">
-            <span data-zh>随时叫醒续做的多 Agent 小队</span>
-            <span data-en>Subagents that hand off, sleep, and pick right back up</span>
-          </h2>
-          <p data-zh>派出去的子 Agent 在各自会话里并行工作，不挤占主对话窗口。干完一阶段只交回一份简短交接单就进入休眠，不占额度；后续随时叫醒，带着上次的交接单接着做。</p>
-          <p data-zh>固定流程写成一份文档就能按步骤自动推进，是否达标由外部检查或独立验收判定，不听执行者自评。</p>
-          <p data-en>Subagents run in parallel inside their own sessions so your main chat stays clean. When one finishes a step, it sends back a short handoff note and goes to sleep at zero token cost. Ping it again later and it wakes right back up from that handoff.</p>
-          <p data-en>Repeatable workflows live in plain Markdown files and run step by step. External checks or a separate reviewer decide when the job is done, never the worker grading its own work.</p>
-          <div class="actions">
-            <a class="button" href="docs/guide/subagents-and-teams/">
-              <span data-zh>了解详情</span><span data-en>Subagents &amp; workflows</span>
-              <span aria-hidden="true">→</span>
-            </a>
-          </div>
-        </section>
-
-        <!-- 03 -->
-        <section
-          class="section"
-          id="runtime"
-          tabindex="-1"
-          data-title="hya · shop-api"
-          data-shell-title="zsh — ~/shop-api"
-        >
-          <template class="section-media">
-            <div class="hya-tui tui-screen-stack" lang="en" data-tui-anim="runtime" data-phase="5">
-              <!-- Screen Buffer A (Phase 1 & Phase 5): Alternate-Screen Hya OpenTUI -->
-              <div class="tui-buffer-layer on-rt-tui">
-                <!-- Real CommandPane overlay (CommandPane.tsx) when typing /to-background in Phase 1 -->
-                <div class="tui-pane is-focused tui-command-overlay on-p1">
-                  <span class="tui-pane-title">Commands</span>
-                  <div><span class="tui-type t-fg">/to-background</span><span class="t-cursor"></span></div>
-                  <div class="t-focus tui-ellipsis">▸ /to-background  Quit the TUI and leave the session running on the daemon</div>
-                  <div class="t-muted tui-ellipsis">Up/Down select · Shift+Up/Down history · Tab chooses · Enter chooses/runs · Esc returns</div>
-                </div>
-
-                <div class="hya-tui-workspace">
-                  <div class="tui-pane tui-if-xl-w">
-                    <span class="tui-pane-title">Projects</span>
-                    <div><span class="t-focus">▸ </span><span class="t-warn on-p1">● </span><span class="on-p5">  </span><span class="t-focus">shop-api</span> <span class="t-muted">(3)</span></div>
-                    <div class="tui-rule" aria-hidden="true"></div>
-                    <div><span>    </span><span class="t-fg">web-app</span> <span class="t-muted">(2)</span></div>
-                    <div class="tui-rule" aria-hidden="true"></div>
-                    <div><span>    </span><span class="t-fg">infra</span> <span class="t-muted">(1)</span></div>
-                    <div class="tui-rule tui-if-lg-h" aria-hidden="true"></div>
-                    <div class="tui-if-lg-h"><span>    </span><span class="t-fg">billing-jobs</span> <span class="t-muted">(2)</span></div>
-                  </div>
-
-                  <div class="tui-col">
-                    <div class="tui-scroll">
-                      <div class="tui-user">Migrate billing_events index and run the full integration suite</div>
-                      <div class="tui-assistant">
-                        <div class="tui-agent-head"><span class="t-muted">● </span><b>hya-main</b><span class="t-muted"> · anthropic/claude-sonnet-4-6</span></div>
-
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">todo</div>
-                          <div class="tui-tool-head">
-                            <span class="on-p1"><span class="t-ok">✓</span> 4 items · 0 completed</span>
-                            <span class="on-p5"><span class="t-ok">✓</span> 4 items · 4 completed</span>
-                            <span>2ms</span>
-                          </div>
-                          <div class="tui-tool-body">
-                            <div class="tui-rule tui-rule-short" aria-hidden="true"></div>
-                            <div class="on-p1 t-fg"><span class="t-muted">◐</span> Generate migrations/004_billing_idx.sql</div>
-                            <div class="on-p1 t-fg"><span class="t-muted">○</span> Apply migration on local database</div>
-                            <div class="on-p1 t-fg"><span class="t-muted">○</span> Run 128 integration tests</div>
-                            <div class="on-p1 t-fg"><span class="t-muted">○</span> Verify query plan &amp; write summary</div>
-
-                            <div class="on-p5 t-muted"><span class="t-ok">✓</span> Generate migrations/004_billing_idx.sql</div>
-                            <div class="on-p5 t-muted"><span class="t-ok">✓</span> Apply migration on local database</div>
-                            <div class="on-p5 t-muted"><span class="t-ok">✓</span> Run 128 integration tests (128 passed)</div>
-                            <div class="on-p5 t-muted"><span class="t-ok">✓</span> Verify query plan &amp; write summary</div>
-                          </div>
-                        </div>
-
-                        <div class="tui-tool">
-                          <div class="tui-tool-name">edit</div>
-                          <div class="tui-tool-head">
-                            <span class="on-p1"><span class="tui-spin t-muted" aria-hidden="true"></span></span>
-                            <span class="on-p5"><span class="t-ok">✓</span></span>
-                            <span>11ms</span>
-                          </div>
-                          <div class="tui-tool-args">migrations/004_billing_idx.sql · +18 -0</div>
-                        </div>
-
-                        <div class="tui-tool on-p5 tui-if-md-h">
-                          <div class="tui-tool-name">bash</div>
-                          <div class="tui-tool-head"><span><span class="t-ok">✓</span></span><span>2.9s</span></div>
-                          <div class="tui-tool-args">bun test tests/billing/ · 128 passed, 0 failed</div>
-                        </div>
-
-                        <div class="tui-reply on-p5">Applied <code>004_billing_idx.sql</code> and verified all 128 integration tests while detached. Run <code>/undo</code> anytime to revert chat and files together.</div>
-                      </div>
-                    </div>
-
-                    <div class="tui-bottom">
-                      <div class="tui-working on-p1"><span class="tui-spin" aria-hidden="true"></span> 0:03 · Running edit migrations/004_billing_idx.sql · Esc to interrupt</div>
-                      <div class="tui-dock-row on-p1"><span class="t-muted">◐</span> <span class="t-fg">Generate migrations/004_billing_idx.sql</span></div>
-                      <div class="tui-composer-box tui-focus-on-p5">
-                        <span class="on-p1"><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                        <span class="on-p5"><span class="t-cursor"></span><span class="t-muted">Message, !shell, or @file · / commands</span></span>
-                      </div>
-                      <div class="tui-statusline tui-hide-lg-w">
-                        <span class="on-p1"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 14%</span>
-                        <span class="on-p5"><span class="t-fg">claude-sonnet-4-6 · high</span> <span class="t-border">·</span> manual <span class="t-border">·</span> ⎇ main <span class="t-border">·</span> ctx ━──── 24%</span>
-                        <span>Billing index migration</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="tui-col tui-col-start tui-if-lg-w">
-                    <div class="tui-pane">
-                      <span class="tui-pane-title">Sessions</span>
-                      <div class="t-fg">▸ 1. Billing index migration</div>
-                      <div class="t-muted on-p1">   hya-main · running</div>
-                      <div class="t-muted on-p5">   hya-main</div>
-                      <div class="tui-rule" aria-hidden="true"></div>
-                      <div class="t-fg">  2. Refund API cleanup</div>
-                      <div class="t-muted">   hya-main · archived</div>
-                    </div>
-
-                    <div class="tui-passive-pane">
-                      <div class="tui-passive-title">Todos</div>
-                      <div class="on-p1 t-fg"><span class="t-muted">◐</span> Generate 004_billing_idx.sql</div>
-                      <div class="on-p1 t-fg"><span class="t-muted">○</span> Apply migration on local DB</div>
-                      <div class="on-p1 t-fg"><span class="t-muted">○</span> Run 128 integration tests</div>
-                      <div class="on-p5 t-muted"><span class="t-ok">✓</span> Generate 004_billing_idx.sql</div>
-                      <div class="on-p5 t-muted"><span class="t-ok">✓</span> Apply migration on local DB</div>
-                      <div class="on-p5 t-muted"><span class="t-ok">✓</span> Run 128 integration tests</div>
-                    </div>
-
-                    <div class="tui-passive-pane">
-                      <div class="tui-passive-title">Context</div>
-                      <div class="tui-kv"><span class="t-muted">Mode</span><span class="t-fg">manual</span></div>
-                      <div class="tui-kv"><span class="t-muted">Session</span><span class="t-fg">Billing index migration</span></div>
-                      <div class="tui-kv"><span class="t-muted">Agent</span><span class="t-fg">hya-main</span></div>
-                      <div class="tui-kv"><span class="t-muted">Model</span><span class="t-fg">anthropic/claude-sonnet-4-6</span></div>
-                      <div class="tui-kv on-p1"><span class="t-muted">Messages</span><span class="t-fg">3</span></div>
-                      <div class="tui-kv on-p5"><span class="t-muted">Messages</span><span class="t-fg">9</span></div>
-                      <div class="tui-kv on-p1"><span class="t-muted">Context</span><span class="t-fg">14% · 28k/200k</span></div>
-                      <div class="tui-kv on-p5"><span class="t-muted">Context</span><span class="t-fg">24% · 48k/200k</span></div>
-                      <div class="tui-kv"><span class="t-muted">Dir</span><span class="t-fg">…/shop-api</span></div>
-                      <div class="tui-kv"><span class="t-muted">Branch</span><span class="t-fg">main</span></div>
-                      <div class="tui-kv on-p1"><span class="t-muted">Todos</span><span class="t-fg">0/4</span></div>
-                      <div class="tui-kv on-p5"><span class="t-muted">Todos</span><span class="t-fg">4/4</span></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Screen Buffer B (Phases 2, 3, 4): Normal Interactive zsh Shell Buffer -->
-              <div class="tui-buffer-layer zsh-screen on-rt-shell">
-                <div class="zsh-line">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="t-fg">hya</span>
-                </div>
-                <div class="zsh-out t-muted">
-                  detached session hysec_01j9shop — turn continues on background server (pid 48210)
-                </div>
-
-                <!-- Phase 2+: hya serve status -->
-                <div class="zsh-line">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="zsh-dirty">✗</span> <span class="on-p2"><span class="tui-type t-fg">hya serve status</span><span class="zsh-block-cursor" aria-hidden="true"></span></span><span class="on-p34 t-fg">hya serve status</span>
-                </div>
-                <div class="zsh-out on-p34">
-                  <div class="t-fg">hya server pid 48210 running at http://127.0.0.1:41932</div>
-                  <div class="t-muted">  version  0.49.1</div>
-                  <div class="t-muted">  db       /Users/yanwei/.local/state/hya/sessions.db</div>
-                  <div class="t-muted">  uptime   4h 18m</div>
-                  <div class="t-muted tui-if-md-w">  relay    https://relay.ed-aisys.com (`hya serve relay status` for the connection)</div>
-                </div>
-
-                <!-- Phase 3+: git status -sb + hya sessions showing live background file & event changes -->
-                <div class="zsh-line on-p34">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="zsh-dirty">✗</span> <span class="t-fg">git status -sb</span>
-                </div>
-                <div class="zsh-out on-p34">
-                  <div><span class="t-ok">## main...origin/main</span></div>
-                  <div> <span class="t-err">M</span> src/billing/schema.ts</div>
-                  <div><span class="t-err">??</span> migrations/004_billing_idx.sql</div>
-                  <div class="tui-if-md-h"> <span class="t-err">M</span> tests/billing/index.test.ts</div>
-                </div>
-
-                <div class="zsh-line on-p34 tui-if-md-h">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="zsh-dirty">✗</span> <span class="t-fg">hya sessions</span>
-                </div>
-                <div class="zsh-out on-p34 tui-if-md-h">
-                  <div class="t-fg">hysec_01j9shop  events=158  started_ms=1764189120410</div>
-                </div>
-
-                <!-- Phase 3 idle prompt vs Phase 4 typing hya --continue -->
-                <div class="zsh-line on-p3">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="zsh-dirty">✗</span> <span class="zsh-block-cursor" aria-hidden="true"></span>
-                </div>
-                <div class="zsh-line on-p4">
-                  <span class="zsh-arrow">➜</span>  <span class="zsh-dir">shop-api</span> <span class="zsh-git">git:(<span class="zsh-branch">main</span>)</span> <span class="zsh-dirty">✗</span> <span class="tui-type t-fg">hya --continue</span><span class="zsh-block-cursor" aria-hidden="true"></span>
-                </div>
-              </div>
-            </div>
-          </template>
-
-          <span class="section-kicker">03</span>
-          <h2 class="section-title">
-            <span data-zh>不绑死窗口的本地常驻工作台</span>
-            <span data-en>A local workspace that outlives any window</span>
-          </h2>
-          <p data-zh>运行 <code>hya</code>，终端和浏览器打开的是同一个界面。关掉窗口任务在后台继续跑，随时重连查看；不满意哪一步，直接把对话和改过的文件一起撤回。</p>
-          <p data-zh>人在外面可以通过端到端加密链接连回自己的电脑，不用把工作搬上第三方云主机，文件、历史和密钥都留在本地。</p>
-          <p data-en>Run <code>hya</code> and the same interface opens in your terminal and your browser. Close either window and the run keeps going in the background until you check back in. If a step goes sideways, undo rewinds both the chat and the files touched on disk.</p>
-          <p data-en>When you're away from your desk, connect back to your machine over an end-to-end encrypted link. Nothing moves to a third-party cloud; your files, history, and keys stay on your own hardware.</p>
-          <div class="actions">
-            <a class="button" href="docs/getting-started/quickstart/">
-              <span data-zh>快速上手</span><span data-en>Quick start</span>
-              <span aria-hidden="true">→</span>
-            </a>
-          </div>
-        </section>
-      </div>
     </div>
-  </main>
+  </section>
 
-  <!-- ================= Footer ================= -->
-  <footer class="site-footer">
-    <div class="site-footer-inner">
-      <div class="footer-left">
-        <svg class="footer-mark" viewBox="0 0 256 256" aria-hidden="true"><use href="#hya-brand-mark"/></svg>
-        <div><a class="link" href="https://github.com/chrono-foundry/hya">Hya</a> &amp; Contributors · © 2026 · MIT / Apache-2.0</div>
+  <!-- 02 · Verified at every step -->
+  <section class="chapter" id="verified" aria-labelledby="h-verified">
+    <div class="wrap">
+      <div class="head">
+        <div><p class="label"><b>02</b> Verified at every step</p>
+          <h2 id="h-verified"><span data-zh>工具说了才算数。</span><span data-en>Nothing counts until a tool says so.</span></h2></div>
+        <p><span data-zh>只有工具结果和你的原话算事实，模型自己说的只算计划。什么时候停，由独立的验证者决定，不让干活的自己给自己打分。</span><span data-en>Only tool output and your own words are facts; model text is just a plan. When to stop is decided by an independent verifier, never by the worker grading itself.</span></p>
       </div>
-      <div class="footer-right">
-        <div class="footer-links">
-          <a class="link" href="docs/">
-            <span data-zh>文档</span><span data-en>Documentation</span>
-          </a>
-          <a class="link" href="https://github.com/chrono-foundry/hya">GitHub</a>
-          <a class="link" href="https://github.com/chrono-foundry/hya/issues">Issues</a>
-          <button
-            type="button"
-            class="theme-toggle"
-            data-theme-toggle
-            aria-label="切换主题"
-            data-aria-zh="切换主题"
-            data-aria-en="Switch theme"
-          >
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20V2Z"/></svg>
-            <span data-theme-label><span data-zh>跟随系统</span><span data-en>System</span></span>
-          </button>
+      <div class="verify-grid">
+        <div class="panel ledger">
+          <div class="panel-bar"><span>event_log · hysec_01j9main</span><span id="seqlabel">seq 18400</span></div>
+          <ol id="events"></ol>
+        </div>
+        <div class="panel proj">
+          <div class="panel-bar"><span>projection</span><span class="ok">deterministic</span></div>
+          <div id="proj" class="proj-b"></div>
+        </div>
+        <div class="panel gate">
+          <div class="panel-bar"><span>$ hya loop --verify "bun test"</span><span id="gate-state">…</span></div>
+          <ol id="gate" class="gate-b">
+            <li><span class="who">worker</span><span><span data-zh>修改 session.ts，宣称完成</span><span data-en>edits session.ts, claims done</span></span><span class="mu">claim</span></li>
+            <li><span class="who v">verifier</span><span>bun test auth · 2 failed</span><span class="er">✗ continue</span></li>
+            <li><span class="who">worker</span><span><span data-zh>补上重试上限和回归测试</span><span data-en>caps retry budget, adds a regression test</span></span><span class="mu">claim</span></li>
+            <li><span class="who v">verifier</span><span>bun test auth · 26 passed</span><span class="ok">✓ stop</span></li>
+          </ol>
         </div>
       </div>
     </div>
-  </footer>
+  </section>
+
+  <!-- 03 · Modular by design: assemble the runtime -->
+  <section class="chapter" id="modular" aria-labelledby="h-modular">
+    <div class="wrap">
+      <div class="head">
+        <div><p class="label"><b>03</b> Modular by design</p>
+          <h2 id="h-modular"><span data-zh>从内核起步，<br>其余按需拼装。</span><span data-en>Start bare.<br>Snap in the rest.</span></h2></div>
+        <p><span data-zh>hya-bare 是只有三个原语、八个工具的内核。子 Agent、规划、目标模式、联网和压缩都是 bundle，和你自己写的扩展走同一套 Native ABI v3。</span><span data-en>hya-bare is a three-primitive kernel with eight tools. Subagents, planning, goals, web access and compaction are bundles on the same Native ABI v3 your own extensions use.</span></p>
+      </div>
+      <div class="assembler">
+        <div class="board" id="board">
+          <div class="core"><svg viewBox="0 0 256 256" aria-hidden="true"><use href="#mark"/></svg><b>hya-bare</b><small>event log · engine · permissions · 8 tools</small></div>
+        </div>
+        <div class="picker">
+          <p class="picker-t"><span data-zh>选择 bundle</span><span data-en>Pick bundles</span> <span id="count" class="mu">0/21</span></p>
+          <div class="chips" id="chips"></div>
+          <div class="cmdline"><span class="ac">$</span> <code id="cmdline">hya --bare</code></div>
+          <div class="row"><button class="btn" type="button" id="all"><span data-zh>默认 profile（21 个）</span><span data-en>Default profile (21)</span></button><button class="btn ghost" type="button" id="none">--bare</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 · Work in swarm: dozens of agents, two levels deep, talking only parent <-> child -->
+  <section class="chapter swarm" id="swarm" aria-labelledby="h-swarm">
+    <div class="wrap">
+      <div class="head">
+        <div><p class="label"><b>04</b> Work in swarm</p>
+          <h2 id="h-swarm"><span data-zh>上百个 Agent，<br>一条指挥链。</span><span data-en>A hundred agents.<br>One chain of command.</span></h2></div>
+        <p><span data-zh>hya-main 把任务分给子 Agent，每个子 Agent 还能再带一层自己的小队，成百个 Agent 同时运行。消息只在父子之间流动，干完活的 Agent 交回一段简短的交接笔记后休眠，休眠不耗一个 token。</span><span data-en>hya-main fans the job out to helpers, and each helper can run a team of its own one level down: hundreds streaming at once. Messages only flow parent ⇄ child, and a finished helper hands back a short note, then sleeps at zero tokens.</span></p>
+      </div>
+      <div class="swarm-grid">
+        <div class="panel swarm-stage">
+          <canvas id="swarmcv" aria-hidden="true"></canvas>
+          <div class="legend"><span><i class="run"></i>running</span><span><i class="done"></i>handoff</span><span><i class="sleep"></i>asleep · 0 tokens</span><span><i class="dm"></i>#DM · #announce</span></div>
+        </div>
+        <div class="swarm-side">
+          <div class="panel">
+            <div class="panel-bar"><span>/subagents</span><span id="sw-conc">1 streaming</span></div>
+            <div class="sw-stats">
+              <div><small>agents</small><b id="sw-total">1</b></div>
+              <div><small class="ac">running</small><b id="sw-run">1</b></div>
+              <div><small class="wa">asleep</small><b id="sw-sleep">0</b></div>
+              <div><small class="ok">handoffs</small><b id="sw-hand">0</b></div>
+            </div>
+            <ol class="teams" id="teams"></ol>
+          </div>
+          <div class="panel">
+            <div class="panel-bar"><span><span data-zh>事件流 · 异步</span><span data-en>activity · async</span></span><span class="mu" id="feed-clock">+00:00</span></div>
+            <ol class="feed" id="feed"></ol>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- the product -->
+  <section class="chapter" id="product" aria-labelledby="h-product">
+    <div class="wrap center">
+      <p class="label"><span data-zh>终端 · 浏览器 · 编辑器</span><span data-en>Terminal · browser · editor</span></p>
+      <h2 id="h-product"><span data-zh>同一个会话，换个窗口接着做。</span><span data-en>One session, any window.</span></h2>
+      <p class="lead"><span data-zh><code>hya</code> 同时启动终端界面和一模一样的 WebUI，背后是不随窗口关闭的守护进程；编辑器经 ACP 接入。</span><span data-en>Running <code>hya</code> opens the terminal UI and an identical WebUI, backed by a daemon that outlives the window. Editors attach over ACP.</span></p>
+      <figure class="frame" aria-label="Hya terminal UI">
+        <div class="frame-bar"><i></i><i></i><i></i><b class="win" id="win-kind">terminal</b><span id="win-title">hya · fix login timeout · ~/src/acme-api</span><span class="url" id="win-url">tty</span></div>
+        <div class="tui">
+          <div class="tui-side"><div><h3>Projects</h3><div class="hi">▸ <span class="wa">●</span> acme-api <span class="mu">(2)</span></div><div>  billing-core <span class="mu">(3)</span></div><div>  docs-site <span class="mu">(1)</span></div><div>  shared-sdk <span class="mu">(2)</span></div></div><div><h3>Sessions</h3><div class="hi">▸ fix login timeout</div><div class="mu">  q3-audit · archived</div></div></div>
+          <div class="tui-main">
+            <div class="u">Track down the intermittent login timeout, fix it, and add a regression test</div>
+            <div><span class="mu">●</span> <b class="hi">hya-main</b> <span class="mu">· openai/gpt-5.4</span></div>
+            <div class="tool"><div>task <span class="ok">✓</span> 2 subagents <span class="mu r">16ms</span></div>
+              <div class="in"><span class="ac">scout</span> · trace gateway and pool logs <span class="ok">✓ done</span></div>
+              <div class="in mu">↳ Redis reconnect loop has no upper timeout</div>
+              <div class="in"><span class="ac">builder</span> · cap reconnect timeout and add tests <span class="ok">✓ done</span></div>
+              <div class="in mu">↳ Capped retry budget · 24 passed, 0 failed</div></div>
+            <div class="u">Also check if the cache client shares that retry helper</div>
+            <div class="tool"><div>task <span class="wa">↺</span> resumed hysec_01j9scout <span class="mu r">9ms</span></div><div class="in mu">↳ same helper at src/cache/client.ts:84</div></div>
+            <div class="hi">Both <span class="ac">auth</span> and <span class="ac">cache</span> retry helpers are now capped at 3000ms; regression suite passed.</div>
+            <div class="comp">Message, !shell, or @file · / commands</div>
+          </div>
+          <div class="tui-side right">
+            <div><h3>Todos</h3><div><span class="ok">✓</span> Trace timeout</div><div><span class="ok">✓</span> Cap retry budget</div><div><span class="ok">✓</span> Regression test</div><div><span class="wa">◐</span> Check cache client</div></div>
+            <div><h3>Context</h3><div>26% · 52k/200k</div><div class="meter"><b></b></div></div>
+            <div><h3>Mode</h3><div>accept_edits · ⎇ fix/auth</div></div>
+          </div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="close" id="install" aria-labelledby="h-close">
+    <svg class="close-logo" viewBox="0 0 448 202" aria-hidden="true"><use href="#lockup"/></svg>
+    <h2 id="h-close"><span data-zh>把长任务交给它。</span><span data-en>Give it the long task.</span></h2>
+    <div class="cmd solo"><code>curl -fsSL https://hya.ed-aisys.com/install.sh | sh</code><button type="button" class="copy" data-copy><span data-zh>复制</span><span data-en>Copy</span></button></div>
+    <p class="mu"><span data-zh>macOS · Linux · 自带离线 echo 模型，无需密钥即可试用</span><span data-en>macOS · Linux · ships an offline echo model, so you can try it without a key</span></p>
+    <footer><div class="wrap foot"><span><a href="https://github.com/chrono-foundry/hya">Hya</a> &amp; Contributors · © 2026 · MIT / Apache-2.0</span><span><a href="docs/"><span data-zh>文档</span><span data-en>Docs</span></a> · <a href="https://github.com/chrono-foundry/hya">GitHub</a> · <a href="https://github.com/chrono-foundry/hya-bundles">Bundles</a> · <a href="https://github.com/chrono-foundry/hya/releases">Releases</a> · <a href="https://github.com/chrono-foundry/hya/issues">Issues</a></span></div></footer>
+  </section>
+</main>
+
+
 </body>
 </html>
