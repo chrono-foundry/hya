@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled`/`unlabeled` re-run the gate when the maintainer adds `release`.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   # Lets the gate be run manually on any branch — useful for validating workflow
   # changes themselves, which `push: [main]` + `pull_request` alone cannot cover.
   workflow_dispatch:
@@ -67,6 +69,11 @@ jobs:
         run: bash .github/scripts/check-retired-native-abi.sh
       - name: test path classifier
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Repository text (doc paths, pinned actions, PR commits, release label)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 .github/scripts/check_repo_text.py ${BASE_SHA:+--commits "$BASE_SHA..HEAD^2" --labels "$LABELS"}
       - name: classify changed scopes
         id: filter
         env:
