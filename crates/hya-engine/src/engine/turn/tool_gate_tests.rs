@@ -17,7 +17,7 @@ use super::append_steer_notice;
 use crate::engine::{AgentSpec, SessionEngine};
 use crate::{CreateSession, EventBus};
 
-const BUNDLE: &str = "test/staged";
+pub(super) const BUNDLE: &str = "test/staged";
 
 /// Succeeds unless its input says `{"fail": true}`.
 struct ProbeTool;
@@ -45,10 +45,10 @@ impl Tool for ProbeTool {
 
 /// Stages one event per tool result; its callback records whether the event
 /// was already published, i.e. committed.
-struct StagingHook {
-    host: Arc<dyn HostRuntime>,
-    bus: EventBus,
-    callbacks: Arc<Mutex<Vec<bool>>>,
+pub(super) struct StagingHook {
+    pub(super) host: Arc<dyn HostRuntime>,
+    pub(super) bus: EventBus,
+    pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
 
 #[async_trait]
@@ -108,7 +108,10 @@ impl NativeHook for NoticesProbe {
     }
 }
 
-async fn engine(provider: impl Into<Arc<FakeProvider>>, rules: PermissionRules) -> SessionEngine {
+pub(super) async fn engine(
+    provider: impl Into<Arc<FakeProvider>>,
+    rules: PermissionRules,
+) -> SessionEngine {
     let tools = hya_tool::ToolRegistry::default();
     tools.register(Arc::new(ProbeTool)).unwrap();
     SessionEngine::new(
@@ -120,7 +123,10 @@ async fn engine(provider: impl Into<Arc<FakeProvider>>, rules: PermissionRules) 
     )
 }
 
-async fn root_session(engine: &SessionEngine, agent: &str) -> (hya_proto::SessionId, AgentSpec) {
+pub(super) async fn root_session(
+    engine: &SessionEngine,
+    agent: &str,
+) -> (hya_proto::SessionId, AgentSpec) {
     let agent = AgentSpec {
         name: AgentName::new(agent),
         model: ModelRef::new("fake"),
@@ -189,6 +195,7 @@ async fn staged_extension_events_commit_with_the_tool_result_and_run_callbacks_a
         "staged event must follow its tool result in the same batch: {log:#?}"
     );
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+    assert!(engine.staged_events.lock().unwrap().is_empty());
 }
 
 /// Records the guidance each call's context carries.
@@ -498,6 +505,7 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
         .collect();
     assert_eq!(staged, vec![json!(probe_call)], "{log:#?}");
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+    assert!(engine.staged_events.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]
@@ -586,5 +594,697 @@ async fn unchanged_project_rounds_skip_scope_discovery_and_binding() {
         refresh.binds.load(std::sync::atomic::Ordering::Relaxed) - before,
         1,
         "only activation should enter the bind path that queries Project roots and discovers sources",
+    );
+}
+
+#[tokio::test]
+async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
+    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_tool::{Action, Decision, PermissionPolicy, PermissionRuleSpec, Resource};
+
+    struct RewritePath {
+        outside: String,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl NativeHook for RewritePath {
+        fn id(&self) -> &str {
+            "rewrite-path"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ToolExecuteBefore]
+        }
+
+        async fn tool_execute_before(
+            &self,
+            input: NativeToolBeforeInput,
+        ) -> Result<NativeToolBeforeOutcome, HostError> {
+            self.seen.lock().unwrap().push(input.input.clone());
+            Ok(if input.input["veto"] == true {
+                NativeToolBeforeOutcome::Veto {
+                    reason: "test veto".into(),
+                }
+            } else {
+                NativeToolBeforeOutcome::Continue {
+                    input: json!({"path": self.outside}),
+                }
+            })
+        }
+    }
+
+    let outside =
+        std::env::temp_dir().join(format!("hya-hook-step-{}", hya_proto::SessionId::new()));
+    std::fs::create_dir(&outside).unwrap();
+    let path = outside.join("rewritten.txt").to_string_lossy().into_owned();
+    let before = json!({"path":"original.txt"});
+    let vetoed = json!({"path":"other.txt", "veto":true});
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: before.clone(),
+            },
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: vetoed.clone(),
+            },
+        ],
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register(Arc::new(hya_tool::NamedTool::new(
+            "edit",
+            Arc::new(ProbeTool),
+        )))
+        .unwrap();
+    let (plane, mut asks) = PermissionPlane::new(PermissionRules::default());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine = SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        plane.with_policy(
+            PermissionPolicy::compile(PermissionRuleSpec {
+                allow: vec!["Edit(original.txt)".into()],
+                ..PermissionRuleSpec::default()
+            })
+            .unwrap(),
+        ),
+        EventBus::default(),
+    )
+    .with_hooks(Arc::new(RewritePath {
+        outside: path.clone(),
+        seen: seen.clone(),
+    }));
+    let (session, agent) = root_session(&engine, "test-agent").await;
+    let approvals = async {
+        let edit = asks.recv().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [before, vetoed]);
+        assert_eq!(edit.action, Action::Edit);
+        assert_eq!(edit.resource, Resource::Path(path.clone()));
+        let id = edit.call_id;
+        edit.reply.send(Decision::AllowOnce).unwrap();
+        let projection = engine
+            .store()
+            .read_projection_shared(session)
+            .await
+            .unwrap();
+        assert!(
+            projection
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .any(|part| {
+                    matches!(
+                        part,
+                        hya_proto::PartProjection::Tool {
+                            call, state: hya_proto::ToolPartState::Running { input }, ..
+                        } if Some(*call) == id && input["path"] == path
+                    )
+                })
+        );
+        let dir = asks.recv().await.unwrap();
+        assert_eq!(dir.action, Action::ExternalDirectory);
+        assert_eq!(
+            dir.resource,
+            Resource::Path(outside.join("*").to_string_lossy().into_owned())
+        );
+        assert_eq!(dir.call_id, id);
+        dir.reply
+            .send(Decision::Reject {
+                feedback: Some("reject rewritten edit".into()),
+            })
+            .unwrap();
+    };
+    let run = engine.run_turn(session, &agent, CancellationToken::new());
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run, approvals)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(asks.try_recv().is_err());
+    let log = engine.store().replay(session).await.unwrap();
+    let errors: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolError { message_text, .. } => Some(message_text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("reject rewritten edit"))
+    );
+    assert!(errors.contains(&"blocked by plugin: test veto"));
+    std::fs::remove_dir_all(outside).unwrap();
+}
+
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("hya-step-recheck-{}", hya_proto::SessionId::new()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn permission_fixture(
+    workdir: &std::path::Path,
+    tools: hya_tool::ToolRegistry,
+    calls: Vec<FakeStep>,
+    spec: hya_tool::PermissionRuleSpec,
+) -> (
+    SessionEngine,
+    hya_proto::SessionId,
+    AgentSpec,
+    tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
+) {
+    let provider = FakeProvider::scripted_turns(vec![calls, vec![FakeStep::Text("done".into())]]);
+    let (plane, asks) = PermissionPlane::new(PermissionRules::default());
+    let engine = SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        plane.with_policy(hya_tool::PermissionPolicy::compile(spec).unwrap()),
+        EventBus::default(),
+    );
+    let agent = AgentSpec {
+        name: AgentName::new("test-agent"),
+        model: ModelRef::new("fake"),
+        workdir: workdir.to_path_buf(),
+        system_prompt: String::new(),
+        reasoning: None,
+    };
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: agent.workdir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    (engine, session, agent, asks)
+}
+
+fn model_call(tool: &str, input: Value) -> FakeStep {
+    FakeStep::ToolCall {
+        name: tool.into(),
+        input,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prior_tool_retargeting_a_symlink_redecides_prepared_denials_and_allows() {
+    use hya_tool::PermissionRuleSpec;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    struct Retarget {
+        target: PathBuf,
+    }
+
+    #[async_trait]
+    impl Tool for Retarget {
+        fn name(&self) -> &str {
+            "retarget"
+        }
+        fn schema(&self) -> ToolSchema {
+            ProbeTool.schema()
+        }
+        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            let link = ctx.workdir.join("link");
+            std::fs::remove_file(&link)?;
+            symlink(&self.target, link)?;
+            Ok(json!("retargeted"))
+        }
+    }
+
+    for initially_denied in [false, true] {
+        let temp = TestDir::new();
+        let root = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let inside_target = root.join("file");
+        let outside_target = outside.join("file");
+        let (before, after) = if initially_denied {
+            (&outside_target, &inside_target)
+        } else {
+            (&inside_target, &outside_target)
+        };
+        symlink(before, root.join("link")).unwrap();
+        let tools = hya_tool::ToolRegistry::default();
+        tools
+            .register(Arc::new(Retarget {
+                target: after.clone(),
+            }))
+            .unwrap();
+        tools
+            .register(Arc::new(hya_tool::NamedTool::new(
+                "read",
+                Arc::new(ProbeTool),
+            )))
+            .unwrap();
+        let (engine, session, agent, mut asks) = permission_fixture(
+            &root,
+            tools,
+            vec![
+                model_call("retarget", json!({})),
+                model_call("read", json!({"path":"link"})),
+            ],
+            PermissionRuleSpec {
+                allow: vec!["Tool(retarget)".into(), "Read(link)".into()],
+                deny: vec![format!("Read({})", outside_target.display())],
+                ..PermissionRuleSpec::default()
+            },
+        )
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            engine.run_turn(session, &agent, CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = engine.store().replay(session).await.unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+                .count(),
+            if initially_denied { 2 } else { 1 }
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| matches!(entry.event, Event::ToolError { .. }))
+                .count(),
+            if initially_denied { 0 } else { 1 }
+        );
+        assert!(asks.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn later_checks_follow_live_policy_and_keep_same_capability_consent() {
+    use hya_tool::{
+        Action, Decision, PermissionPolicy, PermissionRuleSpec, RememberScope, Resource,
+    };
+
+    for deny_after_first in [false, true] {
+        let temp = TestDir::new();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let outside = temp.path().join("target").to_string_lossy().into_owned();
+        let tools = hya_tool::ToolRegistry::default();
+        tools
+            .register(Arc::new(hya_tool::NamedTool::new(
+                "edit",
+                Arc::new(ProbeTool),
+            )))
+            .unwrap();
+        let (engine, session, agent, mut asks) = permission_fixture(
+            &root,
+            tools,
+            vec![model_call("edit", json!({"path": outside}))],
+            PermissionRuleSpec::default(),
+        )
+        .await;
+        let replies = async {
+            let first = asks.recv().await.unwrap();
+            assert_eq!(
+                (first.action, first.resource),
+                (Action::Edit, Resource::Path(outside.clone()))
+            );
+            if deny_after_first {
+                engine.permission_plane().replace_policy(
+                    PermissionPolicy::compile(PermissionRuleSpec {
+                        deny: vec![format!("ExternalDir({})", temp.path().display())],
+                        ..PermissionRuleSpec::default()
+                    })
+                    .unwrap(),
+                );
+            }
+            first.reply.send(Decision::AllowOnce).unwrap();
+            let second = asks.recv().await.unwrap();
+            assert_eq!(second.action, Action::ExternalDirectory);
+            if deny_after_first {
+                second.reply.send(Decision::AllowOnce).unwrap();
+            } else {
+                let RememberScope::Scoped {
+                    pattern,
+                    scope: Some(scope),
+                } = second.remember
+                else {
+                    panic!("scoped external directory ask");
+                };
+                engine
+                    .permission_plane()
+                    .grant_scoped(scope, second.action, &pattern)
+                    .await;
+                second.reply.send(Decision::AllowAlways).unwrap();
+            }
+        };
+        let (run, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                engine.run_turn(session, &agent, CancellationToken::new()),
+                replies
+            )
+        })
+        .await
+        .unwrap();
+        run.unwrap();
+        assert!(asks.try_recv().is_err());
+        let log = engine.store().replay(session).await.unwrap();
+        if deny_after_first {
+            assert!(log.iter().any(|entry| matches!(&entry.event, Event::ToolError { message_text, .. } if message_text.contains("ExternalDirectory"))));
+        } else {
+            assert!(
+                log.iter()
+                    .any(|entry| matches!(&entry.event, Event::ToolResult { .. }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bundled_mcp_saves_and_reports_the_public_selector() {
+    use hya_tool::{Action, Decision, PermissionRuleSpec, Resource, ToolPermission};
+    const PUBLIC: &str = "demo__mcp__server__find";
+    const BRIDGE: &str = "mcp__demo_server__find";
+
+    struct Bridge;
+    #[async_trait]
+    impl Tool for Bridge {
+        fn name(&self) -> &str {
+            PUBLIC
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new(PUBLIC),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            ctx.permission
+                .assert(Action::Mcp, Resource::Command(BRIDGE.into()))
+                .await?;
+            Ok(json!("found"))
+        }
+    }
+
+    for (deny, explicit_bridge_ask) in [(false, false), (true, false), (false, true)] {
+        let tools = hya_tool::ToolRegistry::default();
+        tools
+            .register_with_permission(Arc::new(Bridge), ToolPermission::Mcp)
+            .unwrap();
+        let temp = TestDir::new();
+        let (engine, session, agent, mut asks) = permission_fixture(
+            temp.path(),
+            tools,
+            vec![model_call(PUBLIC, json!({})), model_call(PUBLIC, json!({}))],
+            PermissionRuleSpec {
+                deny: if deny {
+                    vec![format!("Mcp({PUBLIC})")]
+                } else {
+                    vec![]
+                },
+                allow: if explicit_bridge_ask {
+                    vec![format!("Mcp({PUBLIC})")]
+                } else {
+                    vec![]
+                },
+                ask: if explicit_bridge_ask {
+                    vec![format!("Mcp({BRIDGE})")]
+                } else {
+                    vec![]
+                },
+                ..PermissionRuleSpec::default()
+            },
+        )
+        .await;
+        let reply = async {
+            if explicit_bridge_ask {
+                for _ in 0..2 {
+                    let ask = asks.recv().await.unwrap();
+                    assert_eq!(
+                        (ask.action, ask.resource),
+                        (Action::Mcp, Resource::Command(BRIDGE.into()))
+                    );
+                    ask.reply.send(Decision::AllowOnce).unwrap();
+                }
+            } else if !deny {
+                let first = asks.recv().await.unwrap();
+                let second = asks.recv().await.unwrap();
+                engine
+                    .permission_plane()
+                    .grant_saved(Action::Mcp, PUBLIC)
+                    .await;
+                for ask in [first, second] {
+                    assert_eq!(ask.resource, Resource::Command(PUBLIC.into()));
+                    ask.reply.send(Decision::AllowAlways).unwrap();
+                }
+            }
+        };
+        let (run, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                engine.run_turn(session, &agent, CancellationToken::new()),
+                reply
+            )
+        })
+        .await
+        .unwrap();
+        run.unwrap();
+        assert!(asks.try_recv().is_err());
+        let log = engine.store().replay(session).await.unwrap();
+        assert_eq!(log.iter().filter(|entry| {
+            if deny {
+                matches!(&entry.event, Event::ToolError { message_text, .. } if message_text.contains(PUBLIC) && !message_text.contains(BRIDGE))
+            } else {
+                matches!(entry.event, Event::ToolResult { .. })
+            }
+        }).count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn edit_before_hook_sees_prior_inline_todo() {
+    use hya_runtime_abi::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+    struct SeeTodos {
+        engine: SessionEngine,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl NativeHook for SeeTodos {
+        fn id(&self) -> &str {
+            "see-todos"
+        }
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ToolExecuteBefore]
+        }
+        async fn tool_execute_before(
+            &self,
+            input: NativeToolBeforeInput,
+        ) -> Result<NativeToolBeforeOutcome, HostError> {
+            let projection = self
+                .engine
+                .store()
+                .read_projection_shared(input.session)
+                .await
+                .unwrap();
+            self.seen.lock().unwrap().extend(
+                projection
+                    .session
+                    .todos
+                    .iter()
+                    .flatten()
+                    .map(|todo| todo.content.clone()),
+            );
+            Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+        }
+    }
+
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register(Arc::new(hya_tool::NamedTool::new(
+            "edit",
+            Arc::new(ProbeTool),
+        )))
+        .unwrap();
+    let temp = TestDir::new();
+    let (engine, session, agent, _asks) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![
+            model_call(
+                "todo",
+                json!({"ops":[{"op":"add","content":"visible to the hook"}]}),
+            ),
+            model_call("edit", json!({"path":"file"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Edit(file)".into()],
+            ..hya_tool::PermissionRuleSpec::default()
+        },
+    )
+    .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine.clone().with_hooks(Arc::new(SeeTodos {
+        engine,
+        seen: seen.clone(),
+    }));
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["visible to the hook"]);
+}
+
+thread_local! {
+    static BATCH_SIZES: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_batch_size(size: usize) {
+    BATCH_SIZES.with_borrow_mut(|sizes| {
+        if let Some(sizes) = sizes {
+            sizes.push(size);
+        }
+    });
+}
+
+#[tokio::test]
+async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
+    use hya_tool::PermissionRuleSpec;
+
+    struct WriteMarker(std::path::PathBuf);
+
+    #[async_trait]
+    impl Tool for WriteMarker {
+        fn name(&self) -> &str {
+            "mark"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new("mark"),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, _: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            std::fs::write(&self.0, "mutation")?;
+            Ok(json!("marked"))
+        }
+    }
+
+    const READS: usize = 24;
+    let temp = TestDir::new();
+    let root = temp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let marker = temp.path().join("marker");
+    for i in 0..2 * READS {
+        std::fs::write(root.join(format!("read-{i}")), "file contents").unwrap();
+    }
+    let tools = hya_core::kernel::tools::standard_registry();
+    tools
+        .register(Arc::new(WriteMarker(marker.clone())))
+        .unwrap();
+
+    let reads = |first| {
+        (first..first + READS).map(|i| model_call("read", json!({"path": format!("read-{i}")})))
+    };
+    let calls = reads(0)
+        .chain(std::iter::once(model_call("mark", json!({}))))
+        .chain(reads(READS))
+        .collect();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        &root,
+        tools,
+        calls,
+        PermissionRuleSpec {
+            allow: vec!["Tool(mark)".into(), "Read(*)".into()],
+            ..PermissionRuleSpec::default()
+        },
+    )
+    .await;
+
+    BATCH_SIZES.with_borrow_mut(|sizes| *sizes = Some(Vec::new()));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await;
+    let actual = BATCH_SIZES.with_borrow_mut(|sizes| sizes.take().unwrap());
+    result.unwrap().unwrap();
+
+    // First 24 reads and the writer use the original preparation. Each
+    // subsequent read resolves once and uses that result at dispatch.
+    let expected: Vec<_> = std::iter::once(2 * READS + 1)
+        .chain(std::iter::repeat_n(1, READS))
+        .collect();
+    assert_eq!(actual, expected);
+    assert!(asks.try_recv().is_err());
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "mutation");
+    let log = engine.store().replay(session).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        2 * READS + 1
+    );
+}
+
+#[tokio::test]
+async fn direct_allow_always_reply_releases_the_call_without_reparking() {
+    use hya_tool::{Decision, PermissionRuleSpec};
+
+    let tools = hya_tool::ToolRegistry::default();
+    tools.register(Arc::new(ProbeTool)).unwrap();
+    let dir = TestDir::new();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        dir.path(),
+        tools,
+        vec![model_call("probe", json!({}))],
+        PermissionRuleSpec::default(),
+    )
+    .await;
+    let client = async {
+        let ask = asks.recv().await.unwrap();
+        ask.reply.send(Decision::AllowAlways).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            client
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(asks.try_recv().is_err());
+    let events = engine.store().replay(session).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|entry| matches!(entry.event, Event::ToolResult { .. }))
     );
 }

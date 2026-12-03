@@ -140,16 +140,17 @@ carry a use budget. One use is charged when a call passes the execution gate
 and starts. A use is refunded only when the call is cancelled before it
 starts, never when the tool fails at runtime. Grants expire when their scope
 ends. Scope `call` issues no grant and releases only the members the client
-displayed. Scope `always` persists a rule: a `Tool(pattern)` rule in
-`permissions.toml`, or a SQLite `saved_permission` row when the server runs
-standalone, except that an `ExternalDirectory` key is always persisted as a
-SQLite row so that it keeps exact-directory matching (§2.7). An
+displayed. Scope `always` persists the approved selector. The configured permission
+control saves concrete Tool, Skill, and MCP selectors in `permissions.toml`.
+Selectors that need exact-directory or specialized shell or web matching use
+SQLite `saved_permission` rows. A standalone server also uses SQLite for
+ordinary concrete group approvals (§2.7). An
 `ExternalDirectory` grant uses `MatchMode::ExactDirectory`: it covers exactly
 one canonical directory (ADR-0026, `external_directory_grant_matches`,
 `permission.rs:551`) and never a subdirectory. Child sessions inherit the
 lineage root's mode and saved rules, as today. They use the root's `turn` and
 `session` grants only while every canonical root of their own `ProjectScope`
-lies inside the parent's. Requirement: users can approve "for the rest of
+lies inside the issuing roots and the parent's live Project roots. Requirement: users can approve "for the rest of
 this step or turn" without editing rules, and a grant never reaches further
 than the key and scope the user saw.
 
@@ -249,7 +250,7 @@ three outcomes.
 | `tool.execute.after` | `HookPoint::ToolExecuteAfter` (`extensions.rs:107`); `apply_tool_execute_after_hooks` (`tool_gate.rs:483`) | Runs after each call that reached a result, including calls denied by the decision, whose result is a `ToolError::Permission`. The existing guard stays: a hook may observe a permission error but cannot replace it (`was_permission_err`, `tool_gate.rs:304`; checked at `tool_gate.rs:333`). So no after-hook can turn a denied call into a success. |
 | `!cmd` own calls | `PermissionPlane::approving_own_call` (`permission.rs:1026`), granted only in `crates/hya-engine/src/engine/shell.rs` | `Bash` and `Tool` subjects that would need approval are allowed without opening a group. Explicit `deny`, `dont_ask` and `ExternalDirectory` still apply. |
 | Non-interactive callers (BundleApi) | `PermissionPlane::check_non_interactive`, `permission.rs:1335` | `NeedsApproval` fails closed as `Deny`. |
-| Nested `code-mode__run` calls | `TurnNestedTools::call`, `nested_tools.rs:82` | Each nested call is resolved and decided like a top-level call. It has no `ToolCallId` of its own: it carries the calling `code-mode__run` call's id (`source_tool_call_id`, `nested_tools.rs:93`), so a group member is identified by `(ToolCallId, ordinal)`. |
+| Nested `code-mode__run` calls | `TurnNestedTools::call`, `nested_tools.rs:82` | Each nested call is resolved and decided like a top-level call. Each nested call has its own `ToolCallId` for permission checks, after-hooks, and staged commits. |
 | MCP tools | `McpTool::execute`, `bridge.rs:96` | `batch_decide` extracts `(server, tool)` up front, so the in-tool `assert` of `Action::Mcp` finds the call's approval and does not ask again. |
 | Plugin tools | `PluginTool::execute`, `plugin_tool.rs:47` | Activation tools: `batch_decide` extracts `(plugin, tool)` up front, as for MCP. A non-activation plugin tool's callback calls get a fresh `ToolCallId` (`plugin_tool.rs:67`) and are decided as late checks. |
 
@@ -483,6 +484,7 @@ only on the members it was rendered from:
 | Group `DENY_GROUP` | Denies the waiting members with `join_seq ≤ member_watermark`, with the response's reason. |
 | Group `SPLIT_INDIVIDUAL` | Replaces the group with one interaction per waiting member with `join_seq ≤ member_watermark`. They share the original group's slot for the cap. |
 | Legacy `persist = false` (`Allow once` or `Reject once`) | Applies strictly to the bound FIFO head member (`displayed_head_join_seq`) of `old_id`, as scope `call`. If that head was already cancelled, `old_id` has already rotated and the stale reply returns `applied = false`. |
+| Legacy `allowed = false, persist = true` | Rejects every waiting member of the current group and resolves its interaction. Future calls can ask again. |
 | Legacy `allowed = true, persist = true` | Scope `always` for the key, as a group `ALLOW` with `ALWAYS`. If the key does not offer `always` (§3.3), the reply fails with `INVALID_ARGUMENT`, as `validate_savable_grant` does today (`pending/permission.rs:555`), and the group stays open. |
 
 Members are never counted, only bounded by the watermark, so a member that
@@ -505,11 +507,17 @@ old TUI prompts again. "Reject once" on g2′ denies c5 alone in the same way.
 - Existing SQLite `saved_permission` rows and native exact grants
   (`PermissionPlane::grant_saved`, `permission.rs:1114`) compile into the
   snapshot's saved grants.
-- An `always` approval writes `format_rule_for_grant(key)`
-  (`policy.rs:923`) to `permissions.toml` through
-  `PermissionsControl::add_grant`. For a normalized key, the savability check
-  is the coverage rule of §3.3, not the raw `*` test that `add_grant` and
-  `validate_savable_grant` apply to raw patterns today.
+- The configured permission control writes concrete Tool, Skill, and MCP
+  approvals to the TOML `allow` list. `hya permissions list` shows them and
+  `hya permissions revoke <id>` removes them. For these three actions, an
+  exact matching TOML allow satisfies an ask in the compiled snapshot. Broad
+  allow selectors keep their existing tier. Explicit denies retain their
+  mode-specific precedence.
+- Other compiled group approvals use typed SQLite selectors under the issuing
+  Project or globally when the ask has no Project. Exact and normalized
+  selector rows use separate host storage scopes. Normalized shell and web
+  selectors apply to their built-in actions. A matching saved selector
+  satisfies an explicit ask.
 - **`ExternalDirectory` stays exact.** A configured `ExternalDir(/a)` rule in
   `permissions.toml` matches `/a` and its descendants (`directory_matches`,
   `policy.rs:303`; tested at `policy.rs:1368`), and that meaning is kept for
@@ -587,6 +595,105 @@ core identifiers, including `proto/hya/v2` field and message names:
 ## 3. Interface definitions
 
 ### 3.1 Host-only Rust types (HT-5.2..5.4)
+
+#### Shipped in HT-5.3
+
+The kernel calls `ToolGate::prepare_step(&[&ToolCall])` for each contiguous
+run of delegated calls. Inline `todo` and `rewrite` operations finish before
+the next run's before-hooks. A gate that implements only `call(ToolCall)`
+can use the default preparation method.
+
+The engine resolves post-hook inputs with
+`BatchSnapshot::resolve_step(&[BatchInvocation], &Path) -> ResolvedStep`.
+The step cache reuses results for distinct paths and preserves symlink
+loop errors for `ProjectScope`. Patch add, delete, update, and move headers
+supply all source and destination paths. The pure
+`BatchSnapshot::batch_decide(ResolvedStep) -> BatchDecision` takes those
+resolved inputs and returns these fields in the host-only API.
+
+| Field | HT-5.3 type and semantics |
+| --- | --- |
+| `generation` | `u64` policy generation used for the decision |
+| `allowed` | `Vec<(ToolCallId, CallApproval)>` in model order |
+| `denied` | `Vec<(ToolCallId, PermissionError, CallApproval)>` with the first policy denial and the ordered checks needed for serial execution |
+| `needs_approval` | `Vec<PendingApproval>`. Each entry has `call`, `groups: SmallVec<[ApprovalGroupKey; 2]>`, and `approval: CallApproval` |
+| `groups` | `Vec<ApprovalGroup>`. Each group has `key` with the normalized display pattern, `effect`, `members: Vec<ToolCallId>`, and up to eight distinct `samples: Vec<(Action, Resource)>` |
+
+A group key is an equality identity. Treating the displayed pattern as a
+glob could grant access outside the group. For example, two edits to
+`src/a.rs` and `src/b.rs` need one `Edit(/repo/src/*)` group under default
+policy. If a hook changes the first path to `/opt/sdk/a.h`, its concrete
+edit check comes first, followed by `ExternalDir(/opt/sdk)`. The prompt
+shows the rewritten input.
+
+In HT-5.3, the engine enforces each call's concrete checks in serial order.
+It reuses prepared decisions while the policy generation, the step's
+filesystem generation, and the path watch revisions still match. A
+non-read-only tool that starts execution advances the filesystem generation,
+invalidating later path decisions even for paths without native watches.
+A changed watch revision invalidates the decisions that depend on that
+watch. After each approval reply, the engine reevaluates the checks under
+live policy. A reply carries forward only for the same concrete capability,
+and a new deny still takes effect.
+
+Bundled MCP approvals name the public export and satisfy the default ask
+for its exact bridge capability. An explicit bridge ask or deny still
+applies to that capability. Unmatched resource-specific invocations keep
+the existing fallback. In default mode, read-only invocations (a read-only `Action::Tool`, or
+`Read`, `Grep` and `Glob`) fall back to `Allow`; a path outside the
+Project still asks for `ExternalDirectory`. Dynamic resource checks continue to use live policy. Group
+publication and legacy FIFO replies arrive in HT-5.4. HT-7 adds the grouped reply wire format.
+
+#### HT-5.4 scoped grants and pending approvals
+
+The tool gate parks calls that need approval so unrelated work in the same
+model step can finish. Approval groups give the client one active prompt per
+capability. Scoped grants let the host authorize repeated uses of a capability
+for the lifetime of a call, step, turn, or session.
+
+**Usage.** In a session with default permissions, suppose one model step asks
+to run `git status --short` and `git status --branch`, and includes a read
+that policy allows. The server publishes one permission interaction for the
+`Bash(git status *)` group, showing the first command. The gate runs the read
+while the group waits. An Allow Once reply releases the first command and
+publishes a fresh interaction for the second. Reject Once follows the same
+sequence and records a permission error for the first command. Always Allow
+saves the displayed simple-command selector before releasing both commands.
+The saved selector matches only simple commands with that normalized key.
+
+The host can construct `ScopedGrant::new(key, scope, remaining_budget,
+issued_at_generation)` and pass it to
+`SessionEngine::issue_scoped_grant(session, grant, call)`, which stamps the
+current policy generation. For example, a
+grant on an edit key with scope `Turn` and budget `Some(2)` authorizes up to
+two starts during the issuing turn. The ledger shares that budget across
+qualifying descendant sessions. `SessionEngine::revoke_scoped_grant(session,
+id)` removes the grant. The existing v2 permission response carries both `allowed` and `persist`.
+The TUI and ACP expose Allow Once and Reject Once for every prompt and offer
+Always Allow only when the `always` list includes a savable selector. The grouped response and grant management
+RPCs are specified for HT-7 in §3.4.
+
+**Interfaces.**
+
+| Interface | HT-5.4 contract |
+| --- | --- |
+| `ScopedGrant` | Host record with `tool_or_effect: String`, `pattern: String`, `match_mode: MatchMode`, `scope: ApprovalScope`, `remaining_budget: Option<u32>` and `issued_at_generation: u64`. `MatchMode::Key` uses full `ApprovalGroupKey` equality. `MatchMode::ExactDirectory` uses canonical path equality for `ExternalDirectory`. A call grant requires a `ToolCallId` and is consumed at that call's start. Step and turn grants expire with the issuing scope. Session grants expire on session archive or deletion. A child may use root turn and session grants when all its canonical roots are inside the issuing scope and any canonical live Project roots. A filesystem target must stay in both scopes through dispatch. Selection leaves the budget intact. The dispatch gate charges each selected grant once, atomically, immediately before polling the tool. |
+| `ApprovalGroupKey` | A normalized rule label and pattern plus internal qualifiers for simple shell commands, provider tools, and canonical directories. See §3.3. A session can hold up to 32 pending groups. A call that requires a new group beyond the cap gets a structured permission denial with a narrowing or batching hint. |
+| Legacy interaction | `POST /v2/interactions/{id}/respond` accepts `{"permission":{"allowed":true,"persist":false}}` for Allow Once, with `allowed:false` for Reject Once. The server replies with `{"applied":true}` for an active head, publishes `InteractionResolved` for that id, and publishes `PermissionRequested` with a new id for the next FIFO head if one exists. A stale id cannot decide the new head. Allow Always (`allowed:true,persist:true`) verifies and persists the displayed selector, resolves the current id, and releases every waiting member of that group. A persistent rejection (`allowed:false,persist:true`) rejects the current group. A rejected check also settles its call's remaining pending checks. |
+| `ToolGate::execute_step(calls, cancel)` | The engine applies pre-execution hooks, decides the batch, and registers all initial approval groups before starting the ready partition serially. Released calls run as their checks resolve. Later writes to the same path wait for earlier parked writes. Ready reads run ahead of parked writes, including reads of the same path. Inline kernel calls such as `todo` and `rewrite` remain boundaries between delegated batches. The execution gate checks live policy, path identity, and grant validity before a parked tool starts. Live denials fail the call. An exhausted or revoked grant that leaves a check requiring approval re-parks the call, so the remaining ready work can continue. Turn cancellation, step exit, and any configured run deadline settle outstanding waits. The `WaitTurn` RPC timeout bounds that client's observation of the turn. `dont_ask` and `bypass` open zero groups for their initial decisions. |
+
+When the server advertises an `always` choice, it uses the same selector
+eligibility check as the response handler. A direct-child file group offers
+Allow Once and Reject Once because the persisted glob syntax would include
+descendants. Legacy invocation policies prepare exact invocation checks even
+when the plane has no compiled snapshot. Resource assertions made inside a
+running native tool continue through the ABI ask channel. For a grouped
+invocation delivered directly through that channel, an embedder's
+`AllowAlways` reply authorizes the displayed call. Embedders that need
+durability own the saved policy. The single-call wire shape and ABI lock remain at their pre-HT-7
+contract.
+
+#### Target interface for HT-7 and later
 
 These types are internal to the host. Names and fields are fixed here.
 Modules follow §2.9.
@@ -753,8 +860,9 @@ permission mode and rule interfaces are described in
 A group with an `ExternalDir` key defaults to `step` unless its class's
 default is narrower. In HT-5.4, where calls run one at a time, the only
 ordering kept between a parked call and a later allowed call is the
-same-path rule: a call on the canonical path of an earlier parked
-`WorkspaceWrite` waits for it. Calls emitted in one step carry no other
+same-path write rule: a later `WorkspaceWrite` on the same canonical path
+waits for the earlier parked write. Reads run in the ready partition.
+Calls emitted in one step carry no other
 ordering contract. HT-6.2 applies the whole table. HT-6 adds an optional
 effect declaration to tool descriptors; a missing one uses the default
 source column.

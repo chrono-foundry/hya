@@ -14,3 +14,5 @@ pub(crate) enum PendingEvent {
         id: String,
     },
 }
+
+pub(crate) use saved_permission::is_group_rule;

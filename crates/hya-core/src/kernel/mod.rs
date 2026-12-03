@@ -232,6 +232,35 @@ pub trait Emit: Send + Sync {
 /// Executes one tool call and appends its `ToolResult` or `ToolError`.
 #[async_trait]
 pub trait ToolGate: Send {
+    /// Open the scope covering all delegated batches of one tool step.
+    fn begin_step(&mut self) {}
+
+    /// Close the tool step and expire its grants.
+    fn end_step(&mut self) {}
+
+    /// Prepare the gate's calls from one model step before running any of them.
+    /// The kernel retains its inline calls and rejects malformed arguments.
+    async fn prepare_step(&mut self, _calls: &[&ToolCall]) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Execute a prepared batch. Harnesses can park approvals while running
+    /// the ready partition; the default keeps the serial call contract.
+    async fn execute_step(
+        &mut self,
+        calls: Vec<ToolCall>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        self.prepare_step(&calls.iter().collect::<Vec<_>>()).await?;
+        for call in calls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            self.call(call).await?;
+        }
+        Ok(())
+    }
+
     /// Run `call` and record its outcome; an `Err` ends the run.
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError>;
 }
@@ -333,9 +362,24 @@ async fn execute_calls(
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
-    for call in calls {
-        if cancel.is_cancelled() {
-            break;
+    let delegated = |call: &ToolCall| {
+        !matches!(call.name.as_str(), tools::REWRITE | tools::TODO)
+            && invalid_tool_arguments(&call.input).is_none()
+    };
+    let mut calls = calls.into_iter();
+    while !cancel.is_cancelled() {
+        let Some(call) = calls.next() else { break };
+        if delegated(&call) {
+            let remaining = calls
+                .as_slice()
+                .iter()
+                .take_while(|call| delegated(call))
+                .count();
+            let batch = std::iter::once(call)
+                .chain(calls.by_ref().take(remaining))
+                .collect();
+            gate.execute_step(batch, cancel).await?;
+            continue;
         }
         if let Some(error) = invalid_tool_arguments(&call.input) {
             let outcome = Err(format!(
@@ -368,8 +412,6 @@ async fn execute_calls(
                 .await?;
         } else if call.name == tools::TODO {
             model_todo(scope, call).await?;
-        } else {
-            gate.call(call).await?;
         }
     }
     Ok(())
@@ -586,7 +628,10 @@ pub async fn drive(
         {
             return Ok(round.finish);
         }
-        execute_calls(scope, &req.model, harness, round.tool_calls, cancel).await?;
+        harness.begin_step();
+        let execution = execute_calls(scope, &req.model, harness, round.tool_calls, cancel).await;
+        harness.end_step();
+        execution?;
         if cancel.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }

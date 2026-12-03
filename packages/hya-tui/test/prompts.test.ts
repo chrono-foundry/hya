@@ -66,7 +66,7 @@ test("read/webfetch asks show the path or url; generic tools show compact argume
   // Struct numbers arrive as doubles; compact JSON keeps them readable.
   const generic = promptView(permission("perm_g", "hysec_p", { action: "tool", resource: "mcp__gh__issue", tool: "mcp__gh__issue", input: { repo: "a/b", number: 7 } }), context(), 0, 1)
   expect(texts(generic.body)).toEqual(['{"repo":"a/b","number":7}'])
-  const bare = promptView(permission("perm_x", "hysec_p", { action: "external_directory", resource: "/etc/*" }, "external_directory /etc/*"), context(), 0, 1)
+  const bare = promptView(permission("perm_x", "hysec_p", { action: "external_directory", resource: "/etc/*", always: ["/etc/*"] }, "external_directory /etc/*"), context(), 0, 1)
   expect(texts(bare.body)).toEqual(["/etc/*"])
   expect(bare.headline).toBe("external_directory /etc/*")
   expect(bare.options[1]!.detail).toBe("external_directory: /etc/*")
@@ -80,7 +80,7 @@ test("long details are clipped for the prompt", () => {
 })
 
 test("option keys: digits choose at once, arrows move, Enter chooses the highlighted option, Esc denies", () => {
-  const view = promptView(permission("perm_1", "hysec_p", { action: "bash", resource: "ls", tool: "bash", input: { command: "ls" } }), context(), 0, 1)
+  const view = promptView(permission("perm_1", "hysec_p", { action: "bash", resource: "ls", always: ["ls"], tool: "bash", input: { command: "ls" } }), context(), 0, 1)
   const empty = { index: 0, draft: "" }
   expect(promptKey(view, empty, key("1"))).toEqual({ type: "choose", choice: { kind: "allowOnce" } })
   expect(promptKey(view, empty, key("2"))).toEqual({ type: "choose", choice: { kind: "allowAlways" } })
@@ -267,4 +267,20 @@ test("child-session permission and question prompts are visible in promptQueue b
   // Switching sessions clears observed descendantIds of the previous session.
   store.openSession(session("hysec_other"))
   expect(store.state.descendantIds).toEqual([])
+})
+
+test("an empty always list offers only one-time replies and each rotated id is answerable", () => {
+  const answered = new Set<string>()
+  for (const [index, path] of ["src/a.ts", "src/b.ts", "src/c.ts"].entries()) {
+    const id = `perm_${index}`
+    const next = permission(id, "hysec_p", { action: "edit", resource: path, always: [] })
+    const stale = permission(`perm_${index - 1}`, "hysec_p", { always: [] })
+    const rows = mergeInteractions(index ? [stale, next] : [next], new Map(), answered)
+    expect(rows.map((row) => row.id)).toEqual([id])
+    const view = promptView(rows[0]!, context(), 0, 1)
+    expect(view.options.map((option) => option.label)).toEqual(["Allow once", "Deny"])
+    expect(respondBody(view.options[0]!.choice)).toEqual({ permission: { allowed: true, persist: false } })
+    expect(respondBody(view.options[1]!.choice)).toEqual({ permission: { allowed: false, persist: false } })
+    answered.add(id)
+  }
 })

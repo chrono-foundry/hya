@@ -3,15 +3,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Id};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use hya_proto::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use hya_store::StoreHealth;
 
 use super::SessionEngine;
+use super::host_runtime::StagedEvent;
 use crate::error::CoreError;
-use crate::hooks::{HookChain, activation_hook_for};
-use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use crate::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_result};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -186,36 +188,90 @@ impl SessionEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_tool_result_with_staged(
         &self,
         actor_claim: Option<&ActorClaim>,
         session: SessionId,
-        result: ToolResultBatch,
+        mut result: ToolResultBatch,
+        staged: Vec<StagedEvent>,
+        on_committed: Option<Box<dyn FnOnce() + Send>>,
+        completion: OwnedMutexGuard<()>,
+        cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
-        let envelopes = self
-            .store
-            .commit_tool_results(actor_claim, session, vec![result])
+        let mut callbacks = Vec::new();
+        for staged in staged {
+            result.staged.push(staged.event);
+            callbacks.extend(staged.on_commit);
+        }
+        if result.staged.is_empty() && on_committed.is_none() {
+            let envelopes = self
+                .store
+                .commit_tool_results(actor_claim, session, vec![result])
+                .await?;
+            let deliveries = self.publish_committed(envelopes);
+            drop(completion);
+            self.deliver_committed(deliveries).await;
+        } else {
+            let engine = self.clone();
+            let activation = activation_hook_for(session);
+            commit_staged_tool_result(
+                &self.store,
+                actor_claim,
+                session,
+                result,
+                cancel,
+                move |envelopes| async move {
+                    if let Some(on_committed) = on_committed {
+                        on_committed();
+                    }
+                    scope_optional_activation_hooks(
+                        session,
+                        activation,
+                        engine.emit_committed(envelopes),
+                    )
+                    .await;
+                    for on_commit in callbacks {
+                        on_commit();
+                    }
+                    drop(completion);
+                },
+            )
             .await?;
-        self.emit_committed(envelopes).await;
+        }
         Ok(())
     }
 
     /// Publish engine events after releasing store and message locks.
     pub(super) async fn emit_committed(&self, envelopes: Vec<Envelope>) {
-        let mut deliveries = Vec::new();
-        for envelope in envelopes {
-            if let Event::SessionPermissionModeSet { session, mode } = &envelope.event {
-                self.session_permissions
-                    .record_mode(*session, envelope.seq.0, Some(mode.as_str()));
-            }
-            let chains = self.observer_chains(&envelope, false);
-            if chains.is_empty() {
-                self.bus.publish(envelope);
-            } else {
-                self.bus.publish(envelope.clone());
-                deliveries.push((chains, envelope));
-            }
-        }
+        let deliveries = self.publish_committed(envelopes);
+        self.deliver_committed(deliveries).await;
+    }
+
+    fn publish_committed(&self, envelopes: Vec<Envelope>) -> Vec<(Vec<Arc<HookChain>>, Envelope)> {
+        envelopes
+            .into_iter()
+            .filter_map(|envelope| {
+                if let Event::SessionPermissionModeSet { session, mode } = &envelope.event {
+                    self.session_permissions.record_mode(
+                        *session,
+                        envelope.seq.0,
+                        Some(mode.as_str()),
+                    );
+                }
+                let chains = self.observer_chains(&envelope, false);
+                if chains.is_empty() {
+                    self.bus.publish(envelope);
+                    None
+                } else {
+                    self.bus.publish(envelope.clone());
+                    Some((chains, envelope))
+                }
+            })
+            .collect()
+    }
+
+    async fn deliver_committed(&self, deliveries: Vec<(Vec<Arc<HookChain>>, Envelope)>) {
         if deliveries.is_empty() {
             return;
         }

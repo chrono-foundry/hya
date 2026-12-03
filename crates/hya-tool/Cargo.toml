@@ -22,3 +22,5 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
 
+smallvec = "1"
+url = "2"

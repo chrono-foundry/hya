@@ -1,0 +1,697 @@
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use hya_code_mode::{CodeModeConfig, CodeModeTool};
+use hya_proto::{Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_runtime_abi::{
+    HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
+    NativeToolResult,
+};
+use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError};
+use serde_json::{Value, json};
+use tokio::sync::{Barrier, Notify};
+use tokio_util::sync::CancellationToken;
+
+use super::tests::{StagingHook, engine, root_session};
+use super::{ToolCall, ToolState, TurnToolGate};
+use crate::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
+use crate::{CoreError, EventBus};
+
+const BUNDLE: &str = "test/per-call";
+
+struct ParallelProbe {
+    name: &'static str,
+    host: OnceLock<Weak<dyn HostRuntime>>,
+    callbacks: Arc<Mutex<Vec<(ToolCallId, u8)>>>,
+    overlap: Barrier,
+    cross_target: OnceLock<SessionId>,
+}
+
+impl ParallelProbe {
+    fn stage(
+        &self,
+        host: &dyn HostRuntime,
+        session: SessionId,
+        target: SessionId,
+        call: ToolCallId,
+        ordinal: u8,
+    ) -> Result<(), HostError> {
+        let callbacks = Arc::clone(&self.callbacks);
+        host.session_store().stage_extension_event(
+            session,
+            target,
+            BUNDLE,
+            "staged",
+            json!({"call": call, "ordinal": ordinal}),
+            Some(Box::new(move || {
+                callbacks.lock().unwrap().push((call, ordinal))
+            })),
+        )
+    }
+
+    fn host(&self) -> Arc<dyn HostRuntime> {
+        self.host.get().unwrap().upgrade().unwrap()
+    }
+}
+
+#[async_trait]
+impl Tool for ParallelProbe {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().into(),
+            description: "Test parallel staging".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        let call = ctx.operation.source_tool_call_id();
+        let session = ctx.session.unwrap();
+        self.stage(self.host().as_ref(), session, session, call, 0)
+            .map_err(|err| ToolError::Other(err.to_string()))?;
+        self.overlap.wait().await;
+        Ok(json!({"call": call, "label": input["label"]}))
+    }
+}
+
+#[async_trait]
+impl NativeHook for ParallelProbe {
+    fn id(&self) -> &str {
+        "parallel-probe"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteAfter]
+    }
+
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        if input.tool == self.name() {
+            let host = self.host();
+            self.stage(host.as_ref(), input.session, input.session, input.call, 1)?;
+            self.stage(
+                host.as_ref(),
+                input.session,
+                *self.cross_target.get().unwrap(),
+                input.call,
+                2,
+            )?;
+        }
+        Ok(NativeToolAfterOutcome::Continue {
+            result: input.result,
+        })
+    }
+}
+
+async fn probe_engine(
+    name: &'static str,
+    provider: FakeProvider,
+    config: Option<CodeModeConfig>,
+) -> (SessionEngine, Arc<ParallelProbe>, Arc<dyn HostRuntime>) {
+    let probe = Arc::new(ParallelProbe {
+        name,
+        host: OnceLock::new(),
+        callbacks: Arc::default(),
+        overlap: Barrier::new(2),
+        cross_target: OnceLock::new(),
+    });
+    let tools = hya_tool::ToolRegistry::default();
+    tools.register(Arc::clone(&probe) as Arc<dyn Tool>).unwrap();
+    if let Some(config) = config {
+        tools.register(Arc::new(CodeModeTool::new(config))).unwrap();
+    }
+    let engine = SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        PermissionPlane::new(PermissionRules::default()).0,
+        EventBus::default(),
+    );
+    let host = engine.host_runtime();
+    probe.host.set(Arc::downgrade(&host)).ok().unwrap();
+    (engine, probe, host)
+}
+
+async fn assert_isolated_batches(
+    engine: &SessionEngine,
+    session: SessionId,
+    probe: &ParallelProbe,
+    transcript: bool,
+) -> Vec<ToolCallId> {
+    let log = engine.replay(session).await.unwrap();
+    let mut seen = Vec::new();
+    for (i, env) in log.iter().enumerate() {
+        let Event::Extension {
+            bundle,
+            kind,
+            payload,
+            ..
+        } = &env.event
+        else {
+            continue;
+        };
+        if bundle != BUNDLE || kind != "staged" || payload["ordinal"] != 0 {
+            continue;
+        }
+        let call: ToolCallId = serde_json::from_value(payload["call"].clone()).unwrap();
+        if transcript {
+            assert!(
+                matches!(&log[i - 1].event, Event::ToolResult { call: owner, .. } if *owner == call)
+            );
+        }
+        let next = &log[i + 1];
+        assert_eq!(next.seq.0, env.seq.0 + 1);
+        assert!(
+            matches!(&next.event, Event::Extension { bundle, payload, .. }
+            if bundle == BUNDLE && *payload == json!({"call": call, "ordinal": 1}))
+        );
+        seen.extend([(call, 0), (call, 1), (call, 2)]);
+    }
+    assert_eq!(seen.len(), 6);
+    assert_ne!(seen[0].0, seen[3].0);
+    assert_eq!(*probe.callbacks.lock().unwrap(), seen);
+    let cross_target = *probe.cross_target.get().unwrap();
+    let cross_events: Vec<_> = engine
+        .replay(cross_target)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|env| match env.event {
+            Event::Extension {
+                session,
+                bundle,
+                payload,
+                ..
+            } if bundle == BUNDLE => {
+                assert_eq!(session, cross_target);
+                Some(payload)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cross_events,
+        vec![
+            json!({"call": seen[0].0, "ordinal": 2}),
+            json!({"call": seen[3].0, "ordinal": 2}),
+        ]
+    );
+    assert!(engine.staged_events.lock().unwrap().is_empty());
+    vec![seen[0].0, seen[3].0]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_probe(
+    engine: &SessionEngine,
+    session: SessionId,
+    agent: &AgentSpec,
+    message: MessageId,
+    call: ToolCallId,
+    name: &str,
+    label: &str,
+    cancel: &CancellationToken,
+) -> Result<(bool, Option<String>), CoreError> {
+    let binding = engine.runtime.bind_turn(&agent.workdir).unwrap();
+    let policy = engine
+        .agent_resource_policy_for_binding(&binding, agent.name.as_str())
+        .unwrap();
+    let resources = binding.compile_agent_resources(&policy).unwrap();
+    let workspace = SessionWorkspace {
+        roots: vec![agent.workdir.clone()],
+        grant_scope: hya_tool::GrantScope::Session(session),
+    };
+    let offered = resources.tool_schemas();
+    let input = json!({"label": label});
+    let part = PartId::new();
+    engine
+        .emit(
+            session,
+            Event::ToolCallRequested {
+                session,
+                message,
+                part,
+                call,
+                name: ToolName::new(name),
+                input: input.clone(),
+                provider_data: None,
+            },
+        )
+        .await?;
+    TurnToolGate {
+        engine,
+        session,
+        message,
+        binding: &binding,
+        resources: &resources,
+        agents: &Arc::from([]),
+        agent,
+        external_dirs: &[],
+        workspace: &workspace,
+        actor_claim: None,
+        guidance: &None,
+        cancel,
+        state: &mut ToolState::default(),
+        nested_engine: &mut None,
+        parent_session: None,
+        offered: &offered,
+        depth: 0,
+        own_call: false,
+    }
+    .call(ToolCall {
+        part,
+        call,
+        name: name.into(),
+        input,
+    })
+    .await
+}
+
+async fn overlap(engine: &SessionEngine, session: SessionId, agent: &AgentSpec, name: &str) {
+    let message = MessageId::new();
+    let (first, second) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::try_join(
+            dispatch_probe(
+                engine,
+                session,
+                agent,
+                message,
+                ToolCallId::new(),
+                name,
+                "first",
+                &CancellationToken::new(),
+            ),
+            dispatch_probe(
+                engine,
+                session,
+                agent,
+                message,
+                ToolCallId::new(),
+                name,
+                "second",
+                &CancellationToken::new(),
+            ),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(first.0 && second.0);
+}
+
+#[tokio::test]
+async fn overlapping_calls_commit_only_their_own_events_in_staging_order() {
+    let (engine, probe, _host) =
+        probe_engine("parallel_probe", FakeProvider::scripted(vec![]), None).await;
+    let cross_target = root_session(&engine, "hya-main").await.0;
+    probe.cross_target.set(cross_target).unwrap();
+    let engine = engine.with_hooks(probe.clone());
+    let (session, agent) = root_session(&engine, "hya-main").await;
+    overlap(&engine, session, &agent, probe.name()).await;
+    assert_isolated_batches(&engine, session, &probe, true).await;
+}
+
+#[tokio::test]
+async fn code_mode_overlaps_nested_calls_with_distinct_operations_and_after_hooks() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = CodeModeConfig {
+        config_dir: directory.path().into(),
+        ..Default::default()
+    };
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![FakeStep::ToolCall {
+            name: "code-mode__run".into(),
+            input: json!({"script": r#"
+                await Promise.all([
+                    tools.parallel_probe({label: "first"}),
+                    tools.parallel_probe({label: "second"})
+                ]);
+                return "discarded nested outputs";
+            "#}),
+        }],
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let (engine, probe, host) = probe_engine("parallel_probe", provider, Some(config)).await;
+    let cross_target = root_session(&engine, "hya-main").await.0;
+    probe.cross_target.set(cross_target).unwrap();
+    let consumed = Arc::new(AtomicBool::new(false));
+    let engine = engine
+        .with_hooks(probe.clone())
+        .with_hooks(Arc::new(WatermarkHook {
+            host,
+            consumed: consumed.clone(),
+        }));
+    let (session, agent) = root_session(&engine, "build").await;
+    engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let nested = assert_isolated_batches(&engine, session, &probe, false).await;
+    let log = engine.replay(session).await.unwrap();
+    let parent = log
+        .iter()
+        .find_map(|env| match &env.event {
+            Event::ToolCallRequested { call, name, .. } if name.as_str() == "code-mode__run" => {
+                Some(*call)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(!nested.contains(&parent));
+    let results: Vec<_> = log
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::ToolResult { call, output, .. } => Some((*call, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, parent);
+    assert!(results[0].1.to_string().contains("[NEW MAIL] item 1"));
+    assert!(consumed.load(Ordering::Acquire));
+    assert!(log.iter().any(|env| matches!(&env.event,
+        Event::Extension { bundle, kind, payload, .. }
+        if bundle == BUNDLE && kind == "ack" && payload["call"] == json!(parent))));
+}
+
+struct PauseAfterStaging {
+    staged: StagingHook,
+    paused: Notify,
+}
+
+#[async_trait]
+impl NativeHook for PauseAfterStaging {
+    fn id(&self) -> &str {
+        "pause-after-staging"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteAfter]
+    }
+
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        self.staged.tool_execute_after(input).await?;
+        self.paused.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancelled_and_aborted_after_hooks_drop_staging_and_callbacks() {
+    for abort in [false, true] {
+        let provider = FakeProvider::scripted_turns(vec![vec![FakeStep::ToolCall {
+            name: "probe".into(),
+            input: json!({}),
+        }]]);
+        let engine = engine(provider, PermissionRules::default()).await;
+        let callbacks = Arc::new(Mutex::new(Vec::new()));
+        let hook = Arc::new(PauseAfterStaging {
+            staged: StagingHook {
+                host: engine.host_runtime(),
+                bus: engine.bus().clone(),
+                callbacks: callbacks.clone(),
+            },
+            paused: Notify::new(),
+        });
+        let engine = engine.with_hooks(hook.clone());
+        let (session, agent) = root_session(&engine, "build").await;
+        engine
+            .admit_user_prompt(session, "go".into())
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn({
+            let engine = engine.clone();
+            let cancel = cancel.clone();
+            async move { engine.run_turn(session, &agent, cancel).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hook.paused.notified())
+            .await
+            .unwrap();
+        assert_eq!(engine.staged_events.lock().unwrap().len(), 1);
+        if abort {
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+        } else {
+            cancel.cancel();
+            let finish = tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(finish, hya_proto::FinishReason::Cancelled);
+        }
+        assert!(callbacks.lock().unwrap().is_empty());
+        assert!(engine.staged_events.lock().unwrap().is_empty());
+        assert!(!engine.replay(session).await.unwrap().iter().any(|env| {
+            matches!(&env.event, Event::Extension { bundle, .. } if bundle == super::tests::BUNDLE)
+        }));
+    }
+}
+
+struct WatermarkHook {
+    host: Arc<dyn HostRuntime>,
+    consumed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl NativeHook for WatermarkHook {
+    fn id(&self) -> &str {
+        "watermark-probe"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteAfter]
+    }
+
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        let mut result = input.result;
+        let store = self.host.session_store();
+        let projection = store.read_projection(input.session).await?;
+        let acknowledged = projection.extensions.get(BUNDLE).is_some_and(|events| {
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "ack")
+        });
+        assert_eq!(acknowledged, self.consumed.load(Ordering::Acquire));
+        if input.notices
+            && !acknowledged
+            && let NativeToolResult::Ok { output, .. } = &mut result
+        {
+            let consumed = self.consumed.clone();
+            store.stage_extension_event(
+                input.session,
+                input.session,
+                BUNDLE,
+                "ack",
+                json!({"item": 1, "call": input.call}),
+                Some(Box::new(move || {
+                    assert!(!consumed.swap(true, Ordering::AcqRel))
+                })),
+            )?;
+            super::append_steer_notice(output, "\n\n[NEW MAIL] item 1");
+            tokio::task::yield_now().await;
+        }
+        Ok(NativeToolAfterOutcome::Continue { result })
+    }
+}
+
+#[tokio::test]
+async fn overlapping_wait_results_see_the_committed_unread_mail_watermark() {
+    let (engine, probe, host) = probe_engine("wait", FakeProvider::scripted(vec![]), None).await;
+    let consumed = Arc::new(AtomicBool::new(false));
+    let engine = engine.with_hooks(Arc::new(WatermarkHook {
+        host,
+        consumed: consumed.clone(),
+    }));
+    let (session, agent) = root_session(&engine, "hya-main").await;
+    overlap(&engine, session, &agent, probe.name()).await;
+    // Two tool-body callbacks still commit. The shared item is acknowledged once.
+    assert_eq!(probe.callbacks.lock().unwrap().len(), 2);
+    assert!(consumed.load(Ordering::Acquire));
+    let log = engine.replay(session).await.unwrap();
+    let notices = log
+        .iter()
+        .filter(|env| {
+            matches!(&env.event,
+        Event::ToolResult { output, .. } if output["steer"] == "[NEW MAIL] item 1")
+        })
+        .count();
+    let acknowledgements = log
+        .iter()
+        .filter(|env| {
+            matches!(&env.event,
+        Event::Extension { bundle, kind, .. } if bundle == BUNDLE && kind == "ack")
+        })
+        .count();
+    assert_eq!((notices, acknowledgements), (1, 1));
+    assert!(engine.staged_events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_completion_waiter_drops_staging_while_sibling_holds_lock() {
+    let (engine, probe, _host) =
+        probe_engine("parallel_probe", FakeProvider::scripted(vec![]), None).await;
+    let (session, agent) = root_session(&engine, "hya-main").await;
+    let cancel = CancellationToken::new();
+    let slow_sibling = engine.lock_tool_completion(session, &cancel).await.unwrap();
+    let call = ToolCallId::new();
+    let waiter = dispatch_probe(
+        &engine,
+        session,
+        &agent,
+        MessageId::new(),
+        call,
+        probe.name(),
+        "waiter",
+        &cancel,
+    );
+    tokio::pin!(waiter);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut waiter => panic!("completed with the lock still held: {result:?}"),
+            _ = probe.overlap.wait() => {}
+        }
+    })
+    .await
+    .unwrap();
+    // Poll the resumed body into the held completion lock before cancelling.
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(
+        engine.staged_events.lock().unwrap()[&(session, call)].len(),
+        1
+    );
+    cancel.cancel();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap(),
+        Err(CoreError::Cancelled)
+    ));
+    assert!(probe.callbacks.lock().unwrap().is_empty());
+    assert!(engine.staged_events.lock().unwrap().is_empty());
+    drop(slow_sibling);
+}
+
+#[derive(Default)]
+struct CommitObserver(AtomicBool);
+
+#[async_trait]
+impl NativeHook for CommitObserver {
+    fn id(&self) -> &str {
+        "commit-observer"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::EventObserve]
+    }
+
+    fn on_event(&self, envelope: &Envelope) {
+        if matches!(&envelope.event, Event::Extension { bundle, .. } if bundle == BUNDLE) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_after_commit_submission_preserves_observer_delivery_and_callback() {
+    use crate::engine::host_runtime::StagedEvent;
+    use crate::store_bridge::ToolResultBatch;
+
+    let observer = Arc::new(CommitObserver::default());
+    let engine = engine(FakeProvider::scripted(vec![]), PermissionRules::default())
+        .await
+        .with_hooks(observer.clone());
+    let (session, _) = root_session(&engine, "hya-main").await;
+    let (entered, at_callback) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let (finished, complete) = tokio::sync::oneshot::channel();
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        let cancel = cancel.clone();
+        async move {
+            let completion = engine.lock_tool_completion(session, &cancel).await.unwrap();
+            engine
+                .emit_tool_result_with_staged(
+                    None,
+                    session,
+                    ToolResultBatch {
+                        blobs: vec![],
+                        events: vec![],
+                        staged: vec![],
+                    },
+                    vec![StagedEvent {
+                        event: Event::Extension {
+                            session,
+                            bundle: BUNDLE.into(),
+                            kind: "committed".into(),
+                            payload: Value::Null,
+                        },
+                        on_commit: Some(Box::new(move || {
+                            entered.send(()).unwrap();
+                            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                            finished.send(()).unwrap();
+                        })),
+                    }],
+                    None,
+                    completion,
+                    &cancel,
+                )
+                .await
+        }
+    });
+    // The submitted commit landed, and the commit task is still running.
+    tokio::time::timeout(Duration::from_secs(5), at_callback)
+        .await
+        .unwrap()
+        .unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), complete)
+        .await
+        .unwrap()
+        .unwrap();
+    engine.flush_event_observers().await;
+    assert!(observer.0.load(Ordering::Acquire));
+    assert_eq!(
+        engine
+            .replay(session)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|env| matches!(&env.event, Event::Extension { bundle, .. } if bundle == BUNDLE))
+            .count(),
+        1
+    );
+}

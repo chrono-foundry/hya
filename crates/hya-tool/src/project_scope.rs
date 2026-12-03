@@ -82,10 +82,18 @@ impl ProjectScope {
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
         let candidate = self.workdir.join(path);
-        match resolve_path(&candidate) {
+        self.contains_resolved(&candidate, resolve_path(&candidate).as_deref())
+    }
+
+    pub(crate) fn contains_resolved(
+        &self,
+        candidate: &Path,
+        resolved: Result<&Path, &Unresolved>,
+    ) -> bool {
+        match resolved {
             Ok(resolved) => self.roots.iter().any(|root| resolved.starts_with(root)),
             Err(Unresolved::Loop) => {
-                let lexical = lexical_absolute(&candidate);
+                let lexical = lexical_absolute(candidate);
                 self.roots
                     .iter()
                     .chain(&self.lexical_roots)
@@ -147,7 +155,7 @@ impl ProjectScope {
 
 /// Why a path could not be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unresolved {
+pub enum Unresolved {
     /// A symlink loop (or too many dangling hops): the path names no file.
     Loop,
     /// Anything else, such as permission denied.
@@ -158,8 +166,39 @@ pub(crate) enum Unresolved {
 ///
 /// Missing trailing components are re-appended to the canonical nearest
 /// existing ancestor.
-pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
+pub fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
     resolve(path, MAX_SYMLINK_HOPS)
+}
+
+/// Read known non-symlink entries in a directory with a bounded scan.
+pub(crate) fn direct_leaves(
+    directory: &Path,
+    limit: usize,
+) -> std::collections::HashSet<std::ffi::OsString> {
+    #[cfg(test)]
+    FILESYSTEM_OPS.with(|count| count.set(count.get() + 1));
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .take(limit)
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            (kind.is_file() || kind.is_dir()).then(|| entry.file_name())
+        })
+        .collect()
+}
+
+/// Resolve a leaf relative to a canonical directory already resolved in
+/// this step. Symlinks and unusual spellings still need the full resolver.
+pub(crate) fn resolve_leaf(path: &Path, parent: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+    #[cfg(test)]
+    FILESYSTEM_OPS.with(|count| count.set(count.get() + 1));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => Some(parent.join(name)),
+        Err(error) if is_missing(error.kind()) => Some(parent.join(name)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

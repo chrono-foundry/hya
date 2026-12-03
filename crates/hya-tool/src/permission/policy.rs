@@ -3,7 +3,8 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use crate::path::{absolutize, normalize};
-use crate::project_scope::resolve_path;
+use crate::permission_batch::{ShellCommand, Subject, Target};
+use crate::project_scope::{Unresolved, resolve_path};
 
 use super::{
     Action, Invocation, InvocationDecision, Mode, PermissionModel, Resource, glob_match,
@@ -304,7 +305,12 @@ impl ParsedRule {
         }
         match (&self.pattern, target) {
             (Pattern::Any, _) => true,
-            (Pattern::Glob(glob), Target::Paths(paths)) => paths
+            (
+                Pattern::Glob(glob),
+                Target::Paths {
+                    spellings: paths, ..
+                },
+            ) => paths
                 .iter()
                 .any(|(absolute, path)| *absolute == glob.absolute && glob.matches(path)),
             (Pattern::Glob(glob), Target::Text(target)) => glob.matches(target),
@@ -362,37 +368,19 @@ impl ParsedRule {
     }
 }
 
-struct Subject {
-    action: Action,
-    target: Target,
-}
-
-enum Target {
-    Shell(ShellCommand),
-    Paths(Vec<(bool, String)>),
-    Text(String),
-    Url {
-        raw: String,
-        host: Option<String>,
-    },
-    Directory {
-        lexical: PathBuf,
-        canonical: Option<PathBuf>,
-    },
-    Unspecified,
-}
-
-type PathResolver<'a> = dyn FnMut(&Path) -> Option<PathBuf> + 'a;
+type PathResolver<'a> = dyn FnMut(&Path) -> Result<PathBuf, Unresolved> + 'a;
 
 fn resolve_once(
-    paths: &mut HashMap<OsString, Option<PathBuf>>,
+    paths: &mut HashMap<OsString, Result<PathBuf, Unresolved>>,
     path: &Path,
-    canonical: &dyn Fn(&Path) -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    paths
-        .entry(path.as_os_str().to_owned())
-        .or_insert_with(|| canonical(path))
-        .clone()
+    canonical: &dyn Fn(&Path) -> Result<PathBuf, Unresolved>,
+) -> Result<PathBuf, Unresolved> {
+    if let Some(resolved) = paths.get(path.as_os_str()) {
+        return resolved.clone();
+    }
+    let resolved = canonical(path);
+    paths.insert(path.as_os_str().to_owned(), resolved.clone());
+    resolved
 }
 
 fn canonical_path(path: &Path) -> Option<PathBuf> {
@@ -401,7 +389,7 @@ fn canonical_path(path: &Path) -> Option<PathBuf> {
 
 impl Subject {
     fn new(action: Action, resource: &Resource, workdir: Option<&Path>) -> Self {
-        Self::resolve(action, resource, workdir, &mut canonical_path)
+        Self::resolve(action, resource, workdir, &mut resolve_path)
     }
 
     fn resolve(
@@ -413,13 +401,13 @@ impl Subject {
         let target = match (&action, resource) {
             (Action::Bash, Resource::Command(command)) => Target::Shell(ShellCommand::new(command)),
             (_, Resource::Path(path)) if is_file_action(&action) => {
-                Target::Paths(path_candidates(Path::new(path), workdir, resolve))
+                path_candidates(Path::new(path), workdir, resolve)
             }
             (Action::ExternalDirectory, _) => {
                 let path = PathBuf::from(grant_directory(&resource.pattern()));
                 Target::Directory {
                     lexical: normalize(&path),
-                    canonical: path.is_absolute().then(|| resolve(&path)).flatten(),
+                    canonical: path.is_absolute().then(|| resolve(&path).ok()).flatten(),
                 }
             }
             (Action::Mcp, _) => Target::Text(normalize_mcp(&resource.pattern())),
@@ -437,70 +425,108 @@ impl Subject {
 }
 
 fn is_file_action(action: &Action) -> bool {
-    matches!(action, Action::Read | Action::Grep | Action::Edit) || action.as_str() == "write"
+    matches!(
+        action,
+        Action::Read | Action::Grep | Action::Glob | Action::Edit
+    ) || action.as_str() == "write"
 }
 
 fn clean_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn path_candidates(
-    path: &Path,
-    workdir: Option<&Path>,
-    resolve: &mut PathResolver<'_>,
-) -> Vec<(bool, String)> {
-    let base = workdir.map(absolutize);
+fn path_candidates(path: &Path, workdir: Option<&Path>, resolve: &mut PathResolver<'_>) -> Target {
+    let base = workdir.map(|path| {
+        if path.is_absolute() {
+            std::borrow::Cow::Borrowed(path)
+        } else {
+            std::borrow::Cow::Owned(absolutize(path))
+        }
+    });
     let absolute = match &base {
         Some(base) => base.join(path),
         None => absolutize(path),
     };
+    let mut canonical = resolve(&absolute);
+    if let Some(base) = &base
+        && path.file_name() == Some(path.as_os_str())
+        && canonical.as_deref().ok().map(Path::as_os_str) == Some(absolute.as_os_str())
+        && resolve(base).as_deref().ok().map(Path::as_os_str) == Some(base.as_os_str())
+    {
+        return Target::Paths {
+            spellings: vec![
+                (false, path.to_string_lossy().into_owned()),
+                (
+                    true,
+                    absolute
+                        .into_os_string()
+                        .into_string()
+                        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned()),
+                ),
+            ],
+            canonical,
+        };
+    }
     let lexical = normalize(&absolute);
-    let mut candidates = Vec::with_capacity(4);
+    let mut spellings = Vec::with_capacity(4);
     let mut push = |path: &Path| {
         let candidate = (path.is_absolute(), path.to_string_lossy());
-        if !candidates
+        if !spellings
             .iter()
             .any(|(absolute, text)| *absolute == candidate.0 && text == candidate.1.as_ref())
         {
-            candidates.push((candidate.0, candidate.1.into_owned()));
+            spellings.push((candidate.0, candidate.1.into_owned()));
         }
     };
     if let Some(base) = &base {
-        if let Ok(relative) = lexical.strip_prefix(normalize(base)) {
+        let relative = if clean_absolute(base) {
+            lexical.strip_prefix(base.as_ref())
+        } else {
+            lexical.strip_prefix(normalize(base))
+        };
+        if let Ok(relative) = relative {
             push(relative);
         }
     } else if path.is_relative() {
         push(&normalize(path));
     }
     push(&lexical);
-    // Resolve the original spelling: a parent component after a symlink
-    // can reach a different directory than lexical normalization does.
-    if let Some(canonical) = resolve(&absolute) {
+    // Check the raw spelling and the lexical spelling used by file tools.
+    if lexical != absolute {
+        if let Ok(raw) = &canonical {
+            if let Some(base) = &base
+                && let Ok(base) = resolve(base)
+                && let Ok(relative) = raw.strip_prefix(base)
+            {
+                push(relative);
+            }
+            push(raw);
+        }
+        canonical = resolve(&lexical);
+    }
+    if let Ok(canonical_path) = &canonical {
         let canonical_base = match base {
-            Some(base) => resolve(&base),
+            Some(base) => resolve(&base).ok(),
             None if path.is_relative() => std::env::current_dir().ok(),
             None => None,
         };
         if let Some(base) = canonical_base
-            && let Ok(relative) = canonical.strip_prefix(base)
+            && let Ok(relative) = canonical_path.strip_prefix(base)
         {
             push(relative);
         }
-        push(&canonical);
+        push(canonical_path);
     }
-    candidates
+    Target::Paths {
+        spellings,
+        canonical,
+    }
 }
 
+mod batch;
 mod snapshot;
 
 const MAX_SHELL_PARSE_DEPTH: usize = 32;
-
-struct ShellCommand {
-    full: String,
-    units: Vec<String>,
-    inner_units: Vec<String>,
-    requires_explicit_allow: bool,
-}
 
 impl ShellCommand {
     fn new(command: &str) -> Self {
@@ -1089,7 +1115,7 @@ impl RuleTier {
     fn matches(&self, subjects: &[Subject]) -> bool {
         subjects.iter().any(|subject| {
             let aliased = match &subject.action {
-                Action::Grep => self.for_action(&Action::Read),
+                Action::Grep | Action::Glob => self.for_action(&Action::Read),
                 action if action.as_str() == "write" => self.for_action(&Action::Edit),
                 _ => &[],
             };
@@ -1190,7 +1216,7 @@ impl PermissionPolicy {
         if subjects
             .iter()
             .any(|subject| matches!(subject.target, Target::Directory { .. }))
-            && let Some(policy) = snapshot::refresh_selectors(self, &mut canonical_path)
+            && let Some(policy) = snapshot::refresh_selectors(self, &mut resolve_path)
         {
             return policy.decision(model, subjects);
         }
@@ -1379,7 +1405,7 @@ impl super::PermissionPlane {
 fn invocation_subjects(invocation: &Invocation, workdir: Option<&Path>) -> Vec<Subject> {
     let mut paths = HashMap::new();
     resolved_invocation_subjects(invocation, workdir, &mut |path| {
-        resolve_once(&mut paths, path, &canonical_path)
+        resolve_once(&mut paths, path, &resolve_path)
     })
 }
 
@@ -1388,14 +1414,11 @@ fn resolved_invocation_subjects(
     workdir: Option<&Path>,
     resolve: &mut PathResolver<'_>,
 ) -> Vec<Subject> {
-    let mut subjects: Vec<_> = invocation
-        .subjects
-        .iter()
-        .map(|subject| {
-            let (action, resource) = subject.permission();
-            Subject::resolve(action, &resource, workdir, resolve)
-        })
-        .collect();
+    let mut subjects = Vec::with_capacity(invocation.subjects.len() + 1);
+    subjects.extend(invocation.subjects.iter().map(|subject| {
+        let (action, resource) = subject.permission();
+        Subject::resolve(action, &resource, workdir, resolve)
+    }));
     if let Some((action, resource)) = &invocation.resource {
         subjects.push(Subject::resolve(action.clone(), resource, workdir, resolve));
     } else if invocation.primary.target == super::PermissionTarget::Tool

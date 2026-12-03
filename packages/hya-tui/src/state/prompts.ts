@@ -288,7 +288,7 @@ function permissionView(interaction: Interaction, base: PromptBase): PromptView 
     body = card.body.length ? card.body : card.summary ? [{ text: card.summary, tone: "fg" }] : []
   }
   if (!body.length && resource) body = [{ text: resource, tone: "fg" }]
-  const covers = always.length ? always.join(", ") : resource
+  const covers = always.join(", ")
   return {
     ...base,
     kind: "permission",
@@ -299,7 +299,7 @@ function permissionView(interaction: Interaction, base: PromptBase): PromptView 
     body: clipBody(body),
     options: [
       { label: "Allow once", choice: { kind: "allowOnce" } },
-      { label: "Always allow", ...(covers ? { detail: action ? `${action}: ${covers}` : covers } : {}), choice: { kind: "allowAlways" } },
+      ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []),
       { label: "Deny", choice: { kind: "deny" } },
     ],
   }

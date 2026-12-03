@@ -35,6 +35,9 @@ pub mod nested;
 pub mod path;
 /// Allow/ask/deny permission plane: invocation policy, resource rules, and asks.
 pub mod permission;
+#[doc(hidden)]
+#[path = "permission/policy/batch_types.rs"]
+pub mod permission_batch;
 /// Generic in-lock post-write file normalization plane.
 pub mod post_write;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).

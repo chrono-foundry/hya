@@ -1,9 +1,13 @@
+mod groups;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // allow: SIZE_OK - pending permission state, HTTP views, and SSE payloads share one owner.
 use hya_proto::{Envelope, Event, MessageId, PartProjection, SessionId, ToolCallId, ToolPartState};
 use hya_store::{SessionStore, StoreError};
+use hya_tool::permission_batch::ApprovalGroupKey;
 use hya_tool::{Action, AskRequest, Decision, PermissionPlane, RememberScope, Resource};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -20,6 +24,7 @@ pub(crate) struct PermissionRequests {
     sweeps: Arc<std::sync::Mutex<BTreeMap<SessionId, u64>>>,
     saved: SavedPermissions,
     plane: Option<PermissionPlane>,
+    has_control: Arc<AtomicBool>,
     events: broadcast::Sender<PendingEvent>,
     store: SessionStore,
     #[cfg(test)]
@@ -37,6 +42,7 @@ struct PendingPermission {
     resource: Resource,
     remember: RememberScope,
     reply: oneshot::Sender<Decision>,
+    group: groups::Group,
 }
 
 /// The tool call a permission ask is about, as recorded on its tool part.
@@ -62,6 +68,7 @@ pub(crate) enum PermissionReply {
     Once,
     Always,
     Reject,
+    RejectGroup,
 }
 
 impl PermissionRequests {
@@ -73,6 +80,7 @@ impl PermissionRequests {
             sweeps: Arc::default(),
             saved: SavedPermissions::new(store.clone()),
             plane: None,
+            has_control: Arc::default(),
             events,
             store,
             #[cfg(test)]
@@ -91,33 +99,59 @@ impl PermissionRequests {
         requests.plane = engine
             .as_ref()
             .map(|engine| engine.permission_plane().clone());
-        let inner = requests.inner.clone();
-        let events = requests.events.clone();
-        #[cfg(test)]
-        let bridge_waiting = requests.bridge_waiting.clone();
+        let mut batches = engine.as_ref().map(|engine| engine.attach_step_approvals());
+        let mut turn_events = engine.as_ref().map(|engine| engine.bus().subscribe());
+        let bridge = requests.clone();
         handlers.spawn(async move {
-            while let Some(req) = rx.recv().await {
-                let (message_id, call_id) = tool_correlation(&store, &req).await;
-                let tool = match (req.session, call_id) {
-                    (Some(session), Some(call)) => tool_call_args(&store, session, call).await,
-                    _ => None,
+            use futures::stream::{FuturesUnordered, StreamExt};
+            let mut finished = FuturesUnordered::new();
+            let mut legacy_open = true;
+            loop {
+                let req = tokio::select! {
+                    Some(()) = finished.next(), if !finished.is_empty() => {
+                        bridge.prune(&mut *bridge.inner.lock().await);
+                        continue;
+                    }
+                    batch = async { batches.as_mut().unwrap_or_else(|| unreachable!("enabled batch receiver")).recv().await }, if batches.is_some() => {
+                        if let Some(batch) = batch {
+                            finished.push(batch.finished.clone().cancelled_owned());
+                            bridge.publish_batch(batch, engine.as_deref().unwrap_or_else(|| unreachable!("batch bridge has an engine"))).await;
+                        } else {
+                            batches = None;
+                        }
+                        continue;
+                    }
+                    event = async { turn_events.as_mut().unwrap_or_else(|| unreachable!("enabled event receiver")).recv().await }, if turn_events.is_some() => {
+                        match event {
+                            Ok(event) => {
+                                if let Event::MessageFinished { session, message, role: hya_proto::Role::Assistant, .. } = event.event {
+                                    bridge.finish_message(session, message).await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                bridge.prune(&mut *bridge.inner.lock().await);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => turn_events = None,
+                        }
+                        continue;
+                    }
+                    req = rx.recv(), if legacy_open => match req {
+                        Some(req) => req,
+                        None => {
+                            legacy_open = false;
+                            continue;
+                        }
+                    },
+                    else => break,
                 };
-                let entry = PendingPermission {
-                    session: req.session,
-                    message_id,
-                    call_id,
-                    tool,
-                    action: req.action,
-                    resource: req.resource,
-                    remember: req.remember,
-                    reply: req.reply,
-                };
-                let request_id = req.id.to_string();
-                // An ask racing a mode switch is either inserted before the
-                // sweep or evaluated here against the already updated mode.
+                let id = req.id.to_string();
+                let key = ApprovalGroupKey::exact(&req.action, &req.resource);
+                let entry = bridge.entry(req, Some(key), None).await;
+                // A racing mode change either follows insertion with its
+                // sweep, or is already visible to this evaluation.
                 #[cfg(test)]
-                bridge_waiting.notify_one();
-                let mut pending = inner.lock().await;
+                bridge.bridge_waiting.notify_one();
+                let mut pending = bridge.inner.lock().await;
                 if let Some(engine) = &engine
                     && let Some(session) = entry.session
                     && let Some(decision) = store
@@ -130,17 +164,22 @@ impl PermissionRequests {
                         ))
                         .await
                 {
-                    drop(pending);
                     let _sent = entry.reply.send(decision);
                     continue;
                 }
-                let asked = PendingEvent::PermissionRequested(permission_view(&request_id, &entry));
-                pending.insert(request_id, entry);
-                drop(pending);
-                let _published = events.send(asked);
+                bridge.prune(&mut pending);
+                bridge.insert(&mut pending, id, entry);
             }
         });
         requests
+    }
+
+    pub(crate) fn set_permissions_control(&self, configured: bool) {
+        self.has_control.store(configured, Ordering::Relaxed);
+    }
+
+    fn view(&self, id: &str, entry: &PendingPermission) -> PermissionRequestView {
+        permission_view(id, entry, self.has_control.load(Ordering::Relaxed))
     }
 
     /// Subscribe to live v2 interaction events.
@@ -166,27 +205,30 @@ impl PermissionRequests {
     }
 
     pub(crate) async fn list(&self) -> Vec<PermissionRequestView> {
-        self.inner
-            .lock()
-            .await
+        let mut pending = self.inner.lock().await;
+        self.prune(&mut pending);
+        pending
             .iter()
             .filter(|(_, entry)| entry.session.is_some())
-            .map(|(id, entry)| permission_view(id, entry))
+            .map(|(id, entry)| self.view(id, entry))
             .collect()
     }
 
     pub(crate) async fn session_for(&self, id: &str) -> Option<SessionId> {
-        self.inner.lock().await.get(id)?.session
+        let mut pending = self.inner.lock().await;
+        self.prune(&mut pending);
+        pending.get(id)?.session
     }
 
     pub(crate) async fn count(&self) -> usize {
-        self.inner
-            .lock()
-            .await
+        let mut pending = self.inner.lock().await;
+        self.prune(&mut pending);
+        pending
             .values()
             .filter(|entry| entry.session.is_some())
             .count()
     }
+
     pub(crate) async fn reply(
         &self,
         session: SessionId,
@@ -195,23 +237,53 @@ impl PermissionRequests {
         message: Option<String>,
         control: Option<&dyn crate::PermissionsControl>,
     ) -> Result<bool, V2Error> {
-        let pending_grant = {
-            let mut pending = self.inner.lock().await;
-            let Some(entry) = pending.get(id) else {
-                return Ok(false);
-            };
-            if entry.session != Some(session) {
-                return Ok(false);
-            }
-            if entry.reply.is_closed() {
-                pending.remove(id);
-                return Ok(false);
-            }
-            if matches!(reply, PermissionReply::Always)
-                && control.is_some()
-                && let Some((project, pattern)) = saved_row(&entry.remember)
+        let mut pending = self.inner.lock().await;
+        self.prune(&mut pending);
+        let Some(entry) = pending
+            .get(id)
+            .filter(|entry| entry.session == Some(session))
+        else {
+            return Ok(false);
+        };
+        let batch = entry.group.finished.is_some();
+        let normalized = batch && entry.group.key.as_ref().is_some_and(|key| !key.is_legacy());
+        if matches!(reply, PermissionReply::Always) {
+            let pattern = always_pattern(entry, control.is_some()).ok_or_else(|| {
+                V2Error::invalid_argument(
+                    "this approval cannot be saved as an exact permission rule; choose Allow Once",
+                )
+            })?;
+            if entry.action == Action::ExternalDirectory {
+                if batch || control.is_some() {
+                    self.saved
+                        .remember_exact(
+                            id,
+                            &entry.remember,
+                            entry.action.clone(),
+                            &pattern,
+                            self.plane.as_ref(),
+                        )
+                        .await?;
+                } else {
+                    self.saved
+                        .remember(
+                            id,
+                            entry.action.clone(),
+                            &entry.remember,
+                            self.plane.as_ref(),
+                        )
+                        .await?;
+                }
+            } else if let Some(kind) = normalized_selector(entry) {
+                self.saved
+                    .remember_group(id, &entry.remember, kind, &pattern, self.plane.as_ref())
+                    .await?;
+            } else if let Some(control) =
+                control.filter(|_| !batch || normalized && ordinary_toml_selector(&entry.action))
             {
-                validate_savable_grant(&entry.action, &pattern)?;
+                let project = saved_row(&entry.remember)
+                    .map(|(project, _)| project)
+                    .unwrap_or_else(|| super::saved_permission::GLOBAL_PROJECT.to_string());
                 let root = if project == super::saved_permission::GLOBAL_PROJECT {
                     None
                 } else {
@@ -246,62 +318,72 @@ impl PermissionRequests {
                         .ok_or_else(|| V2Error::internal("project has no roots"))?;
                     Some(std::path::PathBuf::from(root))
                 };
-                Some((root, entry.action.clone(), pattern))
+                control
+                    .add_grant(root.as_deref(), entry.action.clone(), &pattern)
+                    .await
+                    .map_err(|error| {
+                        V2Error::invalid_argument(format!("could not save grant: {error}"))
+                    })?;
+            } else if normalized {
+                self.saved
+                    .remember_exact(
+                        id,
+                        &entry.remember,
+                        entry.action.clone(),
+                        &pattern,
+                        self.plane.as_ref(),
+                    )
+                    .await?;
             } else {
-                None
+                self.saved
+                    .remember(
+                        id,
+                        entry.action.clone(),
+                        &entry.remember,
+                        self.plane.as_ref(),
+                    )
+                    .await?;
             }
-        };
-        if let Some((root, action, pattern)) = pending_grant
-            && let Some(control) = control
-        {
-            control
-                .add_grant(root.as_deref(), action, &pattern)
-                .await
-                .map_err(|error| {
-                    V2Error::invalid_argument(format!("could not save grant: {error}"))
-                })?;
         }
-        let entry = {
-            let mut pending = self.inner.lock().await;
-            if pending
-                .get(id)
-                .is_none_or(|entry| entry.session != Some(session))
-            {
-                return Ok(false);
+        let mut entry = pending
+            .remove(id)
+            .unwrap_or_else(|| unreachable!("head held under the pending lock"));
+        let followers = std::mem::take(&mut entry.group.followers);
+        match reply {
+            PermissionReply::Always | PermissionReply::RejectGroup => {
+                self.publish_resolved(Some(session), id);
+                let applied = if matches!(reply, PermissionReply::Always)
+                    && !batch
+                    && (control.is_some() || self.plane.is_some())
+                {
+                    PermissionReply::Once
+                } else {
+                    reply
+                };
+                let mut rejected = std::collections::HashSet::new();
+                for waiter in std::iter::once(entry).chain(followers) {
+                    if matches!(reply, PermissionReply::RejectGroup)
+                        && let Some(call) = waiter.batch_call()
+                    {
+                        rejected.insert(call);
+                    }
+                    let _ = waiter.reply.send(decision(applied, message.clone()));
+                }
+                self.reject_siblings(&mut pending, &rejected, message);
             }
-            pending.remove(id)
-        };
-        let Some(entry) = entry else {
-            return Ok(false);
-        };
-        if control.is_none() && matches!(reply, PermissionReply::Always) {
-            self.saved
-                .remember(
-                    id,
-                    entry.action.clone(),
-                    &entry.remember,
-                    self.plane.as_ref(),
-                )
-                .await?;
-        }
-        // A server with a plane installs the grant itself, before waking
-        // any waiter. Legacy responders without a plane still apply it.
-        let applied = if (control.is_some() || self.plane.is_some())
-            && matches!(reply, PermissionReply::Always)
-        {
-            PermissionReply::Once
-        } else {
-            reply
-        };
-        if entry.reply.send(decision(applied, message)).is_err() {
-            return Ok(false);
-        }
-        self.publish_resolved(Some(session), id);
-        let mut pending = self.inner.lock().await;
-        let related =
-            take_related_for_reply(&mut pending, session, reply, &entry.remember, entry.action);
-        for item in related {
-            let _sent = item.reply.send(related_decision(applied));
+            PermissionReply::Once | PermissionReply::Reject => {
+                if matches!(reply, PermissionReply::Reject)
+                    && let Some(call) = entry.batch_call()
+                {
+                    self.reject_siblings(
+                        &mut pending,
+                        &std::collections::HashSet::from([call]),
+                        message.clone(),
+                    );
+                }
+                self.rotate(&mut pending, id, Some(session), followers);
+                let _ = entry.reply.send(decision(reply, message));
+            }
         }
         Ok(true)
     }
@@ -337,14 +419,21 @@ impl PermissionRequests {
         };
         let entries: Vec<_> = pending
             .iter()
-            .filter_map(|(id, entry)| {
-                Some((
-                    id.clone(),
-                    entry.session?,
-                    entry.action.clone(),
-                    entry.resource.clone(),
-                    entry.tool.as_ref().map(|tool| tool.name.clone()),
-                ))
+            .flat_map(|(id, head)| {
+                std::iter::once(head)
+                    .chain(&head.group.followers)
+                    .filter_map(move |entry| {
+                        Some((
+                            entry
+                                .group
+                                .member_id
+                                .map_or_else(|| id.clone(), |member| member.to_string()),
+                            entry.session?,
+                            entry.action.clone(),
+                            entry.resource.clone(),
+                            entry.tool.as_ref().map(|tool| tool.name.clone()),
+                        ))
+                    })
             })
             .collect();
         drop(pending);
@@ -366,15 +455,10 @@ impl PermissionRequests {
         if sweeps.get(&root) != Some(&generation) {
             return;
         }
-        for (id, decision) in decided {
-            engine.with_permission_mode_revision(root, revision, || {
-                if let Some(entry) = pending.remove(&id)
-                    && entry.reply.send(decision).is_ok()
-                {
-                    self.publish_resolved(entry.session, &id);
-                }
-            });
-        }
+        engine.with_permission_mode_revision(root, revision, || {
+            self.prune(&mut pending);
+            self.resolve_members(&mut pending, decided.into_iter().collect());
+        });
     }
 
     pub(crate) async fn list_saved(
@@ -400,10 +484,13 @@ impl PermissionRequests {
     pub(crate) async fn restore_saved(
         &self,
         plane: &hya_tool::PermissionPlane,
+        with_control: bool,
     ) -> Result<usize, StoreError> {
         let mut restored = 0;
         for row in self.saved.list(None).await? {
-            if install(plane, &row).await {
+            if (!with_control || super::saved_permission::is_group_rule(&row))
+                && install(plane, &row).await
+            {
                 restored += 1;
             }
         }
@@ -452,59 +539,70 @@ async fn reevaluate(
     }
 }
 
-fn take_related_for_reply(
-    pending: &mut BTreeMap<String, PendingPermission>,
-    session: SessionId,
-    reply: PermissionReply,
-    remember: &RememberScope,
-    action: Action,
-) -> Vec<PendingPermission> {
-    let scope = match (reply, remember) {
-        (PermissionReply::Once, _) => return Vec::new(),
-        (PermissionReply::Always, _) | (PermissionReply::Reject, RememberScope::Exact(_)) => {
-            Some((remember, action))
-        }
-        (PermissionReply::Reject, RememberScope::LegacyAction | RememberScope::Scoped { .. }) => {
-            None
-        }
-    };
-    take_related(pending, session, scope)
+fn ordinary_toml_selector(action: &Action) -> bool {
+    matches!(action, Action::Tool | Action::Skill | Action::Mcp)
 }
 
-fn take_related(
-    pending: &mut BTreeMap<String, PendingPermission>,
-    session: SessionId,
-    scope: Option<(&RememberScope, Action)>,
-) -> Vec<PendingPermission> {
-    let ids: Vec<String> = pending
-        .iter()
-        .filter(|(_, entry)| {
-            entry.session == Some(session)
-                && scope
-                    .as_ref()
-                    .is_none_or(|(remember, action)| match remember {
-                        RememberScope::LegacyAction => {
-                            entry.action == *action && entry.remember == RememberScope::LegacyAction
-                        }
-                        RememberScope::Exact(_) | RememberScope::Scoped { .. } => {
-                            entry.remember == **remember
-                        }
-                    })
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| pending.remove(&id))
-        .collect()
+fn normalized_selector(entry: &PendingPermission) -> Option<&'static str> {
+    entry.group.finished.as_ref()?;
+    let key = entry.group.key.as_ref().filter(|key| !key.is_legacy())?;
+    match entry.action {
+        Action::Bash if key.is_shell_prefix() => Some("bash_simple"),
+        Action::Bash => Some("bash_exact"),
+        Action::WebFetch => Some("webfetch_origin"),
+        Action::WebSearch => Some("websearch_exact"),
+        _ => None,
+    }
 }
 
-fn permission_view(id: &str, entry: &PendingPermission) -> PermissionRequestView {
+fn always_pattern(entry: &PendingPermission, has_control: bool) -> Option<String> {
+    if entry.group.finished.is_some()
+        && let Some(key) = &entry.group.key
+    {
+        if key.is_file_directory() {
+            return None;
+        }
+        if entry.action == Action::ExternalDirectory
+            && key
+                .canonical_directory()?
+                .to_str()
+                .is_none_or(|path| path.contains('\\'))
+        {
+            return None;
+        }
+        match normalized_selector(entry) {
+            Some("bash_simple") => return Some(key.pattern.clone()),
+            Some("webfetch_origin") => return key.is_web_origin().then(|| key.pattern.clone()),
+            Some(_) => {
+                validate_savable_grant(&entry.action, &key.pattern).ok()?;
+                return Some(key.pattern.clone());
+            }
+            None => {}
+        }
+    }
+    let pattern = entry.remember.pattern();
+    if entry.group.finished.is_none()
+        && !has_control
+        && entry.action != Action::ExternalDirectory
+        && entry.remember == RememberScope::LegacyAction
+    {
+        return Some(pattern.to_owned());
+    }
+    validate_savable_grant(&entry.action, pattern).ok()?;
+    Some(pattern.to_owned())
+}
+
+fn permission_view(
+    id: &str,
+    entry: &PendingPermission,
+    has_control: bool,
+) -> PermissionRequestView {
     PermissionRequestView {
         id: id.to_owned(),
         session: entry.session,
         action: action_name(entry.action.clone()),
         resource: entry.resource.pattern(),
-        always: vec![entry.remember.pattern().to_owned()],
+        always: always_pattern(entry, has_control).into_iter().collect(),
         message_id: entry.message_id,
         call_id: entry.call_id,
         tool: entry.tool.clone(),
@@ -656,15 +754,9 @@ fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
     match reply {
         PermissionReply::Once => Decision::AllowOnce,
         PermissionReply::Always => Decision::AllowAlways,
-        PermissionReply::Reject => Decision::Reject { feedback: message },
-    }
-}
-
-fn related_decision(reply: PermissionReply) -> Decision {
-    match reply {
-        PermissionReply::Once => Decision::AllowOnce,
-        PermissionReply::Always => Decision::AllowAlways,
-        PermissionReply::Reject => Decision::Reject { feedback: None },
+        PermissionReply::Reject | PermissionReply::RejectGroup => {
+            Decision::Reject { feedback: message }
+        }
     }
 }
 
@@ -728,6 +820,7 @@ mod tests {
                     resource,
                     remember: RememberScope::LegacyAction,
                     reply,
+                    group: groups::Group::default(),
                 },
             );
 
@@ -764,105 +857,12 @@ mod tests {
             resource: Resource::Command("pwd".to_string()),
             remember: RememberScope::LegacyAction,
             reply,
+            group: groups::Group::default(),
         };
 
-        let view = permission_view(&request_id, &entry);
+        let view = permission_view(&request_id, &entry, false);
         assert_eq!(view.message_id, Some(message));
         assert_eq!(view.call_id, Some(call));
-    }
-
-    #[test]
-    fn exact_always_groups_and_displays_only_the_identical_subject() {
-        fn pending(session: SessionId, tool: &str, remember: RememberScope) -> PendingPermission {
-            let (reply, _rx) = tokio::sync::oneshot::channel();
-            PendingPermission {
-                session: Some(session),
-                message_id: None,
-                call_id: None,
-                tool: None,
-                action: Action::Tool,
-                resource: Resource::Tool(tool.to_string()),
-                remember,
-                reply,
-            }
-        }
-
-        let session = SessionId::new();
-        let write = RememberScope::Exact(ExactSubject::new(PermissionTarget::Tool, "write"));
-        let edit = RememberScope::Exact(ExactSubject::new(PermissionTarget::Tool, "edit"));
-        let mut requests = BTreeMap::from([
-            ("same".to_string(), pending(session, "write", write.clone())),
-            ("other".to_string(), pending(session, "edit", edit)),
-            (
-                "legacy".to_string(),
-                pending(session, "write", RememberScope::LegacyAction),
-            ),
-        ]);
-
-        let related = take_related(&mut requests, session, Some((&write, Action::Tool)));
-        assert_eq!(related.len(), 1);
-        assert!(requests.contains_key("other"));
-        assert!(requests.contains_key("legacy"));
-
-        let exact = pending(session, "write", write);
-        assert_eq!(
-            permission_view("id", &exact).always,
-            vec!["write".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn exact_reject_groups_only_the_identical_subject()
-    -> Result<(), Box<dyn std::error::Error>> {
-        fn pending(
-            session: SessionId,
-            tool: &str,
-            remember: RememberScope,
-        ) -> (PendingPermission, oneshot::Receiver<Decision>) {
-            let (reply, rx) = oneshot::channel();
-            (
-                PendingPermission {
-                    session: Some(session),
-                    message_id: None,
-                    call_id: None,
-                    tool: None,
-                    action: Action::Tool,
-                    resource: Resource::Tool(tool.to_string()),
-                    remember,
-                    reply,
-                },
-                rx,
-            )
-        }
-
-        let store = SessionStore::connect_memory().await?;
-        let requests = PermissionRequests::new(store);
-        let session = SessionId::new();
-        let write = RememberScope::Exact(ExactSubject::new(PermissionTarget::Tool, "write"));
-        let edit = RememberScope::Exact(ExactSubject::new(PermissionTarget::Tool, "edit"));
-        let (selected, selected_rx) = pending(session, "write", write.clone());
-        let (same, same_rx) = pending(session, "write", write);
-        let (other, _other_rx) = pending(session, "edit", edit);
-        let (legacy, _legacy_rx) = pending(session, "write", RememberScope::LegacyAction);
-        requests.inner.lock().await.extend([
-            ("selected".to_string(), selected),
-            ("same".to_string(), same),
-            ("other".to_string(), other),
-            ("legacy".to_string(), legacy),
-        ]);
-
-        assert!(
-            requests
-                .reply(session, "selected", PermissionReply::Reject, None, None)
-                .await
-                .map_err(|error| error.text().to_owned())?
-        );
-        assert!(matches!(selected_rx.await?, Decision::Reject { .. }));
-        assert!(matches!(same_rx.await?, Decision::Reject { .. }));
-        let pending = requests.inner.lock().await;
-        assert!(pending.contains_key("other"));
-        assert!(pending.contains_key("legacy"));
-        Ok(())
     }
 
     struct StubPermissionsControl {
@@ -930,6 +930,7 @@ mod tests {
                 resource: Resource::Command("*".to_string()),
                 remember: RememberScope::LegacyAction,
                 reply: reply_tx,
+                group: groups::Group::default(),
             },
         );
         let ok_control = StubPermissionsControl {
@@ -975,6 +976,7 @@ mod tests {
                     "git status",
                 )),
                 reply: reply_tx2,
+                group: groups::Group::default(),
             },
         );
         let failing_control = StubPermissionsControl {
@@ -1201,3 +1203,6 @@ mod shutdown_order_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod approval_tests;

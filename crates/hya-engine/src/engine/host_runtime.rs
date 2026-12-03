@@ -43,9 +43,13 @@ pub(crate) struct StagedEvent {
     pub(crate) on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// Staged events per session; a session has an entry only while its tool
-/// result runs its after-hooks.
-pub(super) type StagedEvents = Arc<Mutex<HashMap<SessionId, Vec<StagedEvent>>>>;
+pub(super) type StagedCallKey = hya_proto::ToolCallId;
+pub(super) type StagedEvents = Arc<Mutex<HashMap<(SessionId, StagedCallKey), Vec<StagedEvent>>>>;
+
+tokio::task_local! {
+    // ABI v2 polls native futures inline, including across the runtime bridge.
+    pub(super) static ACTIVE_STAGED_CALL_KEY: (SessionId, StagedCallKey);
+}
 
 pub(super) fn stage_event(
     staged: &StagedEvents,
@@ -56,15 +60,18 @@ pub(super) fn stage_event(
     payload: Value,
     on_commit: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), HostError> {
+    let no_active_call =
+        || HostError::InvalidInput(format!("session `{during}` has no active tool call"));
+    let key = ACTIVE_STAGED_CALL_KEY
+        .try_with(|&key| key)
+        .ok()
+        .filter(|(session, _)| *session == during)
+        .ok_or_else(no_active_call)?;
     staged
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_mut(&during)
-        .ok_or_else(|| {
-            HostError::InvalidInput(format!(
-                "session `{during}` has no tool result in its after-hooks"
-            ))
-        })?
+        .get_mut(&key)
+        .ok_or_else(no_active_call)?
         .push(StagedEvent {
             event: Event::Extension {
                 session: target,
@@ -156,9 +163,7 @@ pub(super) fn sweep_staged(staged: &StagedEvents, sessions: &[SessionId]) {
     let mut map = staged
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for session in sessions {
-        map.remove(session);
-    }
+    map.retain(|(session, _), _| !sessions.contains(session));
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,10 +1722,21 @@ mod tests {
 
         // 6. StagedEventsGuard cleans up staged slots on drop without take().
         {
-            let _guard = engine.open_staged_events(root);
-            host.session_store()
-                .stage_extension_event(root, root, "acme/b", "staged", serde_json::json!({}), None)
-                .unwrap();
+            let guard = engine.open_staged_events(root, hya_proto::ToolCallId::new());
+            guard
+                .scope(async {
+                    host.session_store()
+                        .stage_extension_event(
+                            root,
+                            root,
+                            "acme/b",
+                            "staged",
+                            serde_json::json!({}),
+                            None,
+                        )
+                        .unwrap();
+                })
+                .await;
         }
         assert!(matches!(
             host.session_store().stage_extension_event(
@@ -1733,6 +1749,8 @@ mod tests {
             ),
             Err(HostError::InvalidInput(_))
         ));
+
+        assert!(engine.staged_events.lock().unwrap().is_empty());
 
         // 7. delete_session sweeps transient_state for root and descendants.
         host.bundle_storage()

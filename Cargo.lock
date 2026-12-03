@@ -1853,6 +1853,7 @@ dependencies = [
  "hya-api",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-code-mode",
  "hya-core",
  "hya-paths",
  "hya-proto",
@@ -1868,6 +1869,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "sqlx",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tokio",
@@ -2127,6 +2129,7 @@ dependencies = [
  "hya-provider-test-support",
  "hya-relay",
  "hya-runtime-abi",
+ "hya-sdk",
  "hya-store",
  "hya-tool",
  "hya-tool-loader",
@@ -2181,9 +2184,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

@@ -94,6 +94,8 @@ async fn respond_interaction(
                     } else {
                         crate::pending::PermissionReply::Once
                     }
+                } else if permission.persist {
+                    crate::pending::PermissionReply::RejectGroup
                 } else {
                     crate::pending::PermissionReply::Reject
                 };

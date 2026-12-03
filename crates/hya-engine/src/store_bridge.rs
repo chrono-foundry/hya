@@ -2,9 +2,13 @@
 //! [`ActorClaim`] in the `hya/session-fence` claim namespace, and every append
 //! it makes commits only while that claim is current.
 
-use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId};
-use hya_store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
+use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
+use hya_store::{
+    BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
+    append_event_in_transaction,
+};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 
@@ -80,24 +84,7 @@ impl SessionStoreExt for SessionStore {
         results: Vec<ToolResultBatch>,
     ) -> Result<Vec<Envelope>, CoreError> {
         let durable = claim.is_some() || results.iter().any(|result| !result.staged.is_empty());
-        let mut blobs = Vec::new();
-        let mut events = Vec::new();
-        for ToolResultBatch {
-            blobs: prior,
-            events: outcome,
-            staged,
-        } in results
-        {
-            validate_fenced_events(claim, session, &outcome)?;
-            blobs.extend(prior);
-            events.extend(outcome.into_iter().map(|event| (session, event)));
-            for event in staged {
-                let target = event.session().ok_or_else(|| {
-                    StoreError::BundleClaimData("staged event has no session".into())
-                })?;
-                events.push((target, event));
-            }
-        }
+        let (blobs, events) = tool_result_events(claim, session, results)?;
         if durable {
             append_durably(self, claim, session, blobs, events).await
         } else {
@@ -134,6 +121,56 @@ impl SessionStoreExt for SessionStore {
     ) -> Result<Vec<Envelope>, CoreError> {
         self.commit_durable(Some(claim), session, events).await
     }
+}
+
+/// Events to append, each with the session it belongs to.
+type SessionEvents = Vec<(SessionId, Event)>;
+
+fn tool_result_events(
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    results: Vec<ToolResultBatch>,
+) -> Result<(Vec<FileBlob>, SessionEvents), CoreError> {
+    let mut blobs = Vec::new();
+    let mut events = Vec::new();
+    for ToolResultBatch {
+        blobs: prior,
+        events: outcome,
+        staged,
+    } in results
+    {
+        validate_fenced_events(claim, session, &outcome)?;
+        blobs.extend(prior);
+        events.extend(outcome.into_iter().map(|event| (session, event)));
+        for event in staged {
+            let target = event
+                .session()
+                .ok_or_else(|| StoreError::BundleClaimData("staged event has no session".into()))?;
+            events.push((target, event));
+        }
+    }
+    Ok((blobs, events))
+}
+
+pub(crate) async fn commit_staged_tool_result<F: Future<Output = ()> + Send + 'static>(
+    store: &SessionStore,
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    result: ToolResultBatch,
+    cancel: &CancellationToken,
+    on_commit: impl FnOnce(Vec<Envelope>) -> F,
+) -> Result<(), CoreError> {
+    let (blobs, events) = tool_result_events(claim, session, vec![result])?;
+    let (tx, envelopes) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CoreError::Cancelled),
+        prepared = prepare_durable(store, claim, session, blobs, events) => prepared?,
+    };
+    let publish = on_commit(envelopes);
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    Ok(tx.commit_then(publish).await?)
 }
 
 fn validate_fenced_events(
@@ -178,6 +215,34 @@ async fn append_durably(
         })
         .await?;
     Ok(envelopes)
+}
+
+async fn fence_actor_claim(
+    tx: &mut StoreTransaction<'_>,
+    claim: &ActorClaim,
+) -> Result<(), StoreError> {
+    SessionStore::fence_bundle_claim_in_tx_at(tx, &claim_to_bundle(claim), now_millis()).await
+}
+
+async fn prepare_durable<'a>(
+    store: &'a SessionStore,
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    blobs: Vec<FileBlob>,
+    events: Vec<(SessionId, Event)>,
+) -> Result<(StoreTransaction<'a>, Vec<Envelope>), CoreError> {
+    let mut tx = store.begin_transaction().await?;
+    if let Some(claim) = claim {
+        fence_actor_claim(&mut tx, claim).await?;
+    }
+    for (hash, content) in blobs {
+        tx.put_file_blob(session, &hash, &content).await?;
+    }
+    let mut envelopes = Vec::with_capacity(events.len());
+    for (target, event) in events {
+        envelopes.push(append_event_in_transaction(&mut tx, target, event).await?);
+    }
+    Ok((tx, envelopes))
 }
 
 #[cfg(test)]
@@ -308,7 +373,7 @@ mod tests {
                 let envelopes = store.append_events(session, vec![title()]).await.unwrap();
                 let metrics = store.write_queue_metrics().unwrap();
                 assert!(!metrics.degraded);
-                assert!(metrics.depth <= MAX_OPS.into());
+                assert!(metrics.depth <= usize::from(MAX_OPS));
                 assert!(metrics.queued_bytes <= MAX_BYTES as usize);
                 let rows = viewer
                     .replay_page(session, envelopes[0].seq.0 - 1, 1)
