@@ -45,37 +45,83 @@ pub(crate) async fn resolve_active_bundles_at(
     pure: bool,
     registry_path: &std::path::Path,
 ) -> anyhow::Result<ActiveBundles> {
-    let (all_installed, disabled, unreadable) =
-        if pure || selection.is_bare() || !registry_path.is_file() {
-            (Vec::new(), BTreeSet::new(), Vec::new())
-        } else {
-            let registry = BundleRegistry::connect(&registry_path.to_string_lossy())
+    let identity = if pure || selection.is_bare() || !registry_path.is_file() {
+        None
+    } else {
+        crate::file_changes::FileIdentity::read(registry_path)?
+    };
+    let (all_installed, disabled, unreadable) = match identity {
+        None => (Vec::new(), BTreeSet::new(), Vec::new()),
+        Some(identity) => {
+            let read = async {
+                let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
+                let disabled = registry.disabled_bundle_ids().await?;
+                let loaded = installed_catalogs(&registry, registry_path, identity).await?;
+                Ok::<_, crate::bundle_registry::BundleRegistryError>((disabled, loaded))
+            };
+            let (disabled, loaded) = read
                 .await
                 .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-            let disabled = registry
-                .disabled_bundle_ids()
-                .await
-                .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-            let snapshot = registry
-                .snapshot_with_catalogs()
-                .await
-                .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-            let unreadable = snapshot
+            let unreadable = loaded
                 .unreadable
-                .into_iter()
+                .iter()
                 .filter(|row| !disabled.contains(&row.bundle_id))
-                .map(|row| (row.bundle_id, row.error))
+                .map(|row| (row.bundle_id.clone(), row.error.clone()))
                 .collect();
-            let all_installed = snapshot
-                .bundles
-                .into_iter()
-                .map(|loaded| loaded.prepared)
+            let all_installed = loaded
+                .catalogs
+                .iter()
+                .map(|catalog| PreparedCatalog::clone(catalog))
                 .collect();
             (all_installed, disabled, unreadable)
-        };
+        }
+    };
     let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled);
     resolved.unreadable = unreadable;
     Ok(resolved)
+}
+
+/// Readable catalogs of one installed registry generation, official rows re-verified.
+pub(crate) struct InstalledCatalogs {
+    generation: u64,
+    pub(crate) catalogs: Vec<Arc<PreparedCatalog>>,
+    pub(crate) unreadable: Vec<crate::bundle_registry::UnreadableBundleRegistryRecord>,
+}
+
+/// Last generation this process read from each registry file.
+///
+/// Re-verifying an official row re-prepares its signed archive: for the default
+/// profile, seconds of CPU and gigabytes of short-lived allocations that leave
+/// the heap fragmented. Startup has several readers, so each generation is read once.
+static INSTALLED: std::sync::Mutex<
+    BTreeMap<PathBuf, (crate::file_changes::FileIdentity, Arc<InstalledCatalogs>)>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+async fn installed_catalogs(
+    registry: &BundleRegistry,
+    path: &std::path::Path,
+    identity: crate::file_changes::FileIdentity,
+) -> Result<Arc<InstalledCatalogs>, crate::bundle_registry::BundleRegistryError> {
+    let generation = registry.generation().await?;
+    let last = || {
+        INSTALLED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((cached_identity, catalogs)) = last().get(path)
+        && *cached_identity == identity
+        && catalogs.generation == generation
+    {
+        return Ok(Arc::clone(catalogs));
+    }
+    let (generation, catalogs, unreadable) = registry.verified_catalogs().await?;
+    let loaded = Arc::new(InstalledCatalogs {
+        generation,
+        catalogs: catalogs.into_iter().map(Arc::new).collect(),
+        unreadable,
+    });
+    last().insert(path.to_path_buf(), (identity, Arc::clone(&loaded)));
+    Ok(loaded)
 }
 
 /// Filter readable registry bundles by selection, disabled IDs, and prerequisites.
@@ -668,9 +714,9 @@ impl InstalledBundleRefresh {
             };
             self.initialized.store(false, Ordering::Release);
         }
-        let registry = registry.as_ref().map(|(_, registry)| registry);
+        let registry = registry.as_ref();
         let registry_generation = match registry {
-            Some(registry) => Some(registry.generation().await.map_err(CoreError::bundle)?),
+            Some((_, registry)) => Some(registry.generation().await.map_err(CoreError::bundle)?),
             None => None,
         };
         #[cfg(test)]
@@ -688,35 +734,30 @@ impl InstalledBundleRefresh {
             return Ok(false);
         }
 
-        let snapshot = match registry {
-            Some(registry) => Some(
-                registry
-                    .snapshot_with_catalogs()
+        let loaded = match registry {
+            Some((identity, registry)) => Some(
+                installed_catalogs(registry, &self.registry_path, identity.clone())
                     .await
                     .map_err(CoreError::bundle)?,
             ),
             None => None,
         };
         let disabled = match registry {
-            Some(registry) => registry
+            Some((_, registry)) => registry
                 .disabled_bundle_ids()
                 .await
                 .map_err(CoreError::bundle)?,
             None => BTreeSet::new(),
         };
-        let unreadable_errors = snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
-            snapshot
+        let unreadable_errors = loaded.as_ref().map_or_else(Vec::new, |loaded| {
+            loaded
                 .unreadable
                 .iter()
                 .filter(|row| !disabled.contains(&row.bundle_id))
                 .map(|row| (row.bundle_id.clone(), row.error.clone()))
                 .collect::<Vec<_>>()
         });
-        let installed = snapshot
-            .into_iter()
-            .flat_map(|snapshot| snapshot.bundles)
-            .map(|loaded| Arc::new(loaded.prepared))
-            .collect::<Vec<_>>();
+        let installed = loaded.map_or_else(Vec::new, |loaded| loaded.catalogs.clone());
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         let mut errors = unreadable_errors;
@@ -889,6 +930,51 @@ mod tests {
                 .await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn readers_share_one_load_per_registry_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite3");
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let install = async |id: &str| {
+            let prepared = catalog(id, "");
+            registry
+                .install(
+                    &[],
+                    crate::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                    crate::bundle_registry::BundleInstallCandidate {
+                        source_digest: [0; 32],
+                        prepared_digest: prepared.digest().to_string(),
+                        prepared_bytes: prepared.bytes().to_vec(),
+                        installed_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+        };
+        let selection = hya_bundle::BuiltinBundleSelection::default();
+        let resolve = async || {
+            resolve_active_bundles_at(&selection, false, &path)
+                .await
+                .unwrap()
+                .installed
+        };
+        install("test/one").await;
+        let first = resolve().await;
+        let again = resolve().await;
+        assert!(std::ptr::eq(&first[0].bundles()[0], &again[0].bundles()[0]));
+        assert!(first[0].bytes().is_empty());
+
+        install("test/two").await;
+        let next = resolve().await;
+        assert_eq!(
+            ids(&next.iter().collect::<Vec<_>>()),
+            ["test/one", "test/two"]
+        );
+        assert!(!std::ptr::eq(&first[0].bundles()[0], &next[0].bundles()[0]));
     }
 
     fn catalog(id: &str, body: &str) -> PreparedCatalog {

@@ -233,3 +233,9 @@ debug = 2
 # verification, dyld fixups) that scales with binary size; stripping local
 # symbols cuts the release binary ~22% with no runtime behavior change.
 strip = "symbols"
+# Code executed at startup is scattered across the binary, and the kernel
+# maps executable pages in 64 KiB fault-around windows, so text size drives
+# resident memory. Whole-program LTO in one unit cuts `.text` ~25% and bare
+# `text-8` peak RSS ~14 MiB, at ~2.3x the cold build time.
+lto = "fat"
+codegen-units = 1

@@ -35,7 +35,7 @@ struct DirectoryWatch {
     identity: FileIdentity,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
     #[cfg(unix)]
     device: u64,

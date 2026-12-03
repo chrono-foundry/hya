@@ -12,7 +12,14 @@ workspace = true
 
 [features]
 default = ["http-client"]
-http-client = ["dep:reqwest", "dep:httpdate", "dep:bytes", "dep:tower"]
+http-client = [
+    "dep:reqwest",
+    "dep:httpdate",
+    "dep:bytes",
+    "dep:tower",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+]
 
 [dependencies]
 hya-proto = { workspace = true }
@@ -28,6 +35,8 @@ tokio-stream = { workspace = true }
 reqwest = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
 tower = { workspace = true, features = ["limit"], optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 url = "2"
 secrecy = { workspace = true }
 tracing = { workspace = true }

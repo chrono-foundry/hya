@@ -117,6 +117,38 @@ impl ClientShard {
     }
 }
 
+/// TLS configuration shared by every shard's client.
+///
+/// A client otherwise loads and parses the system root store itself, so each
+/// shard put in use by concurrent streams would hold its own copy.
+fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
+    static TLS: OnceLock<Result<rustls::ClientConfig, String>> = OnceLock::new();
+    TLS.get_or_init(|| {
+        // Mirrors reqwest's own rustls setup for `rustls-tls-native-roots`.
+        let native = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        let (valid, invalid) = roots.add_parsable_certificates(native.certs);
+        if valid == 0 && invalid > 0 {
+            return Err(format!(
+                "zero valid certificates found in native root store: {:?}",
+                native.errors
+            ));
+        }
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(rustls::ALL_VERSIONS)
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(tls)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 impl Default for ClientShard {
     fn default() -> Self {
         Self {
@@ -955,7 +987,9 @@ impl RouteCore {
         let client = shard
             .client
             .get_or_init(|| {
+                let tls = shared_tls()?.clone();
                 ClientShard::builder()
+                    .use_preconfigured_tls(tls)
                     .build()
                     .map_err(|error| error.to_string())
             })

@@ -1708,7 +1708,7 @@ impl HostCatalogReader for AppHostRuntime {
             .bundles()
             .iter()
             .find(|bundle| bundle.identity().id == id)
-            .map(|bundle| (**bundle).clone()))
+            .map(|bundle| hya_bundle::without_binary_payloads(bundle)))
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
@@ -1808,7 +1808,7 @@ impl HostCatalogReader for AppHostRuntime {
                 .bundles()
                 .iter()
                 .filter(|bundle| !bundle.agents().is_empty() || !bundle.extensions().is_empty())
-                .map(|bundle| (**bundle).clone())
+                .map(|bundle| hya_bundle::without_binary_payloads(bundle))
                 .collect();
             let base_fingerprint = engine
                 .runtime_semantic_fingerprint_v1(&binding)
@@ -2183,6 +2183,67 @@ mod tests {
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+    #[tokio::test]
+    async fn catalog_reads_omit_native_payloads() {
+        let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            "native",
+            vec![
+                hya_bundle::SourceFile::new(
+                    "bundle.yaml",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: test/native, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/library.so }\n",
+                ),
+                hya_bundle::SourceFile::new("native/library.so", vec![0x7f, b'E', b'L', b'F']),
+            ],
+        ))
+        .unwrap();
+        let bundle = &prepared.bundles()[0];
+        let mut expected = bundle.clone();
+        for resource in &mut expected.extensions {
+            resource.binary_base64 = None;
+        }
+        assert_ne!(&expected, bundle);
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let workdir = std::env::temp_dir();
+        let host = Arc::new(AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            PathBuf::new(),
+            Arc::clone(&router),
+            AgentSpec {
+                name: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: ModelRef::new("offline/echo"),
+                workdir: workdir.clone(),
+                system_prompt: String::new(),
+                reasoning: None,
+            },
+            Arc::new(CategoryRegistry::default()),
+        ));
+        let catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
+        let engine = Arc::new(SessionEngine::new(
+            store,
+            router,
+            Arc::new(RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
+            )),
+            PermissionPlane::new(PermissionRules::default()).0,
+            EventBus::default(),
+        ));
+        host.attach_engine(&engine);
+
+        let reader = host.catalog_reader();
+        assert_eq!(
+            reader.get_bundle("test/native").await.unwrap(),
+            Some(expected.clone())
+        );
+        let scope = reader
+            .resolve_scope_catalog(None, Some(&workdir))
+            .await
+            .unwrap();
+        assert_eq!(scope.bundles, [expected]);
+    }
+
     #[tokio::test]
     async fn detached_model_handoffs_use_background_stream_capacity() {
         use hya_provider_test_support::{FakeProvider, FakeStep};

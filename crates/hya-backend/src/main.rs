@@ -823,6 +823,15 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 fn main() -> anyhow::Result<()> {
+    // glibc raises its mmap threshold to the size of each large block freed (up
+    // to 32 MiB), so the multi-megabyte buffers of bundle verification then
+    // come from arenas and stay resident as fragmentation for the process
+    // lifetime. A fixed threshold keeps bundle-sized blocks out of the arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no other thread exists yet; the parameter takes a byte count.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
+    }
     hya_bundle_tooling::install_source_preparer();
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
