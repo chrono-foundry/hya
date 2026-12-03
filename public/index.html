@@ -21,6 +21,8 @@
     let theme = null;
     try { theme = localStorage.getItem('hya:theme'); } catch {}
     if (theme === 'light' || theme === 'dark') r.dataset.theme = theme;
+    // the intro plays the slogan's rewrite; main.js starts it once the page has loaded
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) r.dataset.intro = 'hold';
   })();
 </script>
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -94,10 +96,13 @@
   <section class="hero" id="top" aria-labelledby="slogan">
     <canvas id="runway-gpu" aria-hidden="true"></canvas>
     <canvas id="runway" aria-hidden="true"></canvas>
+    <button type="button" class="skip-intro" id="skip-intro"><span data-zh>跳过</span><span data-en>Skip</span> ›</button>
     <div class="wrap hero-copy">
+      <!-- .rw: a word the intro rewrites; .was is the strawman agent's word, .now ours and the only one in the layout;
+           data-fail is the failure (main.js intro.fails) that lights it -->
       <h1 id="slogan" lang="en">
-        <span class="s1">Agent built for the <em>long&nbsp;horizon</em>&nbsp;—</span>
-        <span class="s2"><span class="ph"><em>verified</em> at every step,</span> <span class="ph"><em>modular</em> by design,</span> <span class="ph">work in <em>swarm</em>.</span></span>
+        <span class="s1">Agent <span class="rw" data-fail="0"><span class="was" aria-hidden="true">adrift&nbsp;in</span><span class="now">built&nbsp;for</span></span> the <em>long&nbsp;horizon</em>&nbsp;—</span>
+        <span class="s2"><span class="ph"><em class="rw" data-fail="1"><span class="was" aria-hidden="true">flooded</span><span class="now">verified</span></em> at every step,</span> <span class="ph"><em class="rw" data-fail="2"><span class="was" aria-hidden="true">reckless</span><span class="now">modular</span></em> by design,</span> <span class="ph"><span class="rw" data-fail="3"><span class="was" aria-hidden="true">burn</span><span class="now">work</span></span> in <em>swarm</em>.</span></span>
       </h1>
       <div class="install" data-tabs>
         <div class="tabs" role="tablist" aria-label="Install">

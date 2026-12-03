@@ -6,8 +6,8 @@ const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const motion = { paused: reduce };
 const isDark = () => root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
 const pal = () => isDark()
-  ? { acc: [115, 200, 239], acc2: [41, 148, 194], ok: [121, 201, 192], warn: [232, 183, 91], ink: [232, 237, 243], bg: [7, 11, 18] }
-  : { acc: [11, 111, 148], acc2: [41, 148, 194], ok: [33, 110, 104], warn: [147, 96, 11], ink: [18, 28, 41], bg: [244, 246, 249] };
+  ? { acc: [115, 200, 239], acc2: [41, 148, 194], ok: [121, 201, 192], warn: [232, 183, 91], err: [240, 138, 138], ink: [232, 237, 243], bg: [7, 11, 18] }
+  : { acc: [11, 111, 148], acc2: [41, 148, 194], ok: [33, 110, 104], warn: [147, 96, 11], err: [163, 58, 58], ink: [18, 28, 41], bg: [244, 246, 249] };
 const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -86,9 +86,31 @@ function live(el, step) {
 }
 const heroLayer = {}; // scene.js draws the swarm on the runway
 
+/* ---------- intro: a lone agent fails on the runway, then the slogan and the scene are rewritten into Hya's.
+   Failure k starts at fails[k] and lights its slogan word (.rw[data-fail]); fails[3] lights "burn" alone, and the
+   failed scene holds until swap so it is seen. From swap on, rewritten word k (--d) and
+   Hya's trait k on the runway (scene.js fix) arrive at swap + fixes[k]: subagents first, then steps, then drift. It starts on the first frame after load (a background
+   tab waits until it is shown); the install appears at the end. The head script sets data-intro only without
+   reduced motion. ---------- */
+const intro = { on: !!root.dataset.intro, t: 0, fails: [.3, 1, 1.7, 2.3], swap: 3.1, fixes: [1.35, .9, 0, .45], end: 5 };
+if (intro.on) {
+  const words = $$('.rw');
+  words.forEach((w, k) => w.style.setProperty('--d', `${intro.fixes[k]}s`));
+  const end = () => { intro.on = false; intro.t = intro.end; delete root.dataset.intro; };
+  $('#skip-intro').addEventListener('click', () => { end(); $('.install [aria-selected="true"]').focus(); });
+  addEventListener('load', () => requestAnimationFrame(t0 => {
+    const step = now => {
+      if (!intro.on) return;
+      intro.t = (now - t0) / 1000;
+      for (const w of words) w.classList.toggle('lit', intro.t >= intro.fails[w.dataset.fail]);
+      if (intro.t >= intro.swap) root.dataset.intro = 'run';
+      if (intro.t >= intro.end) end(); else requestAnimationFrame(step);
+    };
+    step(t0);
+  }), { once: true });
+}
+
 /* ---------- hero: a 3D floor with the swarm on it (scene.js builds it, gpu.js draws it) ---------- */
-let mx = 0;
-addEventListener('pointermove', e => (mx = e.clientX / innerWidth - .5), { passive: true });
 const heroState = canvasLoop($('#runway'), (g, s, c) => heroLayer.draw?.(g, s, c));
 if (reduce) heroState.t = 3.2;
 
