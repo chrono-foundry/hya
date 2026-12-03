@@ -279,8 +279,8 @@ and is authoritative for HT-13 to HT-18.
   their scheduling, not their wire format.
 - **The client protocol.** `hya.v2` over HTTP, SSE, WebSocket and gRPC is
   unchanged by ABI v3.
-- **Conduit memory layout.** D3 fixes semantics only; HT-15.1 may change the
-  ring implementation without an ABI change.
+- **Conduit queue internals.** The batch ABI fixes record layout and
+  semantics. The host can change its internal queue representation.
 - **Typed services for unused methods.** The 13 `HostRuntime` methods
   without production callers are not ported until a bundle needs them.
 - **Platforms.** Dynamic loading remains Unix-only, as in v2.
@@ -479,31 +479,10 @@ already completed, cancel does nothing; otherwise the callee completes with
 
 ### 2.4 Conduit example
 
-A provider bundle sends decoded deltas to the host on a `droppable` conduit
-for live text and a `lossless_ordered` conduit for durable parts:
-
-```c
-hya_v3_conduit_desc d = {
-    .struct_size        = sizeof d,
-    .direction          = HYA_V3_BUNDLE_TO_HOST,
-    .delivery_class     = HYA_V3_DELIVERY_DROPPABLE,
-    .session_byte_cap   = 256 * 1024,   /* request; host may lower it */
-    .message_type       = "hya.native.v3.stream.LiveDelta",
-};
-uint64_t live;
-host->conduit_open(host->ctx, ctx->context_token, &d, &live);
-
-/* Per decoded read, not per frame: */
-hya_v3_conduit_push_result res;
-host->conduit_push(host->ctx, live, &batch, &res);
-/* Never blocks. res.accepted, res.dropped and res.credit_bytes report the outcome. */
-```
-
-The host drains on its own executor. On the receive side, the reader gets an
-edge notification when the conduit goes from empty to non-empty, and the
-writer gets one when free credit reaches `max_record_bytes` after `RESOURCE_EXHAUSTED`. Edge
-callbacks must return without blocking and without calling back into the
-same conduit; the receiver schedules a drain on its executor.
+See [Native ABI v3 batch conduits](../extend/native-v3-conduits.md#usage)
+for a plain-C producer with a Rust host reader. Use lossless conduits for
+durable records, conflation for replaceable state and droppable delivery for
+live updates that can be lost.
 
 ### 2.5 Evolving an interface
 
@@ -707,7 +686,7 @@ Host table functions:
 | `grant(ctx, call_id, credits) -> status` | Add item credits to a bundle-to-host stream |
 | `release_handles(ctx, ids, len)` | Release host-owned instance handles |
 | `alloc_batch_buf` / `release_batch_buf` / `release_batch_bufs` | Host slab allocation and single or batched release by ID (D9) |
-| `conduit_open`, `conduit_push`, `conduit_drain`, `conduit_close` | Conduit operations (D3) |
+| `conduit_open_batch`, `conduit_push_batch`, `conduit_drain_batch`, `conduit_close` | Batch conduit operations (D3). The three batch functions append to the host table. |
 | `log` | Structured log line with bundle identity; callable from any thread |
 
 Bundle table functions:
@@ -808,6 +787,7 @@ Status codes use the gRPC numbering so protobuf tooling maps them directly:
 `PERMISSION_DENIED` 7, `RESOURCE_EXHAUSTED` 8, `FAILED_PRECONDITION` 9,
 `ABORTED` 10, `OUT_OF_RANGE` 11, `UNIMPLEMENTED` 12, `INTERNAL` 13,
 `UNAVAILABLE` 14, `DATA_LOSS` 15, `UNAUTHENTICATED` 16.
+Batch conduit slots also use `TRY_AGAIN` 17 and `CLOSED` 18.
 
 `hya_v3_status` carries the code, a UTF-8 message and optional encoded
 `hya.native.v3.ErrorDetail` bytes. Every Rust C entry point uses
@@ -927,34 +907,13 @@ No pointer obtained from the other side is ever passed to `free`.
 
 ### 3.6 Conduits
 
-| Operation | Semantics |
-| --- | --- |
-| `conduit_open(token, desc, &id)` | Opens a conduit in the token's scope with a direction, delivery class, message type, optional filter and requested per-session byte capacity. The host may lower the capacity. Returns the granted capacity and `max_record_bytes`. |
-| `conduit_push(id, batch, &result)` | Writes a batch of records. Never blocks. Reports accepted, dropped or conflated counts and remaining credit. A batch containing a record larger than `max_record_bytes` is rejected whole with `INVALID_ARGUMENT`. |
-| `conduit_drain(id, max_bytes, &batch)` | Reads up to `max_bytes` of records. The batch stays valid until the next drain or close. |
-| `conduit_close(id, &status)` | Closes; reports undelivered lossless records. |
-| `conduit_notify(id, edge)` | `READABLE` on empty to non-empty, `WRITABLE` when free credit reaches `max_record_bytes` after a `RESOURCE_EXHAUSTED` push. At most one pending notification per edge per conduit. |
-
-Each record has a sequence number, an optional conflation key and payload
-bytes. Delivery classes:
-
-| Class | When full | Reader guarantees | Use |
-| --- | --- | --- | --- |
-| `lossless_ordered` | `push` accepts what fits and returns `RESOURCE_EXHAUSTED` with credit 0; the writer waits for `WRITABLE` | Every record, in order, exactly once | Durable events, tool results, part starts, tool state changes |
-| `conflatable` | A record replaces the unread record with the same key | Latest value per key, in key-first-seen order | Transient state, status, busy and progress |
-| `droppable` | The oldest unread records are dropped; a lag counter increments | A `LAG` marker with the dropped count precedes the next record, so the reader can resync from a cursor | Live deltas (`seq == 0`), observer feeds |
-
-Capacity is enforced per session and globally in bytes. A push that would
-exceed the global cap is handled as if the session cap were reached.
-
-Forward progress rests on one invariant: **every record is at most
-`max_record_bytes`, and `max_record_bytes` is at most the conduit's granted
-capacity.** The host fixes `max_record_bytes` at open and reserves that many
-bytes of the global cap for the conduit; if it cannot, `conduit_open` fails
-with `RESOURCE_EXHAUSTED`. Hence an empty conduit always admits its next
-record, and a `WRITABLE` edge always admits at least one record. A payload
-larger than `max_record_bytes` travels as a slab buffer referenced by ID
-from a record.
+The [batch conduit contract](../extend/native-v3-conduits.md) defines the
+append-only host table slots, strided record headers, direction and delivery
+classes. Conduits charge the fixed record header and the entire backing slab
+against both per-session and conduit-wide limits. A backpressured push
+returns `TRY_AGAIN` with the consumed prefix. Edge notifications coalesce
+readiness and also signal `CLOSED` on shutdown or fault. The original
+prototype open, push and drain fields remain reserved in the v3.0 prefix.
 
 ### 3.7 State handles
 

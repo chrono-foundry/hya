@@ -234,7 +234,7 @@ local tokenizer seam is listed for reference.
 | ABI v2 method | ABI v3 contract |
 | --- | --- |
 | `Tool::name` | `bundle.ToolRegistration.schema.name` |
-| `Tool::schema` | `bundle.ToolRegistration.schema`, referencing raw JSON Schema attachments. |
+| `Tool::schema` | `bundle.ToolRegistration.schema`, identifies the tool. The prepared manifest descriptor supplies the input schema. |
 | `Tool::result_policy` | `bundle.ToolRegistration.result_policy` |
 | `Tool::ends_turn` | `bundle.ToolRegistration.ends_turn` |
 | `Tool::notices` | `ToolResult.notices`, with registration-level policy and per-result restriction. |
@@ -251,7 +251,7 @@ local tokenizer seam is listed for reference.
 | `DynamicUriHandler::read` | `bundle.UriHandler.Read` for custom handlers; use the scoped URI-read effect from a tool. |
 | `DynamicUriHandler::write` | `bundle.UriHandler.Write` for custom handlers; use the scoped URI-write effect from a tool. |
 | `ExtensionPlane::into_stored` | Replaced by `bundle.ToolCallContext` lineage/roster data and host reservation capability. |
-| `ExtensionPlane::from_stored` | Read typed context data or send the scoped PostWrite effect. |
+| `ExtensionPlane::from_stored` | Use `host.ToolHost.ReadContext` for ParentSession and AgentRoster or send the scoped PostWrite effect. |
 | `SessionLog::projection` | `host.SessionStore.ReadProjection`, bounded and field-masked. |
 | `SessionLog::append` | `host.SessionStore.AppendEvents` / `AppendBatch`, under the call fence. |
 | `Transcript::messages` | `host.RewriteHost.ReadTranscript` at a returned projection revision. |

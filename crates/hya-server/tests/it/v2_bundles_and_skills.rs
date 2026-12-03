@@ -356,6 +356,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
     let grpc = V2Grpc::new(state);
     let g_req = |method: &str, path: &str, body: Option<pbjson_types::Value>| {
         tonic::Request::new(pb::InvokeGlobalBundleApiRequest {
+            body_json: None,
             bundle: BUNDLE.into(),
             method: method.into(),
             path: path.into(),
@@ -365,6 +366,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
     };
     let reply = grpc
         .invoke_session_bundle_api(tonic::Request::new(pb::InvokeSessionBundleApiRequest {
+            body_json: None,
             session: session.clone(),
             bundle: BUNDLE.into(),
             method: "GET".into(),
@@ -433,6 +435,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
     }
     assert_eq!(
         grpc.invoke_session_bundle_api(tonic::Request::new(pb::InvokeSessionBundleApiRequest {
+            body_json: None,
             session,
             bundle: BUNDLE.into(),
             method: "GET".into(),
@@ -562,6 +565,7 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
 
     let sess_grpc = grpc
         .invoke_session_bundle_api(tonic::Request::new(pb::InvokeSessionBundleApiRequest {
+            body_json: None,
             session: session.clone(),
             bundle: NATIVE_BUNDLE.into(),
             method: "POST".into(),

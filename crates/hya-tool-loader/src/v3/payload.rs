@@ -8,7 +8,10 @@ pub(super) type Slabs = HandleTable<SlabAllocation>;
 
 /// Owns the allocation while a foreign peer holds the raw data pointer.
 #[derive(Debug)]
-pub(super) struct SlabAllocation(NonNull<[u8]>);
+pub(super) struct SlabAllocation(
+    NonNull<[u8]>,
+    #[cfg(test)] pub(super) Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+);
 
 // SAFETY: ownership is transferred between threads. The registry does not
 // access the data until its one owner takes it back from the peer.
@@ -16,14 +19,18 @@ unsafe impl Send for SlabAllocation {}
 
 impl SlabAllocation {
     pub(super) fn new(data: Box<[u8]>) -> Self {
-        Self(NonNull::from(Box::leak(data)))
+        Self(
+            NonNull::from(Box::leak(data)),
+            #[cfg(test)]
+            None,
+        )
     }
 
     pub(super) fn ptr(&self) -> *mut u8 {
         self.0.as_ptr().cast::<u8>()
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.0.len()
     }
 }
@@ -32,6 +39,10 @@ impl Drop for SlabAllocation {
     fn drop(&mut self) {
         // SAFETY: this owner is the only capability to reclaim the allocation.
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+        #[cfg(test)]
+        if let Some(count) = &self.1 {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -55,9 +66,9 @@ pub enum Attachment {
 /// A transferred slab. Reading its range does not copy the backing buffer.
 #[derive(Debug)]
 pub struct Slab {
-    media: u32,
-    data: SlabAllocation,
-    range: std::ops::Range<usize>,
+    pub(super) media: u32,
+    pub(super) data: SlabAllocation,
+    pub(super) range: std::ops::Range<usize>,
 }
 
 impl Slab {

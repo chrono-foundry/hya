@@ -15,6 +15,8 @@ pub enum SessionActivity {
     Turn(SessionId, bool),
     /// A turn boundary or extension may have started native service work.
     ServiceProbe(SessionId),
+    /// First or last push lease for a session.
+    ServiceLease(SessionId, bool),
 }
 
 /// Observer called inline to enqueue an activity update without blocking.

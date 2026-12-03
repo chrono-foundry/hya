@@ -8,6 +8,8 @@ use thiserror::Error;
 use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 
 #[cfg(unix)]
+mod conduit;
+#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod generation;
@@ -17,7 +19,13 @@ mod host_services;
 mod payload;
 #[cfg(unix)]
 mod rpc;
+#[cfg(unix)]
+mod tool;
+#[cfg(unix)]
+pub use tool::{register_v3_tools, wire_actor_claim};
 
+#[cfg(unix)]
+pub use conduit::{Conduit, ConduitItem};
 #[cfg(unix)]
 pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]

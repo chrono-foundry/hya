@@ -19,7 +19,8 @@ pub use v2_tools::{
 pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};
 #[cfg(unix)]
 pub use v3::{
-    Attachment, Call, CallOptions, CountedCall, EventStager, Frame, HOST_MESSAGE_BYTES,
-    HostDispatch, HostRpc, Incoming, Payload, PreparedApi, PreparedApiReply, Reply, ShutdownReport,
-    Slab, V3Client, load_bundle_v3_with_host, runtime_host_rpc,
+    Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,
+    HOST_MESSAGE_BYTES, HostDispatch, HostRpc, Incoming, Payload, PreparedApi, PreparedApiReply,
+    Reply, ShutdownReport, Slab, V3Client, load_bundle_v3_with_host, register_v3_tools,
+    runtime_host_rpc, wire_actor_claim,
 };

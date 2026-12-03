@@ -817,6 +817,21 @@ async fn run_route(
             cmd_driver(&driver, args, model, yolo, bare, bundles, pure).await
         }
         bundle_cli::Route::Api { bundle, api, .. } => {
+            let cwd = std::env::current_dir().context("resolve current directory")?;
+            let body = serde_json::json!({ "args": &args, "cwd": cwd.to_string_lossy() });
+            if let Some(reply) = hya_app::invoke_stateless_bundle_api_for(
+                &bundle,
+                &api,
+                body,
+                cwd,
+                bare,
+                bundles.as_deref(),
+                pure,
+            )
+            .await?
+            {
+                return print_api_report(&bundle, &api, reply.body);
+            }
             cmd_bundle_api(
                 &bundle,
                 &api,

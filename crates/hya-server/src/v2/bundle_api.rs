@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 
 use super::Json;
+use super::convert::to_pb_value;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
 use hya_engine::{
@@ -100,7 +101,7 @@ fn bad_request(message: impl Into<String>) -> Response {
 }
 
 /// Serve one call through the engine (covering both JS process and native ABI v2
-/// bundles); shared by HTTP and gRPC.
+/// and v3 bundles); shared by HTTP and gRPC.
 pub(crate) async fn invoke(
     st: &ServerState,
     call: BundleApiCall,
@@ -146,8 +147,8 @@ async fn list_bundle_apis(
                 scope: api.scope.as_str().to_string(),
                 path: api.path.as_str().to_string(),
                 description: api.description,
-                request_schema: api.request_schema.map(to_pb_value).transpose()?,
-                response_schema: api.response_schema.map(to_pb_value).transpose()?,
+                request_schema: api.request_schema.map(to_pb_value),
+                response_schema: api.response_schema.map(to_pb_value),
             });
         }
     }
@@ -157,12 +158,6 @@ async fn list_bundle_apis(
             .then_with(|| left.api.cmp(&right.api))
     });
     Ok(Json(pb::ListBundleApisResponse { apis }))
-}
-
-/// Convert plain JSON into a protobuf `Value`.
-pub(crate) fn to_pb_value(value: Value) -> Result<pbjson_types::Value, V2Error> {
-    serde_json::from_value(value)
-        .map_err(|error| V2Error::internal(format!("encode JSON value: {error}")))
 }
 
 async fn invoke_session_http(
@@ -218,13 +213,9 @@ async fn serve_http(
             ));
         }
     };
-    let body = if bytes.iter().all(u8::is_ascii_whitespace) {
-        Value::Null
-    } else {
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(body) => body,
-            Err(error) => return bad_request(format!("request body must be JSON: {error}")),
-        }
+    let body = match decode_body(&bytes) {
+        Ok(body) => body,
+        Err(error) => return error_response(error),
     };
     let call = BundleApiCall {
         bundle,
@@ -238,6 +229,19 @@ async fn serve_http(
         Ok(outcome) => http_response(outcome),
         Err(error) => error_response(error),
     }
+}
+
+pub(crate) fn decode_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
+    if bytes.len() > MAX_BUNDLE_API_BODY_BYTES {
+        return Err(BundleApiError::BadRequest(format!(
+            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
+        )));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|error| BundleApiError::BadRequest(format!("request body must be JSON: {error}")))
 }
 
 /// The process's status and body, verbatim: a JSON body is rendered as

@@ -75,10 +75,11 @@ pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
 
 #[derive(Clone)]
 pub(super) struct Scope {
-    pub session: SessionId,
+    pub session: Option<SessionId>,
     pub run: Option<&'static RunDeadline>,
     pub deadline_mono_ns: u64,
     pub stage: Option<Arc<super::rpc::EventStager>>,
+    pub tool: Option<Arc<super::tool::ToolScope>>,
 }
 
 #[derive(Default)]
@@ -153,7 +154,7 @@ impl Controls {
                 decode::<wire::Empty>(encoding, message)?;
                 let stage = scope
                     .run
-                    .and_then(|run| run.take_notice(scope.session))
+                    .and_then(|run| scope.session.and_then(|session| run.take_notice(session)))
                     .map_or(DeadlineStage::Unspecified, as_wire);
                 encode(
                     encoding,
@@ -169,8 +170,8 @@ impl Controls {
                     DeadlineStage::Final | DeadlineStage::Over => Stage::Final,
                     _ => return Err(ffi::STATUS_INVALID_ARGUMENT),
                 };
-                if let Some(run) = scope.run {
-                    run.mark_notified(scope.session, stage);
+                if let (Some(run), Some(session)) = (scope.run, scope.session) {
+                    run.mark_notified(session, stage);
                 }
                 encode(encoding, &wire::Empty {})
             }

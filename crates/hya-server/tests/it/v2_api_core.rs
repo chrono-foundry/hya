@@ -227,6 +227,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     let grpc = hya_server::V2Grpc::new(state);
 
     let global_req = || InvokeGlobalBundleApiRequest {
+        body_json: None,
         bundle: "hya/workspace-files".into(),
         method: "GET".into(),
         path: "/fs/list".into(),
@@ -234,6 +235,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
         body: None,
     };
     let session_req = || InvokeSessionBundleApiRequest {
+        body_json: None,
         session: hya_proto::SessionId::new().to_string(),
         bundle: "hya/workspace-files".into(),
         method: "GET".into(),

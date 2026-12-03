@@ -3,6 +3,7 @@ syntax = "proto3";
 package hya.native.v3.host;
 
 import "hya/native/v3/contract.proto";
+import "hya/native/v3/bundle.proto";
 import "hya/native/v3/event.proto";
 import "hya/native/v3/stream.proto";
 
@@ -1255,6 +1256,7 @@ message Skill {
 // All effects are authorized by the call scope. Effects execute in request order. PostWrite runs under a valid reservation before the originating tool rereads and stamps the file.
 service ToolHost {
   option (hya.native.v3.interface_id) = 13;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc ApplyEffects(ApplyEffectsRequest) returns (ApplyEffectsResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -1278,6 +1280,17 @@ service ToolHost {
 
   rpc ReadSkill(ReadSkillRequest) returns (ReadSkillResponse) {
     option (hya.native.v3.method_id) = 6;
+  }
+
+  // The captured context includes the ParentSession and AgentRoster planes.
+  rpc ReadContext(Empty) returns (bundle.ToolCallContext) {
+    option (hya.native.v3.method_id) = 7;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+
+  rpc StoreArtifact(StoreArtifactRequest) returns (StoreArtifactResponse) {
+    option (hya.native.v3.method_id) = 8;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 
@@ -1323,4 +1336,13 @@ message ReadSkillRequest {
 
 message ReadSkillResponse {
   Skill skill = 1;
+}
+
+message StoreArtifactRequest {
+  string media_type = 1;
+  AttachmentRef body = 2;
+}
+
+message StoreArtifactResponse {
+  string uri = 1;
 }

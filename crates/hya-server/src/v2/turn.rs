@@ -694,7 +694,7 @@ async fn cancel_turn(
             st.spawn_background(async move {
                 finish.await;
                 if !only_if_current {
-                    let _ = engine.cancel_service_work(session);
+                    let _ = engine.cancel_service_work(session).await;
                 }
             });
             return Ok(Json(pb::TurnInfo {

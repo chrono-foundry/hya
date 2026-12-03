@@ -583,7 +583,7 @@ impl ServerState {
             // handed off its background run after the first cancellation, but
             // before releasing its slot.
             for session in &sessions {
-                let _ = self.engine.cancel_service_work(*session);
+                let _ = self.engine.cancel_service_work(*session).await;
             }
             for session in &sessions {
                 self.engine.wait_service_work_idle(*session).await?;
@@ -620,7 +620,7 @@ impl ServerState {
     pub(crate) async fn cancel_run(&self, session: hya_proto::SessionId) -> bool {
         let turn = self.engine.stop_user_turn(session).await;
         let model = self.runs.cancel(session);
-        let service = self.engine.cancel_service_work(session);
+        let service = self.engine.cancel_service_work(session).await;
         turn || model || service
     }
 }

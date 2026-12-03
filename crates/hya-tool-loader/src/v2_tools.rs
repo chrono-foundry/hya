@@ -60,7 +60,7 @@ struct ToolDescriptor {
 }
 
 /// Load the descriptor selected by a bundle's `resources.tools` entry.
-fn descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
+pub(crate) fn descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
     let path = &resource.source_path;
     let mut value: Value = if path.ends_with(".json") {
         serde_json::from_str(&resource.content).map_err(|error| format!("{path}: {error}"))?
@@ -167,6 +167,20 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
         });
     }
     Ok(declared)
+}
+
+#[cfg(unix)]
+pub(crate) fn register_native_tools(
+    registry: &ToolRegistry,
+    bundle: &Bundle,
+    tools: Vec<Arc<dyn Tool>>,
+) -> Result<(), String> {
+    register_declared(
+        registry,
+        &bundle.identity().id,
+        declared_tools(bundle)?,
+        tools,
+    )
 }
 
 /// The registry origin of `identity`, interned once per process.

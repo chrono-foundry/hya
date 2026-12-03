@@ -143,6 +143,8 @@ pub struct SessionEngine {
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
+    push_services: Vec<Arc<dyn crate::PushService>>,
+    service_leases: Arc<crate::service_activity::ServiceActivity>,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::NativeService>>>>,
     /// Every ABI v2 reducer registered so far; the store adapters are rebuilt
     /// from all of them, so owners and observers may register in any order.
@@ -199,6 +201,8 @@ impl Clone for SessionEngine {
             permission: self.permission.clone(),
             session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
+            push_services: self.push_services.clone(),
+            service_leases: self.service_leases.clone(),
             native_services: Arc::clone(&self.native_services),
             native_reducers: Arc::clone(&self.native_reducers),
             artifacts: self.artifacts,
@@ -271,6 +275,8 @@ impl SessionEngine {
             permission,
             session_permissions,
             interaction,
+            push_services: Vec::new(),
+            service_leases: Arc::default(),
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),
             artifacts,
@@ -648,15 +654,20 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Return whether a host lease or registered native service owns background work on `session`.
-    #[must_use]
-    pub fn has_active_service_work(&self, session: SessionId) -> bool {
-        self.admitted_scope_work(session) || self.has_native_service_work(session)
+    /// Install async background service controls before the engine is published.
+    pub fn with_push_services(mut self, services: Vec<Arc<dyn crate::PushService>>) -> Self {
+        self.push_services = services;
+        self
     }
 
-    /// Probe activity reported by native services without counting host leases.
+    /// Hold a busy reference from acquisition until the service releases it.
+    pub fn acquire_service_lease(&self, session: SessionId) -> crate::ServiceLease {
+        self.service_leases.acquire(self.bus.clone(), session)
+    }
+
+    /// Query only services on the legacy pull interface.
     #[must_use]
-    pub fn has_native_service_work(&self, session: SessionId) -> bool {
+    pub fn has_legacy_service_work(&self, session: SessionId) -> bool {
         self.native_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -664,11 +675,24 @@ impl SessionEngine {
             .any(|service| service.is_session_busy(session))
     }
 
+    /// Probe activity reported by native services (push leases or legacy pull) without counting host leases.
+    #[must_use]
+    pub fn has_native_service_work(&self, session: SessionId) -> bool {
+        self.service_leases.contains(session) || self.has_legacy_service_work(session)
+    }
+
+    /// Return `true` if a host lease or any registered native service owns active background work on `session`.
+    #[must_use]
+    pub fn has_active_service_work(&self, session: SessionId) -> bool {
+        self.admitted_scope_work(session) || self.has_native_service_work(session)
+    }
+
     /// Observe activity without the client ring's lag semantics. The caller
     /// retains the observer and must only enqueue updates in the callback:
     /// turn updates run under the gate lock to preserve lease order.
     pub fn observe_session_activity(&self, observer: &Arc<crate::SessionActivityObserver>) {
-        self.turn_gate.observe_activity(observer);
+        self.service_leases
+            .observe(observer, || self.turn_gate.observe_activity(observer));
     }
 
     /// Snapshot sessions with an active engine turn or native service run.
@@ -697,16 +721,17 @@ impl SessionEngine {
             active.extend(
                 candidates
                     .into_iter()
-                    .filter(|&session| self.has_active_service_work(session)),
+                    .filter(|&session| self.has_legacy_service_work(session)),
             );
         }
+        active.extend(self.service_leases.sessions());
         active.extend(self.turn_gate.active_sessions());
         (active.into_iter().collect(), complete)
     }
 
     /// Cancel active background work on `session` across all registered native services.
     #[must_use]
-    pub fn cancel_service_work(&self, session: SessionId) -> bool {
+    pub async fn cancel_service_work(&self, session: SessionId) -> bool {
         let services = self
             .native_services
             .read()
@@ -715,6 +740,20 @@ impl SessionEngine {
         let mut cancelled = self.cancel_admitted_scope_work(session);
         for service in services {
             cancelled |= service.cancel_session(session);
+        }
+        for result in futures::future::join_all(
+            self.push_services
+                .iter()
+                .map(|service| service.cancel_session(session)),
+        )
+        .await
+        {
+            match result {
+                Ok(signalled) => cancelled |= signalled,
+                Err(error) => {
+                    tracing::warn!(%session, %error, "native service cancellation failed")
+                }
+            }
         }
         cancelled
     }
@@ -725,6 +764,19 @@ impl SessionEngine {
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
     pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
         self.wait_admitted_scope_work(session).await;
+        for service in &self.push_services {
+            service
+                .wait_session_idle(session)
+                .await
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        }
+        self.wait_legacy_service_work_idle(session).await?;
+        self.service_leases.wait_idle(session).await;
+        Ok(())
+    }
+
+    /// Wait for services on the legacy pull interface only.
+    pub async fn wait_legacy_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
         let services = self
             .native_services
             .read()

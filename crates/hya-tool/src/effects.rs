@@ -81,6 +81,16 @@ impl ResourceKey {
         }))
     }
 
+    /// Whether this reservation covers the file at the target's canonical path.
+    pub fn covers_file(&self, target: &Self) -> bool {
+        match (self, target) {
+            (Self::Path(root), Self::Path(file)) => {
+                root.path == file.path || (root.subtree && file.path.starts_with(&root.path))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether two resources can name the same file or interfere by changing
     /// the directory structure needed to reach it.
     #[must_use]

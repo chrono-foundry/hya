@@ -251,6 +251,23 @@ pub(super) struct ToolReservation {
     parent: Option<Arc<Self>>,
 }
 
+impl ToolReservation {
+    pub(super) fn covers_file(&self, workdir: &Path, path: &Path) -> bool {
+        let Some(key) = path
+            .to_str()
+            .and_then(|path| ResourceKey::for_path(workdir, path))
+        else {
+            return false;
+        };
+        self.active
+            .footprint
+            .effects
+            .write_set
+            .iter()
+            .any(|entry| entry.covers_file(&key))
+    }
+}
+
 impl Drop for ToolReservation {
     fn drop(&mut self) {
         let mut state = WORKSPACE.state();

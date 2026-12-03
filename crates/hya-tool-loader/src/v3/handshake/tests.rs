@@ -301,3 +301,6 @@ fn reuses_sha256_mapping_after_failed_negotiation() {
 mod isolated;
 #[path = "tests/rpc.rs"]
 mod rpc;
+
+#[path = "tests/conduit.rs"]
+mod conduit;

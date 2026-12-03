@@ -382,15 +382,16 @@ impl V2Grpc {
         let outcome = super::bundle_api::invoke(&self.state, call)
             .await
             .map_err(|error| super::V2Error::from(error).grpc_status())?;
-        let (content_type, body) = if outcome.body.is_null() {
-            (String::new(), None)
+        let (content_type, body, body_json) = if outcome.body.is_null() {
+            (String::new(), None, None)
         } else {
+            let exact = serde_json::to_vec(&outcome.body).map_err(|error| {
+                super::V2Error::internal(format!("encode body: {error}")).grpc_status()
+            })?;
             (
                 super::bundle_api::BUNDLE_API_CONTENT_TYPE.to_string(),
-                Some(
-                    super::bundle_api::to_pb_value(outcome.body)
-                        .map_err(|error| error.grpc_status())?,
-                ),
+                Some(super::convert::to_pb_value(outcome.body)),
+                Some(exact),
             )
         };
         into_response(pb::BundleApiResponse {
@@ -399,6 +400,7 @@ impl V2Grpc {
             status: u32::from(outcome.status),
             content_type,
             body,
+            body_json,
         })
     }
 }
@@ -412,13 +414,21 @@ fn bundle_api_call(
     path: String,
     query: std::collections::HashMap<String, String>,
     body: Option<pbjson_types::Value>,
+    body_json: Option<Vec<u8>>,
 ) -> Result<hya_engine::BundleApiCall, super::V2Error> {
     let session = session.map(super::session::parse_session).transpose()?;
     let method = super::bundle_api::parse_method(method)?;
-    let body = match body {
-        Some(body) => serde_json::to_value(body)
+    let body = match (body, body_json) {
+        (Some(_), Some(_)) => {
+            return Err(hya_engine::BundleApiError::BadRequest(
+                "set only one of body and body_json".into(),
+            )
+            .into());
+        }
+        (None, Some(bytes)) => super::bundle_api::decode_body(&bytes)?,
+        (Some(body), None) => serde_json::to_value(body)
             .map_err(|error| super::V2Error::internal(format!("decode body: {error}")))?,
-        None => Value::Null,
+        (None, None) => Value::Null,
     };
     Ok(hya_engine::BundleApiCall {
         bundle,
@@ -461,6 +471,7 @@ impl V2Grpc {
             inner.path,
             inner.query,
             inner.body,
+            inner.body_json,
         ))
         .await
     }
@@ -478,6 +489,7 @@ impl V2Grpc {
             inner.path,
             inner.query,
             inner.body,
+            inner.body_json,
         ))
         .await
     }

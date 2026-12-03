@@ -246,6 +246,9 @@ impl NestedTools for TurnNestedTools {
                             std::mem::take(&mut input),
                             reservation.as_ref(),
                             &self.shell_jobs,
+                            &self.engine,
+                            self.message,
+                            self.depth,
                         ))
                         .await
                 })

@@ -15,6 +15,7 @@ use hya_proto::SessionId;
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::conduit::Conduits;
 use super::control::{self, Controls, Scope};
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
@@ -294,6 +295,13 @@ impl Incoming {
             .clone()
     }
 
+    pub(super) fn tool_scope(&self) -> Result<Arc<super::tool::ToolScope>, CallError> {
+        lock(&self.endpoint.controls.scopes)
+            .get(&self.options.context_token)
+            .and_then(|scope| scope.tool.clone())
+            .ok_or_else(|| ffi::STATUS_PERMISSION_DENIED.into())
+    }
+
     pub(super) fn peer(&self, interface: u32, handle: u64) -> Result<&ReversePeer, CallError> {
         self.endpoint
             .peer
@@ -447,6 +455,7 @@ struct InboundState {
 }
 
 pub(super) struct Inbound {
+    conduits: Arc<Conduits>,
     state: Mutex<InboundState>,
     changed: Notify,
     pub(super) slabs: Arc<Slabs>,
@@ -463,8 +472,10 @@ impl Inbound {
         runtime: tokio::runtime::Handle,
         slabs: Arc<Slabs>,
         handles: Arc<HandleTable<HostObject>>,
+        conduits: Arc<Conduits>,
     ) -> Self {
         Self {
+            conduits,
             state: Mutex::default(),
             changed: Notify::new(),
             slabs,
@@ -642,7 +653,10 @@ impl Inbound {
                     }),
                 )
                 .await
-                .unwrap_or_else(Reply::internal);
+                .unwrap_or_else(|message| {
+                    endpoint.conduits.close_all();
+                    Reply::internal(message)
+                });
             call.complete(reply, &endpoint).await;
             lock(&endpoint.state).active.remove(&id);
             endpoint.changed.notify_waiters();
@@ -694,6 +708,7 @@ struct OutboundState {
 }
 
 pub(super) struct Outbound {
+    pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
     state: Mutex<OutboundState>,
@@ -715,6 +730,7 @@ unsafe impl Sync for Outbound {}
 pub struct Call {
     id: u64,
     result: oneshot::Receiver<Reply>,
+    owner: Arc<Outbound>,
 }
 
 impl Call {
@@ -728,6 +744,21 @@ impl Call {
         self.result
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
+    }
+    /// Signal cancellation and wait for the peer to release call-local work.
+    pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
+        let owner = self.owner.clone();
+        let id = self.id;
+        let wait = self.wait();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            reply = &mut wait => reply,
+            () = cancel.cancelled() => {
+                owner.cancel(id);
+                wait.await
+            }
+        }
     }
 }
 
@@ -762,6 +793,7 @@ pub(super) fn next_call_id() -> Option<u64> {
 impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
+            conduits: Arc::clone(&inbound.conduits),
             table,
             call,
             slabs: Arc::clone(&inbound.slabs),
@@ -779,13 +811,38 @@ impl Outbound {
 
     pub(super) fn invoke(
         self: &Arc<Self>,
-        mut options: CallOptions,
+        options: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
         session: Option<(SessionId, Option<Arc<EventStager>>)>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        self.invoke_scoped(
+            id,
+            options,
+            payload,
+            frame,
+            session.map(|(session, stage)| Scope {
+                session: Some(session),
+                stage,
+                tool: None,
+                run: None,
+                deadline_mono_ns: 0,
+            }),
+            teardown,
+        )
+    }
+
+    pub(super) fn invoke_scoped(
+        self: &Arc<Self>,
+        id: u64,
+        mut options: CallOptions,
+        payload: Payload,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        scope: Option<Scope>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
         let request = {
             let mut state = lock(&self.state);
             if !state.callable || (!state.accepting && !teardown) {
@@ -812,17 +869,11 @@ impl Outbound {
         };
         let run = control::current_run();
         control::apply_run(&mut options, run);
-        let scope = session.map(|(session, stage)| {
+        let scope = scope.map(|mut scope| {
             options.context_token = id;
-            lock(&self.controls.scopes).insert(
-                id,
-                Scope {
-                    session,
-                    run,
-                    deadline_mono_ns: options.deadline_mono_ns,
-                    stage,
-                },
-            );
+            scope.run = run;
+            scope.deadline_mono_ns = options.deadline_mono_ns;
+            lock(&self.controls.scopes).insert(id, scope);
             id
         });
         let (reply, result) = oneshot::channel();
@@ -849,6 +900,7 @@ impl Outbound {
                             handler = returned;
                             failure = result.err();
                             if failure.is_some() {
+                                owner.conduits.close_all();
                                 owner.cancel(id);
                             }
                         }
@@ -860,9 +912,13 @@ impl Outbound {
                                 .spawn_blocking(move || contain(&bundle_id, || drop(handler)))
                                 .await
                                 .unwrap_or_else(|_| unreachable!("the host executor stays live"));
-                            let terminal = failure
-                                .or_else(|| cleanup.err())
-                                .map_or(terminal, Reply::internal);
+                            let terminal =
+                                failure
+                                    .or_else(|| cleanup.err())
+                                    .map_or(terminal, |message| {
+                                        owner.conduits.close_all();
+                                        Reply::internal(message)
+                                    });
                             owner.completed(id);
                             let _ = reply.send(terminal);
                             break;
@@ -929,7 +985,11 @@ impl Outbound {
                 self.signal_cancel(id, pending.cancel_token);
             }
         }
-        Ok(Call { id, result })
+        Ok(Call {
+            id,
+            result,
+            owner: self.clone(),
+        })
     }
 
     fn completed(&self, id: u64) {
@@ -1075,6 +1135,7 @@ unsafe extern "C" fn outbound_frame(
         }
     });
     if let Err(message) = result {
+        call.owner.conduits.close_all();
         *lock(&call.failure) = Some(message);
     }
 }
@@ -1106,10 +1167,16 @@ unsafe extern "C" fn outbound_complete(
         })()
         .unwrap_or_else(|| Reply::status(ffi::STATUS_DATA_LOSS))
     })
-    .unwrap_or_else(Reply::internal);
+    .unwrap_or_else(|message| {
+        call.owner.conduits.close_all();
+        Reply::internal(message)
+    });
     let result = contain(&call.owner.bundle_id, || {
-        if let Some(scope) = call.scope {
-            lock(&call.owner.controls.scopes).remove(&scope);
+        if let Some(scope) = call.scope
+            && let Some(scope) = lock(&call.owner.controls.scopes).remove(&scope)
+            && let Some(tool) = scope.tool
+        {
+            tool.expired.cancel();
         }
         match &call.result {
             CompletionSink::Stream(send) => {
@@ -1125,6 +1192,7 @@ unsafe extern "C" fn outbound_complete(
         }
     });
     if let Err(message) = result {
+        call.owner.conduits.close_all();
         super::generation::report_panic(&call.owner.bundle_id, &message);
     }
 }

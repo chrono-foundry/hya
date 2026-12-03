@@ -17,6 +17,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
+use super::conduit::{Conduit, Conduits, abi};
 use super::payload::{Attachment, Payload, SlabAllocation, Slabs, discard, slice};
 use super::rpc::{
     Call, CallOptions, EventStager, Frame, FrameCallback, HostObject, Inbound, Outbound,
@@ -45,6 +46,7 @@ pub(super) struct Anchor {
     pub(super) bundle_id: String,
     pub(super) inbound: Weak<Inbound>,
     pub(super) slabs: Arc<Slabs>,
+    pub(super) conduits: Arc<Conduits>,
     handles: Arc<HandleTable<HostObject>>,
     releases: TaskTracker,
     pub(super) runtime: tokio::runtime::Handle,
@@ -52,8 +54,9 @@ pub(super) struct Anchor {
 }
 
 impl Anchor {
-    fn guarded<T>(&self, fallback: T, f: impl FnOnce() -> T) -> T {
+    pub(super) fn guarded<T>(&self, fallback: T, f: impl FnOnce() -> T) -> T {
         contain(&self.bundle_id, f).unwrap_or_else(|message| {
+            self.conduits.close_all();
             let bundle_id = self.bundle_id.clone();
             self.runtime
                 .spawn_blocking(move || report_panic(&bundle_id, &message));
@@ -123,11 +126,13 @@ impl Anchor {
             .map_err(|_| V3Failure::Library("ABI v3 generation IDs exhausted".into()))?;
         let slabs = Arc::new(Slabs::new(generation));
         let handles = Arc::new(HandleTable::new(generation));
+        let conduits = Arc::new(Conduits::default());
         let inbound = Arc::new(Inbound::new(
             Arc::from(bundle_id),
             executor()?.handle().clone(),
             Arc::clone(&slabs),
             Arc::clone(&handles),
+            Arc::clone(&conduits),
         ));
         let anchor = Box::new(Self {
             table: ffi::HostTable {
@@ -141,17 +146,21 @@ impl Anchor {
                 conduit_open: None,
                 conduit_push: None,
                 conduit_drain: None,
-                conduit_close: None,
+                conduit_close: Some(abi::close),
                 log: Some(log),
                 grant: Some(host_grant),
                 release_handles: Some(release_handles),
                 release_batch_bufs: Some(release_slabs),
                 invoke: Some(host_invoke),
                 cancel_call: Some(host_cancel),
+                conduit_open_batch: Some(abi::open_batch),
+                conduit_push_batch: Some(abi::push_batch),
+                conduit_drain_batch: Some(abi::drain_batch),
             },
             bundle_id: bundle_id.to_owned(),
             inbound: Arc::downgrade(&inbound),
             slabs,
+            conduits,
             handles,
             releases: TaskTracker::new(),
             runtime: inbound.runtime.clone(),
@@ -234,7 +243,10 @@ unsafe fn dispatch_host(
     let (code, message) = match result {
         Ok(true) => return,
         Ok(false) => (ffi::STATUS_UNAVAILABLE, String::new()),
-        Err(message) => (ffi::STATUS_INTERNAL, message),
+        Err(message) => {
+            anchor.conduits.close_all();
+            (ffi::STATUS_INTERNAL, message)
+        }
     };
     if !out_cancel.is_null() {
         unsafe { out_cancel.write(0) };
@@ -365,10 +377,19 @@ pub struct V3Client {
     generation: u64,
     encodings: Vec<u32>,
     services: Arc<[u64]>,
-    outbound: Arc<Outbound>,
+    managed_services: Arc<Mutex<Option<HashSet<u64>>>>,
+    pub(super) outbound: Arc<Outbound>,
 }
 
 impl V3Client {
+    /// Take the host endpoint of a conduit opened by this bundle generation.
+    ///
+    /// # Errors
+    /// Returns `CLOSED` if the ID is unavailable or `ALREADY_EXISTS` if already taken.
+    pub fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
+        self.outbound.conduits.take(id)
+    }
+
     /// Call a generated bundle method on this generation.
     /// The method supplies the interface and method IDs in `options`.
     pub async fn call<I: WireMessage, O: WireMessage>(
@@ -468,6 +489,19 @@ impl V3Client {
             .invoke(options, payload, None, Some((session, Some(stage))), false)
     }
 
+    /// Record whether an application-managed service needs Stop during loader teardown.
+    pub fn record_service_running(&self, handle: u64, running: bool) {
+        let mut managed = lock(&self.managed_services);
+        let Some(services) = managed.as_mut() else {
+            unreachable!("application must opt into managing service lifecycle");
+        };
+        if running {
+            services.insert(handle);
+        } else {
+            services.remove(&handle);
+        }
+    }
+
     /// Signal advisory cancellation without freeing request state.
     pub fn cancel(&self, call_id: u64) {
         self.outbound.cancel(call_id);
@@ -555,6 +589,7 @@ impl Lifecycle {
             client: V3Client {
                 generation,
                 services: services.into(),
+                managed_services: Arc::default(),
                 encodings: negotiation
                     .encodings
                     .iter()
@@ -584,6 +619,7 @@ impl Lifecycle {
             return;
         };
         self.client.outbound.close();
+        anchor.get().conduits.close_all();
         let generation = Arc::clone(self);
         self.runtime
             .spawn(control::RUN.scope(control::current_run(), generation.drain(anchor)));
@@ -595,9 +631,17 @@ impl Lifecycle {
         self.inbound.close();
         self.client.outbound.drained().await;
         self.inbound.drained().await;
+        anchor.get().conduits.drained().await;
 
         let mut report = ShutdownReport::default();
+        let managed = lock(&self.client.managed_services).clone();
         for &handle in self.client.services.iter() {
+            if managed
+                .as_ref()
+                .is_some_and(|services| !services.contains(&handle))
+            {
+                continue;
+            }
             let request = wire::bundle::StopRequest {
                 handle,
                 cause: None,
@@ -674,6 +718,12 @@ impl LoadedV3 {
     /// Obtain a client for this generation. Calls are refused after shutdown starts.
     pub fn client(&self) -> V3Client {
         self.lifecycle.client.clone()
+    }
+
+    /// Delegate service lifecycle to the application (also used by read-only
+    /// hosts that negotiate exports without ever starting services).
+    pub fn manage_services_externally(&self) {
+        *lock(&self.lifecycle.client.managed_services) = Some(HashSet::new());
     }
 
     /// Stop admission, cancel and drain both directions, stop exported services,

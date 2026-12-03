@@ -1276,3 +1276,26 @@ fn decode_restore(value: w::FileRestore) -> Result<p::revert::FileRestore> {
         error: value.error,
     })
 }
+
+pub(super) fn decode_permission_resource(
+    resource: Option<w::PermissionResource>,
+) -> Result<hya_tool::Resource> {
+    use hya_tool::Resource;
+    let resource = required(resource, "permission resource")?;
+    let identifier = || required(resource.identifier, "resource identifier");
+    Ok(match resource.kind.as_str() {
+        "tool" => Resource::Tool(identifier()?),
+        "path" => Resource::Path(match resource.path {
+            Some(value) => String::from_utf8(value).map_err(|err| invalid(err.to_string()))?,
+            None => identifier()?,
+        }),
+        "glob" => Resource::Glob(identifier()?),
+        "command" => Resource::Command(identifier()?),
+        "agent" => Resource::Agent(identifier()?),
+        "url" => Resource::Url(identifier()?),
+        "web_search" => Resource::WebSearch(identifier()?),
+        "skill" => Resource::Skill(identifier()?),
+        "any" => Resource::Any,
+        _ => return Err(invalid("unknown permission resource kind")),
+    })
+}

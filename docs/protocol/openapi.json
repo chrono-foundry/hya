@@ -1514,6 +1514,10 @@
           },
           "body": {
             "$ref": "#/components/schemas/google.protobuf.Value"
+          },
+          "body_json": {
+            "type": "string",
+            "contentEncoding": "base64"
           }
         }
       },
@@ -1535,6 +1539,10 @@
           },
           "body": {
             "$ref": "#/components/schemas/google.protobuf.Value"
+          },
+          "body_json": {
+            "type": "string",
+            "contentEncoding": "base64"
           }
         }
       },
@@ -1557,6 +1565,10 @@
           },
           "body": {
             "$ref": "#/components/schemas/google.protobuf.Value"
+          },
+          "body_json": {
+            "type": "string",
+            "contentEncoding": "base64"
           }
         }
       },

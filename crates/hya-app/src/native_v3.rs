@@ -20,23 +20,195 @@ use serde_json::Value;
 
 use crate::host_runtime::AppHostRuntime;
 
-pub(crate) fn load(
+mod exports;
+
+pub(crate) use exports::Service;
+
+pub(crate) fn load_read_only(
+    bundle: &Bundle,
+    host: Arc<dyn hya_runtime_abi::HostRuntime>,
+) -> Result<LoadedV3, V3LoadError> {
+    let loaded = hya_tool_loader::load_bundle_v3_with_host(
+        bundle,
+        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
+    )?;
+    loaded.manage_services_externally();
+    Ok(loaded)
+}
+
+pub(crate) fn load_scoped(
     bundle: &Bundle,
     host: Option<&Arc<AppHostRuntime>>,
-) -> Result<LoadedV3, V3LoadError> {
+) -> Result<Arc<LoadedV3>, V3LoadError> {
     let Some(host) = host else {
-        return hya_tool_loader::load_bundle_v3(bundle);
+        let loaded = hya_tool_loader::load_bundle_v3(bundle)?;
+        loaded.manage_services_externally();
+        return Ok(Arc::new(loaded));
     };
-    hya_tool_loader::load_bundle_v3_with_host(
+    // Scoped API publication must reach the same instance as Service.Start.
+    if let Some(generation) = host.native_generation(bundle) {
+        return Ok(generation);
+    }
+    let loaded = hya_tool_loader::load_bundle_v3_with_host(
         bundle,
         hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host.clone(), Some(host.clone())),
-    )
+    )?;
+    loaded.manage_services_externally();
+    Ok(Arc::new(loaded))
+}
+
+pub(crate) fn load(
+    bundle: &Bundle,
+    host: &Arc<AppHostRuntime>,
+) -> anyhow::Result<(
+    LoadedV3,
+    hya_runtime_abi::NativeRegistrations,
+    Vec<Arc<Service>>,
+)> {
+    let leases = Arc::new(exports::Leases::default());
+    let rpc =
+        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host.clone(), Some(host.clone()));
+    let loaded =
+        hya_tool_loader::load_bundle_v3_with_host(bundle, leases.offer(rpc, host.clone()))?;
+    loaded.manage_services_externally();
+    let (registrations, services) = exports::exports(bundle, &loaded, &leases)?;
+    Ok((loaded, registrations, services))
+}
+
+fn require(
+    bundle: &Bundle,
+    capability: hya_bundle::PreparedNativeCapability,
+) -> Result<(), hya_runtime_abi::HostError> {
+    if bundle
+        .runtime()
+        .is_some_and(|runtime| runtime.capabilities.contains(&capability))
+    {
+        return Ok(());
+    }
+    Err(hya_runtime_abi::HostError::InvalidInput(format!(
+        "{} registers an export without the {capability:?} capability",
+        bundle.identity().id,
+    )))
+}
+
+use hya_native_v3_wire::rpc::{CallError, Encoded, Method, WireMessage};
+use hya_proto::SessionId;
+use hya_runtime_abi::HostError;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+struct Peer {
+    client: V3Client,
+    encoding: u32,
+    bundle: String,
+}
+
+impl Peer {
+    fn new(loaded: &LoadedV3) -> Self {
+        Self {
+            client: loaded.client(),
+            encoding: loaded.encoding as u32,
+            bundle: loaded.description.bundle_id.clone(),
+        }
+    }
+
+    async fn call<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let options = CallOptions {
+            interface_id: method.id.interface,
+            method_id: method.id.method,
+            encoding: self.encoding,
+            deadline_mono_ns: 0,
+            budget_ns: 0,
+            context_token: 0,
+        };
+        let encoded = request.encode(self.encoding).map_err(rpc_error)?;
+        if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+            return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
+        }
+        let running = match session {
+            Some(session) => self
+                .client
+                .invoke_for_session(session, options, encoded, None),
+            None => self.client.invoke(options, encoded, None),
+        }
+        .map_err(|code| rpc_error(code.into()))?;
+        let reply: Result<Encoded<Attachment>, CallError> = match cancel {
+            None => running.wait().await,
+            Some(cancel) => running.wait_cancellable(cancel).await,
+        }
+        .into();
+        let reply = reply.map_err(rpc_error)?;
+        if reply.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+            return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
+        }
+        reply.decode(self.encoding).map_err(rpc_error)
+    }
+}
+
+fn rpc_error(error: CallError) -> HostError {
+    use hya_native_v3_wire::ffi::*;
+    let message = error.to_string();
+    match error.code {
+        STATUS_NOT_FOUND => HostError::NotFound(message),
+        STATUS_INVALID_ARGUMENT => HostError::InvalidInput(message),
+        STATUS_PERMISSION_DENIED => HostError::PermissionDenied(message),
+        STATUS_CANCELLED => HostError::Cancelled,
+        STATUS_UNAVAILABLE => HostError::Unavailable(message),
+        _ => HostError::Internal(message),
+    }
+}
+
+fn attach_json<M>(
+    packet: &mut Packet<M, Attachment>,
+    body: &Value,
+) -> Result<Option<w::AttachmentRef>, HostError> {
+    if body.is_null() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(body).map_err(|err| HostError::InvalidInput(err.to_string()))?;
+    packet
+        .attach(Attachment::Slab(Slab::new(
+            MEDIA_JSON,
+            bytes.into_boxed_slice(),
+        )))
+        .map(Some)
+        .map_err(rpc_error)
+}
+
+fn attachment<'a, M>(
+    packet: &'a Packet<M, Attachment>,
+    reference: &w::AttachmentRef,
+) -> Result<(u32, &'a [u8]), HostError> {
+    Ok(match packet.attachment(reference).map_err(rpc_error)? {
+        Attachment::Bytes { media, data } => (*media, data),
+        Attachment::Slab(slab) => (slab.media(), slab.bytes()),
+    })
+}
+
+fn decode_json<M>(
+    packet: &Packet<M, Attachment>,
+    reference: Option<&w::AttachmentRef>,
+) -> Result<Option<Value>, HostError> {
+    reference
+        .map(|r| {
+            let (media, bytes) = attachment(packet, r)?;
+            if media != MEDIA_JSON {
+                return Err(HostError::InvalidInput("expected JSON attachment".into()));
+            }
+            serde_json::from_slice(bytes).map_err(|err| HostError::InvalidInput(err.to_string()))
+        })
+        .transpose()
 }
 
 struct Provider {
     bundle: String,
-    client: V3Client,
-    encoding: u32,
+    peer: Peer,
     handles: BTreeMap<String, u64>,
 }
 
@@ -117,8 +289,7 @@ pub(crate) fn apis(bundle: &Bundle, loaded: &LoadedV3) -> Result<Option<BundleAp
         apis,
         Arc::new(Provider {
             bundle: bundle.clone(),
-            client: loaded.client(),
-            encoding: loaded.encoding as u32,
+            peer: Peer::new(loaded),
             handles,
         }),
     )))
@@ -136,7 +307,6 @@ impl BundleApiProvider for Provider {
         &self,
         request: BundleApiRequest,
     ) -> Result<(BundleApiReply, Vec<Event>), String> {
-        use hya_native_v3_wire::rpc::{CallError, Encoded};
         let mut packet = Packet::new(b::HandleRequest {
             handle: self.handles[&request.api],
             api: request.api,
@@ -158,64 +328,20 @@ impl BundleApiProvider for Provider {
             session: request.session.map(|id| id.to_string()),
             body: None,
         });
-        if !request.body.is_null() {
-            let bytes = serde_json::to_vec(&request.body).map_err(|error| error.to_string())?;
-            packet.message.body = Some(
-                packet
-                    .attach(Attachment::Slab(Slab::new(
-                        MEDIA_JSON,
-                        bytes.into_boxed_slice(),
-                    )))
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-        let options = CallOptions {
-            interface_id: bundle_api::ID,
-            method_id: bundle_api::HANDLE.id.method,
-            encoding: self.encoding,
-            deadline_mono_ns: 0,
-            budget_ns: 0,
-            context_token: 0,
-        };
-        let encoded = packet
-            .encode(self.encoding)
+        packet.message.body =
+            attach_json(&mut packet, &request.body).map_err(|err| err.to_string())?;
+        let response = self
+            .peer
+            .call(bundle_api::HANDLE, packet, request.session, None)
+            .await
             .map_err(|err| err.to_string())?;
-        if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
-            return Err(CallError::from(STATUS_RESOURCE_EXHAUSTED).to_string());
-        }
-        let running = match request.session {
-            Some(session) => self
-                .client
-                .invoke_for_session(session, options, encoded, None),
-            None => self.client.invoke(options, encoded, None),
-        }
-        .map_err(|code| CallError::from(code).to_string())?;
-        let response: Result<Encoded<Attachment>, CallError> = running.wait().await.into();
-        let response = response.map_err(|err| err.to_string())?;
-        if response.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
-            return Err(CallError::from(STATUS_RESOURCE_EXHAUSTED).to_string());
-        }
-        let response = response
-            .decode::<w::BundleApiResult>(self.encoding)
-            .map_err(|err| err.to_string())?;
-        let decode = |reference: Option<w::AttachmentRef>| -> Result<Value, String> {
-            let Some(reference) = reference else {
-                return Ok(Value::Null);
-            };
-            let value = response
-                .attachment(&reference)
-                .map_err(|err| err.to_string())?;
-            let (media, data) = match value {
-                Attachment::Bytes { media, data } => (*media, data.as_slice()),
-                Attachment::Slab(slab) => (slab.media(), slab.bytes()),
-            };
-            if media != MEDIA_JSON {
-                return Err("expected JSON attachment".into());
-            }
-            serde_json::from_slice(data).map_err(|err| err.to_string())
+        let decode = |reference: Option<&w::AttachmentRef>| {
+            decode_json(&response, reference)
+                .map(|body| body.unwrap_or(Value::Null))
+                .map_err(|err| err.to_string())
         };
         let status = u16::try_from(response.message.status).map_err(|err| err.to_string())?;
-        let body = decode(response.message.body)?;
+        let body = decode(response.message.body.as_ref())?;
         let mut events = Vec::new();
         if (200..300).contains(&status) {
             for event in &response.message.prepared_event_offers {
@@ -226,7 +352,7 @@ impl BundleApiProvider for Provider {
                         .map_err(|err| err.to_string())?,
                     bundle: self.bundle.clone(),
                     kind: event.kind.clone(),
-                    payload: decode(event.payload)?,
+                    payload: decode(event.payload.as_ref())?,
                 });
             }
         }
@@ -237,3 +363,6 @@ impl BundleApiProvider for Provider {
 #[cfg(test)]
 #[path = "native_v3_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod conformance;

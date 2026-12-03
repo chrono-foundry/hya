@@ -115,7 +115,7 @@ impl Drop for MaterializedRoot {
 struct BundleOwner {
     // Drop clients before removing their restart files.
     plugin: Option<Arc<PluginHostAdapter>>,
-    _native_v3: Option<hya_tool_loader::LoadedV3>,
+    _native_v3: Option<Arc<hya_tool_loader::LoadedV3>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
     _root: Option<MaterializedRoot>,
 }
@@ -430,11 +430,11 @@ pub(crate) async fn prepare_source(
         _native_v3: hya_tool_loader::is_v3_bundle(bundle)
             .then(|| {
                 #[cfg(unix)]
-                return crate::native_v3::load(bundle, host_runtime);
+                return crate::native_v3::load_scoped(bundle, host_runtime);
                 #[cfg(not(unix))]
                 {
                     let _ = host_runtime;
-                    hya_tool_loader::load_bundle_v3(bundle)
+                    hya_tool_loader::load_bundle_v3(bundle).map(Arc::new)
                 }
             })
             .transpose()

@@ -49,6 +49,32 @@ impl<T> HandleTable<T> {
         })
     }
 
+    /// Export a batch under one table lock and return its consecutive IDs.
+    #[allow(deprecated)] // Keep the workspace MSRV.
+    pub fn insert_batch(&self, values: Vec<T>) -> Option<std::ops::Range<Handle>> {
+        let len = u64::try_from(values.len()).ok()?;
+        let first = self
+            .next
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                id.checked_add(len)
+            })
+            .ok()?;
+        let ids = first..first + len;
+        self.with_entries(|entries| entries.extend(ids.clone().zip(values)));
+        Some(ids)
+    }
+
+    /// Validate and take transfers atomically under the table lock.
+    /// The closure may remove issued IDs. Only this table may issue new IDs.
+    pub fn with_entries<R>(&self, transfer: impl FnOnce(&mut HashMap<Handle, T>) -> R) -> R {
+        transfer(
+            &mut self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// Look up a handle and clone the stored value. Store an `Arc<T>` when a
     /// concurrent call needs to retain the object across release.
     pub fn get(&self, id: Handle) -> Option<T>

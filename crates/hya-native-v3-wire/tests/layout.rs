@@ -39,7 +39,11 @@ fn c_and_cpp_match_rust_layout() {
     layout!(ConduitBatch, hya_v3_conduit_batch_t; ptr, len);
     layout!(ConduitPushResult, hya_v3_conduit_push_result_t; accepted, dropped, conflated, credit_bytes);
     layout!(ConduitCloseResult, hya_v3_conduit_close_result_t; undelivered_lossless);
-    layout!(HostTable, hya_v3_host_table_t; abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log, grant, release_handles, release_batch_bufs, invoke, cancel_call);
+    layout!(ConduitConfig, hya_v3_conduit_config_t; struct_size, direction, delivery_class, record_kind, session_byte_cap, global_byte_cap, session_record_cap, global_record_cap);
+    layout!(ConduitRecordHeader, hya_v3_conduit_record_header_t; header_size, kind, flags, session_id, stream_id, conflation_key, seq, slab_id, slab_offset, payload_len);
+    layout!(ConduitPushBatchResult, hya_v3_conduit_push_batch_result_t; consumed, dropped, conflated);
+    layout!(ConduitRead, hya_v3_conduit_read_t; header, payload);
+    layout!(HostTable, hya_v3_host_table_t; abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log, grant, release_handles, release_batch_bufs, invoke, cancel_call, conduit_open_batch, conduit_push_batch, conduit_drain_batch);
     layout!(BundleTable, hya_v3_bundle_table_t; abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify, grant, release_handles, finish, invoke, cancel_call);
 
     for (name, expected) in [
