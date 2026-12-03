@@ -17,8 +17,8 @@ Backend, migration tool, TUI, WebUI, and bundled adapters share **one unified re
 
 ### When to bump the version
 
-- **Bump once** whenever a change modifies **shipped behavior** (`crates/`, `proto/`, `packages/hya-tui*`, adapters, or installer). Archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old-version>.md` and write fresh notes under `# <new-version>` in `CHANGELOG.md`. Historical `docs/changes/CHANGELOG_BACKEND_*.md` and `CHANGELOG_FRONTEND_*.md` files remain untouched as archive history.
-- **Do NOT bump the version or touch `CHANGELOG.md`** for documentation-only changes (`docs/`, `*.md`, code comments, `AGENTS.md`, `.plan/`), CI-only changes (`.github/`), or test-only changes that leave shipped code untouched.
+- **The maintainer decides when to bump.** Feature, fix, docs, CI, and test changes do not bump the version or touch `CHANGELOG.md`; shipped changes accumulate until the maintainer asks for a release, so the project does not publish a version per change.
+- **A release bumps once.** Raise the aggregate version, archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old-version>.md`, and write the notes for everything since that release under `# <new-version>` in `CHANGELOG.md`. Historical `docs/changes/CHANGELOG_BACKEND_*.md` and `CHANGELOG_FRONTEND_*.md` files remain untouched as archive history.
 
 ---
 
