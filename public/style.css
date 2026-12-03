@@ -46,7 +46,8 @@ code { font-family: var(--mono); font-size: .9em; }
 .nav { position: fixed; inset: 0 0 auto; z-index: 10; pointer-events: none; }
 .nav-in > * { pointer-events: auto; }
 .nav-in { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1.5rem; min-height: 76px; }
-.logo { justify-self: start; padding: .45rem .8rem; margin-left: -.8rem; border-radius: 999px; border: 1px solid transparent; transition: background .3s, border-color .3s, backdrop-filter .3s; }
+.logo { justify-self: start; padding: .45rem .8rem; margin-left: -.8rem; border-radius: 999px; border: 1px solid transparent; transition: background .3s, border-color .3s, backdrop-filter .3s, opacity .5s, visibility 0s; }
+:root[data-intro] .logo { opacity: 0; visibility: hidden; } /* the brand appears once the intro has shown every trait */
 .nav.scrolled .logo { background: var(--panel); border-color: var(--line); }
 .logo svg { width: 92px; height: auto; display: block; }
 .nav ul { display: flex; gap: .15rem; list-style: none; margin: 0 auto; padding: .3rem; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); font-size: .88rem; }
@@ -75,7 +76,26 @@ h1 .s1, h1 .s2 { display: block; text-wrap: balance; }
 h1 .ph { white-space: nowrap; }
 h1 em { font-style: normal; color: var(--accent); position: relative; white-space: nowrap; }
 h1 em::after { content: ""; position: absolute; left: 0; right: 0; bottom: .04em; height: .07em; border-radius: 1px; background: currentColor; opacity: .35; }
-.install { margin: 2.6rem auto 0; width: min(52rem, 100%); text-align: left; display: flex; align-items: center; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--panel); }
+/* intro: the slogan of a lone, harness-less agent is struck out word by word and rewritten into ours.
+   main.js moves :root[data-intro] from hold to run, then removes it; .now alone takes up layout, so nothing shifts. */
+.rw { position: relative; display: inline-block; }
+.rw > .was { position: absolute; left: 50%; top: 0; translate: -50% 0; white-space: nowrap; color: var(--ink); visibility: hidden; transition: color .35s; }
+.rw.lit > .was { color: var(--err); animation: lit .5s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes lit { 40% { scale: 1.12; } }
+.rw > .was::after { content: ""; position: absolute; left: -.04em; right: -.04em; top: 54%; height: .075em; border-radius: 1px; background: currentColor; scale: 0 1; transform-origin: left; }
+:root[data-intro] .rw > .was { visibility: visible; }
+:root[data-intro] .rw > .now { opacity: 0; translate: 0 .45em; }
+:root[data-intro] em.rw::after { opacity: 0; }
+:root[data-intro="run"] .rw > .was::after { scale: 1 1; transition: scale .22s var(--d) ease-out; }
+:root[data-intro="run"] .rw > .was { opacity: 0; translate: -50% -.45em; transition: opacity .3s calc(var(--d) + .22s), translate .34s calc(var(--d) + .22s) cubic-bezier(.5, 0, .75, 0); }
+:root[data-intro="run"] .rw > .now { opacity: 1; translate: 0 0; transition: opacity .35s calc(var(--d) + .25s), translate .45s calc(var(--d) + .25s) cubic-bezier(.2, .8, .2, 1); }
+:root[data-intro="run"] em.rw::after { opacity: .35; transition: opacity .3s calc(var(--d) + .5s); }
+.skip-intro { position: absolute; z-index: 3; top: calc(76px + .75rem); right: calc((100% - var(--wrap)) / 2); display: none; opacity: 0; align-items: center; gap: .35rem; font: 500 .78rem var(--mono); color: var(--copy); background: var(--panel); border: 1px solid var(--line-2); border-radius: 999px; padding: .45rem .95rem; min-height: 36px; cursor: pointer; transition: opacity .2s, display .2s, color .2s, border-color .2s; transition-behavior: allow-discrete; }
+.skip-intro:hover { color: var(--ink); border-color: var(--accent); }
+:root[data-intro] .skip-intro { display: inline-flex; opacity: 1; }
+@starting-style { :root[data-intro] .skip-intro { opacity: 0; } }
+.install { margin: 2.6rem auto 0; width: min(52rem, 100%); text-align: left; display: flex; align-items: center; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--panel); transition: opacity .4s, translate .5s cubic-bezier(.2, .8, .2, 1), visibility 0s; }
+:root[data-intro] .install { opacity: 0; translate: 0 .75rem; visibility: hidden; }
 .tabs { display: flex; gap: .15rem; padding: .35rem; border-right: 1px solid var(--line); flex: none; }
 .tabs button { border: 0; background: none; color: var(--muted); font: 500 .78rem var(--sans); padding: .5rem .7rem; min-height: 36px; cursor: pointer; border-radius: 8px; }
 .tabs button:hover { color: var(--ink); }
