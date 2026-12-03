@@ -1071,6 +1071,8 @@ async fn build_session_engine_with_mcp_defer(
     let registry = hya_core::kernel::tools::standard_registry();
     let mut native = crate::native_bundles::NativeInstall::default();
     let mut native_v3 = Vec::new();
+    #[cfg(unix)]
+    let mut native_v3_apis = Vec::new();
     for catalog in &active.installed {
         for bundle in catalog
             .bundles()
@@ -1078,6 +1080,18 @@ async fn build_session_engine_with_mcp_defer(
             .filter(|bundle| is_engine_native_bundle(bundle))
         {
             if hya_tool_loader::is_v3_bundle(bundle) {
+                #[cfg(unix)]
+                {
+                    let loaded = crate::native_v3::load(bundle, Some(&app_host_runtime))?;
+                    if let Some((apis, provider)) = crate::native_v3::apis(bundle, &loaded)? {
+                        native_v3_apis.push((
+                            bundle.identity().id.clone(),
+                            hya_engine::SourceApis::from_provider(apis, provider),
+                        ));
+                    }
+                    native_v3.push(loaded);
+                }
+                #[cfg(not(unix))]
                 native_v3.push(hya_tool_loader::load_bundle_v3(bundle)?);
                 continue;
             }
@@ -1183,7 +1197,8 @@ async fn build_session_engine_with_mcp_defer(
                 })
                 .with_config_file(settings.resolved_config_file())
                 .with_io_tasks(lifecycle.io_tasks.clone())
-                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
+                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
+                .with_host_runtime(app_host_runtime.clone()),
         ))
         .with_project_plugins(project_plugins)
         .with_permissions(permissions),
@@ -1219,6 +1234,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_catalog_scope_cache(settings.scopes())
         .with_catalog_refresh(catalog_refresh.clone())
         .with_sidecar_environment(sidecar_environment.clone())
+        .with_fenced_sidecars(app_host_runtime.fenced_sidecars.clone())
         .with_model_categories(categories.clone())
         // Route `categories:` failover chains into the engine's cross-model
         // plane so turn-time pre-stream failures advance through the ordered
@@ -1234,6 +1250,12 @@ async fn build_session_engine_with_mcp_defer(
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
     native.register_with(&engine)?;
+    #[cfg(unix)]
+    for (bundle, apis) in native_v3_apis {
+        engine
+            .runtime_registry()
+            .register_native_api_source(&bundle, apis);
+    }
     let agent_model_control = PersistentAgentModelControl::load(
         engine.store().clone(),
         owner_run_id,
@@ -1306,7 +1328,7 @@ async fn build_session_engine_with_mcp_defer(
     if !started_services.is_empty() {
         spawn_service(
             "service_projection_pins",
-            lifecycle.tasks.track_future(track_service_projection_pins(
+            lifecycle.tasks.track_future(track_service_session_pins(
                 Arc::downgrade(&engine),
                 engine.bus().subscribe(),
                 lifecycle.stop.clone(),
@@ -1342,7 +1364,7 @@ async fn build_session_engine_with_mcp_defer(
 }
 
 // The task owns the guards, so cancellation, exit and unwind release them.
-async fn track_service_projection_pins(
+async fn track_service_session_pins(
     engine: std::sync::Weak<SessionEngine>,
     mut events: tokio::sync::broadcast::Receiver<hya_proto::Envelope>,
     stop: tokio_util::sync::CancellationToken,
@@ -1371,7 +1393,7 @@ async fn track_service_projection_pins(
         let Some(engine) = engine.upgrade() else {
             break;
         };
-        if rescan {
+        let sessions = if rescan {
             let mut sessions = engine.store().in_memory_session_ids();
             let indexed = tokio::select! {
                 () = stop.cancelled() => break,
@@ -1381,22 +1403,32 @@ async fn track_service_projection_pins(
                 Ok(indexed) => sessions.extend(indexed),
                 Err(error) => tracing::debug!(%error, "could not discover active service sessions"),
             }
-            for session in sessions {
-                if engine.has_active_service_work(session) {
-                    pins.entry(session)
-                        .or_insert_with(|| engine.store().pin_projection(session));
+            sessions
+        } else {
+            Default::default()
+        };
+        for session in event.into_iter().chain(sessions) {
+            if engine.has_native_service_work(session) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = pins.entry(session) {
+                    let scope = tokio::select! {
+                        () = stop.cancelled() => return,
+                        result = engine.acquire_session_catalog(session) => result,
+                    };
+                    let scope = match scope {
+                        Ok(binding) => Some(binding),
+                        Err(error) => {
+                            tracing::debug!(%session, %error, "could not resolve service catalog scope");
+                            None
+                        }
+                    };
+                    entry.insert((engine.store().pin_projection(session), scope));
                 }
-            }
-        }
-        if let Some(session) = event {
-            if engine.has_active_service_work(session) {
-                pins.entry(session)
-                    .or_insert_with(|| engine.store().pin_projection(session));
             } else {
                 pins.remove(&session);
             }
-        } else {
-            pins.retain(|session, _| engine.has_active_service_work(*session));
+        }
+        if event.is_none() {
+            pins.retain(|session, _| engine.has_native_service_work(*session));
         }
     }
 }

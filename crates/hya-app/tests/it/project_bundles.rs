@@ -503,10 +503,18 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     assert_eq!(tool_pid(&a, "shared-proc__echo"), shared_pid);
     assert_eq!(tool_pid(&b, "shared-proc__echo"), shared_pid);
 
-    // Dropping scope stops project process but preserves shared installed process.
-    h.runtime.drop_scope(&scope_a.key());
+    // Capacity eviction stops the idle Project child and preserves the
+    // installed process it shared with a still-bound Project.
+    h.engine
+        .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
+            max_project_scopes: 1,
+            ..Default::default()
+        });
+    h.engine.sweep_catalog_scopes();
+    assert!(running(proj_pid));
     drop(a);
-    let _ = h.engine.bind_global_runtime().await.unwrap();
+    h.engine.sweep_catalog_scopes();
+    assert!(h.runtime.scope_overlay(&scope_a.key()).is_none());
     assert!(wait_until_exited(proj_pid).await);
     assert!(running(shared_pid));
 

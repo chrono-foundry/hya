@@ -12,12 +12,10 @@ numbers are defined in `crates/hya-native-v3-wire/include/hya_bundle.h` and
 Compile a C11 or C++17 bundle against `hya_bundle.h`. A Rust host or bundle can
 use `hya-native-v3-wire` for the C layouts, compiled messages and dispatch
 constants. Run `cargo test -p hya-native-v3-wire` to check the C layout and
-the protobuf and protojson encodings. To refresh the standalone header after
-adding a service or method, run:
-
-```sh
-HYA_NATIVE_V3_UPDATE_HEADER=1 cargo check -p hya-native-v3-wire
-```
+both encodings. Regenerate the header and Rust bindings with
+`cargo run -p xtask -- gen-native` after adding a service or method. See
+[Native ABI v3 service bindings](native-v3-services.md) for typed calls,
+dispatchers, and descriptor lock checks.
 
 For example, a bundle that read an entire projection to render the latest
 20 messages can require `hya.native.v3.host.SessionStore` revision 1. After
@@ -52,9 +50,9 @@ interfaces and encoding. Interface names in negotiation are the fully
 qualified protobuf service names. Every service and method has a nonzero
 custom option, `hya.native.v3.interface_id` or `hya.native.v3.method_id`.
 The initial revision of each interface is 1. A method ID is local to its
-interface. IDs and field numbers remain assigned across revisions. The
-build compiles the descriptor set with vendored `protoc`, emits Rust IDs,
-and checks the IDs in the C header against those options.
+interface. IDs and field numbers remain assigned across revisions.
+`gen-native` compiles the descriptor set with vendored `protoc` and emits the
+Rust and C dispatch bindings. `check-native` checks their freshness.
 
 | Package below `hya.native.v3` | File | Contract |
 | --- | --- | --- |
@@ -72,7 +70,10 @@ preserve the original UTF-8 bytes, including numbers of arbitrary
 precision. Text and opaque payloads carry their own media tags. OS paths in
 the schema use raw `bytes`, base64-encoded in protojson. Canonical protojson
 represents 64-bit integers as decimal strings and readers ignore unknown
-fields. The C status uses gRPC numbering. Optional `ErrorDetail` supplies
+fields. Older protojson readers reject unknown enum names in existing
+fields, so existing enums cannot gain variants. Define a new enum with a
+new field or method when the vocabulary needs to grow. The C status uses
+gRPC numbering. Optional `ErrorDetail` supplies
 the original error domain and reason, including a stale-fence reason on a
 precondition failure and a sequence conflict reason on an aborted append.
 The reducer's resident-memory metric uses the source field
@@ -109,13 +110,13 @@ local tokenizer seam is listed for reference.
 | `HostSessionStore::list_sessions` | Deferred |
 | `HostSessionStore::runtime_owner_id` | `host.SessionStore.RuntimeOwnerId` |
 | `HostSessionStore::find_sessions_with_extension` | `host.SessionStore.FindSessionsWithExtension` |
-| `HostSessionStore::stage_extension_event` | `host.SessionStore.StageExtensionEvent`. Per-call staging token; success receipt arrives after the result transaction commits. |
+| `HostSessionStore::stage_extension_event` | `host.SessionStore.StageExtensionEvent`. Per-call staging token; `bundle.CommitObserver.Committed` delivers the receipt after the result transaction commits. |
 | `HostSessionStore::append_batch` | `host.SessionStore.AppendBatch`. Expected sequences, session fence, claim mutations and prepared-event capabilities in one write. |
 | `HostSessionStore::project_changes` | `host.SessionStore.ProjectChanges` |
 | `HostSessionStore::allowed_workspace_roots` | `host.SessionStore.AllowedWorkspaceRoots` |
 | `HostBundleStorage::get_transient_state` | `host.BundleStorage.GetTransientState` |
 | `HostBundleStorage::set_transient_state` | `host.BundleStorage.SetTransientState` |
-| `HostBundleStorage::subscribe_transient_state` | `host.BundleStorage.SubscribeTransientState`. Conflatable snapshot and updates over a conduit. |
+| `HostBundleStorage::subscribe_transient_state` | `host.BundleStorage.SubscribeTransientState`. Conflatable snapshot and updates over a credited stream. |
 | `HostBundleStorage::get_state` | `host.BundleStorage.GetState` |
 | `HostBundleStorage::put_state` | `host.BundleStorage.PutState` |
 | `HostBundleStorage::delete_state` | Deferred |
@@ -137,7 +138,7 @@ local tokenizer seam is listed for reference.
 | `HostTurnRunner::user_text` | `host.TurnRunner.UserText` |
 | `HostTurnRunner::drain_cause` | `host.TurnRunner.DrainCause` |
 | `HostModelCaller::complete` | `host.ModelCaller.Complete` |
-| `HostModelCaller::stream` | `host.ModelCaller.Stream`. Open a conduit for model chunks including terminal reason or error. |
+| `HostModelCaller::stream` | `host.ModelCaller.Stream`. Read credited model chunks with terminal reason or error. |
 | `HostModelCaller::compact_window` | `host.ModelCaller.CompactWindow` |
 | `HostModelCaller::model_window` | Deferred |
 | `HostModelCaller::resolve_model_route` | `host.ModelCaller.ResolveModelRoute` |
@@ -615,6 +616,6 @@ name. Counts follow the inventory's static source index.
 | `BackgroundJobs` and destructor-launched work | Host-owned admission, cancellation and draining. Bundle-local tasks are covered by service stop. |
 | `ScopedHostRuntime` and foreign-event grants | Scoped C context, `PreparedEventCapability` and atomic expected sequence checks. |
 | Session fences and claim holder metadata | `SessionFence`, `ClaimRequest` and `ClaimLease`. The host verifies the recorded holder and actor before renew, release or write. |
-| `StagedEventsGuard` and post-commit closures | Tool staging token and ordered `stream.CommitReceipt` after successful commit. |
+| `StagedEventsGuard` and post-commit closures | Tool staging token and `bundle.CommitObserver.Committed` after successful commit. |
 | Per-envelope callbacks and async receivers | Filtered, bounded conduits with explicit delivery class, cursor, lag and resync behavior. |
 | `NativeStreamPermit` RAII guard | R4 depth-tier configuration and host-local stream admission and release. |

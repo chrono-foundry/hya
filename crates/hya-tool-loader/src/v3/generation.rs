@@ -8,6 +8,7 @@ use hya_native_v3_wire::{
     dispatch,
     handles::{HandleIdentity, HandleTable},
     panic::contain,
+    rpc::{CallError, FrameBatch, Method, Packet, WireMessage},
     wire,
 };
 use hya_proto::SessionId;
@@ -16,8 +17,11 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
-use super::payload::{Payload, SlabAllocation, Slabs, discard, slice};
-use super::rpc::{Call, CallOptions, Frame, FrameCallback, HostObject, Inbound, Outbound, lock};
+use super::payload::{Attachment, Payload, SlabAllocation, Slabs, discard, slice};
+use super::rpc::{
+    Call, CallOptions, EventStager, Frame, FrameCallback, HostObject, Inbound, Outbound,
+    ReversePeer, lock,
+};
 use super::{LoadedV3, V3Failure};
 use super::{control, ffi};
 
@@ -327,6 +331,34 @@ unsafe extern "C" fn release_handles(ctx: *mut c_void, ids: *const ffi::Handle, 
     });
 }
 
+/// Started typed call using the counted C invocation slots.
+pub struct CountedCall<O> {
+    call: Call,
+    encoding: u32,
+    client: V3Client,
+    output: std::marker::PhantomData<fn() -> O>,
+}
+
+impl<O: WireMessage> CountedCall<O> {
+    /// Grant additional item credits to this call.
+    pub fn grant(&self, credits: u64) -> Result<(), CallError> {
+        match self.client.grant(self.call.id(), credits) {
+            ffi::STATUS_OK => Ok(()),
+            code => Err(code.into()),
+        }
+    }
+
+    /// Signal advisory cancellation for this call.
+    pub fn cancel(&self) {
+        self.client.cancel(self.call.id());
+    }
+
+    /// Wait for all frame callbacks and decode the terminal reply.
+    pub async fn wait(self) -> Result<Packet<O, Attachment>, CallError> {
+        Result::<Payload, CallError>::from(self.call.wait().await)?.decode(self.encoding)
+    }
+}
+
 /// A cloneable caller bound to a negotiated generation.
 #[derive(Clone)]
 pub struct V3Client {
@@ -337,6 +369,59 @@ pub struct V3Client {
 }
 
 impl V3Client {
+    /// Call a generated bundle method on this generation.
+    /// The method supplies the interface and method IDs in `options`.
+    pub async fn call<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        options: CallOptions,
+        request: Packet<I, Attachment>,
+    ) -> Result<Packet<O, Attachment>, CallError> {
+        method
+            .call(options.encoding, request, |id, payload| async move {
+                self.invoke(
+                    CallOptions {
+                        interface_id: id.interface,
+                        method_id: id.method,
+                        ..options
+                    },
+                    payload,
+                    None,
+                )?
+                .wait()
+                .await
+                .into()
+            })
+            .await
+    }
+
+    /// Start a typed invocation with zero item credits. Frame callbacks run in
+    /// order on the blocking pool before the typed terminal reply is ready.
+    pub fn invoke_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        options: CallOptions,
+        request: Packet<I, Attachment>,
+        on_frame: impl Fn(Result<FrameBatch<F, Attachment>, CallError>) + Send + Sync + 'static,
+    ) -> Result<CountedCall<O>, CallError> {
+        let encoding = options.encoding;
+        let call = self.invoke(
+            CallOptions {
+                interface_id: method.id.interface,
+                method_id: method.id.method,
+                ..options
+            },
+            request.encode(encoding)?,
+            Some(Box::new(move |frame| on_frame(frame.decode(encoding)))),
+        )?;
+        Ok(CountedCall {
+            call,
+            encoding,
+            client: self.clone(),
+            output: std::marker::PhantomData,
+        })
+    }
+
     /// Start an invocation. Stream handlers run in order on the host's
     /// blocking pool, and can grant credit or start another call.
     pub fn invoke(
@@ -364,7 +449,23 @@ impl V3Client {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
         self.outbound
-            .invoke(options, payload, frame, Some(session), false)
+            .invoke(options, payload, frame, Some((session, None)), false)
+    }
+
+    /// Start a tool after-hook with authority to stage extension events in its
+    /// pending result transaction. The C token expires with this call.
+    pub fn invoke_for_staged_session(
+        &self,
+        session: SessionId,
+        options: CallOptions,
+        payload: Payload,
+        stage: Arc<EventStager>,
+    ) -> Result<Call, ffi::StatusCode> {
+        if !self.encodings.contains(&options.encoding) {
+            return Err(ffi::STATUS_INVALID_ARGUMENT);
+        }
+        self.outbound
+            .invoke(options, payload, None, Some((session, Some(stage))), false)
     }
 
     /// Signal advisory cancellation without freeing request state.
@@ -468,6 +569,14 @@ impl Lifecycle {
             exports,
             encoding: negotiation.encoding(),
         })
+    }
+
+    pub(super) fn reverse_peer(&self, registrations: &[(u32, u64)]) -> ReversePeer {
+        ReversePeer {
+            outbound: Arc::downgrade(&self.client.outbound),
+            exports: Arc::from(registrations),
+            runtime: self.runtime.clone(),
+        }
     }
 
     fn start(self: &Arc<Self>) {

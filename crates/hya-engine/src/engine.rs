@@ -106,13 +106,13 @@ async fn authorize_invocation(
 pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
 pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
-pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig};
+pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig, SessionScopeWorkLease};
 pub use stream_governor::{
     AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StreamGovernorPolicy,
 };
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
-pub use turn_gate::{AdmittedTurn, TurnLease};
+pub use turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch};
 
 /// Central session runtime: persistence, providers, tools, and turn execution.
 ///
@@ -139,9 +139,7 @@ pub struct SessionEngine {
     model_categories: Arc<CategoryRegistry>,
     runtime: Arc<RuntimeRegistry>,
     catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
-    /// Scope overlay last-bind times and invalidation fan-out, shared by
-    /// every clone of this engine.
-    scope_cache: Arc<scope_binding::ScopeCache>,
+    scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
@@ -171,6 +169,7 @@ pub struct SessionEngine {
     staged_events: host_runtime::StagedEvents,
     tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
+    fenced_sidecars: Arc<crate::FencedSidecars>,
     /// Runtime-owner claim used for durable stop/start records.
     runtime_owner: hya_proto::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
@@ -196,7 +195,7 @@ impl Clone for SessionEngine {
             model_categories: self.model_categories.clone(),
             runtime: self.runtime.clone(),
             catalog_refresh: self.catalog_refresh.clone(),
-            scope_cache: Arc::clone(&self.scope_cache),
+            scope_invalidations: Arc::clone(&self.scope_invalidations),
             permission: self.permission.clone(),
             session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
@@ -214,6 +213,7 @@ impl Clone for SessionEngine {
             staged_events: Arc::clone(&self.staged_events),
             tool_completion: Arc::clone(&self.tool_completion),
             sidecar_environment: self.sidecar_environment.clone(),
+            fenced_sidecars: self.fenced_sidecars.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
             stream_governor: Arc::clone(&self.stream_governor),
@@ -223,6 +223,9 @@ impl Clone for SessionEngine {
         }
     }
 }
+
+/// Runs once a staged event's transaction commits.
+pub type OnStagedCommit = Option<Box<dyn FnOnce() + Send>>;
 
 impl SessionEngine {
     /// Set transient MCP sources for this session alone. Pass an empty list
@@ -248,8 +251,10 @@ impl SessionEngine {
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
             store.clone(),
             Arc::clone(&session_permissions.grants),
+            bus.clone(),
         ));
         let artifacts = ArtifactPlane;
+        let event_observers = Arc::new(events::EventObserverDispatcher::new(bus.clone()));
         Self {
             workspace_watches: Default::default(),
             store,
@@ -262,7 +267,7 @@ impl SessionEngine {
             model_categories: Arc::new(CategoryRegistry::default()),
             runtime,
             catalog_refresh: None,
-            scope_cache: Arc::new(scope_binding::ScopeCache::new()),
+            scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
             permission,
             session_permissions,
             interaction,
@@ -280,12 +285,13 @@ impl SessionEngine {
             staged_events: Arc::default(),
             tool_completion: Arc::default(),
             sidecar_environment: None,
+            fenced_sidecars: Arc::default(),
             runtime_owner,
             turn_gate,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
-            event_observers: Arc::default(),
+            event_observers,
         }
     }
 
@@ -489,6 +495,27 @@ impl SessionEngine {
         )
     }
 
+    /// Capture the current tool-result staging authority for a reverse RPC.
+    /// It accepts events until that tool result leaves the staging phase.
+    pub fn capture_event_stager(
+        &self,
+        session: SessionId,
+    ) -> Option<
+        impl Fn(hya_proto::Event, OnStagedCommit) -> Result<(), hya_runtime_abi::HostError>
+        + Send
+        + Sync
+        + use<>,
+    > {
+        let key = host_runtime::ACTIVE_STAGED_CALL_KEY
+            .try_with(|&key| key)
+            .ok()?;
+        if key.0 != session {
+            return None;
+        }
+        let staged = Arc::clone(&self.staged_events);
+        Some(move |event, on_commit| host_runtime::stage_for_call(&staged, key, event, on_commit))
+    }
+
     /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
     /// engine's store, bus, permission plane, and turn gate.
     #[must_use]
@@ -508,6 +535,13 @@ impl SessionEngine {
     #[must_use]
     pub fn with_sidecar_environment(mut self, environment: Arc<dyn SidecarEnvironment>) -> Self {
         self.sidecar_environment = Some(environment);
+        self
+    }
+
+    /// Share the bundle-driven sidecar table with the host runtime so session
+    /// lifecycle operations can close its entries.
+    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::FencedSidecars>) -> Self {
+        self.fenced_sidecars = sidecars;
         self
     }
 
@@ -614,14 +648,27 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Return `true` if any registered native service owns active background work on `session`.
+    /// Return whether a host lease or registered native service owns background work on `session`.
     #[must_use]
     pub fn has_active_service_work(&self, session: SessionId) -> bool {
+        self.admitted_scope_work(session) || self.has_native_service_work(session)
+    }
+
+    /// Probe activity reported by native services without counting host leases.
+    #[must_use]
+    pub fn has_native_service_work(&self, session: SessionId) -> bool {
         self.native_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|service| service.is_session_busy(session))
+    }
+
+    /// Observe activity without the client ring's lag semantics. The caller
+    /// retains the observer and must only enqueue updates in the callback:
+    /// turn updates run under the gate lock to preserve lease order.
+    pub fn observe_session_activity(&self, observer: &Arc<crate::SessionActivityObserver>) {
+        self.turn_gate.observe_activity(observer);
     }
 
     /// Snapshot sessions with an active engine turn or native service run.
@@ -636,7 +683,7 @@ impl SessionEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        let mut active = std::collections::HashSet::new();
+        let mut active = self.admitted_scope_sessions();
         let mut complete = true;
         if has_services {
             let mut candidates = self.store.in_memory_session_ids();
@@ -665,18 +712,19 @@ impl SessionEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut cancelled = false;
+        let mut cancelled = self.cancel_admitted_scope_work(session);
         for service in services {
             cancelled |= service.cancel_session(session);
         }
         cancelled
     }
 
-    /// Wait until all registered native services finish any active work on `session`.
+    /// Wait for host-admitted and registered native service work on `session`.
     ///
     /// # Errors
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
     pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
+        self.wait_admitted_scope_work(session).await;
         let services = self
             .native_services
             .read()
@@ -979,4 +1027,4 @@ pub(crate) fn side_call_options_from_definition(
 }
 
 #[cfg(test)]
-mod read_in_code_tests;
+pub(crate) mod read_in_code_tests;

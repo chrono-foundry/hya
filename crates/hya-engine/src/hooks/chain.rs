@@ -152,6 +152,7 @@ impl HookEntry {
 #[derive(Clone, Default)]
 pub struct HookChain {
     entries: Vec<HookEntry>,
+    scope_pin: Option<crate::catalog_scope::ScopePin>,
 }
 
 enum AfterEntry<'a> {
@@ -169,7 +170,19 @@ impl HookChain {
     pub fn new(entries: Vec<HookEntry>) -> Self {
         #[cfg(test)]
         super::publish_counts::CHAIN_BUILDS.with(|n| n.set(n.get() + 1));
-        Self { entries }
+        Self {
+            entries,
+            scope_pin: None,
+        }
+    }
+
+    pub(crate) fn with_scope_pin(mut self, pin: Option<crate::catalog_scope::ScopePin>) -> Self {
+        self.scope_pin = pin;
+        self
+    }
+
+    pub(crate) fn scope_pin(&self) -> Option<crate::catalog_scope::ScopePin> {
+        self.scope_pin.clone()
     }
 
     /// A chain of unscoped entries.

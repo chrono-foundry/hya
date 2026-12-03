@@ -387,6 +387,322 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
 }
 
 #[tokio::test]
+async fn shared_bash_span_and_file_tool_keep_revert_attribution() {
+    let dir = support::TestDir::new("revert-bash-span");
+    let root = dir.path().canonicalize().unwrap();
+    git_cmd(&root, &["init", "-q"]);
+    // Workspace observations skip this tree, but tracked files there are revertible.
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/tracked"), "original").unwrap();
+    git_cmd(&root, &["add", "-f", "target/tracked"]);
+    git_cmd(
+        &root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let mut script = vec![vec![
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({"command": "true", "cwd": "target"}),
+        },
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({"command": "printf edited > target/tracked; printf first > made"}),
+        },
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({
+                "cwd": "target",
+                "command": "git add tracked && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm shell && printf second > ../made",
+            }),
+        },
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path": "made", "content": "third"}),
+        },
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({"command": "printf final > made"}),
+        },
+        FakeStep::Finish(FinishReason::ToolCalls),
+    ]];
+    script.extend(text_turn("done"));
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("edit the files").await;
+
+    let events = fx.engine.replay(fx.session).await.unwrap();
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::ToolCallRequested { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    let changes: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::FilesChanged { call, files, .. } => Some((*call, files)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changes.iter().map(|(call, _)| *call).collect::<Vec<_>>(),
+        vec![None, Some(calls[2]), Some(calls[3]), Some(calls[4])]
+    );
+    assert_eq!(changes[0].1.len(), 2);
+    assert!(changes[0].1.iter().all(|change| change.observed));
+    assert!(!changes[2].1[0].observed);
+    assert_eq!(read_opt(&root.join("made")).as_deref(), Some("final"));
+    assert_eq!(
+        read_opt(&root.join("target/tracked")).as_deref(),
+        Some("edited")
+    );
+
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(!root.join("made").exists());
+    assert_eq!(
+        read_opt(&root.join("target/tracked")).as_deref(),
+        Some("original")
+    );
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&root.join("made")).as_deref(), Some("final"));
+    assert_eq!(
+        read_opt(&root.join("target/tracked")).as_deref(),
+        Some("edited")
+    );
+}
+
+fn shell_step(inputs: impl IntoIterator<Item = serde_json::Value>) -> Vec<Vec<FakeStep>> {
+    let mut step = inputs
+        .into_iter()
+        .map(|input| FakeStep::ToolCall {
+            name: "bash".into(),
+            input,
+        })
+        .collect::<Vec<_>>();
+    step.push(FakeStep::Finish(FinishReason::ToolCalls));
+    let mut script = vec![step];
+    script.extend(text_turn("done"));
+    script
+}
+
+fn commit_fixture(root: &Path) {
+    git_cmd(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+}
+
+async fn undo_after_git_exclude_changes(linked: bool) {
+    let dir = support::TestDir::new("revert-git-exclude");
+    let main = dir.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    git_cmd(&main, &["init", "-q"]);
+    std::fs::write(main.join("tracked"), "tracked").unwrap();
+    git_cmd(&main, &["add", "tracked"]);
+    commit_fixture(&main);
+    let root = if linked {
+        let root = dir.path().join("linked");
+        git_cmd(
+            &main,
+            &["worktree", "add", "-qb", "linked", root.to_str().unwrap()],
+        );
+        root
+    } else {
+        main.clone()
+    };
+    let exclude = main.join(".git/info/exclude");
+    std::fs::write(&exclude, "scratch\n").unwrap();
+    std::fs::write(root.join("scratch"), "original").unwrap();
+    let mut script = shell_step([json!({"command": "true"})]);
+    script.extend(shell_step([json!({"command": "printf changed > scratch"})]));
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("warm capture").await;
+    std::fs::write(exclude, "").unwrap();
+    fx.prompt("edit scratch").await;
+    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("changed"));
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
+}
+
+#[tokio::test]
+async fn undo_after_git_exclude_edit() {
+    undo_after_git_exclude_changes(false).await;
+}
+
+#[tokio::test]
+async fn undo_after_linked_worktree_git_exclude_edit() {
+    undo_after_git_exclude_changes(true).await;
+}
+
+#[tokio::test]
+async fn undo_keeps_earlier_bash_receipt_when_later_call_ignores_file() {
+    let dir = support::TestDir::new("revert-bash-ignore");
+    let root = dir.path();
+    git_cmd(root, &["init", "-q"]);
+    let fx = revert_fixture(
+        root,
+        shell_step([
+            json!({"command": "printf created > scratch"}),
+            json!({"command": "printf 'scratch\\n' > .gitignore"}),
+        ]),
+    )
+    .await;
+    fx.prompt("create and ignore scratch").await;
+    assert!(root.join("scratch").exists());
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(!root.join("scratch").exists());
+    assert!(!root.join(".gitignore").exists());
+}
+
+#[tokio::test]
+async fn undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir() {
+    let dir = support::TestDir::new("revert-bash-reinit");
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git_cmd(&root, &["init", "-q"]);
+    std::fs::write(root.join("scratch"), "original").unwrap();
+    git_cmd(&root, &["add", "scratch"]);
+    commit_fixture(&root);
+    let fx = revert_fixture(&root, shell_step([
+        json!({"command": "printf changed > scratch"}),
+        json!({"command": "mv .git ../previous.git && git init -q && git add scratch && git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm replacement"}),
+    ])).await;
+    fx.prompt("edit scratch and replace the repository").await;
+    assert!(dir.path().join("previous.git").exists());
+    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("changed"));
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
+}
+
+#[tokio::test]
+async fn abort_preserves_published_and_interrupted_bash_file_receipts() {
+    let dir = support::TestDir::new("revert-bash-abort");
+    let root = dir.path();
+    git_cmd(root, &["init", "-q"]);
+    let fx = revert_fixture(
+        root,
+        shell_step([
+            json!({"command": "printf first > scratch"}),
+            json!({"command": "printf second > interrupted; exec sleep 30"}),
+        ]),
+    )
+    .await;
+    fx.engine
+        .admit_user_prompt(fx.session, "write twice".into())
+        .await
+        .unwrap();
+    let engine = fx.engine.clone();
+    let session = fx.session;
+    let agent = fx.agent.clone();
+    let running = tokio::spawn(async move {
+        engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+    });
+    assert!(
+        support::poll_until(std::time::Duration::from_secs(5), || async {
+            root.join("interrupted").exists()
+        })
+        .await
+    );
+    let events = fx.engine.replay(session).await.unwrap();
+    let receipt = events.iter().position(|env| matches!(&env.event,
+        Event::FilesChanged { files, .. } if files.iter().any(|file| file.path.ends_with("/scratch"))
+    ));
+    let result = events
+        .iter()
+        .position(|env| matches!(env.event, Event::ToolResult { .. }));
+    assert!(matches!((receipt, result), (Some(receipt), Some(result)) if receipt < result));
+
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    assert!(
+        support::poll_until(std::time::Duration::from_secs(5), || async {
+            !fx.engine.turn_active(session)
+        })
+        .await
+    );
+    fx.engine
+        .revert_session(session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(!root.join("scratch").exists());
+    assert!(!root.join("interrupted").exists());
+}
+
+#[tokio::test]
+async fn failed_bash_breaks_clean_span_before_the_next_mutation() {
+    for failed in [
+        json!({"command": "true", "timeout": 0}),
+        json!({"command": "exit 7"}),
+    ] {
+        let dir = support::TestDir::new("revert-bash-failed");
+        let root = dir.path();
+        git_cmd(root, &["init", "-q"]);
+        let fx = revert_fixture(
+            root,
+            shell_step([
+                json!({"command": "printf first > scratch"}),
+                json!({"command": "true"}),
+                failed,
+                json!({"command": "printf last > scratch"}),
+            ]),
+        )
+        .await;
+        fx.prompt("write, fail, and write again").await;
+        let events = fx.engine.replay(fx.session).await.unwrap();
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolCallRequested { call, .. } => Some(*call),
+                _ => None,
+            })
+            .collect();
+        let changes: Vec<_> = events
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::FilesChanged { call, .. } => Some(*call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [Some(calls[0]), Some(calls[3])]);
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert!(!root.join("scratch").exists());
+    }
+}
+
+#[tokio::test]
 async fn revert_validation_busy_oversized_and_read_timeout() {
     // 1. Target validation + busy refusal.
     let dir = support::TestDir::new("revert-val");

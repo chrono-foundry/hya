@@ -26,7 +26,7 @@
 //! - **Drop.** The reaper re-reads the session under a quiet run
 //!   reservation (the admission slot every prompt, command, shell turn, and
 //!   Workflow run takes, so none is admitted meanwhile), deletes the log only
-//!   if it did not grow since that read (`SessionStore::delete_session_at`),
+//!   if it did not grow since that read (`SessionStore::delete_session_tree_at`),
 //!   and publishes the live `sessionDeleted` notice of a root session (and
 //!   `projectsUpdated` for a Project's session). Like `DeleteSession`, it
 //!   leaves a temporary session's scratch directory on disk (ADR-0024).
@@ -40,7 +40,6 @@ use hya_proto::{EventSeq, SessionId};
 use tokio::sync::mpsc;
 
 use crate::ServerState;
-use crate::session_list::SessionListNotice;
 
 /// Session metadata key marking a temp chat.
 pub(crate) const TEMP_CHAT: &str = "tempChat";
@@ -308,18 +307,17 @@ pub(crate) fn spawn_reaper(state: ServerState) {
     let Some(mut checks) = state.watchers.claim_receiver() else {
         return;
     };
-    let sweeping = state.clone();
-    state.spawn_background(async move { sweep(&sweeping).await });
     let spawning = state.clone();
-    spawning.spawn_background(async move {
-        while let Some(check) = checks.recv().await {
-            let state = state.clone();
-            let spawning = state.clone();
-            spawning.spawn_background(async move {
-                tokio::time::sleep(state.ephemeral_grace.of(check.wait)).await;
-                reap(&state, check).await;
-            });
-        }
+    state.spawn_background(async move {
+        tokio::join!(sweep(&spawning), async {
+            while let Some(check) = checks.recv().await {
+                let state = spawning.clone();
+                spawning.spawn_background(async move {
+                    tokio::time::sleep(state.ephemeral_grace.of(check.wait)).await;
+                    reap(&state, check).await;
+                });
+            }
+        });
     });
 }
 
@@ -416,17 +414,17 @@ async fn drop_unused(state: &ServerState, check: Check) {
     match state
         .engine
         .store()
-        .delete_session_at(session, EventSeq(projection.last_seq))
+        .delete_session_tree_at(session, EventSeq(projection.last_seq))
         .await
     {
-        Ok(true) => {
+        Ok((true, removed)) => {
             reaping.complete();
             tracing::info!(%session, "dropped an unused ephemeral session");
-            state.frames.forget_sessions(&[session]);
-            dropped(state, session, &projection);
+            state.engine.forget_deleted_session_scopes(&removed);
+            state.frames.forget_sessions(&removed);
         }
         // Written since the read: check again (a use clears the mark).
-        Ok(false) => {
+        Ok((false, _)) => {
             drop(reaping);
             state.watchers.schedule(session, Wait::Unwatched);
         }
@@ -440,9 +438,6 @@ async fn drop_unused(state: &ServerState, check: Check) {
 /// still runs is cancelled, and its subagent sessions go with it.
 async fn drop_temp_chat(state: &ServerState, check: Check) {
     let session = check.session;
-    let Ok(projection) = state.engine.read_projection_shared(session).await else {
-        return;
-    };
     let Some(reaping) = state.watchers.begin_reap(&check) else {
         return;
     };
@@ -451,7 +446,6 @@ async fn drop_temp_chat(state: &ServerState, check: Check) {
             reaping.complete();
             if deleted {
                 tracing::info!(%session, "dropped an unwatched temp chat");
-                dropped(state, session, &projection);
             }
         }
         Err(error) => {
@@ -459,20 +453,6 @@ async fn drop_temp_chat(state: &ServerState, check: Check) {
             tracing::warn!(%session, "could not drop an unwatched temp chat: {}", error.message);
             state.watchers.schedule(session, Wait::Unwatched);
         }
-    }
-}
-
-/// Tell list watchers that a dropped session is gone.
-fn dropped(state: &ServerState, session: SessionId, projection: &hya_proto::Projection) {
-    // A Project's session count changed. A temporary session's scratch
-    // directory stays on disk (ADR-0024: never deleted).
-    if projection.session.project.is_some() {
-        state.notify_projects_updated();
-    }
-    if projection.session.parent.is_none() {
-        state
-            .session_list
-            .publish(SessionListNotice::Deleted { session });
     }
 }
 

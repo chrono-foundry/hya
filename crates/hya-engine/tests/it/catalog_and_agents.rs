@@ -2687,7 +2687,8 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
     // LRU cap skips in-flight bound scope.
     let (lru, _) = scoped_engine().await;
     lru.set_catalog_scope_cache_config(CatalogScopeCacheConfig {
-        max_scopes: 2,
+        max_directory_scopes: 2,
+        max_project_scopes: 2,
         idle_ttl: Duration::from_secs(3600),
     });
     let key = |p: &Path| ScopeKey::Directory(p.to_path_buf());
@@ -2698,12 +2699,13 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
     assert!(keys.contains(&key(&x)) && !keys.contains(&key(&y)) && keys.contains(&key(&z)));
     drop(held);
     drop(lru.bind_root_runtime(&y).await.unwrap());
-    assert_eq!(lru.runtime_registry().scope_keys(), vec![key(&y), key(&z)]);
+    assert_eq!(lru.runtime_registry().scope_keys(), vec![key(&x), key(&y)]);
 
     // Idle TTL sweep skips held bindings and sweeps once idle past TTL.
     let (ttl, _) = scoped_engine().await;
     let ttl = ttl.with_catalog_scope_cache(CatalogScopeCacheConfig {
-        max_scopes: 32,
+        max_directory_scopes: 32,
+        max_project_scopes: 32,
         idle_ttl: Duration::from_millis(20),
     });
     let held = ttl.bind_root_runtime(&x).await.unwrap();

@@ -58,26 +58,6 @@ pub(crate) async fn load_project(st: &ServerState, id: ProjectId) -> Result<Proj
         .ok_or_else(|| V2Error::not_found(format!("project not found: {id}")))
 }
 
-/// Whether a non-archived session of the Project is running a turn now
-/// (`ServerState::is_busy`, the source of `SessionInfo.busy`).
-pub(crate) async fn project_busy(st: &ServerState, id: ProjectId) -> Result<bool, V2Error> {
-    let store = st.engine.store();
-    let mut candidates = store.in_memory_session_ids();
-    candidates.extend(
-        store
-            .list_sessions_in(Some(id))
-            .await?
-            .into_iter()
-            .map(|row| row.session),
-    );
-    for session in candidates {
-        if st.is_busy(session) && st.busy_project(session).await? == Some(id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Wire view of a Project; reads its session count unless given.
 async fn project_info(
     st: &ServerState,
@@ -95,7 +75,7 @@ async fn project_info(
         created_at: super::convert::timestamp(project.created_at_ms),
         updated_at: super::convert::timestamp(project.updated_at_ms),
         session_count: u32::try_from(session_count).unwrap_or(u32::MAX),
-        busy: project_busy(st, project.id).await?,
+        busy: crate::session_list::project_busy(st, project.id).await?,
     })
 }
 

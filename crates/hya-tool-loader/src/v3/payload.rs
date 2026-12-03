@@ -36,13 +36,7 @@ impl Drop for SlabAllocation {
 }
 
 /// An encoded message and its out-of-band attachments.
-#[derive(Debug, Default)]
-pub struct Payload {
-    /// Protobuf or protojson bytes, according to the call header.
-    pub message: Vec<u8>,
-    /// Record-local attachment index space.
-    pub attachments: Vec<Attachment>,
-}
+pub type Payload = hya_native_v3_wire::rpc::Encoded<Attachment>;
 
 /// Attachment data owned by Rust after the FFI callback.
 #[derive(Debug)]
@@ -121,7 +115,7 @@ unsafe impl Send for BorrowedPayload {}
 
 impl BorrowedPayload {
     pub(super) unsafe fn receive(self, slabs: &Slabs) -> Option<Payload> {
-        unsafe { Payload::receive(self.0, self.1, slabs) }
+        unsafe { receive(self.0, self.1, slabs) }
     }
 }
 
@@ -135,49 +129,46 @@ pub(super) unsafe fn discard(attachments: ffi::Attachments, slabs: &Slabs) {
     }
 }
 
-impl Payload {
-    // Slab IDs are consumed on receipt. Validate the range against the
-    // allocation and use the allocation's provenance to access its bytes.
-    pub(super) unsafe fn receive(
-        message: ffi::Bytes,
-        attachments: ffi::Attachments,
-        slabs: &Slabs,
-    ) -> Option<Self> {
-        let descriptors = unsafe { slice(attachments.ptr, attachments.len) }?;
-        let mut valid = true;
-        let attachments = descriptors
-            .iter()
-            .filter_map(|attachment| {
-                let result = match attachment.kind {
-                    ffi::ATTACHMENT_BORROWED => unsafe {
-                        slice(attachment.bytes.ptr, attachment.bytes.len)
-                    }
-                    .map(|data| Attachment::Bytes {
+// Slab IDs are consumed on receipt. Validate the range against the
+// allocation and use the allocation's provenance to access its bytes.
+pub(super) unsafe fn receive(
+    message: ffi::Bytes,
+    attachments: ffi::Attachments,
+    slabs: &Slabs,
+) -> Option<Payload> {
+    let descriptors = unsafe { slice(attachments.ptr, attachments.len) }?;
+    let mut valid = true;
+    let attachments = descriptors
+        .iter()
+        .filter_map(|attachment| {
+            let result = match attachment.kind {
+                ffi::ATTACHMENT_BORROWED => unsafe {
+                    slice(attachment.bytes.ptr, attachment.bytes.len)
+                }
+                .map(|data| Attachment::Bytes {
+                    media: attachment.media,
+                    data: data.to_vec(),
+                }),
+                ffi::ATTACHMENT_SLAB => slabs.remove(attachment.slab_id).and_then(|data| {
+                    let start = (attachment.bytes.ptr as usize).checked_sub(data.ptr() as usize)?;
+                    let end = start.checked_add(attachment.bytes.len)?;
+                    (end <= data.len()).then_some(Attachment::Slab(Slab {
                         media: attachment.media,
-                        data: data.to_vec(),
-                    }),
-                    ffi::ATTACHMENT_SLAB => slabs.remove(attachment.slab_id).and_then(|data| {
-                        let start =
-                            (attachment.bytes.ptr as usize).checked_sub(data.ptr() as usize)?;
-                        let end = start.checked_add(attachment.bytes.len)?;
-                        (end <= data.len()).then_some(Attachment::Slab(Slab {
-                            media: attachment.media,
-                            data,
-                            range: start..end,
-                        }))
-                    }),
-                    _ => None,
-                };
-                valid &= result.is_some();
-                result
-            })
-            .collect();
-        let message = unsafe { slice(message.ptr, message.len) }?.to_vec();
-        valid.then_some(Self {
-            message,
-            attachments,
+                        data,
+                        range: start..end,
+                    }))
+                }),
+                _ => None,
+            };
+            valid &= result.is_some();
+            result
         })
-    }
+        .collect();
+    let message = unsafe { slice(message.ptr, message.len) }?.to_vec();
+    valid.then_some(Payload {
+        message,
+        attachments,
+    })
 }
 
 // Owns borrowed bytes until the caller or callback returns. Slabs transfer

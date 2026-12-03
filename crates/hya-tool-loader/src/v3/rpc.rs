@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::{future::Future, pin::Pin, ptr};
 
 use hya_native_v3_wire::{
     handles::{HandleIdentity, HandleTable},
     panic::{contain, contain_future},
+    rpc::{CallError, FrameBatch, Method, Packet, WireMessage},
 };
 use hya_proto::SessionId;
 
@@ -16,6 +18,11 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use super::control::{self, Controls, Scope};
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
+
+/// Host-owned authority for staging an extension event and its commit receipt.
+pub type EventStager = dyn Fn(hya_proto::Event, Option<Box<dyn FnOnce() + Send>>) -> Result<(), hya_runtime_abi::HostError>
+    + Send
+    + Sync;
 
 /// The application fields in a v3 call header.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +80,41 @@ impl Reply {
     }
 }
 
+impl From<Result<Payload, CallError>> for Reply {
+    fn from(result: Result<Payload, CallError>) -> Self {
+        match result {
+            Ok(payload) => Self {
+                payload,
+                ..Self::status(ffi::STATUS_OK)
+            },
+            Err(CallError {
+                code,
+                message,
+                detail,
+            }) => Self {
+                code,
+                message,
+                detail,
+                payload: Payload::default(),
+            },
+        }
+    }
+}
+
+impl From<Reply> for Result<Payload, CallError> {
+    fn from(reply: Reply) -> Self {
+        if reply.code == ffi::STATUS_OK {
+            Ok(reply.payload)
+        } else {
+            Err(CallError {
+                code: reply.code,
+                message: reply.message,
+                detail: reply.detail,
+            })
+        }
+    }
+}
+
 /// A stream delivery with its charge in item credits.
 #[derive(Debug)]
 pub struct Frame {
@@ -82,6 +124,21 @@ pub struct Frame {
     pub item_count: u64,
     /// Encoded batch and attachments.
     pub payload: Payload,
+}
+
+impl Frame {
+    /// Decode a received counted stream batch using the call encoding.
+    pub fn decode<M: WireMessage>(
+        self,
+        encoding: u32,
+    ) -> Result<FrameBatch<M, super::Attachment>, CallError> {
+        let items = NonZeroU64::new(self.item_count).ok_or(ffi::STATUS_INVALID_ARGUMENT)?;
+        FrameBatch {
+            items,
+            packet: self.payload,
+        }
+        .decode(encoding)
+    }
 }
 
 /// Runs on the host executor after FFI admission. Implementations must await
@@ -164,6 +221,7 @@ pub struct Incoming {
     /// Call header options.
     pub options: CallOptions,
     inner: Arc<InboundCall>,
+    endpoint: Arc<Inbound>,
 }
 
 impl InboundCall {
@@ -201,6 +259,53 @@ impl Incoming {
         self.inner.id
     }
 
+    pub(super) fn require_counted(&self) -> Result<(), CallError> {
+        if matches!(self.inner.callback.frame, Some(FrameCallback::Counted(_))) {
+            Ok(())
+        } else {
+            Err(ffi::STATUS_FAILED_PRECONDITION.into())
+        }
+    }
+
+    pub(super) async fn wait_for_frame_credit(&self) -> Result<(), CallError> {
+        self.require_counted()?;
+        loop {
+            let changed = self.inner.changed.notified();
+            {
+                let state = lock(&self.inner.state);
+                if state.cancelled || state.terminal {
+                    return Err(ffi::STATUS_CANCELLED.into());
+                }
+                if state.remaining != 0 {
+                    return Ok(());
+                }
+            }
+            changed.await;
+        }
+    }
+
+    pub(super) fn event_stager(&self, token: u64) -> Option<Arc<EventStager>> {
+        if token == 0 || token != self.options.context_token {
+            return None;
+        }
+        lock(&self.endpoint.controls.scopes)
+            .get(&token)?
+            .stage
+            .clone()
+    }
+
+    pub(super) fn peer(&self, interface: u32, handle: u64) -> Result<&ReversePeer, CallError> {
+        self.endpoint
+            .peer
+            .get()
+            .filter(|peer| peer.exports.contains(&(interface, handle)))
+            .ok_or_else(|| ffi::STATUS_NOT_FOUND.into())
+    }
+
+    pub(super) fn remove_host_handle(&self, id: u64) {
+        self.inner.handles.remove(id);
+    }
+
     /// Export an object for a successful terminal reply. An unsuccessful
     /// call reclaims the handle. Frame payloads cannot publish these handles.
     pub fn export_handle(&self, object: HostObject) -> Option<HandleIdentity> {
@@ -232,6 +337,16 @@ impl Incoming {
             }
             changed.await;
         }
+    }
+
+    /// Encode and send a batch after the caller grants its item credits.
+    pub async fn send_typed_frame<M: WireMessage>(
+        &self,
+        batch: FrameBatch<M, super::Attachment>,
+    ) -> Result<(), CallError> {
+        let batch = batch.encode(self.options.encoding)?;
+        self.send_frame(batch.items.get(), batch.packet).await?;
+        Ok(())
     }
 
     /// Wait for enough item credits, then deliver one frame batch. Errors are
@@ -339,6 +454,7 @@ pub(super) struct Inbound {
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) controls: Arc<Controls>,
     bundle_id: Arc<str>,
+    peer: OnceLock<ReversePeer>,
 }
 
 impl Inbound {
@@ -356,7 +472,12 @@ impl Inbound {
             handles,
             bundle_id,
             controls: Arc::default(),
+            peer: OnceLock::new(),
         }
+    }
+
+    pub(super) fn attach_peer(&self, peer: ReversePeer) {
+        assert!(self.peer.set(peer).is_ok(), "inbound peer attaches once");
     }
 
     pub(super) fn activate(
@@ -500,7 +621,11 @@ impl Inbound {
         }
         let endpoint = Arc::clone(self);
         self.runtime.spawn(async move {
-            let call = Incoming { options, inner };
+            let call = Incoming {
+                options,
+                inner,
+                endpoint: Arc::clone(&endpoint),
+            };
             let run = lock(&endpoint.controls.scopes)
                 .get(&options.context_token)
                 .map(|scope| scope.run)
@@ -522,6 +647,36 @@ impl Inbound {
             lock(&endpoint.state).active.remove(&id);
             endpoint.changed.notify_waiters();
         });
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReversePeer {
+    pub(super) outbound: Weak<Outbound>,
+    pub(super) exports: Arc<[(u32, u64)]>,
+    pub(super) runtime: tokio::runtime::Handle,
+}
+
+impl ReversePeer {
+    pub(super) fn invoke<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        mut options: CallOptions,
+        packet: Packet<I, super::Attachment>,
+        session: Option<SessionId>,
+    ) -> Result<(Arc<Outbound>, Call), CallError> {
+        options.interface_id = method.id.interface;
+        options.method_id = method.id.method;
+        let outbound = self.outbound.upgrade().ok_or(ffi::STATUS_UNAVAILABLE)?;
+        let payload = packet.encode(options.encoding)?;
+        let call = outbound.invoke(
+            options,
+            payload,
+            None,
+            session.map(|session| (session, None)),
+            false,
+        )?;
+        Ok((outbound, call))
     }
 }
 
@@ -627,7 +782,7 @@ impl Outbound {
         mut options: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
-        session: Option<SessionId>,
+        session: Option<(SessionId, Option<Arc<EventStager>>)>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
@@ -657,7 +812,7 @@ impl Outbound {
         };
         let run = control::current_run();
         control::apply_run(&mut options, run);
-        let scope = session.map(|session| {
+        let scope = session.map(|(session, stage)| {
             options.context_token = id;
             lock(&self.controls.scopes).insert(
                 id,
@@ -665,6 +820,7 @@ impl Outbound {
                     session,
                     run,
                     deadline_mono_ns: options.deadline_mono_ns,
+                    stage,
                 },
             );
             id
@@ -982,7 +1138,7 @@ unsafe fn receive(
         ptr: ptr::null(),
         len: 0,
     });
-    unsafe { Payload::receive(message, descriptors, slabs) }
+    unsafe { super::payload::receive(message, descriptors, slabs) }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

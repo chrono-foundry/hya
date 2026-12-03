@@ -24,7 +24,7 @@ use hya_tool::{
 };
 use tokio::sync::Mutex;
 
-use super::super::file_snapshot::{BlobBudget, FileCapture, observation};
+use super::super::file_snapshot::{BatchBlobBudget, FileCapture, observation};
 use super::super::host_runtime::StagedEvent;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
@@ -34,6 +34,7 @@ use super::super::tool_error::{tool_error_message_value, tool_error_value};
 use super::super::tool_reservation::{self, Footprint, Reservation, ToolReservation};
 use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::bash_artifact::BashArtifactGuard;
+use super::bash_capture::BashCapture;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
@@ -388,6 +389,17 @@ impl ScheduledCall {
     fn effects(&self) -> Option<&ToolCallEffects> {
         self.prepared.as_ref().ok()?.effects.as_ref()
     }
+
+    fn shell_cwd(&self, workdir: &Path) -> Option<PathBuf> {
+        let prepared = self.prepared.as_ref().ok()?;
+        let (resolved, _) = prepared.tool.as_ref().ok()?;
+        self.consent.as_ref()?.as_ref().ok()?;
+        (resolved.tool.name() == "bash"
+            && prepared.input["command"].is_string()
+            && self.effects()?.exclusivity == Exclusivity::Exclusive)
+            .then(|| shell_cwd(workdir, &prepared.input))
+            .flatten()
+    }
 }
 
 struct RunningFootprint {
@@ -436,6 +448,8 @@ struct RanCall<'a> {
     effect: Option<EffectClass>,
     parallel_replacement: Option<Result<serde_json::Value, ToolError>>,
     file_capture: CompletionCapture,
+    shell_cwd: Option<PathBuf>,
+    shared_shell: bool,
     artifact_guard: BashArtifactGuard,
     staged_guard: StagedEventsGuard<'a>,
     stamps_by_path: BTreeMap<String, hya_proto::event::FileStamp>,
@@ -446,8 +460,33 @@ struct RanCall<'a> {
 
 #[allow(clippy::large_enum_variant)]
 enum CompletionCapture {
-    Before(FileCapture),
-    Finished(hya_core::kernel::file_snapshot::CapturedFiles),
+    Before(FileCapture, Option<ToolCallId>),
+    Bash(BashCapture, Option<ToolCallId>),
+}
+
+#[derive(Default)]
+struct CaptureWave {
+    budget: BatchBlobBudget,
+    checkpoint: Option<hya_core::kernel::ToolFileCheckpoint>,
+}
+
+// Retain the workspace reservation through the last shell's file receipt.
+struct ShellSpan {
+    capture: FileCapture,
+    cwd: PathBuf,
+    next: usize,
+    reservation: Arc<ToolReservation>,
+}
+
+impl ShellSpan {
+    fn accepts(&self, slot: Option<&ScheduledCall>, workdir: &Path) -> bool {
+        slot.and_then(|slot| slot.shell_cwd(workdir))
+            .is_some_and(|cwd| {
+                // The first reservation covers the workspace and its explicit cwd.
+                (cwd.starts_with(&self.cwd) || cwd.starts_with(workdir))
+                    && self.capture.covers_shell_cwd(&cwd)
+            })
+    }
 }
 
 struct CallReceipt {
@@ -456,6 +495,7 @@ struct CallReceipt {
     on_committed: Option<Box<dyn FnOnce() + Send>>,
     outcome: (bool, Option<String>),
     failure: Option<CoreError>,
+    bash_capture: Option<BashCapture>,
     // The next conflicting call can only capture after this receipt publishes.
     reservation: Option<Arc<ToolReservation>>,
 }
@@ -1143,6 +1183,7 @@ impl TurnToolGate<'_> {
         let mut ready_completions = Vec::with_capacity(capacity);
         let mut failure = None;
         let mut footprint_dirty = false;
+        let mut shell_span: Option<ShellSpan> = None;
         while !pending.is_empty() {
             let current_epoch = tool_reservation::WORKSPACE.epoch();
             if current_epoch != classified_epoch || footprint_dirty {
@@ -1168,10 +1209,19 @@ impl TurnToolGate<'_> {
                 classified_epoch = current_epoch;
                 footprint_dirty = false;
             }
+            shell_span.take_if(|span| {
+                !running_effects.contains_key(&span.next)
+                    && (failure.is_some()
+                        || cancel.is_cancelled()
+                        || self.state.done
+                        || !span.accepts(slots[span.next].as_ref(), self.binding.workdir()))
+            });
             if failure.is_none() && !cancel.is_cancelled() && !self.state.done {
                 let mut earlier = Vec::new();
                 for &index in &pending {
-                    if running_effects.len() == capacity {
+                    if running_effects.len() == capacity
+                        || shell_span.as_ref().is_some_and(|span| index > span.next)
+                    {
                         break;
                     }
                     let Some(slot) = &slots[index] else {
@@ -1199,14 +1249,20 @@ impl TurnToolGate<'_> {
                         .unwrap_or_else(|| unreachable!("ready call"));
                     earlier.push(slot.effects().cloned());
                     running_effects.insert(index, RunningFootprint::new(&slot));
-                    running.push(self.call_body_boxed(
-                        index,
-                        slot,
-                        &step,
-                        &nested_engine,
-                        &shell_jobs,
-                        &cancel,
-                    ));
+                    running.push(
+                        self.call_body_boxed(
+                            index,
+                            slot,
+                            &step,
+                            &nested_engine,
+                            &shell_jobs,
+                            shell_span
+                                .as_ref()
+                                .filter(|span| index == span.next)
+                                .map(|span| (span.reservation.clone(), span.capture.clone())),
+                            &cancel,
+                        ),
+                    );
                 }
             }
             if ready_completions.is_empty() {
@@ -1243,8 +1299,55 @@ impl TurnToolGate<'_> {
                     .remove(&index)
                     .unwrap_or_else(|| unreachable!("running call"));
                 match result {
-                    Ok(CallProgress::Complete(call)) => {
+                    Ok(CallProgress::Complete(mut call)) => {
                         pending.remove(&index);
+                        let prior = shell_span.take_if(|span| span.next == index);
+                        if let CompletedCall::Ran(ran) = &mut call
+                            && let CompletionCapture::Bash(capture, attribution) =
+                                &mut ran.file_capture
+                        {
+                            let succeeded = ran
+                                .result
+                                .as_ref()
+                                .is_ok_and(|output| output["exit_code"].as_i64() == Some(0));
+                            if succeeded && ran.shared_shell {
+                                *attribution = None;
+                            }
+                            let next = index + 1;
+                            if succeeded
+                                && !ran.ends_turn
+                                && !cancel.is_cancelled()
+                                && ran.after_hooks.is_none()
+                                && running_effects.is_empty()
+                                && pending.first() == Some(&next)
+                                && let Some(cwd) =
+                                    prior.map(|span| span.cwd).or_else(|| ran.shell_cwd.take())
+                                && let Some(reservation) = &ran.reservation
+                            {
+                                let span = ShellSpan {
+                                    capture: capture.files().clone(),
+                                    cwd,
+                                    next,
+                                    reservation: reservation.clone(),
+                                };
+                                if span.accepts(slots[next].as_ref(), self.binding.workdir())
+                                    && span
+                                        .capture
+                                        .shell_unchanged(&self.engine.workspace_watches)
+                                        .await
+                                {
+                                    // Only a clean pre-image may outlive this tool result.
+                                    let old = std::mem::replace(
+                                        &mut ran.file_capture,
+                                        CompletionCapture::Before(FileCapture::default(), None),
+                                    );
+                                    if let CompletionCapture::Bash(capture, _) = old {
+                                        capture.disarm();
+                                    }
+                                    shell_span = Some(span);
+                                }
+                            }
+                        }
                         completed.push(call);
                     }
                     Ok(CallProgress::Parked(call, prepared, approval)) => {
@@ -1268,6 +1371,7 @@ impl TurnToolGate<'_> {
                         cancel.cancel();
                     }
                 }
+                shell_span.take_if(|span| span.next == index);
             }
             // Body futures borrow only call-local data. Give the completion
             // phase the sole mutable view of turn notices and terminal flags.
@@ -1397,7 +1501,7 @@ impl TurnToolGate<'_> {
     }
 
     fn effects_for(&self, resolved: &ResolvedTool, input: &serde_json::Value) -> ToolCallEffects {
-        call_effects(self.engine, self.binding, resolved, input)
+        call_effects(self.binding, resolved, input)
     }
 
     fn resolve_call_tool(
@@ -1457,7 +1561,15 @@ impl TurnToolGate<'_> {
         );
         let shell_jobs = self.state.shell_jobs.clone();
         let completed = match self
-            .call_body_boxed(0, slot, &step, &nested_engine, &shell_jobs, self.cancel)
+            .call_body_boxed(
+                0,
+                slot,
+                &step,
+                &nested_engine,
+                &shell_jobs,
+                None,
+                self.cancel,
+            )
             .await
             .1?
         {
@@ -1483,6 +1595,7 @@ impl TurnToolGate<'_> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_body_boxed<'b>(
         &self,
         index: usize,
@@ -1490,6 +1603,7 @@ impl TurnToolGate<'_> {
         step: &'b PreparedStep,
         nested_engine: &'b Arc<SessionEngine>,
         shell_jobs: &'b TaskTracker,
+        span: Option<(Arc<ToolReservation>, FileCapture)>,
         cancel: &'b CancellationToken,
     ) -> futures::future::BoxFuture<'b, (usize, Result<CallProgress<'b>, CoreError>)>
     where
@@ -1538,6 +1652,7 @@ impl TurnToolGate<'_> {
                     step,
                     nested_engine,
                     shell_jobs,
+                    span,
                     cancel,
                 )
                 .await,
@@ -1572,6 +1687,7 @@ impl TurnToolGate<'_> {
         step: &PreparedStep,
         nested_engine: &Arc<SessionEngine>,
         shell_jobs: &TaskTracker,
+        span: Option<(Arc<ToolReservation>, FileCapture)>,
         cancel: &CancellationToken,
     ) -> Result<CallProgress<'a>, CoreError> {
         let tc = &mut call;
@@ -1625,6 +1741,9 @@ impl TurnToolGate<'_> {
         let staged_guard = engine.open_staged_events(session, tc.call);
         let started = std::time::Instant::now();
         let mut file_capture = FileCapture::default();
+        let mut ran_shell = None;
+        let mut bash_capture = None;
+        let mut shared_shell = false;
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let mut ends_turn = false;
         let nested_overload = Arc::new(AtomicBool::new(false));
@@ -1786,15 +1905,15 @@ impl TurnToolGate<'_> {
                                         }
                                     }
                                 }
-                                if !StreamGovernor::orchestrates(resolved) {
+                                if let Some((held, _)) = &span {
+                                    reservation = Some(held.clone());
+                                } else if !StreamGovernor::orchestrates(resolved) {
                                     match tool_reservation::WORKSPACE
                                         .reserve(
                                             cancel,
                                             || {
                                                 Footprint::new(
-                                                    call_effects(
-                                                        engine, binding, resolved, &tc.input,
-                                                    ),
+                                                    call_effects(binding, resolved, &tc.input),
                                                     resolved.tool.name(),
                                                     &tc.input,
                                                     binding.workdir(),
@@ -1815,12 +1934,36 @@ impl TurnToolGate<'_> {
                                     }
                                 }
                                 let cap_t = hya_proto::bench::phase::start();
-                                let capture = Box::pin(FileCapture::full(
-                                    resolved.tool.name(),
-                                    &tc.input,
-                                    binding.workdir(),
-                                ))
-                                .await;
+                                let name = resolved.tool.name();
+                                let shell = matches!(name, "bash" | "shell");
+                                let exclusive_shell = shell
+                                    && effects.as_ref().map_or_else(
+                                        || {
+                                            call_effects(binding, resolved, &tc.input).exclusivity
+                                                == Exclusivity::Exclusive
+                                        },
+                                        |effects| effects.exclusivity == Exclusivity::Exclusive,
+                                    );
+                                let clean_span = if let Some((_, prior)) = &span {
+                                    prior.shell_unchanged(&engine.workspace_watches).await
+                                } else {
+                                    false
+                                };
+                                let capture = if clean_span {
+                                    span.as_ref()
+                                        .map(|(_, prior)| prior.clone())
+                                        .unwrap_or_default()
+                                } else if shell && !exclusive_shell {
+                                    FileCapture::default()
+                                } else {
+                                    Box::pin(FileCapture::full_watched(
+                                        name,
+                                        &tc.input,
+                                        binding.workdir(),
+                                        &engine.workspace_watches,
+                                    ))
+                                    .await
+                                };
                                 hya_proto::bench::phase::end(
                                     hya_proto::bench::phase::FILE_CAPTURE,
                                     cap_t,
@@ -1852,7 +1995,17 @@ impl TurnToolGate<'_> {
                                             ) = engine
                                                 .stream_governor
                                                 .leaf(resolved, session, depth)?;
-                                            file_capture = capture;
+                                            if exclusive_shell && name == "bash" {
+                                                ran_shell = shell_cwd(binding.workdir(), &tc.input);
+                                                shared_shell = clean_span;
+                                                bash_capture = Some(BashCapture::new(
+                                                    nested_engine.clone(), session, message, tc.call,
+                                                    actor_claim.copied(), binding.workdir().to_path_buf(),
+                                                    capture, reservation.clone(), ctx.cancel.clone(),
+                                                ));
+                                            } else {
+                                                file_capture = capture;
+                                            }
                                             ran_mutating_tool = resolved.permission
                                                 != hya_tool::ToolPermission::ReadOnly
                                                 || effects.as_ref().is_some_and(|effects| {
@@ -1866,16 +2019,17 @@ impl TurnToolGate<'_> {
                                                 ) = Arc::downgrade(held);
                                             }
                                             let exec_t = hya_proto::bench::phase::start();
-                                            let result = staged_guard
-                                                .scope(execute_body(
-                                                    permission,
-                                                    resolved,
-                                                    &ctx,
-                                                    std::mem::take(&mut tc.input),
-                                                    reservation.as_ref(),
-                                                    shell_jobs,
-                                                ))
-                                                .await;
+                                            let body = staged_guard.scope(execute_body(
+                                                permission, resolved, &ctx, std::mem::take(&mut tc.input),
+                                                reservation.as_ref(), shell_jobs,
+                                            ));
+                                            let result = if let Some(capture) = &bash_capture {
+                                                hya_core::kernel::tools::process_group::track_capture_job(
+                                                    capture.jobs.clone(), body,
+                                                ).await
+                                            } else {
+                                                body.await
+                                            };
                                             leaf.lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                 .take();
@@ -1974,21 +2128,10 @@ impl TurnToolGate<'_> {
             } else {
                 None
             };
-        let file_capture = if after_hooks.is_some() || file_capture.may_capture_blobs() {
-            CompletionCapture::Before(file_capture)
+        let file_capture = if let Some(capture) = bash_capture {
+            CompletionCapture::Bash(capture, Some(tc.call))
         } else {
-            let cap_t = hya_proto::bench::phase::start();
-            let captured = Box::pin(file_capture.finish(
-                &engine.store,
-                session,
-                message,
-                tc.call,
-                result.as_ref().ok(),
-                (&engine.workspace_watches, binding.workdir()),
-            ))
-            .await?;
-            hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
-            CompletionCapture::Finished(captured)
+            CompletionCapture::Before(file_capture, Some(tc.call))
         };
         let stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
         let after_hooks = after_hooks.cloned();
@@ -2006,6 +2149,8 @@ impl TurnToolGate<'_> {
                 effect,
                 parallel_replacement,
                 file_capture,
+                shell_cwd: ran_shell,
+                shared_shell,
                 artifact_guard,
                 staged_guard,
                 stamps_by_path,
@@ -2040,7 +2185,7 @@ impl TurnToolGate<'_> {
         };
         let mut outcome = (false, None);
         let mut failure = None;
-        let mut budget = BlobBudget::default();
+        let mut capture_wave = CaptureWave::default();
         for call in calls {
             // After-hooks can consult the committed watermark for notices.
             // Publish a staged prefix before running another such hook.
@@ -2051,7 +2196,7 @@ impl TurnToolGate<'_> {
                     .publish(engine, actor_claim, session, completion, cancel)
                     .await?;
                 completion = engine.lock_tool_completion(session, cancel).await?;
-                budget = BlobBudget::default();
+                capture_wave = CaptureWave::default();
             }
             let mut receipt = match call {
                 CompletedCall::Blocked(tc, reason) => {
@@ -2072,6 +2217,7 @@ impl TurnToolGate<'_> {
                         on_committed: None,
                         outcome: (false, Some(message_text)),
                         failure: None,
+                        bash_capture: None,
                         reservation: None,
                     }
                 }
@@ -2088,7 +2234,7 @@ impl TurnToolGate<'_> {
                         *call,
                         audit.as_deref_mut(),
                         cancel,
-                        &mut budget,
+                        &mut capture_wave,
                     )
                     .await?
                 }
@@ -2097,6 +2243,9 @@ impl TurnToolGate<'_> {
             for staged in receipt.staged {
                 receipt.batch.staged.push(staged.event);
                 batch.callbacks.extend(staged.on_commit);
+            }
+            if let Some(capture) = receipt.bash_capture {
+                batch.callbacks.push(Box::new(move || capture.disarm()));
             }
             batch.artifacts.extend(receipt.on_committed);
             batch.reservations.extend(receipt.reservation);
@@ -2147,6 +2296,8 @@ impl TurnToolGate<'_> {
             effect,
             parallel_replacement,
             file_capture,
+            shell_cwd: _,
+            shared_shell: _,
             mut artifact_guard,
             staged_guard,
             mut stamps_by_path,
@@ -2156,7 +2307,7 @@ impl TurnToolGate<'_> {
         }: RanCall<'_>,
         audit: Option<&mut BatchAudit>,
         cancel: &CancellationToken,
-        budget: &mut BlobBudget,
+        capture_wave: &mut CaptureWave,
     ) -> Result<CallReceipt, CoreError> {
         let mut own_audit = None;
         let mut final_authorization = None;
@@ -2225,18 +2376,31 @@ impl TurnToolGate<'_> {
             _ => parallel_replacement,
         };
         let staged_eligible = result.is_ok();
+        let mut bash_capture = None;
         let (blobs, changed, stamps) = match file_capture {
-            CompletionCapture::Finished(captured) => captured,
-            CompletionCapture::Before(before) => {
+            CompletionCapture::Bash(capture, call) => {
                 let cap_t = hya_proto::bench::phase::start();
-                let captured = Box::pin(before.finish_in_batch(
+                capture_wave.checkpoint = None;
+                let captured = capture.snapshot(call, &mut capture_wave.budget).await?;
+                hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
+                bash_capture = Some(capture);
+                captured
+            }
+            CompletionCapture::Before(before, call) => {
+                let cap_t = hya_proto::bench::phase::start();
+                // Ordered after-hooks run between receipts and can touch the workspace.
+                if after_hooks.is_some() {
+                    capture_wave.checkpoint = None;
+                }
+                let captured = Box::pin(before.finish_in_wave(
                     &engine.store,
                     session,
                     message,
-                    tc.call,
+                    call,
                     result.as_ref().ok(),
                     (&engine.workspace_watches, binding.workdir()),
-                    budget,
+                    &mut capture_wave.budget,
+                    &mut capture_wave.checkpoint,
                 ))
                 .await?;
                 hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
@@ -2261,6 +2425,7 @@ impl TurnToolGate<'_> {
                 on_committed: None,
                 outcome: (false, None),
                 failure: Some(CoreError::Cancelled),
+                bash_capture,
                 reservation,
             });
         }
@@ -2367,6 +2532,7 @@ impl TurnToolGate<'_> {
             on_committed,
             outcome: (tool_succeeded, error_text),
             failure: cleanup_error,
+            bash_capture,
             reservation,
         })
     }
@@ -2389,6 +2555,13 @@ async fn drive_while<T, O>(
     }
 }
 
+fn shell_cwd(workdir: &Path, input: &serde_json::Value) -> Option<PathBuf> {
+    let cwd = input["cwd"]
+        .as_str()
+        .map(|path| hya_tool::path::resolve_file(workdir, path));
+    cwd.as_deref().unwrap_or(workdir).canonicalize().ok()
+}
+
 fn schedule_conflict(left: Option<&ToolCallEffects>, right: Option<&ToolCallEffects>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => left.conflicts_with(right),
@@ -2399,15 +2572,12 @@ fn schedule_conflict(left: Option<&ToolCallEffects>, right: Option<&ToolCallEffe
 }
 
 pub(crate) fn call_effects(
-    engine: &SessionEngine,
     binding: &TurnBinding,
     resolved: &ResolvedTool,
     input: &serde_json::Value,
 ) -> ToolCallEffects {
     let mut effects = resolved.call_effects(input, binding.workdir());
-    if resolved.tool.ends_turn()
-        || (effects.effect_class == EffectClass::WorkspaceWrite && !engine.post_write.is_empty())
-    {
+    if resolved.tool.ends_turn() {
         effects.exclusivity = Exclusivity::Exclusive;
     }
     effects

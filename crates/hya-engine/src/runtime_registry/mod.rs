@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use hya_bundle::{BundleCatalog, BundleError, ExportKind, HandoffPolicy, ResourceView};
 
 use crate::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
-use crate::catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
+use crate::catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay, ScopePin, cache::ScopeCache};
 use crate::hooks::HookChain;
 use hya_proto::{ConfigGeneration, ModelRef, ToolName, ToolSchema};
 use hya_provider::ReasoningEffort;
@@ -102,6 +102,7 @@ pub struct RuntimeRegistry {
     /// Published scope overlays and their composed snapshots. Locked only
     /// while `publication` is held.
     scopes: Mutex<HashMap<ScopeKey, ScopeEntry>>,
+    pub(crate) scope_cache: Arc<ScopeCache>,
     agent_model_preferences: AgentModelPreferences,
     agent_model_configuration: AgentModelConfigurations,
     /// `agents.<id>.reasoning` from the user's configuration files (stable
@@ -112,7 +113,7 @@ pub struct RuntimeRegistry {
     pure_skills: bool,
     discover_skills: SharedSkillDiscover,
     builtin_skills: Arc<dyn Fn() -> Vec<SkillCatalogEntry> + Send + Sync>,
-    session_sources: Mutex<HashMap<hya_proto::SessionId, SessionSources>>,
+    session_sources: Mutex<SessionSourceCache>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
     /// Native URI schemes the engine's `read` resolves (scheme → description).
@@ -122,9 +123,26 @@ pub struct RuntimeRegistry {
     known_bundle_tools: RwLock<Arc<BTreeSet<String>>>,
 }
 
+#[derive(Default)]
+struct SessionSourceCache {
+    entries: HashMap<hya_proto::SessionId, SessionSources>,
+    by_scope: HashMap<ScopeKey, BTreeSet<hya_proto::SessionId>>,
+}
+
+impl SessionSourceCache {
+    fn remove_member(&mut self, scope: ScopeKey, session: hya_proto::SessionId) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.by_scope.entry(scope) {
+            entry.get_mut().remove(&session);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+}
+
 struct SessionSources {
     sources: Vec<RuntimeSource>,
-    composed: Option<(ConfigGeneration, Arc<RuntimeSnapshot>)>,
+    composed: Option<(ConfigGeneration, ScopeKey, Arc<RuntimeSnapshot>)>,
 }
 
 /// One published scope overlay and its composed snapshot.
@@ -139,7 +157,6 @@ struct ScopeEntry {
     /// generation makes the next scoped bind recompose.
     base_generation: ConfigGeneration,
     snapshot: Option<Arc<RuntimeSnapshot>>,
-    last_binding: Weak<RuntimeSnapshot>,
 }
 
 /// Generation-tagged view of all effective sources.
@@ -207,10 +224,12 @@ impl RuntimeRegistry {
             .session_sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sources.is_empty() {
-            entries.remove(&session);
-        } else {
-            entries.insert(
+        let old = entries.entries.remove(&session);
+        if let Some((_, scope, _)) = old.as_ref().and_then(|entry| entry.composed.as_ref()) {
+            entries.remove_member(scope.clone(), session);
+        }
+        if !sources.is_empty() {
+            entries.entries.insert(
                 session,
                 SessionSources {
                     sources,
@@ -219,6 +238,8 @@ impl RuntimeRegistry {
             );
         }
         self.invalidate_bindings();
+        drop(entries);
+        drop(old);
     }
 
     pub(crate) fn bind_session_sources(
@@ -230,12 +251,14 @@ impl RuntimeRegistry {
             .session_sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = entries.get_mut(&session) else {
+        let Some(entry) = entries.entries.get_mut(&session) else {
             return Ok(binding);
         };
         let base = binding.snapshot.generation;
-        if let Some((generation, snapshot)) = &entry.composed
+        let scope = binding.scope().key();
+        if let Some((generation, cached_scope, snapshot)) = &entry.composed
             && *generation == base
+            && *cached_scope == scope
         {
             binding.snapshot = Arc::clone(snapshot);
             return Ok(binding);
@@ -253,7 +276,17 @@ impl RuntimeRegistry {
             binding.snapshot.basic_tools.clone(),
             Arc::clone(&self.native_bundle_apis),
         ));
-        entry.composed = Some((base, Arc::clone(&binding.snapshot)));
+        let previous = entry
+            .composed
+            .replace((base, scope.clone(), Arc::clone(&binding.snapshot)));
+        if let Some((_, previous_scope, _)) = &previous
+            && *previous_scope != scope
+        {
+            entries.remove_member(previous_scope.clone(), session);
+        }
+        entries.by_scope.entry(scope).or_default().insert(session);
+        drop(entries);
+        drop(previous);
         Ok(binding)
     }
 
@@ -334,6 +367,7 @@ impl RuntimeRegistry {
             binding_revision: AtomicU64::new(0),
             plugin_hook_generation: AtomicU64::new(ConfigGeneration::INITIAL.get()),
             scopes: Mutex::new(HashMap::new()),
+            scope_cache: Arc::default(),
             active: RwLock::new(Arc::new(RuntimeSnapshot {
                 generation: ConfigGeneration::INITIAL,
                 catalog,
@@ -419,7 +453,7 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        self.bind_for_engine(scope, workdir, false)
+        self.bind_for_engine(scope, workdir, false, self.pin_catalog_scope(scope.key()))
     }
 
     /// [`Self::bind_scoped`] with caller-supplied skill discovery for
@@ -435,7 +469,13 @@ impl RuntimeRegistry {
         workdir: &Path,
         discover: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        self.bind_scoped_inner(scope, workdir, false, Some(discover))
+        self.bind_scoped_inner(
+            scope,
+            workdir,
+            false,
+            Some(discover),
+            self.pin_catalog_scope(scope.key()),
+        )
     }
 
     pub(crate) fn bind_for_engine(
@@ -443,12 +483,14 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         workdir: &Path,
         managed: bool,
+        pin: Option<ScopePin>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
         self.bind_scoped_inner(
             scope,
             workdir,
             managed,
             None::<fn() -> Vec<SkillCatalogEntry>>,
+            pin,
         )
     }
 
@@ -458,6 +500,7 @@ impl RuntimeRegistry {
         workdir: &Path,
         managed: bool,
         discover: Option<impl FnOnce() -> Vec<SkillCatalogEntry>>,
+        pin: Option<ScopePin>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
         let supplied = if self.pure_skills {
             Some((self.builtin_skills)())
@@ -557,7 +600,6 @@ impl RuntimeRegistry {
                             entry.inherits_base_catalog,
                             &key,
                         )?;
-                        entry.last_binding = Arc::downgrade(&composed);
                         replaced = entry.snapshot.replace(Arc::clone(&composed));
                         entry.base_generation = base.generation;
                         composed
@@ -608,6 +650,7 @@ impl RuntimeRegistry {
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 ),
                 resource_selections: Default::default(),
+                scope_pin: pin,
             }),
         })
     }
@@ -681,7 +724,6 @@ impl RuntimeRegistry {
             overlay: Arc::new(overlay),
             inherits_base_catalog,
             base_generation: base.generation,
-            last_binding: Arc::downgrade(&snapshot),
             snapshot: Some(snapshot),
         };
         let previous = self
@@ -699,6 +741,10 @@ impl RuntimeRegistry {
     /// the base; existing bindings keep their snapshot (and its source
     /// owners) until they drop.
     pub fn drop_scope(&self, key: &ScopeKey) {
+        drop(self.detach_scope(key));
+    }
+
+    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> impl Send + use<> {
         let _publication = self
             .publication
             .lock()
@@ -712,7 +758,19 @@ impl RuntimeRegistry {
             self.invalidate_bindings();
         }
         drop(_publication);
-        drop(removed);
+        let mut cache = self
+            .session_sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retired = cache
+            .by_scope
+            .remove(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|session| cache.entries.get_mut(&session)?.composed.take())
+            .collect::<Vec<_>>();
+        drop(cache);
+        (removed, retired)
     }
 
     /// The published overlay of scope `key`, if any.
@@ -725,21 +783,15 @@ impl RuntimeRegistry {
             .map(|entry| Arc::clone(&entry.overlay))
     }
 
-    /// Whether a live [`TurnBinding`] still retains the composed snapshot
-    /// of scope `key` (a turn of that scope is in flight). `false` when the
-    /// scope has no overlay.
+    /// Keep a scope resident for scoped background work or across refresh and
+    /// binding. Global work has no scope overlay to protect.
     #[must_use]
-    pub fn scope_in_use(&self, key: &ScopeKey) -> bool {
-        self.scopes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .is_some_and(|entry| {
-                entry.snapshot.as_ref().map_or_else(
-                    || entry.last_binding.strong_count() > 0,
-                    |snapshot| Arc::strong_count(snapshot) > 1,
-                )
-            })
+    pub fn pin_catalog_scope(&self, key: ScopeKey) -> Option<ScopePin> {
+        if key == ScopeKey::Global {
+            return None;
+        }
+        let admission = self.scope_cache.admit();
+        self.scope_cache.pin(key, &admission)
     }
 
     /// Keys of every published scope overlay, sorted.
@@ -925,11 +977,20 @@ impl RuntimeRegistry {
         handlers: Vec<Arc<dyn hya_runtime_abi::NativeBundleApiHandler>>,
     ) -> Result<(), crate::BundleApiError> {
         let apis = crate::bundle_apis::SourceApis::from_native_handlers(bundle_id, handlers)?;
+        self.register_native_api_source(bundle_id, apis);
+        Ok(())
+    }
+
+    /// Publish a checked native API source for the bundle's active scopes.
+    pub fn register_native_api_source(
+        &self,
+        bundle_id: &str,
+        apis: crate::bundle_apis::SourceApis,
+    ) {
         self.native_bundle_apis
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(bundle_id.to_string(), apis);
-        Ok(())
     }
 
     /// The API endpoints `bundle_id` serves in the live generation.

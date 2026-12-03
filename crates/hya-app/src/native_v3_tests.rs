@@ -1,0 +1,1551 @@
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, Weak};
+use std::time::Duration;
+
+use hya_bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
+use hya_engine::{
+    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry,
+    SessionEngine,
+};
+use hya_native_v3_wire::{
+    dispatch::host::*,
+    ffi::*,
+    rpc::{CallError, Encoded, Method, WireMessage},
+    wire::{host as h, stream},
+};
+use hya_proto::{AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_runtime_abi::{
+    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
+};
+use hya_store::SessionStore;
+use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use serde_json::json;
+
+use super::*;
+use hya_tool_loader::Attachment;
+
+const ID: &str = "test/host-peer";
+const ACTOR: &str = "test/requester";
+const FENCE: &str = "hya.session.turn_fence";
+
+fn prepared() -> &'static PreparedCatalog {
+    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let path = std::env::current_exe().unwrap().ancestors()
+            .map(|path| path.join(format!("examples/{}test_v3_host_peer{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)))
+            .find(|path| path.is_file()).unwrap();
+        let library = std::fs::read(path).unwrap();
+        hya_bundle_prepare::prepare_package(BundleSource::new("test-host-peer", vec![
+            SourceFile::new("bundle.yaml", br#"kind: Bundle
+schema_version: 2
+identity: { id: test/host-peer, version: 1.0.0, publisher: test }
+runtime:
+  kind: native
+  abi_version: 3
+  library: native/libhost-peer.so
+  capabilities: [apis]
+default_agent: build
+agents:
+  - path: agents/build.md
+  - path: agents/worker.md
+"#.as_slice()),
+            SourceFile::new("native/libhost-peer.so", library),
+            SourceFile::new("agents/build.md", b"---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse the tools available.\n".as_slice()),
+            SourceFile::new("agents/worker.md", b"---\nid: worker\nrole: subagent\n---\nHandle the delegated task.\n".as_slice()),
+        ])).unwrap()
+    })
+}
+
+struct Fixture {
+    loaded: LoadedV3,
+    host: Arc<AppHostRuntime>,
+    engine: Arc<SessionEngine>,
+    _dir: tempfile::TempDir,
+    root: SessionId,
+    project: ProjectId,
+}
+
+impl Fixture {
+    async fn new(scripts: Vec<Vec<FakeStep>>, hook: Option<Arc<StageHook>>) -> Self {
+        Self::with_sidecars(scripts, hook, None).await
+    }
+
+    async fn with_sidecars(
+        scripts: Vec<Vec<FakeStep>>,
+        hook: Option<Arc<StageHook>>,
+        sidecars: Option<Arc<SidecarCounts>>,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().to_str().unwrap().to_string();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "schema_version = 3\ndefault_model = 'fake'\n").unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "fixture").unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let project = store
+            .create_project("fixture", std::slice::from_ref(&workdir))
+            .await
+            .unwrap()
+            .id;
+        let router =
+            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts))));
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = Arc::new(AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            config,
+            router.clone(),
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        ));
+        host.declare_hook_points(ID, &["probe".into()]);
+        let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
+        let runtime = Arc::new(RuntimeRegistry::new(
+            hya_core::kernel::tools::standard_registry(),
+            Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
+        ));
+        let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+            Action::Read,
+            "*",
+            Mode::Allow,
+        )]))
+        .0;
+        let mut engine =
+            SessionEngine::new(store, router, runtime, permission, EventBus::default())
+                .with_fenced_sidecars(host.fenced_sidecars.clone());
+        if let Some(sidecars) = sidecars {
+            engine = engine.with_sidecar_environment(Arc::new(CounterEnvironment(sidecars)));
+        }
+        let hook = hook.unwrap_or_default();
+        engine = engine.with_hooks(hook.clone());
+        let engine = Arc::new(engine);
+        host.attach_engine(&engine);
+        let root = engine
+            .create(CreateSession {
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir,
+                project: Some(project),
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let bundle = &prepared().bundles()[0];
+        let loaded = super::load(bundle, Some(&host)).unwrap();
+        let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
+        engine
+            .runtime_registry()
+            .register_native_api_source(ID, hya_engine::SourceApis::from_provider(apis, provider));
+        hook.peer
+            .set((Arc::downgrade(&engine), loaded.client()))
+            .ok()
+            .unwrap();
+        Self {
+            host,
+            engine,
+            loaded,
+            _dir: dir,
+            root,
+            project,
+        }
+    }
+
+    fn session(&self) -> String {
+        self.root.to_string()
+    }
+
+    fn foreign_peer(&self) -> LoadedV3 {
+        // This fixture binary uses one manifest identity. The trusted test host
+        // binds this separate loader generation to another caller identity.
+        hya_tool_loader::load_bundle_v3_with_host(
+            &prepared().bundles()[0],
+            hya_tool_loader::runtime_host_rpc(ACTOR, self.host.clone(), Some(self.host.clone())),
+        )
+        .unwrap()
+    }
+
+    async fn rpc<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        input: I,
+    ) -> Packet<O, Attachment> {
+        unary(
+            &self.loaded.client(),
+            method,
+            Packet::new(input),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+fn options(interface_id: u32, method_id: u32, encoding: u32) -> CallOptions {
+    CallOptions {
+        interface_id,
+        method_id,
+        encoding,
+        deadline_mono_ns: 0,
+        budget_ns: 0,
+        context_token: 0,
+    }
+}
+
+async fn unary<I: WireMessage, O: WireMessage>(
+    peer: &V3Client,
+    method: Method<I, O>,
+    input: Packet<I, Attachment>,
+    encoding: u32,
+) -> Result<Packet<O, Attachment>, CallError> {
+    relay(
+        peer,
+        701,
+        (method.id.interface << 16) | method.id.method,
+        input,
+        encoding,
+    )
+    .await
+}
+
+async fn relay<I: WireMessage, O: WireMessage>(
+    peer: &V3Client,
+    interface: u32,
+    method: u32,
+    input: Packet<I, Attachment>,
+    encoding: u32,
+) -> Result<Packet<O, Attachment>, CallError> {
+    let running = peer.invoke(
+        options(interface, method, encoding),
+        input.encode(encoding)?,
+        None,
+    )?;
+    let reply: Result<Encoded<Attachment>, CallError> =
+        tokio::time::timeout(Duration::from_secs(15), running.wait())
+            .await
+            .unwrap()
+            .into();
+    let reply = reply?;
+    assert!(reply.message.len() <= hya_tool_loader::HOST_MESSAGE_BYTES);
+    reply.decode(encoding)
+}
+
+fn json_body<M>(
+    message: M,
+    make_ref: impl FnOnce(&mut M, w::AttachmentRef),
+    value: Value,
+) -> Packet<M, Attachment> {
+    let mut packet = Packet::new(message);
+    let body = packet
+        .attach(Attachment::Bytes {
+            media: MEDIA_JSON,
+            data: serde_json::to_vec(&value).unwrap(),
+        })
+        .unwrap();
+    make_ref(&mut packet.message, body);
+    packet
+}
+
+fn bytes(attachment: &Attachment) -> &[u8] {
+    match attachment {
+        Attachment::Bytes { data, .. } => data,
+        Attachment::Slab(slab) => slab.bytes(),
+    }
+}
+
+#[tokio::test]
+async fn session_store_ranges_masks_observation_and_project_changes() {
+    let f = Fixture::new(Vec::new(), None).await;
+    let session = f.session();
+    let key = w::SessionRef {
+        session: session.clone(),
+    };
+    assert!(
+        f.rpc(session_store::SESSION_EXISTS, key.clone())
+            .await
+            .message
+            .exists
+    );
+    assert!(
+        f.rpc(session_store::RUNTIME_OWNER_ID, w::Empty {})
+            .await
+            .message
+            .owner_run_id
+            .is_some()
+    );
+    let client = f.loaded.client();
+    let events = vec![
+        w::event::Payload::SessionTitled(w::SessionTitled {
+            title: "renamed".into(),
+        }),
+        w::event::Payload::UsageRecorded(w::UsageRecorded {
+            model: Some(w::ModelRef {
+                model: "fake".into(),
+                ..Default::default()
+            }),
+            purpose: w::UsagePurpose::Title as i32,
+            tokens: Some(w::TokenUsage {
+                input: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    ];
+    let appended = f
+        .rpc(
+            session_store::APPEND_EVENTS,
+            h::AppendEventsRequest {
+                session: session.clone(),
+                events: events
+                    .into_iter()
+                    .map(|payload| w::Event {
+                        payload: Some(payload),
+                    })
+                    .collect(),
+                fence: None,
+            },
+        )
+        .await;
+    assert_eq!(appended.message.envelopes.len(), 2);
+    assert_eq!(
+        f.rpc(session_store::SESSION_METADATA, key)
+            .await
+            .message
+            .metadata
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("renamed")
+    );
+    let extension = unary(
+        &client,
+        session_store::APPEND_EXTENSION_EVENT,
+        json_body(
+            h::AppendExtensionEventRequest {
+                session: session.clone(),
+                bundle: ID.into(),
+                kind: "probe".into(),
+                ..Default::default()
+            },
+            |req, reference| req.payload = Some(reference),
+            json!({"visible":7}),
+        ),
+        ENCODING_PROTOJSON,
+    )
+    .await
+    .unwrap();
+    let seq = extension.message.envelope.unwrap().seq;
+    let missing_extension = f
+        .rpc(
+            session_store::READ_EXTENSION_STATE,
+            h::ReadExtensionStateRequest {
+                session: session.clone(),
+                bundle: "test/absent".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(missing_extension.message.value.is_none());
+    assert_eq!(missing_extension.message.revision, seq);
+    let found = f
+        .rpc(
+            session_store::FIND_SESSIONS_WITH_EXTENSION,
+            h::FindSessionsWithExtensionRequest {
+                bundle: ID.into(),
+                kind: "probe".into(),
+                page: None,
+            },
+        )
+        .await;
+    assert_eq!(found.message.sessions, std::slice::from_ref(&session));
+    let roots = f
+        .rpc(session_store::ALLOWED_WORKSPACE_ROOTS, w::Empty {})
+        .await;
+    assert!(
+        roots
+            .message
+            .roots
+            .iter()
+            .any(|root| root == f._dir.path().to_str().unwrap().as_bytes())
+    );
+    let file = f
+        ._dir
+        .path()
+        .join("created.txt")
+        .to_string_lossy()
+        .into_owned();
+    f.engine
+        .store()
+        .append_event(
+            f.root,
+            &Event::FilesChanged {
+                session: f.root,
+                message: hya_proto::MessageId::new(),
+                call: None,
+                files: vec![hya_proto::revert::FileChange {
+                    path: file.clone(),
+                    before: hya_proto::revert::FileState::Absent,
+                    observed: false,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let query = h::ProjectChangesRequest {
+        project: f.project.to_string(),
+        since_millis: 0,
+        limit: 1,
+        ..Default::default()
+    };
+    let change = f.rpc(session_store::PROJECT_CHANGES, query.clone()).await;
+    assert_eq!(change.message.sessions[0].session, session);
+    assert_eq!(change.message.files[0].path, file.as_bytes());
+    assert!(change.message.files[0].created);
+    let excluded = f
+        .rpc(
+            session_store::PROJECT_CHANGES,
+            h::ProjectChangesRequest {
+                exclude_session: Some(session.clone()),
+                ..query
+            },
+        )
+        .await;
+    assert!(excluded.message.files.is_empty());
+    assert!(excluded.message.sessions.is_empty());
+    let range = |after| h::ReadEventsRequest {
+        session: session.clone(),
+        range: Some(w::SequenceRange {
+            after,
+            through: Some(seq),
+            limit: 1,
+        }),
+    };
+    let mut after = None;
+    loop {
+        let page = f
+            .rpc(session_store::READ_EVENTS, range(after))
+            .await
+            .message;
+        assert_eq!(page.envelopes.len(), 1);
+        assert!(page.envelopes[0].seq > after.unwrap_or(0));
+        after = page.next_after;
+        if after.is_none() {
+            assert_eq!(page.envelopes[0].seq, seq);
+            break;
+        }
+    }
+    let big = "é".repeat(70_000);
+    let message = f
+        .engine
+        .admit_user_prompt(f.root, big.clone())
+        .await
+        .unwrap();
+    f.engine
+        .admit_user_prompt(f.root, "small".into())
+        .await
+        .unwrap();
+    let read = |cursor: Vec<u8>| h::ReadProjectionRequest {
+        session: session.clone(),
+        page: Some(w::Page { cursor, limit: 1 }),
+        field_mask: Some(w::FieldMask {
+            paths: vec!["messages".into(), "extensions".into()],
+        }),
+        ..Default::default()
+    };
+    let page = unary(
+        &client,
+        session_store::READ_PROJECTION,
+        Packet::new(read(Vec::new())),
+        ENCODING_PROTOJSON,
+    )
+    .await
+    .unwrap();
+    let projection = page.message.projection.as_ref().unwrap();
+    assert!(projection.session.is_none());
+    assert_eq!(projection.extensions[0].bundle, ID);
+    let row = projection.messages[0].message.as_ref().unwrap();
+    assert_eq!(row.message_id, message.to_string());
+    let Some(w::message_part::Content::TextBody(body)) = &row.parts[0].content else {
+        panic!("expected attachment");
+    };
+    assert_eq!(bytes(page.attachment(body).unwrap()), big.as_bytes());
+    let next = projection.next_cursor.clone();
+    let page2 = f
+        .rpc(session_store::READ_PROJECTION, read(next.clone()))
+        .await
+        .message
+        .projection
+        .unwrap();
+    assert!(page2.next_cursor.is_empty());
+    assert_eq!(page2.messages.len(), 1);
+    f.engine
+        .admit_user_prompt(f.root, "changed".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        unary(
+            &client,
+            session_store::READ_PROJECTION,
+            Packet::new(read(next)),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unary(
+            &client,
+            session_store::SESSION_EXISTS,
+            Packet::new(w::SessionRef {
+                session: "x".repeat(hya_tool_loader::HOST_MESSAGE_BYTES)
+            }),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_RESOURCE_EXHAUSTED
+    );
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn storage_cas_transient_stream_and_fence_holder() {
+    let f = Fixture::new(Vec::new(), None).await;
+    let client = f.loaded.client();
+    let foreign = f.foreign_peer();
+    let key = h::TransientStateKey {
+        bundle: ID.into(),
+        session: f.session(),
+        key: "value".into(),
+    };
+    unary(
+        &client,
+        bundle_storage::SET_TRANSIENT_STATE,
+        json_body(
+            h::SetTransientStateRequest {
+                key: Some(key.clone()),
+                value: None,
+            },
+            |msg, r| msg.value = Some(r),
+            json!("present"),
+        ),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    let result = f
+        .rpc(bundle_storage::GET_TRANSIENT_STATE, key.clone())
+        .await;
+    assert_eq!(
+        bytes(
+            result
+                .attachment(result.message.value.as_ref().unwrap())
+                .unwrap()
+        ),
+        b"\"present\""
+    );
+    let state: Packet<stream::TransientState, _> =
+        relay(&client, 702, 1, Packet::new(key.clone()), ENCODING_PROTOBUF)
+            .await
+            .unwrap();
+    assert_eq!(state.message.key, "value");
+    assert_eq!(
+        unary(
+            &foreign.client(),
+            bundle_storage::SET_TRANSIENT_STATE,
+            Packet::new(h::SetTransientStateRequest {
+                key: Some(key),
+                value: None
+            }),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+
+    let key = h::StateKey {
+        bundle: ID.into(),
+        scope: "session".into(),
+        key: f.session(),
+    };
+    let put = |expected_version| {
+        json_body(
+            h::PutStateRequest {
+                key: Some(key.clone()),
+                expected_version,
+                value: None,
+            },
+            |msg, r| msg.value = Some(r),
+            json!({"value":true}),
+        )
+    };
+    let first = unary(
+        &client,
+        bundle_storage::PUT_STATE,
+        put(None),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap()
+    .message
+    .entry
+    .unwrap();
+    assert_eq!(
+        f.rpc(bundle_storage::GET_STATE, key.clone())
+            .await
+            .message
+            .entry
+            .unwrap()
+            .version,
+        first.version
+    );
+    assert_eq!(
+        unary(
+            &client,
+            bundle_storage::PUT_STATE,
+            put(Some(first.version + 10)),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_ABORTED
+    );
+    assert_eq!(
+        unary(
+            &foreign.client(),
+            bundle_storage::PUT_STATE,
+            put(None),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+
+    let owner = OwnerRunId::new().as_uuid().to_string();
+    let claim = |holder| {
+        json_body(
+            h::ClaimRequest {
+                bundle: FENCE.into(),
+                resource_key: f.session(),
+                owner_id: owner.clone(),
+                ttl_millis: 60_000,
+                metadata: None,
+            },
+            |msg, r| msg.metadata = Some(r),
+            json!({"holder":holder}),
+        )
+    };
+    assert_eq!(
+        unary(
+            &client,
+            bundle_storage::ACQUIRE_CLAIM,
+            claim(ACTOR),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    let lease = unary(
+        &client,
+        bundle_storage::ACQUIRE_CLAIM,
+        claim(ID),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    let renew = |label| {
+        json_body(
+            h::RenewClaimRequest {
+                lease: Some(lease.message.clone()),
+                ttl_millis: 60_000,
+            },
+            |msg, r| msg.lease.as_mut().unwrap().metadata = Some(r),
+            json!({"holder":label}),
+        )
+    };
+    assert_eq!(
+        unary(
+            &client,
+            bundle_storage::RENEW_CLAIM,
+            renew(ID),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap()
+        .message
+        .epoch,
+        lease.message.epoch
+    );
+    assert_eq!(
+        unary(
+            &foreign.client(),
+            bundle_storage::RENEW_CLAIM,
+            renew(ACTOR),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    let read = h::ReadClaimRequest {
+        bundle: FENCE.into(),
+        resource_key: f.session(),
+    };
+    assert!(
+        f.rpc(bundle_storage::READ_CLAIM, read.clone())
+            .await
+            .message
+            .lease
+            .is_some()
+    );
+    assert_eq!(
+        f.rpc(
+            bundle_storage::LIST_CLAIMS,
+            h::ListClaimsRequest {
+                bundle: FENCE.into(),
+                page: None
+            }
+        )
+        .await
+        .message
+        .leases
+        .len(),
+        1
+    );
+    f.rpc(
+        turn_runner::STOP_FENCED_SIDECAR,
+        w::SessionFence {
+            session: f.session(),
+            holder_bundle: ID.into(),
+            owner_run_id: owner,
+            epoch: lease.message.epoch,
+            ..Default::default()
+        },
+    )
+    .await;
+    let forged = json_body(
+        lease.message.clone(),
+        |msg, r| msg.metadata = Some(r),
+        json!({"holder": ACTOR}),
+    );
+    assert_eq!(
+        unary(
+            &foreign.client(),
+            bundle_storage::RELEASE_CLAIM,
+            forged,
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    unary(
+        &client,
+        bundle_storage::RELEASE_CLAIM,
+        lease,
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.rpc(bundle_storage::READ_CLAIM, read)
+            .await
+            .message
+            .lease
+            .is_none()
+    );
+    foreign.shutdown().await;
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn prepared_events_are_explicit_target_bound_and_single_use() {
+    let f = Fixture::new(Vec::new(), None).await;
+    let foreign = f.foreign_peer();
+    let peer = foreign.client();
+    let offer = unary(
+        &peer,
+        extension_registry::INVOKE_BUNDLE_API,
+        Packet::new(w::BundleApiCall {
+            bundle: ID.into(),
+            method: w::HttpMethod::Post as i32,
+            session: Some(f.session()),
+            path: "/offer".into(),
+            ..Default::default()
+        }),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    assert_eq!(offer.message.result.as_ref().unwrap().status, 200);
+    assert_eq!(offer.message.prepared_events.len(), 1);
+    let event = &offer.message.prepared_events[0];
+    let append = |session, capability| {
+        let mut event = event.event.clone().unwrap();
+        let Some(w::event::Payload::Extension(extension)) = &mut event.payload else {
+            panic!("expected extension");
+        };
+        let payload = bytes(
+            offer
+                .attachment(extension.payload.as_ref().unwrap())
+                .unwrap(),
+        )
+        .to_vec();
+        extension.payload = Some(w::AttachmentRef { index: 0 });
+        Packet {
+            message: h::AppendBatchRequest {
+                events: vec![h::EventWrite {
+                    session,
+                    event: Some(event),
+                    capability,
+                }],
+                ..Default::default()
+            },
+            attachments: vec![Attachment::Bytes {
+                media: MEDIA_JSON,
+                data: payload,
+            }],
+        }
+    };
+    assert_eq!(
+        unary(
+            &peer,
+            session_store::APPEND_EXTENSION_EVENT,
+            Packet::new(h::AppendExtensionEventRequest {
+                session: f.session(),
+                bundle: ID.into(),
+                kind: "denied".into(),
+                ..Default::default()
+            }),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    let mut tampered = append(f.session(), event.capability);
+    tampered.attachments[0] = Attachment::Bytes {
+        media: MEDIA_JSON,
+        data: b"null".to_vec(),
+    };
+    assert_eq!(
+        unary(
+            &peer,
+            session_store::APPEND_BATCH,
+            tampered,
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    let copied = f.foreign_peer();
+    assert_eq!(
+        unary(
+            &copied.client(),
+            session_store::APPEND_BATCH,
+            append(f.session(), event.capability),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    assert_eq!(
+        unary(
+            &peer,
+            session_store::APPEND_BATCH,
+            append(f.session(), None),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    assert_eq!(
+        unary(
+            &peer,
+            session_store::APPEND_BATCH,
+            append(SessionId::new().to_string(), event.capability),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    let successful = unary(
+        &peer,
+        session_store::APPEND_BATCH,
+        append(f.session(), event.capability),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap()
+    .message;
+    assert_eq!(successful.envelopes.len(), 1);
+    assert_eq!(
+        unary(
+            &peer,
+            session_store::APPEND_BATCH,
+            append(f.session(), event.capability),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    assert!(
+        matches!(f.engine.replay(f.root).await.unwrap().last().unwrap().event, Event::Extension { ref bundle, ref kind, .. } if bundle == ID && kind == "offered")
+    );
+    copied.shutdown().await;
+    foreign.shutdown().await;
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_and_model_clients_use_credit_and_admission_under_the_lease() {
+    let f = Fixture::new(
+        vec![
+            vec![
+                FakeStep::Text("fixture".into()),
+                FakeStep::Finish(hya_proto::FinishReason::Stop)
+            ];
+            4
+        ],
+        None,
+    )
+    .await;
+    let client = f.loaded.client();
+    let result = f.rpc(model_caller::COMPLETE, h::ModelCall::default()).await;
+    assert_eq!(result.message.text, "fixture");
+    let _: Packet<w::Empty, _> = relay(
+        &client,
+        702,
+        3,
+        Packet::new(h::ModelCall::default()),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    let default_model = Some(w::ModelRef {
+        model: "fake".into(),
+        ..Default::default()
+    });
+    assert!(
+        f.rpc(
+            model_caller::COMPACT_WINDOW,
+            h::CompactWindowRequest {
+                model: default_model.clone(),
+                messages: Vec::new()
+            }
+        )
+        .await
+        .message
+        .marker
+        .is_none()
+    );
+    let route = f
+        .rpc(
+            model_caller::RESOLVE_MODEL_ROUTE,
+            h::ResolveModelRouteRequest {
+                candidates: vec![h::ModelRouteEntry {
+                    model: default_model,
+                    reasoning: None,
+                }],
+            },
+        )
+        .await;
+    assert_eq!(
+        route.message.candidates[0].model.as_ref().unwrap().model,
+        "fake"
+    );
+    assert!(
+        f.rpc(
+            model_caller::MODEL_CATALOG,
+            h::ModelCatalogRequest::default()
+        )
+        .await
+        .message
+        .default_model
+        .is_some()
+    );
+    assert!(
+        !f.rpc(
+            turn_runner::CANCEL_TURN,
+            h::CancelTurnRequest {
+                session: f.session(),
+                reason: None
+            }
+        )
+        .await
+        .message
+        .signalled
+    );
+    let status = f
+        .rpc(
+            turn_runner::TURN_STATUS,
+            w::SessionRef {
+                session: f.session(),
+            },
+        )
+        .await;
+    assert_eq!(status.message.state, h::TurnState::Idle as i32);
+    assert_eq!(
+        f.rpc(
+            turn_runner::USER_TEXT,
+            h::UserTextRequest {
+                session: f.session(),
+                text: "go".into()
+            }
+        )
+        .await
+        .message
+        .text,
+        "go"
+    );
+    assert!(
+        f.rpc(turn_runner::DRAIN_CAUSE, w::Empty {})
+            .await
+            .message
+            .cause
+            .is_none()
+    );
+    let request = h::TurnStartInput {
+        session: f.session(),
+        prompt: Some("go".into()),
+        ..Default::default()
+    };
+    let declined = f
+        .rpc(
+            turn_runner::RUN_TURN_WITH_ADMISSION,
+            h::RunTurnWithAdmissionRequest {
+                turn: Some(h::TurnStartInput {
+                    prompt: None,
+                    ..request.clone()
+                }),
+                admission_handle: 41,
+            },
+        )
+        .await;
+    assert_eq!(declined.message.finish_reason, 0);
+    assert_eq!(
+        f.rpc(turn_runner::RUN_TURN, request)
+            .await
+            .message
+            .output_text,
+        "fixture"
+    );
+    let spawned = f
+        .rpc(
+            turn_runner::SPAWN_SESSION_AND_RUN,
+            h::SpawnSessionAndRunRequest {
+                parent: Some(f.session()),
+                agent: "worker".into(),
+                prompt: "go".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(spawned.message.output_text, "fixture");
+    assert_ne!(spawned.message.session, f.session());
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalogs_hooks_and_event_observation_round_trip() {
+    let inspection = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    inspection.shutdown().await;
+    let f = Fixture::new(Vec::new(), None).await;
+    assert!(
+        f.rpc(
+            extension_registry::HAS_BUNDLE,
+            h::HasBundleRequest { bundle: ID.into() }
+        )
+        .await
+        .message
+        .present
+    );
+    assert!(
+        f.rpc(
+            extension_registry::HAS_HOOK,
+            h::HasHookRequest {
+                session: Some(f.session()),
+                point: format!("{ID}:probe")
+            }
+        )
+        .await
+        .message
+        .present
+    );
+    let hook = f
+        .rpc(
+            extension_registry::INVOKE_HOOK,
+            h::InvokeHookRequest {
+                session: Some(f.session()),
+                point: format!("{ID}:probe"),
+                input: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        bytes(
+            hook.attachment(hook.message.output.as_ref().unwrap())
+                .unwrap()
+        ),
+        br#"{"hook":true}"#
+    );
+    assert_eq!(
+        f.rpc(
+            catalog_reader::GET_AGENT,
+            h::GetAgentRequest {
+                session: Some(f.session()),
+                name: "build".into(),
+                ..Default::default()
+            }
+        )
+        .await
+        .message
+        .agent
+        .unwrap()
+        .name,
+        "build"
+    );
+    assert_eq!(
+        f.rpc(
+            catalog_reader::GET_BUNDLE,
+            h::GetBundleRequest {
+                id: ID.into(),
+                field_mask: None
+            }
+        )
+        .await
+        .message
+        .bundle
+        .unwrap()
+        .id,
+        ID
+    );
+    f.rpc(
+        catalog_reader::BUNDLE_CONFIG,
+        h::BundleConfigRequest {
+            bundle: ID.into(),
+            field_mask: None,
+        },
+    )
+    .await;
+    let config = f
+        .rpc(
+            catalog_reader::GLOBAL_CONFIG,
+            h::GlobalConfigRequest {
+                field_mask: Some(w::FieldMask {
+                    paths: vec!["default_model".into()],
+                }),
+            },
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(bytes(
+            config
+                .attachment(config.message.config.as_ref().unwrap())
+                .unwrap()
+        ))
+        .unwrap(),
+        json!({"default_model":"fake"})
+    );
+    assert!(
+        !f.rpc(
+            catalog_reader::RESOLVE_SCOPE_CATALOG,
+            h::ResolveScopeCatalogRequest {
+                session: Some(f.session()),
+                ..Default::default()
+            }
+        )
+        .await
+        .message
+        .bundles
+        .is_empty()
+    );
+    assert!(
+        f.rpc(
+            catalog_reader::AGENT_CALL_OPTIONS,
+            h::AgentCallOptionsRequest {
+                session: f.session(),
+                agent: "build".into()
+            }
+        )
+        .await
+        .message
+        .system
+        .is_some()
+    );
+    f.rpc(
+        catalog_reader::AUTHORIZE_AGENT_RUN,
+        h::AuthorizeAgentRunRequest {
+            session: f.session(),
+            caller: "build".into(),
+            agent: "worker".into(),
+        },
+    )
+    .await;
+    f.rpc(
+        catalog_reader::AUTHORIZE_PERMISSION,
+        h::AuthorizePermissionRequest {
+            action: Some(w::PermissionAction {
+                name: "read".into(),
+            }),
+            resource: Some(w::PermissionResource {
+                kind: "any".into(),
+                ..Default::default()
+            }),
+            read_only: true,
+            tool: None,
+        },
+    )
+    .await;
+    let client = f.loaded.client();
+    unary(
+        &client,
+        event_bus::PUBLISH_EXTENSION,
+        json_body(
+            h::PublishExtensionRequest {
+                session: f.session(),
+                bundle: ID.into(),
+                kind: "observe".into(),
+                payload: None,
+            },
+            |req, r| req.payload = Some(r),
+            json!("event"),
+        ),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    let frame: Packet<stream::ObserverEvent, _> = relay(
+        &client,
+        702,
+        2,
+        Packet::new(h::SubscribeRequest {
+            after_seq: Some(0),
+            filter: Some(stream::EventFilter {
+                sessions: vec![f.session()],
+                owner_bundles: vec![ID.into()],
+                event_kinds: vec!["extension".into()],
+            }),
+            ..Default::default()
+        }),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(frame.message.envelope.unwrap().event.unwrap().payload, Some(w::event::Payload::Extension(event)) if event.kind == "observe")
+    );
+    f.loaded.shutdown().await;
+}
+
+struct StageHook {
+    peer: OnceLock<(Weak<SessionEngine>, V3Client)>,
+    points: [String; 1],
+    stage: bool,
+}
+
+impl Default for StageHook {
+    fn default() -> Self {
+        Self {
+            peer: OnceLock::new(),
+            points: [format!("{ID}:probe")],
+            stage: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl NativeHook for StageHook {
+    fn id(&self) -> &str {
+        "native-v3-stage-test"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        if self.stage {
+            &[HookPoint::ToolExecuteAfter]
+        } else {
+            &[]
+        }
+    }
+    fn declared_points(&self) -> &[String] {
+        &self.points
+    }
+    async fn invoke_declared(&self, _: &str, _: Value) -> Result<Option<Value>, HostError> {
+        Ok(Some(json!({"hook":true})))
+    }
+
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        let (engine, peer) = self.peer.get().unwrap();
+        let stage = engine
+            .upgrade()
+            .unwrap()
+            .capture_event_stager(input.session)
+            .unwrap();
+        let packet = Packet::new(h::StageExtensionEventRequest {
+            target_session: input.session.to_string(),
+            bundle: ID.into(),
+            kind: "stage".into(),
+            receipt_id: Some(42),
+            ..Default::default()
+        })
+        .encode(ENCODING_PROTOBUF)
+        .unwrap();
+        let call = peer
+            .invoke_for_staged_session(
+                input.session,
+                options(702, 4, ENCODING_PROTOBUF),
+                packet,
+                Arc::new(stage),
+            )
+            .unwrap();
+        let reply = call.wait().await;
+        assert_eq!(reply.code, STATUS_OK, "{reply:?}");
+        Ok(NativeToolAfterOutcome::Continue {
+            result: input.result,
+        })
+    }
+}
+
+#[tokio::test]
+async fn extension_staging_commits_through_the_active_tool_result() {
+    let stage = Arc::new(StageHook {
+        stage: true,
+        ..StageHook::default()
+    });
+    let f = Fixture::new(
+        vec![vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path":"hello.txt"}),
+            },
+            FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+        ]],
+        Some(stage),
+    )
+    .await;
+    let client = f.loaded.client();
+    let staged = h::StageExtensionEventRequest {
+        target_session: f.session(),
+        bundle: ID.into(),
+        kind: "denied".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unary(
+            &client,
+            session_store::STAGE_EXTENSION_EVENT,
+            Packet::new(staged),
+            ENCODING_PROTOBUF
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("read hello.txt".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let entries = f.engine.replay(f.root).await.unwrap();
+    let index = entries
+        .iter()
+        .position(
+            |entry| matches!(entry.event, Event::Extension { ref kind, .. } if kind == "stage"),
+        )
+        .unwrap();
+    let result = entries[..index]
+        .iter()
+        .rposition(|entry| matches!(entry.event, Event::ToolResult { .. }))
+        .unwrap();
+    assert!(
+        entries[result + 1..index]
+            .iter()
+            .all(|entry| matches!(entry.event, Event::FilesObserved { .. }))
+    );
+    assert_eq!(
+        entries[index].seq,
+        EventSeq(entries[result].seq.0 + (index - result) as u64)
+    );
+    let transcript = f
+        .rpc(
+            session_store::READ_PROJECTION,
+            h::ReadProjectionRequest {
+                session: f.session(),
+                field_mask: Some(w::FieldMask {
+                    paths: vec!["messages.tools".into()],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .message
+        .projection
+        .unwrap();
+    assert!(transcript.messages.iter().flat_map(|row| &row.message.as_ref().unwrap().parts).any(|part|
+        matches!(&part.content, Some(w::message_part::Content::Tool(tool))
+            if tool.name == "read" && tool.state.as_ref().is_some_and(|state| state.phase == w::ToolPartPhase::Completed as i32 && state.output.is_none()))));
+    let _: Packet<w::Empty, _> =
+        relay(&client, 702, 5, Packet::new(w::Empty {}), ENCODING_PROTOBUF)
+            .await
+            .unwrap();
+    f.loaded.shutdown().await;
+}
+
+use hya_engine::sidecar::{
+    BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
+};
+
+#[derive(Default)]
+struct SidecarCounts {
+    ready: AtomicUsize,
+    stopped: AtomicUsize,
+}
+struct CounterEnvironment(Arc<SidecarCounts>);
+struct CounterFactory(Arc<SidecarCounts>);
+struct CounterHandle(Arc<SidecarCounts>);
+
+impl SidecarEnvironment for CounterEnvironment {
+    fn factory_for(
+        &self,
+        _: &hya_engine::TurnBinding,
+        _: &str,
+    ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
+        Ok(Some(Arc::new(CounterFactory(self.0.clone()))))
+    }
+}
+
+#[async_trait::async_trait]
+impl BoundSidecarFactory for CounterFactory {
+    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
+        assert_eq!(start.lifecycle, SidecarLifecycle::Persistent);
+        Ok(Box::new(CounterHandle(self.0.clone())))
+    }
+}
+
+#[async_trait::async_trait]
+impl SidecarHandle for CounterHandle {
+    async fn ready(&mut self) -> Result<(), CoreError> {
+        self.0.ready.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.0.stopped.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn fence_release_and_session_close_stop_kept_sidecars() {
+    let sidecars = Arc::new(SidecarCounts::default());
+    let f = Fixture::with_sidecars(Vec::new(), None, Some(sidecars.clone())).await;
+    let client = f.loaded.client();
+    for i in 1..=2 {
+        let child = f
+            .engine
+            .create(CreateSession {
+                parent: Some(f.root),
+                agent: "worker".into(),
+                model: "fake".into(),
+                workdir: f._dir.path().to_string_lossy().into_owned(),
+                project: Some(f.project),
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let owner = OwnerRunId::new().as_uuid().to_string();
+        let lease = unary(
+            &client,
+            bundle_storage::ACQUIRE_CLAIM,
+            json_body(
+                h::ClaimRequest {
+                    bundle: FENCE.into(),
+                    resource_key: child.to_string(),
+                    owner_id: owner.clone(),
+                    ttl_millis: 60_000,
+                    metadata: None,
+                },
+                |claim, r| claim.metadata = Some(r),
+                json!({"holder":ID}),
+            ),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap();
+        let turn = h::TurnStartInput {
+            session: child.to_string(),
+            actor_claim: Some(w::SessionFence {
+                session: child.to_string(),
+                holder_bundle: ID.into(),
+                epoch: lease.message.epoch,
+                owner_run_id: owner,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let declined = f
+            .rpc(
+                turn_runner::RUN_TURN_WITH_ADMISSION,
+                h::RunTurnWithAdmissionRequest {
+                    turn: Some(turn),
+                    admission_handle: 41,
+                },
+            )
+            .await;
+        assert_eq!(declined.message.finish_reason, 0);
+        assert_eq!(sidecars.ready.load(Ordering::SeqCst), i);
+        assert_eq!(sidecars.stopped.load(Ordering::SeqCst), i - 1);
+        if i == 1 {
+            unary(
+                &client,
+                bundle_storage::RELEASE_CLAIM,
+                lease,
+                ENCODING_PROTOBUF,
+            )
+            .await
+            .unwrap();
+        } else {
+            assert!(f.engine.delete_session(child).await.unwrap());
+        }
+        assert_eq!(sidecars.stopped.load(Ordering::SeqCst), i);
+    }
+    f.loaded.shutdown().await;
+}

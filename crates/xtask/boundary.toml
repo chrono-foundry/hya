@@ -7,7 +7,7 @@
 # current violations.
 
 [scan]
-roots = ["crates", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2"]
+roots = ["crates", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2", "proto/hya/native/v3"]
 # Tooling and clients of the offline v1 format are not core.
 exclude = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "packages/hya-tui/src/proto"]
 

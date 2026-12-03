@@ -24,6 +24,19 @@ where
         input.insert("futureField".into(), json!({"nested": [true, null]}));
 
         let typed: T = serde_json::from_value(Value::Object(input)).unwrap();
+        // The canonical strings also accept exact JSON integer literals.
+        if let Some(decimal) = expected[&key].as_str() {
+            let number: Value = serde_json::from_str(decimal).unwrap();
+            let numeric: T =
+                serde_json::from_value(Value::Object(Map::from_iter([(key.clone(), number)])))
+                    .unwrap();
+            assert_eq!(
+                numeric.encode_to_vec(),
+                typed.encode_to_vec(),
+                "{name}.{key}"
+            );
+        }
+
         let mut bytes = typed.encode_to_vec();
         // Unknown protobuf field 127, varint 1.
         bytes.extend_from_slice(&[0xf8, 0x07, 0x01]);
@@ -51,7 +64,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
             );)+
         };
     }
-    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
+    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest);
     messages!(
         SequenceRange,
         TokenUsage,

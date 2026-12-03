@@ -119,6 +119,9 @@ message ProjectedMessage {
   uint64 folded_parts = 9;
   repeated FileChangeRecord file_changes = 10;
   OperationError error = 11;
+  // When present, supplies Message in the negotiated encoding. Its nested
+  // references select attachments from the containing ReadProjection packet.
+  AttachmentRef message_body = 12;
 }
 
 message ExtensionState {
@@ -224,6 +227,8 @@ message ReadProjectionRequest {
   FieldMask field_mask = 2;
   MessageRange range = 3;
   Page page = 4;
+  // Explicitly observed namespaces in addition to the caller’s own state.
+  repeated string observe_bundles = 5;
 }
 
 message ReadProjectionResponse {
@@ -319,7 +324,7 @@ message StateEntry {
   int64 updated_at_millis = 4;
 }
 
-// Transient subscriptions start with the current value and use conflatable stream.TransientState records.
+// Transient subscriptions start with the current value and use conflatable stream.TransientState records. Counted transport uses one item credit per update.
 service BundleStorage {
   option (hya.native.v3.interface_id) = 2;
 
@@ -492,6 +497,7 @@ message TurnOutcome {
   string output_text = 4;
   optional string error = 5;
   repeated RouteOutcome route_outcomes = 6;
+  AttachmentRef output_body = 7;
 }
 
 // Admission executes under the host lease after fenced readiness. The callback may reenter scoped storage.
@@ -567,6 +573,7 @@ message UserTextRequest {
 
 message UserTextResponse {
   string text = 1;
+  AttachmentRef text_body = 2;
 }
 
 message DrainCauseResponse {
@@ -596,7 +603,9 @@ message CategoryRoute {
   repeated ModelRef candidates = 2;
 }
 
-// Stream returns a lossless conduit for stream.ModelChunk records. The call cancels via its ordinary cancel handle while opening; close the conduit to cancel the active stream.
+// The counted reverse transport delivers stream.ModelChunk records on the
+// call, using one item credit per chunk. A conduit transport, when granted,
+// returns a ConduitRef instead.
 service ModelCaller {
   option (hya.native.v3.interface_id) = 4;
 
@@ -628,6 +637,8 @@ message CompleteResponse {
   repeated ToolInvocation tool_calls = 4;
   FinishReason finish_reason = 5;
   TokenUsage usage = 6;
+  AttachmentRef text_body = 7;
+  AttachmentRef reasoning_body = 8;
 }
 
 message StreamResponse {
@@ -641,6 +652,7 @@ message CompactWindowRequest {
 
 message CompactWindowResponse {
   optional string marker = 1;
+  AttachmentRef marker_body = 2;
 }
 
 message ResolveModelRouteRequest {
@@ -662,6 +674,7 @@ message ModelCatalogResponse {
 
 // A supplied cursor replays later durable stream.ObserverEvent records before
 // tailing live events. Without a cursor, start at the current live edge.
+// Counted transport uses one item credit per observer event.
 service EventBus {
   option (hya.native.v3.interface_id) = 5;
 
@@ -863,6 +876,7 @@ message AuthorizePermissionRequest {
 message PreparedEvent {
   Event event = 1;
   PreparedEventCapability capability = 2;
+  string session = 3;
 }
 
 // Only the host mints prepared event capabilities from successful peer replies.
@@ -929,6 +943,7 @@ enum DeadlineStage {
 // Stage watermarks use the same monotonic clock as the C header.
 service DeadlineService {
   option (hya.native.v3.interface_id) = 8;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc GetWatermarks(Empty) returns (GetWatermarksResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -936,10 +951,12 @@ service DeadlineService {
 
   rpc TakeNotice(Empty) returns (TakeNoticeResponse) {
     option (hya.native.v3.method_id) = 2;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc MarkNotified(MarkNotifiedRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 3;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 
@@ -961,6 +978,7 @@ message GetWatermarksResponse {
 // The host owns admission, cancellation and CLI-exit draining for yielded work.
 service BackgroundJobs {
   option (hya.native.v3.interface_id) = 9;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Admit(AdmitRequest) returns (AdmitResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -977,14 +995,17 @@ service BackgroundJobs {
   // Atomically admit and start a host-supervised direct child.
   rpc Register(RegisterJobRequest) returns (RegisterJobResponse) {
     option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc WaitForCancellation(JobRef) returns (Empty) {
     option (hya.native.v3.method_id) = 5;
+    option (hya.native.v3.introduced_in) = 2;
   }
 
   rpc Complete(JobRef) returns (Empty) {
     option (hya.native.v3.method_id) = 6;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 

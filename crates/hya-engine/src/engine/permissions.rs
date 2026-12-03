@@ -554,7 +554,7 @@ impl SessionEngine {
                 .as_ref()
                 .is_some_and(|refresh| refresh.enforces_project_trust())
         {
-            Some(self.session_scope_binding(session).await?)
+            Some(self.acquire_session_catalog(session).await?)
         } else {
             None
         };
@@ -590,7 +590,7 @@ impl SessionEngine {
         ) {
             return Ok(None);
         }
-        let binding = self.session_scope_binding(session).await?;
+        let binding = self.acquire_session_catalog(session).await?;
         let plane = self.mode_permission_plane(&binding, session, None).await?;
         let model = plane.invocation_model();
         if !matches!(
@@ -680,7 +680,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Result<Vec<crate::permission_mode::PublishedPermissionMode>, CoreError> {
-        let binding = self.session_scope_binding(session).await?;
+        let binding = self.acquire_session_catalog(session).await?;
         let mut modes = crate::permission_mode::builtin_permission_modes();
         modes.extend(binding.published_permission_modes());
         Ok(modes)

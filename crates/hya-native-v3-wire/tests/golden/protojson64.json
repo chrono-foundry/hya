@@ -73,6 +73,10 @@
   "hya.native.v3.bundle.CancelOperationRequest": {
     "handle": "18446744073709551615"
   },
+  "hya.native.v3.bundle.CommitNotice": {
+    "receiptId": "18446744073709551615",
+    "stagingToken": "18446744073709551615"
+  },
   "hya.native.v3.bundle.ExportRef": {
     "handle": "18446744073709551615"
   },

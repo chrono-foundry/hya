@@ -1,12 +1,24 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hya_proto::{Envelope, Event};
+use hya_proto::{Envelope, Event, SessionId};
 use tokio::sync::broadcast;
 
 /// Default live-broadcast capacity. Raised well above the original 1024 so bursts
 /// from 100+ concurrently-streaming subagents do not immediately lag SSE/WebSocket
 /// subscribers into a resync. The production runtime can override this from config/env.
 pub const DEFAULT_BUS_CAPACITY: usize = 8192;
+
+/// Lossless, session-scoped input for the host's live busy indexes.
+#[derive(Clone, Copy, Debug)]
+pub enum SessionActivity {
+    /// A turn lease was acquired or released.
+    Turn(SessionId, bool),
+    /// A turn boundary or extension may have started native service work.
+    ServiceProbe(SessionId),
+}
+
+/// Observer called inline to enqueue an activity update without blocking.
+pub type SessionActivityObserver = dyn Fn(SessionActivity) + Send + Sync;
 
 /// Separate fan-out for host observers and ordered client streams.
 ///
@@ -21,6 +33,7 @@ pub struct EventBus {
 struct EventBusInner {
     tx: OnceLock<broadcast::Sender<Envelope>>,
     stream: OnceLock<broadcast::Sender<Envelope>>,
+    activities: OnceLock<Mutex<Vec<Weak<SessionActivityObserver>>>>,
     capacity: usize,
 }
 
@@ -32,6 +45,7 @@ impl EventBus {
             inner: Arc::new(EventBusInner {
                 tx: OnceLock::new(),
                 stream: OnceLock::new(),
+                activities: OnceLock::new(),
                 capacity: capacity.max(1),
             }),
         }
@@ -46,6 +60,18 @@ impl EventBus {
 
     /// Publish to clients and, except for transient deltas, host observers.
     pub fn publish(&self, envelope: Envelope) {
+        let activity = match envelope.event {
+            Event::MessageStarted { session, .. }
+            | Event::MessageFinished { session, .. }
+            | Event::SessionTitled { session, .. }
+            | Event::Extension { session, .. } => SessionActivity::ServiceProbe(session),
+            _ => return self.publish_frame(envelope),
+        };
+        self.publish_activity(activity);
+        self.publish_frame(envelope);
+    }
+
+    fn publish_frame(&self, envelope: Envelope) {
         let live_delta = envelope.seq.0 == 0
             && matches!(
                 envelope.event,
@@ -65,6 +91,31 @@ impl EventBus {
             }
             (None, None) => {}
         }
+    }
+
+    pub(crate) fn observe_activity(&self, observer: &Arc<SessionActivityObserver>) {
+        self.inner
+            .activities
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(observer));
+    }
+
+    pub(crate) fn publish_activity(&self, activity: SessionActivity) {
+        let Some(observers) = self.inner.activities.get() else {
+            return;
+        };
+        observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|observer| {
+                let Some(observer) = observer.upgrade() else {
+                    return false;
+                };
+                observer(activity);
+                true
+            });
     }
 
     /// Subscribe to durable events and transient non-delta notifications.

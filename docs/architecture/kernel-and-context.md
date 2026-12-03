@@ -28,6 +28,27 @@ the next checkpoint. A file explicitly read from `target/debug/` is checked for
 later size and modification-time changes. Tools can read these paths under
 the usual workspace permissions.
 
+The tool scheduler shares a notification fence across each group of ready
+receipts. At that fence it incorporates pending notifications without scanning
+the journal or copying reader state. Reconciliation visits only paths newer
+than the session's cursor. Each root keeps up to 4,096 cursors, evicts the least
+recently used cursor when full, and removes cursors for deleted sessions.
+
+Snapshot accounting runs automatically with file tools. For example, when
+parallel `edit` calls replace two files with identical pre-edit contents, the
+batch computes one SHA-256 digest on Tokio's blocking pool and stores one copy
+for that session. The session completion lock covers the blob inventory read,
+budget reservation, and publication. A snapshot that would exceed the 256 MiB
+session budget records `FileState::Omitted { size, reason: "session_cap" }`.
+
+Each changed call retains its own `FilesChanged { session, message, call,
+files }` event for replay and revert, where `files` carries each path and its
+prior state. The same store batch writes the blobs and folds tool observations
+into `FilesObserved { session, external: false, files }` with the latest stamp
+per path. Staged events preserve their receipt boundary. The `write` and
+`edit` reservations cover the ordered post-write normalizers and snapshot
+capture, so disjoint files can normalize concurrently.
+
 The session folds observations into its file revision. After reconciling,
 `workspace.state` returns a `"<session>:<file revision>"` string when a native
 watch is available and an empty option otherwise.
@@ -160,6 +181,34 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 - **Permanent reservation of `todo` and `rewrite`:**
   - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
   - `ToolRegistry` rejects registering or aliasing either name, ABI v2 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
+
+### Bash file history
+
+Consecutive exclusive model-issued `bash` calls can share a pre-image
+while they use the same reserved Git checkout and leave its checked state
+unchanged. A changed worktree or Git fingerprint closes the interval.
+The file receipt precedes the mutating call's result in the same durable
+append. Failed or yielded calls and calls requiring approval close the interval. For
+example, a no-op followed by a write to `notes.txt` can share a receipt,
+while two writes each record their own preceding state. A single-call
+receipt uses `FilesChanged.call = Some(call_id)` and a shared receipt uses
+`None`. Both use the assistant message ID for `/undo`. Path-scoped tools
+keep their own call attribution. If a caller abandons an active Bash call,
+its capture holds the turn and workspace reservation through process
+cleanup and receipt publication.
+
+The runtime caches Git layout and the last sampled file state by the
+canonical checkout root. Reuse requires an unchanged repo-wide
+`WorkspaceWatches` revision and an unchanged Git fingerprint. The revision
+covers tracked or unignored paths even in directories excluded from session
+workspace observations. The fingerprint uses device, inode, size, and
+nanosecond modification time for `HEAD`, its symbolic ref chain,
+`packed-refs`, the worktree index, and the common directory's `info/exclude`.
+A linked worktree uses its own `HEAD` and index and the common Git directory
+for shared refs. A changed worktree revision, index, or exclude file triggers
+a new status sample. The cached HEAD tree is refreshed when the HEAD
+fingerprint changes. An unavailable native
+watch forces a fresh status sample.
 
 ### Bash process groups and run shutdown
 

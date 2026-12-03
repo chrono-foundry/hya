@@ -17,6 +17,8 @@ __attribute__((constructor)) static void mark_loaded(void) {
 
 #if MODE == 3
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":1,\"minHostRelease\":\"0.60.0\"}],"
+#elif MODE == 15
+#define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":2}],"
 #elif MODE == 13
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":1}],"
 #elif MODE == 4
@@ -82,7 +84,8 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
 #else
             contains(header->request, "\"granted\"") ||
 #endif
-            !contains(header->request, "UNAVAILABLE_REASON_NOT_OFFERED")) {
+            (!contains(header->request, "UNAVAILABLE_REASON_NOT_OFFERED") &&
+             !contains(header->request, "UNAVAILABLE_REASON_REVISION_TOO_LOW"))) {
             status.code = HYA_V3_STATUS_FAILED_PRECONDITION;
         }
         reply = (hya_v3_bytes_t){(const uint8_t *)"{}", 2};

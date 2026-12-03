@@ -143,7 +143,49 @@ static void rpc_call(void *opaque, const hya_v3_call_header_t *header,
     hya_v3_status_t status = {0};
     hya_v3_bytes_t reply = {0};
     hya_v3_attachments_t attachments = {0};
-    if (header->interface_id == HYA_V3_INTERFACE_SERVICE) {
+    if (header->interface_id == HYA_V3_INTERFACE_TOOL) {
+        /* This fixture only implements the initial batch operation. */
+        if (header->method_id != HYA_V3_TOOL_SUBMIT_BATCH) {
+            status.code = HYA_V3_STATUS_UNIMPLEMENTED;
+        } else {
+            static const uint8_t request_pb[] = {
+                8, 129, 128, 128, 128, 128, 128, 128, 16,
+                18, 7, 10, 1, 'a', 50, 2, 26, 0,
+                18, 9, 10, 1, 'b', 50, 4, 26, 2, 8, 1
+            };
+            static const uint8_t reply_pb[] = {
+                10, 16, 10, 1, 'a', 18, 11, 10, 0, 32, 129, 128, 128, 128, 128, 128, 128, 16,
+                10, 18, 10, 1, 'b', 18, 13, 10, 2, 8, 1, 32, 130, 128, 128, 128, 128, 128, 128, 16
+            };
+            static const char reply_json[] =
+                "{\"completions\":[{\"operationId\":\"a\",\"result\":{\"output\":{},\"timeMillis\":\"9007199254740993\"}},"
+                "{\"operationId\":\"b\",\"result\":{\"output\":{\"index\":1},\"timeMillis\":9007199254740994}}],"
+                "\"futureField\":{\"unused\":true}}";
+            int valid = 0;
+            if (header->encoding == HYA_V3_ENCODING_PROTOBUF) {
+                valid = header->request.len == sizeof(request_pb) &&
+                    memcmp(header->request.ptr, request_pb, sizeof(request_pb)) == 0;
+                reply = (hya_v3_bytes_t){reply_pb, sizeof(reply_pb)};
+            } else if (header->encoding == HYA_V3_ENCODING_PROTOJSON) {
+                valid = contains(header->request, "\"handle\":\"9007199254740993\"") &&
+                    contains(header->request, "\"operationId\":\"a\",\"call\":{\"arguments\":{}}") &&
+                    contains(header->request, "\"operationId\":\"b\",\"call\":{\"arguments\":{\"index\":1}}");
+                reply = (hya_v3_bytes_t){(const uint8_t *)reply_json, sizeof(reply_json) - 1};
+            }
+            if (!valid || header->attachments.len != 2 ||
+                header->attachments.ptr[0].media != HYA_V3_MEDIA_JSON ||
+                header->attachments.ptr[1].media != HYA_V3_MEDIA_TEXT) {
+                status.code = HYA_V3_STATUS_INVALID_ARGUMENT;
+            } else {
+                const hya_v3_attachment_t reversed[] = {
+                    header->attachments.ptr[1], header->attachments.ptr[0]
+                };
+                attachments = (hya_v3_attachments_t){reversed, 2};
+                complete(user, header->call_id, &status, reply, &attachments);
+                return;
+            }
+        }
+    } else if (header->interface_id == HYA_V3_INTERFACE_SERVICE) {
         /* StopRequest with protobuf handle = 42, no cause. */
         if (peer->released_service || header->method_id != HYA_V3_SERVICE_STOP || header->request.len != 2 ||
             header->request.ptr[0] != 8 || header->request.ptr[1] != 42 || peer->streams || peer->relays)

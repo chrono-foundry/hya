@@ -328,10 +328,12 @@ impl SessionStore {
         )
         .await?;
         let projections = Arc::new(ProjectionCache::new());
+        let placements = Arc::default();
         let write_queue = write_queue::WriteQueue::start(
             paths.database.clone(),
             writer_pool.clone(),
             Arc::clone(&projections),
+            Arc::clone(&placements),
             write_timeout,
             config,
             checkpointer,
@@ -350,6 +352,7 @@ impl SessionStore {
             read_timeout,
             runtime_owner: Arc::new(runtime_owner),
             projections,
+            placements,
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,
@@ -591,6 +594,7 @@ impl SessionStore {
             read_timeout: READ_TIMEOUT,
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
+            placements: Arc::default(),
             read_only: true,
             project_changes_indexed,
             memory_fallback: None,
@@ -620,6 +624,7 @@ impl SessionStore {
             read_timeout: READ_TIMEOUT,
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
+            placements: Arc::default(),
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,

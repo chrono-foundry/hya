@@ -6,7 +6,7 @@ use super::SessionEngine;
 use crate::EventBus;
 use hya_tool::{PermissionPlane, PermissionRules};
 
-pub(super) async fn engine() -> SessionEngine {
+pub(crate) async fn engine() -> SessionEngine {
     SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(hya_provider::ProviderRouter::new()),

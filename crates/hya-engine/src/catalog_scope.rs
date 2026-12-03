@@ -14,6 +14,10 @@ use std::sync::Arc;
 
 use hya_proto::{ModelRef, ProjectId};
 
+pub(crate) mod cache;
+
+pub use cache::{CatalogScopeCacheConfig, ScopePin};
+
 use crate::agent_catalog::AgentCatalog;
 use crate::runtime_registry::RuntimeSource;
 

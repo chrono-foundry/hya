@@ -56,7 +56,7 @@ pub(crate) struct AppHostRuntime {
     /// Bundle-declared hook points (`<bundle-id>:<point>`) of the loaded bundles.
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     /// Sidecars kept across the fenced turns of each session.
-    fenced_sidecars: FencedSidecars,
+    pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
 impl AppHostRuntime {
@@ -80,7 +80,15 @@ impl AppHostRuntime {
             sidecar_environment: OnceLock::new(),
             drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
-            fenced_sidecars: FencedSidecars::default(),
+            fenced_sidecars: Arc::default(),
+        }
+    }
+
+    async fn close_archived_sidecars(&self, appended: &[Envelope]) {
+        for envelope in appended {
+            if let Event::SessionArchived { session, .. } = &envelope.event {
+                self.fenced_sidecars.close_session(*session).await;
+            }
         }
     }
 
@@ -906,6 +914,7 @@ impl HostSessionStore for AppHostRuntime {
             if let Ok(engine) = self.engine() {
                 engine.publish_envelopes(appended.clone());
             }
+            self.close_archived_sidecars(&appended).await;
             Ok(appended)
         })
         .await
@@ -1008,6 +1017,7 @@ impl HostSessionStore for AppHostRuntime {
             if let Ok(engine) = self.engine() {
                 engine.publish_envelopes(appended.envelopes.clone());
             }
+            self.close_archived_sidecars(&appended.envelopes).await;
             // A released session fence ends the sidecar its fenced turns kept.
             for fence in &fences {
                 self.fenced_sidecars.release(fence).await;
@@ -1888,6 +1898,58 @@ impl HostCatalogReader for AppHostRuntime {
     }
 }
 
+impl AppHostRuntime {
+    async fn invoke_api_with_offers(
+        &self,
+        call: BundleApiInvocation,
+    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let outcome = engine
+                .invoke_bundle_api(BundleApiCall {
+                    bundle: call.bundle,
+                    method: call.method,
+                    session: call.session,
+                    path: call.path,
+                    query: call.query,
+                    body: call.body,
+                })
+                .await
+                .map_err(|error| match error {
+                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
+                        HostError::NotFound(error.to_string())
+                    }
+                    BundleApiError::BadRequest(msg) => HostError::InvalidInput(msg),
+                    BundleApiError::MethodNotAllowed { .. } => {
+                        HostError::InvalidInput(error.to_string())
+                    }
+                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
+                        HostError::Internal(error.to_string())
+                    }
+                })?;
+            Ok((
+                BundleApiResult {
+                    status: outcome.status,
+                    body: outcome.body,
+                },
+                outcome.prepared_events,
+            ))
+        })
+        .await
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl hya_tool_loader::PreparedApi for AppHostRuntime {
+    async fn invoke(
+        &self,
+        call: BundleApiInvocation,
+    ) -> Result<hya_tool_loader::PreparedApiReply, HostError> {
+        self.invoke_api_with_offers(call).await
+    }
+}
+
 #[async_trait]
 impl HostExtensionRegistry for AppHostRuntime {
     async fn list_extensions(
@@ -1921,36 +1983,9 @@ impl HostExtensionRegistry for AppHostRuntime {
         &self,
         call: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let outcome = engine
-                .invoke_bundle_api(BundleApiCall {
-                    bundle: call.bundle,
-                    method: call.method,
-                    session: call.session,
-                    path: call.path,
-                    query: call.query,
-                    body: call.body,
-                })
-                .await
-                .map_err(|error| match error {
-                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
-                        HostError::NotFound(error.to_string())
-                    }
-                    BundleApiError::BadRequest(msg) => HostError::InvalidInput(msg),
-                    BundleApiError::MethodNotAllowed { .. } => {
-                        HostError::InvalidInput(error.to_string())
-                    }
-                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
-                        HostError::Internal(error.to_string())
-                    }
-                })?;
-            Ok(BundleApiResult {
-                status: outcome.status,
-                body: outcome.body,
-            })
-        })
-        .await
+        self.invoke_api_with_offers(call)
+            .await
+            .map(|(reply, _)| reply)
     }
 
     async fn invoke_tool(

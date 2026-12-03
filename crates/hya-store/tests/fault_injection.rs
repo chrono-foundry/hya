@@ -1961,12 +1961,20 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
         (b1.len() + b2.len() + b3.len()) as u64
     );
 
+    let inventory = std::collections::HashMap::from([
+        ("h1".to_owned(), b1.len() as u64),
+        ("h2".to_owned(), b2.len() as u64),
+        ("h3".to_owned(), b3.len() as u64),
+    ]);
+    assert_eq!(store.file_blob_inventory(session).await.unwrap(), inventory);
+
     case.policy.hold_wal_writes(false);
     wait_until_healthy(&store, Duration::from_secs(5)).await;
     let ro = SessionStore::connect_read_only(path).await.unwrap();
     assert_eq!(ro.file_blob(session, "h1").await.unwrap(), Some(b1));
     assert_eq!(ro.file_blob(session, "h2").await.unwrap(), Some(b2));
     assert_eq!(ro.file_blob(session, "h3").await.unwrap(), Some(b3));
+    assert_eq!(ro.file_blob_inventory(session).await.unwrap(), inventory);
     assert_eq!(ro.file_blob_bytes(session).await.unwrap(), 24);
     assert_eq!(ro.file_blob_bytes(s_prior).await.unwrap(), 5);
     assert_eq!(ro.file_blob_bytes(s_raw).await.unwrap(), 3);

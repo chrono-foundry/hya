@@ -1,4 +1,6 @@
-use hya_native_v3_wire::bundle_runtime::{self, Config, Request, Response};
+use hya_native_v3_wire::bundle_runtime::{self, AttachmentData, Config, Request, Response};
+use hya_native_v3_wire::dispatch::{bundle::uri_handler, host::session_store};
+use hya_native_v3_wire::rpc::{CallError, FrameBatch, Packet};
 use hya_tool::deadline;
 use prost::Message as _;
 use wire::host::{
@@ -85,6 +87,23 @@ async fn serve(mut request: Request<'_>) -> Response {
             );
             panic!("after Register");
         }
+        (uri_handler::ID, method) if method == uri_handler::READ.id.method => {
+            let result = typed_stream(&mut request).await;
+            result.into()
+        }
+        (uri_handler::ID, method) => {
+            let packet = request.take_packet();
+            uri_handler::dispatch(
+                &TypedBundle,
+                &request,
+                uri_handler::REVISION,
+                method,
+                request.context.encoding,
+                packet,
+            )
+            .await
+            .into()
+        }
         (dispatch::INTERFACE_SERVICE, dispatch::SERVICE_HEALTH) => {
             if request.payload == b"panic" {
                 panic!("bundle service");
@@ -130,6 +149,234 @@ async fn serve(mut request: Request<'_>) -> Response {
         }
         _ => Response::status(ffi::STATUS_UNIMPLEMENTED),
     }
+}
+
+async fn typed_stream(
+    request: &mut Request<'_>,
+) -> Result<hya_native_v3_wire::rpc::Encoded<AttachmentData>, CallError> {
+    let encoding = request.context.encoding;
+    let input = request
+        .take_packet()
+        .decode::<wire::bundle::UriReadRequest>(encoding)?;
+    assert_eq!(input.message.uri, "fixture:typed");
+    let mut sequences = Vec::new();
+    let result = request
+        .call_host_counted(
+            session_store::READ_EVENTS,
+            Packet::new(wire::host::ReadEventsRequest {
+                session: input.message.uri,
+                ..Default::default()
+            }),
+            1.try_into().unwrap(),
+            |frame: FrameBatch<wire::Envelope, AttachmentData>| {
+                let event = frame.packet.message.event.as_ref().unwrap();
+                let Some(wire::event::Payload::Extension(extension)) = &event.payload else {
+                    panic!("expected an extension record");
+                };
+                assert_eq!(
+                    frame
+                        .packet
+                        .attachment(extension.payload.as_ref().unwrap())
+                        .unwrap()
+                        .bytes,
+                    b"reverse frame"
+                );
+                assert_eq!(frame.items.get(), frame.packet.message.seq);
+                sequences.push(frame.packet.message.seq);
+                if sequences.len() == 1 { 2 } else { 0 }
+            },
+        )
+        .await?;
+    assert_eq!(result.message.next_after, Some(2));
+    assert_eq!(sequences, [1, 2]);
+
+    let mut packet = Packet::new(wire::BundleApiResult {
+        prepared_event_offers: Vec::new(),
+        status: 200,
+        body: None,
+    });
+    packet.message.body = Some(packet.attach(AttachmentData {
+        media: ffi::MEDIA_TEXT,
+        bytes: b"frame body".to_vec(),
+    })?);
+    request
+        .send_typed_frame(FrameBatch {
+            items: 2.try_into().unwrap(),
+            packet,
+        })
+        .await?;
+    Packet::new(wire::bundle::UriReadResponse {
+        media_type: "text/plain".into(),
+        ..Default::default()
+    })
+    .encode(encoding)
+}
+
+struct TypedBundle;
+
+impl<'call> uri_handler::Handler<Request<'call>, AttachmentData> for TypedBundle {
+    async fn write<'a>(
+        &'a self,
+        context: &'a Request<'call>,
+        mut request: Packet<wire::bundle::WriteRequest, AttachmentData>,
+    ) -> Result<Packet<wire::bundle::WriteResponse, AttachmentData>, CallError> {
+        let input = request.message.content.as_ref().unwrap();
+        assert_eq!(request.attachment(input)?.bytes, b"bundle input");
+        let mut reverse = Packet::new(wire::host::AppendExtensionEventRequest::default());
+        reverse.message.payload = Some(reverse.attach(request.attachments.remove(0))?);
+        let reply = context
+            .call_host_typed(session_store::APPEND_EXTENSION_EVENT, reverse)
+            .await?;
+        let envelope = reply.message.envelope.unwrap();
+        assert_eq!(envelope.timestamp_millis, -9_007_199_254_740_993);
+        Ok(Packet {
+            message: wire::bundle::WriteResponse {
+                result: Some(wire::AttachmentRef { index: 0 }),
+            },
+            attachments: reply.attachments,
+        })
+    }
+}
+
+struct TypedHost;
+
+impl session_store::Handler<crate::Incoming, Attachment> for TypedHost {
+    async fn read_events<'a>(
+        &'a self,
+        call: &'a crate::Incoming,
+        request: Packet<wire::host::ReadEventsRequest, Attachment>,
+    ) -> Result<Packet<wire::host::ReadEventsResponse, Attachment>, CallError> {
+        assert_eq!(request.message.session, "fixture:typed");
+        for seq in [1, 2] {
+            let mut packet = Packet::new(wire::Envelope {
+                seq,
+                ..Default::default()
+            });
+            packet.message.event = Some(wire::Event {
+                payload: Some(wire::event::Payload::Extension(wire::EventExtension {
+                    payload: Some(packet.attach(Attachment::Bytes {
+                        media: ffi::MEDIA_TEXT,
+                        data: b"reverse frame".to_vec(),
+                    })?),
+                    ..Default::default()
+                })),
+            });
+            call.send_typed_frame(FrameBatch {
+                items: seq.try_into().unwrap(),
+                packet,
+            })
+            .await?;
+        }
+        Ok(Packet::new(wire::host::ReadEventsResponse {
+            next_after: Some(2),
+            ..Default::default()
+        }))
+    }
+
+    async fn append_extension_event<'a>(
+        &'a self,
+        _: &'a crate::Incoming,
+        mut request: Packet<wire::host::AppendExtensionEventRequest, Attachment>,
+    ) -> Result<Packet<wire::host::AppendExtensionEventResponse, Attachment>, CallError> {
+        let input = request.message.payload.as_ref().unwrap();
+        let Attachment::Bytes { data, .. } = request.attachment(input)? else {
+            panic!("expected borrowed attachment");
+        };
+        assert_eq!(data, b"bundle input");
+        let mut reply = Packet::new(wire::host::AppendExtensionEventResponse {
+            envelope: Some(wire::Envelope {
+                timestamp_millis: -9_007_199_254_740_993,
+                ..Default::default()
+            }),
+        });
+        reply.attach(Attachment::Bytes {
+            media: ffi::MEDIA_TEXT,
+            data: b"host reply".to_vec(),
+        })?;
+        reply.attachments.push(request.attachments.remove(0));
+        Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn generated_dispatch_works_in_both_directions_and_adapts_credited_frames() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let loaded = load_isolated(HostRpc {
+            interfaces: vec![(
+                "hya.native.v3.host.SessionStore",
+                session_store::ID,
+                session_store::REVISION,
+            )],
+            dispatch: Some(Arc::new(|call, packet| {
+                Box::pin(async move {
+                    session_store::dispatch(
+                        &TypedHost,
+                        &call,
+                        session_store::REVISION,
+                        call.options.method_id,
+                        call.options.encoding,
+                        packet,
+                    )
+                    .await
+                    .into()
+                })
+            })),
+        });
+        let client = loaded.client();
+        let mut request = Packet::new(wire::bundle::WriteRequest::default());
+        request.message.content = Some(
+            request
+                .attach(Attachment::Bytes {
+                    media: ffi::MEDIA_TEXT,
+                    data: b"bundle input".to_vec(),
+                })
+                .unwrap(),
+        );
+        let reply = client
+            .call(uri_handler::WRITE, options(0, 0), request)
+            .await
+            .unwrap();
+        let Attachment::Bytes { data, .. } = reply
+            .attachment(reply.message.result.as_ref().unwrap())
+            .unwrap()
+        else {
+            panic!("expected borrowed attachment");
+        };
+        assert_eq!(data, b"host reply");
+        assert_eq!(reply.attachments.len(), 2);
+
+        let (send, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let call = client
+            .invoke_counted(
+                uri_handler::READ,
+                options(0, 0),
+                Packet::new(wire::bundle::UriReadRequest {
+                    uri: "fixture:typed".into(),
+                    ..Default::default()
+                }),
+                move |frame: Result<FrameBatch<wire::BundleApiResult, Attachment>, CallError>| {
+                    send.send(frame).unwrap();
+                },
+            )
+            .unwrap();
+        call.grant(1).unwrap();
+        assert!(records.try_recv().is_err());
+        call.grant(1).unwrap();
+        let frame = records.recv().await.unwrap().unwrap();
+        let Attachment::Bytes { data, .. } = frame
+            .packet
+            .attachment(frame.packet.message.body.as_ref().unwrap())
+            .unwrap()
+        else {
+            panic!("expected borrowed attachment");
+        };
+        assert_eq!(data, b"frame body");
+        assert_eq!(frame.items.get(), 2);
+        assert_eq!(call.wait().await.unwrap().message.media_type, "text/plain");
+        assert_eq!(loaded.shutdown().await.finish_status, Some(ffi::STATUS_OK));
+    })
+    .await
+    .unwrap();
 }
 
 fn echo_clock(request: &Request, notice: i32) -> Response {

@@ -61,7 +61,7 @@ pub use bundle_apis::{
     MAX_BUNDLE_API_BODY_BYTES, NativeBundleApiProvider, PublishedBundleApis, SessionUsageReport,
     SourceApi, SourceApis, StoreSessionReads, UsageScope, source_apis_from_native_handlers,
 };
-pub use bus::EventBus;
+pub use bus::{EventBus, SessionActivity, SessionActivityObserver};
 pub use catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
 pub use category::{
     CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,
@@ -76,7 +76,8 @@ pub use engine::{
     MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT,
     ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
     RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions, StoreHostAdapter,
-    StreamGovernorPolicy, TurnDrainReport, TurnLease, advertise_tool, fork_cut,
+    StreamGovernorPolicy, TurnDrainReport, TurnLease, TurnOutcome, TurnOutcomeWatch,
+    advertise_tool, fork_cut,
 };
 pub use error::CoreError;
 pub use hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook};

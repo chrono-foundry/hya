@@ -110,7 +110,15 @@ curl -sS -X POST http://127.0.0.1:8080/v2/sessions/hysec_.../turns \
 
 `CreateTurn` returns immediately while the turn streams on SSE until `messageFinished` (`FINISH_REASON_STOP`, `FINISH_REASON_CANCELLED`, etc.). If a turn is already running on that session, a second `CreateTurn` returns `409 session_busy`—queue follow-up user messages client-side.
 
-Simple scripts that don't want SSE can block with `POST /v2/sessions/{id}/turns/{turn}/wait?timeoutMs=60000`, or cancel a running turn with `POST /v2/sessions/{id}/turns/{turn}/cancel`.
+Synchronous clients can wait for a turn's final result with the session and turn IDs from `CreateTurn`.
+
+```sh
+curl -sS -X POST "http://127.0.0.1:8080/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000"
+```
+
+The equivalent RPC is `hya.v2.Turn.WaitTurn(WaitTurnRequest) -> TurnInfo`. The request takes the string fields `session` and `turn` and the unsigned 64-bit field `timeout_ms` (`timeoutMs` in the HTTP query). Zero waits indefinitely. Nonzero values are capped at 600,000 ms. The response includes `id`, `session`, `state`, `finish`, `errorCode`, and `errorMessage` (protojson omits default values). If the deadline elapses first, a live turn returns `TURN_STATE_RUNNING` and keeps executing. A client can cancel it separately with `POST /v2/sessions/{id}/turns/{turn}/cancel`.
+
+Live waiters share a completion notification after the admitted run releases its server slot and host-tracked continuation work settles. The host tracks active engine leases and work reported through `NativeService::is_session_busy`. A service that schedules a follow-up out of band after the session becomes idle, without reporting pending work through this interface, starts a separate turn. A historical wait returns the last settled assistant outcome recorded after the requested prompt and before the next user prompt. If the session is deleted while a client waits, the call returns `session_not_found`.
 
 ### Step 4: Answer permission & question prompts (`Interactions`)
 

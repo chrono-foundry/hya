@@ -270,6 +270,7 @@ message EventToolResult {
   string call = 3;
   AttachmentRef output = 4;
   uint64 time_ms = 5;
+  AttachmentRef authorization = 6;
 }
 
 message EventToolError {
@@ -278,6 +279,7 @@ message EventToolError {
   string call = 3;
   string message_text = 4;
   AttachmentRef value = 5;
+  AttachmentRef authorization = 6;
 }
 
 message ToolPartUpdated {
@@ -346,6 +348,11 @@ message EventExtension {
   AttachmentRef payload = 3;
 }
 
+message AttachedEvent {
+  string kind = 1;
+  AttachmentRef json = 2;
+}
+
 message Event {
   oneof payload {
     SessionCreated session_created = 1;
@@ -392,5 +399,7 @@ message Event {
     SessionUnreverted session_unreverted = 42;
     EventError error = 43;
     EventExtension extension = 44;
+    // Read-only host records with no typed v3 representation yet.
+    AttachedEvent attached_event = 45;
   }
 }
