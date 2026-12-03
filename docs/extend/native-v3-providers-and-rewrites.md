@@ -112,11 +112,35 @@ before returning the public JSON. Use secret tokens in form fields and in
 `OAuthStepResponse.credential`. Hya's login and refresh runners persist the
 result through the existing serialized `auth.json` store.
 
-For `--loopback`, the host binds `127.0.0.1:1455` before starting the flow and
+OAuth and OAuthHost revision 2 carry issued client IDs and a stable host ID.
+Set `SaveCredentialRequest.client_id` (optional string) when the issuer
+returns a client ID. An empty value is treated as absent. The host saves it
+in `auth.json` and passes it in `StartRequest.client_id` on refresh and on
+later logins for the same provider ID and OAuth type. A refresh that omits the
+client ID retains the previously stored one. Each login and refresh also
+receives `StartRequest.host_id`, a string in lowercase `urn:uuid:<uuidv4>`
+form. The host creates `oauth-host-id` atomically on first use in the Hya data
+root with mode `0600` on Unix. An invalid file causes login or refresh to
+fail with the file path in the error.
+
+When a JSON HTTP response contains an `id_token` with a JWT object payload,
+`PostResponse.public_body` includes its decoded claims as `id_token_claims`.
+The raw token remains opaque. The claims are unverified, so the bundle
+applies its issuer's validation rules.
+
+Set `OAuthRegistration.loopback_only` to `true` for a flow that always uses
+the localhost callback. Such a registration must also set `supports_loopback`
+to `true` and accepts an explicit `--loopback`. For loopback-only flows and
+other flows invoked with `--loopback`, the host binds `127.0.0.1:1455` and
 passes `http://localhost:1455/auth/callback` as `redirect_uri`. A loopback
 prompt supplies the expected callback state. The host validates it, mints a
 token for the authorization code, and passes it as `redirect_token` on
-`Advance`. Canceling the login or reaching its deadline closes the listener.
+`Advance`. `AdvanceRequest.redirect_params` is a string-to-string map of the
+remaining callback query parameters after removing `code` and `state`.
+For example, a bundle can read the issued `client_id` and granted `scope`
+from that map before exchanging the code. If the callback has valid state
+and no code, the host includes the provider's `error` value when present.
+Canceling the login or reaching its deadline closes the listener.
 
 ### Rewriter and post-write normalizer
 

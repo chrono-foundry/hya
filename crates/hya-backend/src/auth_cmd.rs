@@ -16,11 +16,11 @@ pub(crate) enum AuthCommand {
     Login {
         /// Provider id under `providers.<id>` and as a key in `auth.json`.
         provider: String,
-        /// Use subscription OAuth login flow (e.g. `openai-codex` or `grok-build`).
+        /// Use subscription OAuth (e.g. `hya auth login chatgpt --oauth chatgpt-plan`).
         #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")]
         oauth_type: Option<String>,
-        /// Use a localhost callback instead of the OAuth type's default flow
-        /// (`openai-codex`: PKCE instead of device code).
+        /// Use a localhost callback for flows that support it (always used by
+        /// `chatgpt-plan`).
         #[arg(long, requires = "oauth_type")]
         loopback: bool,
         /// Print the verification URL without opening a browser.

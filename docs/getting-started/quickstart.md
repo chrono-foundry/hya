@@ -41,8 +41,8 @@ Prefer setting it up from the terminal or signing in with a subscription instead
 # Guided terminal wizard
 hya provider add
 
-# Or sign in with a ChatGPT / Codex or Grok subscription
-hya auth login codex --oauth openai-codex
+# Or sign in with a ChatGPT or Grok subscription
+hya auth login chatgpt --oauth chatgpt-plan  # Requires hya/openai-oauth
 hya auth login grok --oauth grok-build
 ```
 

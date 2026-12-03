@@ -83,7 +83,7 @@ Inside the TUI, run **`/key`** to add a provider API key and pick a model — or
 
 ```sh
 hya provider add                           # Guided wizard (Anthropic, OpenAI, Gemini, OpenRouter, Ollama...)
-hya auth login codex --oauth openai-codex  # Sign in with a ChatGPT / Codex subscription
+hya auth login chatgpt --oauth chatgpt-plan  # Sign in with ChatGPT (hya/openai-oauth)
 hya auth login grok --oauth grok-build     # Sign in with a Grok subscription
 ```
 

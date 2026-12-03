@@ -308,7 +308,7 @@ All relay infrastructure and daemon relay-control commands live under `hya relay
 | Command | Description |
 | --- | --- |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save a static API key for `<PROVIDER>` in data-root `auth.json` (`$XDG_DATA_HOME/hya/auth.json`, mode `0600`). Prompts with hidden echo on a TTY, or reads stdin with `--api-key-stdin`. Never accepts raw secrets in argv. |
-| `hya auth login <PROVIDER> --oauth <TYPE> [--browser\|--no-browser] [--loopback] [--register-model <ID>] [--base-url <URL>]` | Sign in via subscription OAuth (`openai-codex`, `grok-build`, etc., from enabled provider bundles). Honors `--bare`, `--bundles`, and `--pure`. |
+| `hya auth login <PROVIDER> --oauth <TYPE> [--browser\|--no-browser] [--loopback] [--register-model <ID>] [--base-url <URL>]` | Sign in via subscription OAuth. For ChatGPT, enable `hya/openai-oauth` and run `hya auth login chatgpt --oauth chatgpt-plan`. This flow always uses a localhost callback. Honors `--bare`, `--bundles`, and `--pure`. |
 | `hya auth logout <PROVIDER>` | Remove saved credentials for `<PROVIDER>` from `auth.json` and sync any running daemon. |
 | `hya auth status [<PROVIDER>] [--json]` | Show non-secret credential status (API key / OAuth expiry) across providers. |
 
