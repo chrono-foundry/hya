@@ -341,9 +341,12 @@ impl Flow {
         let loopback = login
             .as_ref()
             .is_some_and(|login| login.loopback || self.facts.loopback_only);
-        let data_dir = hya_paths::data_dir()
-            .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
-        let host_id = load_host_id(&data_dir)?;
+        let host_id = match login {
+            Some(_) => Some(load_host_id(&hya_paths::data_dir().ok_or_else(|| {
+                OAuthError::Config(crate::auth::MISSING_DATA_DIR.into())
+            })?)?),
+            None => None,
+        };
         let mut listener = if loopback {
             Some(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455)).await?)
         } else {
@@ -387,7 +390,7 @@ impl Flow {
                         Some(credential) => credential.client_id.clone(),
                         None => login.as_ref().and_then(|login| login.client_id.clone()),
                     },
-                    host_id: Some(host_id),
+                    host_id,
                 }),
                 None,
                 context,

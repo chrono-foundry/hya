@@ -404,18 +404,15 @@ impl State {
                     .unwrap()
                     .message;
                 assert_eq!(start.handle, 2);
-                let form = vec![
-                    oauth_text("client_id", start.client_id.unwrap()),
-                    oauth_text("host_id", start.host_id.unwrap()),
-                ];
+                let mut form = vec![oauth_text("client_id", start.client_id.unwrap())];
                 if let Some(token) = start.credential_token {
                     assert_eq!(
                         start.operation,
                         p::OAuthOperation::OauthOperationRefresh as i32
                     );
+                    assert!(start.host_id.is_none());
                     assert!(!start.loopback);
                     assert!(start.redirect_uri.is_none());
-                    let mut form = form;
                     form.push(oauth_token("refresh_token", token));
                     return oauth_exchange(&req, form, String::new()).await;
                 }
@@ -429,6 +426,7 @@ impl State {
                     start.redirect_uri.as_deref(),
                     Some("http://localhost:1455/auth/callback")
                 );
+                form.push(oauth_text("host_id", start.host_id.unwrap()));
                 req.call_host_typed(
                     oauth_host::POST,
                     Packet::new(p::PostRequest {

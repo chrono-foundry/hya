@@ -465,7 +465,7 @@ pub struct StartRequest {
     #[prost(string, optional, tag = "6")]
     pub client_id: ::core::option::Option<::prost::alloc::string::String>,
     /// Revision 2: stable opaque id of this host installation (`urn:uuid:...`),
-    /// generated once and persisted by the host.
+    /// generated once and persisted by the host. Set on login only.
     #[prost(string, optional, tag = "7")]
     pub host_id: ::core::option::Option<::prost::alloc::string::String>,
 }

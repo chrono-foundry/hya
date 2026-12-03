@@ -383,7 +383,7 @@ message StartRequest {
   // or with the provider's previous credential of the same type on login.
   optional string client_id = 6;
   // Revision 2: stable opaque id of this host installation (`urn:uuid:...`),
-  // generated once and persisted by the host.
+  // generated once and persisted by the host. Set on login only.
   optional string host_id = 7;
 }
 

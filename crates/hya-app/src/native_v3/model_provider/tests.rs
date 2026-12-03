@@ -478,9 +478,9 @@ impl OAuthHttpClient for OAuthHttp {
         form: &[(String, String)],
     ) -> Result<OAuthHttpResponse, OAuthError> {
         use tokio::io::AsyncWriteExt as _;
-        let host_id = std::fs::read_to_string(&self.0).unwrap();
         let body = match url {
             "https://example.invalid/probe" => {
+                let host_id = std::fs::read_to_string(&self.0).unwrap();
                 assert_eq!(
                     form,
                     &[
@@ -507,7 +507,6 @@ impl OAuthHttpClient for OAuthHttp {
                     form,
                     &[
                         ("client_id".into(), "issued-client".into()),
-                        ("host_id".into(), host_id),
                         ("refresh_token".into(), "refresh".into()),
                     ]
                 );
@@ -542,12 +541,15 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
         timeout: Duration::from_secs(5),
     };
     let credential: OAuthCredential = flow.login(request, http.clone()).await.unwrap();
-    let host_id = std::fs::read_to_string(&host_id_path).unwrap();
     assert_eq!(credential.access_token, ACCESS_JWT);
     assert_eq!(credential.refresh_token, "refresh");
     assert_eq!(credential.client_id.as_deref(), Some("issued-client"));
+    std::fs::remove_file(&host_id_path).unwrap();
     assert_eq!(flow.refresh(&credential, http).await.unwrap(), credential);
-    assert_eq!(std::fs::read_to_string(host_id_path).unwrap(), host_id);
+    assert!(
+        !host_id_path.exists(),
+        "refresh must not create the host id"
+    );
 }
 
 struct StoreTranscript {
