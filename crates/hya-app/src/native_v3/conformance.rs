@@ -20,6 +20,10 @@ identity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }
 runtime:
   kind: native
   abi_version: 3
+  required_interfaces:
+    - { interface_id: 13, min_revision: 2 }
+    - { interface_id: 10, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
   library: libfixture.so
   capabilities: [services, drivers, schemas, apis, tools]
 cli:
@@ -69,6 +73,8 @@ identity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }
 runtime:
   kind: native
   abi_version: 3
+  required_interfaces:
+    - { interface_id: 13, min_revision: 2 }
   library: libfixture.so
   capabilities: [tools]
 default_agent: build

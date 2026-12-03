@@ -47,7 +47,7 @@ If your local branch changes the Native ABI v2 digest, generate a matching four-
 cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk
 ```
 
-See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**, and **[Open Static Registry Protocol v1](../extend/registry-protocol.md)**.
+See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**, and **[Open Static Registry Protocol](../extend/registry-protocol.md)**.
 
 - **Core binary only (`--bare`):**
   ```sh

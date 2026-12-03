@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseYaml, splitFrontmatter } from "./yaml.mjs";
@@ -422,7 +422,13 @@ tonic = "0.13"
         "bundle.yaml": `kind: Bundle
 schema_version: 2
 identity: { id: acme/native-v3, version: 1.0.0, publisher: acme }
-runtime: { kind: native, abi_version: 3, crate_dir: native }
+runtime:
+  kind: native
+  abi_version: 3
+  crate_dir: native
+  encoding: protobuf
+  required_interfaces: [{interface_id: 1, min_revision: 1}]
+  optional_interfaces: [{interface_id: 8, min_revision: 2}]
 `,
         "native/Cargo.toml": '[package]\nname = "native-v3"\nversion = "1.0.0"\n',
         "native/src/lib.rs": 'pub extern "C" fn hya_v3_entry() {}\n',
@@ -432,6 +438,11 @@ runtime: { kind: native, abi_version: 3, crate_dir: native }
       const abi = await verifyNativeAbi(dir, result.manifest, { strict: true });
       expect(abi.ok).toBe(true);
       expect(abi.symbols).toEqual(["hya_v3_entry"]);
+      expect(abi.abi_major).toBe(3);
+      const manifestPath = join(dir, "bundle.yaml");
+      const text = readFileSync(manifestPath, "utf8");
+      writeFileSync(manifestPath, text.replace("interface_id: 8", "interface_id: 1"));
+      expect(validateBundleStatic(dir).errors.join("\n")).toContain("interface 1 is declared more than once");
     });
   });
 

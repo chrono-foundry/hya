@@ -49,12 +49,6 @@ fn write_json(path: &Path, json: &Value) {
     write(path, serde_json::to_vec(json).unwrap());
 }
 
-#[cfg(unix)]
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../hya-tool-loader/tests/fixtures/build_v3.rs"
-));
-
 fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bool) -> Value {
     let mut manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: {version} }}\n"
@@ -155,24 +149,44 @@ async fn serve_file(
 
 #[cfg(unix)]
 async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
-    let fixture = tempfile::tempdir().unwrap();
     let v3 = crate::write_public_package(&BundleSource::new("v3-demo", vec![
         SourceFile::new(
             "bundle.yaml",
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 2 }] }\n",
         ),
-        SourceFile::new("libfixture.so", compile_v3_fixture(fixture.path(), 15)),
+        SourceFile::new("libfixture.so", crate::package::native_library_fixture(&target.target)),
     ])).unwrap();
-    let path = "v1/artifacts/v3-demo-abi3.hyabundle";
-    write(&root.join(path), &v3);
+    let path = "v2/artifacts/v3-demo-abi3.hyabundle";
+    // Deliberately leave the v3 artifact absent: its requirements must reject it
+    // during resolution, even when no compatible fallback exists.
     let mut dual = release(root, "v3-demo", "1.0.0", &[], true);
     let fallback_sha = dual["artifacts"][0]["sha256"].as_str().unwrap().to_owned();
     dual["artifacts"].as_array_mut().unwrap().push(json!({
-        "target": target.target, "abi_version": 3, "filename": "v3-demo-abi3.hyabundle",
-        "download_url": path, "sha256": hex::encode(Sha256::digest(&v3)), "size_bytes": v3.len()
+        "target": target.target, "abi_major": 3, "filename": "v3-demo-abi3.hyabundle",
+        "download_url": path, "sha256": hex::encode(Sha256::digest(&v3)), "size_bytes": v3.len(),
+        "encoding": "protobuf", "required_interfaces": [{ "interface_id": 1, "min_revision": 2 }],
+        "future_artifact_field": true
     }));
     dual["artifacts"][0]["abi_digest"] = json!("0".repeat(64));
-    bundle(root, "v3-demo", std::slice::from_ref(&dual), "local");
+    let discovery_path = root.join(".well-known/hya-registry-v2.json");
+    let discovery = json!({
+        "protocol_version": 2, "name": "test", "index_url": "v2/index.json",
+        "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+        "profile_url_template": "v2/profiles/{name}.json",
+        "future_discovery_field": true,
+    });
+    write_json(&discovery_path, &discovery);
+    let publish = |version: &serde_json::Value| {
+        let manifest = json!({
+            "schema_version": 2, "id": "acme/v3-demo", "publisher": "acme",
+            "trust_tier": "local", "versions": [version], "future_manifest_field": true
+        });
+        write(
+            &root.join("v2/bundles/acme/v3-demo.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+    };
+    publish(&dual);
     let rejected = cli(&["install", "acme/v3-demo", "-y"]).await.unwrap_err();
     assert!(
         rejected.to_string().contains("SessionStore revision 2"),
@@ -185,7 +199,7 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
             .any(|row| row.bundle_id == "acme/v3-demo")
     );
     dual["artifacts"][0]["abi_digest"] = json!(target.abi_digest);
-    bundle(root, "v3-demo", &[dual], "local");
+    publish(&dual);
     cli(&["install", "acme/v3-demo", "-y"]).await.unwrap();
     let installed = records()
         .await
@@ -194,6 +208,64 @@ async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
         .unwrap();
     assert_eq!(installed.version, "1.0.0");
     assert_eq!(hex::encode(installed.source_digest), fallback_sha);
+    let compatible = crate::write_public_package(&BundleSource::new("v3-demo", vec![
+        SourceFile::new(
+            "bundle.yaml",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 1 }] }\n",
+        ),
+        SourceFile::new("libfixture.so", crate::package::native_library_fixture(&target.target)),
+    ])).unwrap();
+    let sha = hex::encode(Sha256::digest(&compatible));
+    write(&root.join(path), &compatible);
+    dual["artifacts"][1]["sha256"] = json!(sha);
+    dual["artifacts"][1]["size_bytes"] = json!(compatible.len());
+    dual["artifacts"][1]["required_interfaces"][0]["min_revision"] = json!(1);
+    publish(&dual);
+    cli(&["upgrade", "acme/v3-demo", "-y"]).await.unwrap();
+    assert!(
+        records()
+            .await
+            .iter()
+            .any(|row| row.bundle_id == "acme/v3-demo" && hex::encode(row.source_digest) == sha)
+    );
+    write_json(
+        &root.join("v2/index.json"),
+        &json!({
+            "schema_version": 2, "generated_at": "", "profiles": ["native"],
+            "bundles": [index_entry("v3-demo", "1.0.0")], "future_index_field": true
+        }),
+    );
+    write_json(
+        &root.join("v2/profiles/native.json"),
+        &json!({
+            "schema_version": 2, "name": "native", "version": "1.0.0",
+            "description": "test v3 profile", "bundles": ["acme/v3-demo"], "future_profile_field": true
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = dir.path().join("mirror");
+    cli(&[
+        "mirror",
+        "--profile",
+        "native",
+        "--target",
+        &target.target,
+        "--out",
+        mirror.to_str().unwrap(),
+    ])
+    .await
+    .unwrap();
+    assert!(mirror.join(".well-known/hya-registry-v2.json").is_file());
+    let mirror_url = reqwest::Url::from_directory_path(&mirror).unwrap();
+    let client = crate::registry::RegistryClient::new(crate::registry::RegistryEntry {
+        name: "mirror".into(),
+        url: mirror_url.into(),
+    })
+    .unwrap();
+    let manifest = client.bundle("acme/v3-demo").await.unwrap().unwrap();
+    assert_eq!(manifest.versions[0].artifacts[0].abi_major, Some(3));
+    assert_eq!(manifest.versions[0].artifacts[0].sha256, sha);
+    std::fs::remove_file(discovery_path).unwrap();
 }
 
 #[tokio::test]

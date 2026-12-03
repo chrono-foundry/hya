@@ -6,7 +6,12 @@ identity:
   publisher: example
 runtime:
   kind: native
-  abi_version: 2
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 13, min_revision: 1 }
   crate_dir: native
   capabilities:
     - tools

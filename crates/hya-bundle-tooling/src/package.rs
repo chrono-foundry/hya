@@ -361,6 +361,16 @@ pub(crate) fn validate_packaged_native(
         .native_artifact
         .as_ref()
         .ok_or_else(|| invalid("native library is missing artifact metadata"))?;
+    let v3 = hya_tool_loader::ABI_VERSION_V3;
+    if (runtime.abi_version == Some(v3) || artifact.abi_version == v3)
+        && (runtime.abi_version != Some(v3)
+            || artifact.abi_version != v3
+            || !artifact.abi_digest.is_empty())
+    {
+        return Err(invalid(
+            "ABI v3 artifact requires an ABI v3 runtime and an empty ABI digest",
+        ));
+    }
     let bytes = library_bytes(library, files)?;
     validate_native_library_bytes(bytes, &artifact.target)
         .map_err(|error| io_error(Path::new(library), error))?;

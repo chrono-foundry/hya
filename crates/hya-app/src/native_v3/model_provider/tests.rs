@@ -60,6 +60,9 @@ identity: { id: test/provider-peer, version: 1.0.0, publisher: test }
 runtime:
   kind: native
   abi_version: 3
+  optional_interfaces:
+    - { interface_id: 12, min_revision: 2 }
+    - { interface_id: 203, min_revision: 1 }
   library: native/libprovider-peer.so
   capabilities: [providers, rewriters, tools]
 "#,

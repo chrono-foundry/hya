@@ -722,6 +722,11 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
         "target": TARGET_TRIPLE,
         "rustc": RUSTC_VERSION,
         "abi_version": ABI_VERSION_V2,
+        "abi_major": hya_tool_loader::ABI_VERSION_V3,
+        "interfaces": hya_tool_loader::ABI_V3_REVISIONS
+            .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
+        "revisions": hya_tool_loader::ABI_V3_REVISIONS
+            .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
         "abi_semver": ABI_SEMVER,
         "abi_contract_digest": abi_contract_digest_v2_hex(),
         "abi_digest": abi_digest_v2_hex(),
@@ -862,6 +867,18 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
         cli_args::reject_bare_only_flags(&cli)?;
     }
     match cli.command.take() {
+        Some(Command::Bundle {
+            command:
+                hya_bundle_tooling::cli::BundleCommand::Verify {
+                    package,
+                    conformance: true,
+                    conformance_worker,
+                    ..
+                },
+        }) => {
+            validate_flag_caps(&cli, "hya bundle verify", FlagCaps::NONE)?;
+            hya_bundle_tooling::cli::verify_conformance(&package, conformance_worker)
+        }
         Some(Command::Trust { command }) => {
             validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
             permissions_cmd::trust(command)
@@ -1337,6 +1354,9 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             let code =
                 doctor_cmd::run(&db, cli.bare, cli.bundles.as_deref(), cli.pure, json).await?;
             std::process::exit(code);
+        }
+        Some(Command::UpdatePreflight { socket, args }) => {
+            update_cmd::preflight(&socket, &args).await
         }
         Some(Command::Update(install)) => {
             validate_flag_caps(&cli, "hya update", FlagCaps::DB_ONLY)?;

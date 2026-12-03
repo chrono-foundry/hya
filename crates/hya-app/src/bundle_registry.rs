@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub use crate::bundle_install::{
     BundleInstallAction, BundleInstallPlan, InstallScope, NamespaceInstallPolicy,
-    check_reserved_agents, is_downgrade, plan_install, validate_install_catalog,
+    check_reserved_agents, is_downgrade, native_abi_major, plan_install, validate_install_catalog,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};

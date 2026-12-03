@@ -16,7 +16,12 @@ pub use v2::{MinimalHostRuntime, load_v2, load_v2_from_path, noop_host_runtime};
 pub use v2_tools::{
     LoadError, load_installed_native_bundle, load_native_bundle, tool_effect_selector,
 };
-pub use v3::{ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError, is_v3_bundle, load_bundle_v3};
+#[cfg(unix)]
+pub use v3::conformance;
+pub use v3::{
+    ABI_V3_REVISIONS, ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError,
+    check_bundle_v3_compatibility, is_v3_bundle, load_bundle_v3,
+};
 #[cfg(unix)]
 pub use v3::{
     Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,

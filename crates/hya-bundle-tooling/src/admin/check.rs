@@ -189,7 +189,7 @@ async fn read_bounded_tail(
 /// copy of its source files, before anything is installed.
 ///
 /// # Errors
-/// The package holds more than one bundle, its ABI v3 handshake fails, or
+/// The package holds more than one bundle, its ABI v3 requirements are unsatisfied, or
 /// its declared check fails, times out, or cannot run.
 pub async fn run_self_check(
     public: &PublicPackageInspection,
@@ -208,9 +208,7 @@ pub(crate) async fn run_install_check(
     let [bundle] = public.prepared.bundles() else {
         return Err(invalid("a public package must contain exactly one bundle").into());
     };
-    if hya_tool_loader::is_v3_bundle(bundle) {
-        hya_tool_loader::load_bundle_v3(bundle)?;
-    }
+    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
     if bundle.check().is_none() {
         return Ok(SelfCheck::None);
     }

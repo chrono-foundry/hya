@@ -1,6 +1,6 @@
 //! Install policy shared by the user registry and Project directories.
 
-use hya_bundle::{Bundle, BundleCatalog};
+use hya_bundle::{Bundle, BundleCatalog, PreparedRuntimeKind};
 
 use crate::bundle_registry::BundleRegistryError;
 
@@ -9,6 +9,9 @@ use crate::bundle_registry::BundleRegistryError;
 pub enum NamespaceInstallPolicy {
     /// Refuse the install on any namespace or downgrade conflict.
     DenyConflicts,
+    /// Upgrade the native ABI artifact within a registry release while
+    /// retaining the usual namespace and downgrade protections.
+    UpgradeNativeAbi,
     /// Resolve a cross-bundle namespace conflict by replacing the incumbent
     /// bundle, and accept downgrades of the same bundle id.
     OverwriteConflicts,
@@ -30,7 +33,7 @@ pub struct BundleInstallPlan {
 pub enum BundleInstallAction {
     /// The bundle id is not installed yet.
     Install,
-    /// A different version of the bundle id is installed and would be replaced.
+    /// The installed release or native ABI artifact would be replaced.
     Replace {
         /// Version currently installed.
         installed_version: String,
@@ -58,7 +61,7 @@ pub fn is_downgrade(incoming: &str, installed: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallScope {
     /// The user registry: the merged catalog must validate, and a
-    /// same-version content change always conflicts.
+    /// same-version content change requires an explicit native ABI upgrade.
     User,
     /// A `.hya/bundles` directory: the caller validates the catalog
     /// ([`validate_install_catalog`]), and overwrite replaces a same-version
@@ -106,7 +109,15 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
         .find(|(bundle, _)| &bundle.identity().id == bundle_id);
     let installed_version = existing.map(|(bundle, _)| &bundle.identity().version);
     let same_content = existing.is_some_and(|(_, digest)| digest == incoming_digest);
-    let deny_conflicts = policy == NamespaceInstallPolicy::DenyConflicts;
+    let deny_conflicts = policy != NamespaceInstallPolicy::OverwriteConflicts;
+    let abi_upgrade = policy == NamespaceInstallPolicy::UpgradeNativeAbi
+        && scope == InstallScope::User
+        && existing.is_some_and(|(old, _)| {
+            old.identity().publisher == identity.publisher
+                && native_abi_major(old)
+                    .zip(native_abi_major(incoming))
+                    .is_some_and(|(installed, selected)| installed != selected)
+        });
 
     if let Some(installed_version) = installed_version
         && !same_content
@@ -137,8 +148,8 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     }
 
     if scope == InstallScope::User {
-        // Retain the current catalog on same-content and same-version installs.
-        let replaces = !same_content && installed_version.is_some_and(|old| old != version);
+        let replaces =
+            !same_content && installed_version.is_some_and(|old| old != version || abi_upgrade);
         let adds_candidate = existing.is_none() || replaces || !displaced.is_empty();
         validate_install_catalog(
             installed.map(|(bundle, _)| bundle),
@@ -151,7 +162,11 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     let action = match installed_version {
         None => BundleInstallAction::Install,
         Some(_) if same_content => BundleInstallAction::Unchanged,
-        Some(old) if old == version && (deny_conflicts || scope == InstallScope::User) => {
+        Some(old)
+            if old == version
+                && !abi_upgrade
+                && (deny_conflicts || scope == InstallScope::User) =>
+        {
             return Err(BundleRegistryError::BundleContentConflict {
                 bundle_id: bundle_id.clone(),
                 version: version.clone(),
@@ -162,6 +177,15 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
         },
     };
     Ok(BundleInstallPlan { action, displaced })
+}
+
+/// The native ABI major for an installable v2 or v3 artifact.
+pub fn native_abi_major(bundle: &Bundle) -> Option<u32> {
+    bundle
+        .runtime()
+        .filter(|runtime| runtime.kind == PreparedRuntimeKind::Native)
+        .and_then(|runtime| runtime.abi_version)
+        .filter(|major| matches!(major, 2 | 3))
 }
 
 /// Validate the catalog `installed` becomes after an install: without

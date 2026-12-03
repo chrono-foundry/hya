@@ -186,6 +186,7 @@ async fn stage_native_replacement_inner(
     std::fs::write(path, bytes)?;
     let public = crate::admin::inspect_installable(path)?;
     let replacement = &public.prepared.bundles()[0];
+    hya_tool_loader::check_bundle_v3_compatibility(replacement)?;
     check_replacement_prerequisites(
         &replacement.identity().id,
         &replacement.identity().version,

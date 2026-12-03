@@ -324,7 +324,7 @@ fn validate_release_metadata(root: &Path, version: &str, target: &str) -> Result
         manifest_version == version,
         "versions.toml version `{manifest_version}` does not match `{version}`"
     );
-    validate_lockfile_versions(&read_text(root, "Cargo.lock")?, version)?;
+    validate_lockfile_versions(root, &read_text(root, "Cargo.lock")?, version)?;
     validate_newest_changelog(&read_text(root, "CHANGELOG.md")?, "CHANGELOG.md", version)?;
     crate::abi_lock::check(root)?;
     let readme = read_text(root, "README.md")?;
@@ -349,7 +349,7 @@ fn validate_newest_changelog(source: &str, path: &str, version: &str) -> Result<
 }
 
 /// Validate the aggregate backend package and placeholder component versions.
-fn validate_lockfile_versions(lockfile: &str, version: &str) -> Result<()> {
+fn validate_lockfile_versions(root: &Path, lockfile: &str, version: &str) -> Result<()> {
     let mut found = false;
     for package in lockfile.split("[[package]]").skip(1) {
         let Some(name) = lockfile_field(package, "name") else {
@@ -361,6 +361,14 @@ fn validate_lockfile_versions(lockfile: &str, version: &str) -> Result<()> {
         found = true;
         let package_version = lockfile_field(package, "version")
             .with_context(|| format!("Cargo.lock package {name} has no version"))?;
+        if name == "hya-bundle-sdk" {
+            let sdk_version = crate::abi_lock::bundle_sdk_version(root)?;
+            ensure!(
+                package_version == sdk_version,
+                "Cargo.lock SDK version disagrees with its manifest"
+            );
+            continue;
+        }
         let expected = if name == "hya-backend" {
             version
         } else {
@@ -490,6 +498,19 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
     ];
     run_checked(OsStr::new("cargo"), &args, root, &[], &[])
         .context("run locked release build for hya-backend and hya-migration")?;
+    let mut runner = arg_list(&[
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "hya-tool-loader",
+        "--bin",
+        crate::package_abi_v3_kit::RUNNER,
+        "--target",
+    ]);
+    runner.push(target.to_owned());
+    run_checked(OsStr::new("cargo"), &runner, root, &[], &[])
+        .context("build Native ABI v3 conformance runner")?;
     Ok(())
 }
 
@@ -537,6 +558,20 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         dist.join(&sdk_archive),
     )?;
 
+    let kit = crate::package_abi_v3_kit::package(
+        root,
+        &dist,
+        &release_inputs.join(crate::package_abi_v3_kit::RUNNER),
+    )?;
+    let kit_name = kit
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("invalid ABI v3 kit name")?;
+    let sdk_v3 = crate::package_abi_sdk::package(root, &dist, true)?;
+    let sdk_v3_name = sdk_v3
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("invalid ABI v3 SDK name")?;
     let archive_name = format!("{package_name}.tar.gz");
     let archive = dist.join(&archive_name);
     run_checked(
@@ -555,10 +590,11 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     )
     .context("create release tar.gz archive")?;
 
+    write_and_verify_checksums(&dist, "SHA256SUMS", &[&archive_name, kit_name])?;
     write_and_verify_checksums(
         &dist,
-        &archive_name,
-        &[sdk_archive, target_manifest.clone()],
+        "ABI-SDK-SHA256SUMS",
+        &[&sdk_archive, &target_manifest, kit_name, sdk_v3_name],
     )?;
 
     verify_package_layout(&package_root, target)?;
@@ -580,6 +616,7 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     .context("extract release archive")?;
     let extracted = extract_root.join(&package_name);
     verify_package_layout(&extracted, target)?;
+    crate::package_abi_v3_kit::smoke(&kit, &extracted.join("bin/hya"))?;
     verify_archive_listing(root, &archive, &package_name, &scratch)?;
     smoke_packaged_release(&extracted, &scratch, version, &dist.join(target_manifest))?;
     verify_tui_imports_resolve(&extracted, &scratch)?;
@@ -587,14 +624,12 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     Ok(())
 }
 
-/// Write SHA256SUMS for the archive and SDK assets, then verify it like CI.
-fn write_and_verify_checksums(dist: &Path, archive_name: &str, assets: &[String]) -> Result<()> {
+/// Write a release checksum manifest, then verify it like CI.
+fn write_and_verify_checksums(dist: &Path, sums_name: &str, assets: &[&str]) -> Result<()> {
     let mut files = arg_list(&["-a", "256"]);
-    files.push(archive_name.to_owned());
-    files.extend(assets.iter().cloned());
+    files.extend(assets.iter().map(|asset| format!("./{asset}")));
     let checksum = run_checked(OsStr::new("shasum"), &files, dist, &[], &[])?;
-    let sums_name = "SHA256SUMS".to_owned();
-    let sums = dist.join(&sums_name);
+    let sums = dist.join(sums_name);
     fs::write(&sums, &checksum.stdout)
         .with_context(|| format!("write checksum manifest {}", sums.display()))?;
     run_checked(
@@ -603,7 +638,7 @@ fn write_and_verify_checksums(dist: &Path, archive_name: &str, assets: &[String]
             "-a".to_owned(),
             "256".to_owned(),
             "-c".to_owned(),
-            sums_name,
+            sums_name.to_owned(),
         ],
         dist,
         &[],
@@ -833,6 +868,23 @@ fn smoke_packaged_release(
             == Some(version),
         "packaged binary ABI info reported wrong hya_version"
     );
+    let fields = binary_abi
+        .as_object_mut()
+        .context("ABI info must be a JSON object")?;
+    let interfaces = fields
+        .remove("interfaces")
+        .context("ABI info is missing interfaces")?;
+    let revisions = fields
+        .remove("revisions")
+        .context("ABI info is missing revisions")?;
+    ensure!(
+        fields.remove("abi_major").and_then(|major| major.as_u64()) == Some(3)
+            && interfaces["hya.native.v3.host.SessionStore"].as_u64() == Some(1)
+            && revisions["hya.native.v3.host.SessionStore"]
+                .as_u64()
+                .is_some_and(|rev| rev >= 1),
+        "packaged binary did not advertise ABI v3 with SessionStore"
+    );
     ensure!(
         binary_abi == sdk_abi,
         "packaged binary and ABI SDK disagree: binary={binary_abi}, sdk={sdk_abi}"
@@ -971,12 +1023,32 @@ fn smoke_claude_adapter(
             "schema_version = 3\n\n[plugins.claude-smoke]\nkind = \"claude\"\nplugin_dir = {plugin_dir}\n"
         ),
     )?;
+    // The configured runtime needs a provider even for a plugin-only smoke.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let (provider_url, _request) = runtime.block_on(hya_provider_test_support::start_sse_server(
+        concat!(
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ready"},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        ).into(),
+    ));
+    fs::write(
+        config_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n[providers.smoke]\nkind = \"openai-compatible\"\nbase_url = {provider_url:?}\napi_key = \"offline\"\nmodels = [\"echo\"]\n"
+        ),
+    )?;
     let removed_env = ["HYA_CLAUDE_ADAPTER_DIR", "BUN", "HYA_HOME"];
     run_checked(
         backend.as_os_str(),
         &arg_list(&[
+            "--bare",
             "--model",
-            "hya/offline",
+            "smoke/echo",
             "exec",
             "--time-budget",
             "30",

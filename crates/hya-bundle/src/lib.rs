@@ -10,6 +10,7 @@ mod chat_params;
 mod cli_validation;
 mod error;
 mod hook;
+mod native_v3;
 mod package;
 mod prepared;
 mod prerequisites;
@@ -29,6 +30,10 @@ pub use hook::{
 };
 pub use hya_bundle_trust::TrustTier;
 pub use hya_proto::bundle::*;
+pub use native_v3::{
+    MissingNativeV3Interface, NativeV3Encoding, NativeV3Interface, NativeV3Metadata,
+    native_v3_metadata, prepare_native_v3_metadata,
+};
 pub use package::{
     PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PackageFormat, closure_paths,
     detect_package_format, inspect_public_package, read_public_package,

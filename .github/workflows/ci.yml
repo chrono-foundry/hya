@@ -126,18 +126,22 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-run --workspace
-          for fixture in hya-cli-driver-example hya-mini-agents-example; do
-            library="lib${fixture//-/_}.so"
-            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
-            test -n "$input"
-            mkdir -p "target/debug/build/$fixture/ci-archive/out"
-            cp "$input" "target/debug/build/$fixture/ci-archive/out/$library"
-          done
+          cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
           cargo nextest archive --locked --profile ci --workspace \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst"
           test -x target/debug/hya
           test -x target/debug/hya-migration
           test -x target/debug/xtask
+      - name: load Rust SDK example built with the SDK MSRV
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          HYA_V3_CONFORMANCE_LIBRARY: ${{ github.workspace }}/target/debug/examples/libnative_v3.so
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
+          cargo run --locked -p hya-tool-loader --bin hya-abi-v3-conformance -- "$HYA_V3_CONFORMANCE_LIBRARY"
+          cargo test --locked -p hya-tool-loader --lib sdk_example_uses_real_tool_conduit -- --ignored
       - name: deterministic performance gate
         if: ${{ needs.changes.outputs.rust == 'true' }}
         run: target/debug/xtask perf-gate --structural
@@ -154,6 +158,7 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           cargo test --locked -p xtask --bin xtask sdk_is_deterministic_and_matches_manifest
+          cargo test --locked -p xtask --bin xtask v3_sdk_contains_only_the_two_v3_crates
           # Uses the vendored protoc, which the archive-only test job lacks.
           cargo test --locked -p xtask --bin xtask -- gen_native::tests
           cargo test --locked -p hya-bundle-tooling --lib native_registry_and_git_source_builds_use_the_released_sdk
@@ -196,12 +201,7 @@ jobs:
           stage="${RUNNER_TEMP}/ci-bins"
           mkdir -p "$stage/deps"
           cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
-          for fixture in hya-cli-driver-example hya-mini-agents-example; do
-            library="lib${fixture//-/_}.so"
-            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
-            test -n "$input"
-            cp "$input" "$stage/deps/$library"
-          done
+          cp target/debug/libhya_cli_driver_example.so target/debug/libhya_mini_agents_example.so "$stage/deps/"
       - name: upload prebuilt binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -249,7 +249,7 @@ jobs:
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst" \
             --workspace-remap . \
             --profile ci \
-            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(sdk_is_deterministic_and_matches_manifest) and not (package(xtask) and test(/^(gen_native)::tests::/))'
+            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(sdk_is_deterministic_and_matches_manifest) and not test(v3_sdk_contains_only_the_two_v3_crates) and not (package(xtask) and test(/^(gen_native)::tests::/))'
 
   e2e:
     needs: [changes, build-bin]

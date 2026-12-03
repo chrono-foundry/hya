@@ -332,9 +332,7 @@ pub(super) async fn install_inspected(
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
-        if hya_tool_loader::is_v3_bundle(bundle) {
-            hya_tool_loader::load_bundle_v3(bundle)?;
-        }
+        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
         let trust_tier = match &registry {
             Some(registry) => registry
                 .snapshot_with_catalogs()

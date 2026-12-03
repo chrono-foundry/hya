@@ -546,84 +546,11 @@ Disabling or reloading a v3 bundle runs, in order:
 
 ### 2.8 C11 conformance kit
 
-The conformance kit exercises the ABI from a compiled shared library.
-It checks table sizes, negotiation, service lifecycle, cancellation,
-reverse calls, overload, stream credit, and slab ownership. The fixture
-uses plain C11 and POSIX threads. Workspace CI builds it with the system
-C compiler and runs the same harness used for author-supplied libraries.
-
-From the repository root, build and check the reference fixture on Linux:
-
-```sh
-mkdir -p target
-cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread \
-  -I crates/hya-native-v3-wire/include \
-  crates/hya-tool-loader/tests/fixtures/conformance.c \
-  -o target/conformance.so
-HYA_V3_CONFORMANCE_LIBRARY="$PWD/target/conformance.so" \
-  CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-tool-loader \
-  --test v3_conformance -- compiled_library --ignored --exact
-```
-
-Set `HYA_V3_CONFORMANCE_LIBRARY` to the path of any shared library that
-implements the profile below. The harness resolves `hya_v3_entry` from
-the library directly in a supervised child process. Individual callback
-waits have a five-second deadline. The parent kills and reaps the child
-if the full run exceeds 15 seconds, including entry, invocation and
-cleanup. Run the bundled fixture and fault cases with the following command.
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-tool-loader --test v3_conformance
-```
-
-The fault cases check the callback stream before any runtime filtering
-can hide duplicate or out-of-order callbacks. They also check slab releases
-and reject reverse calls outside the negotiated interface set. The raw
-foreign-`free()` case runs in a separate process and requires a crash
-after the fixture reports that it reached the invalid operation.
-
-#### Conformance profile
-
-- Export the v3 entry symbol and support protojson bootstrap via `call`.
-  The current table includes `invoke`, `cancel_call`, `grant`,
-  `release_handles`, and `finish`. Accept a shorter output table through
-  `invoke` and populate only whole fields in its advertised capacity.
-  Return `FAILED_PRECONDITION` for the wrong host ABI major or an
-  undersized v3.0 input or output prefix.
-- In `Describe`, require revision 1 of `hya.native.v3.host.SessionStore`
-  and export revision 1 of `hya.native.v3.bundle.Service` (ID 101) and
-  `hya.conformance.Stream` (ID 4096).
-  Register a tool with schema name `conformance`. Use nonzero handles.
-  `Negotiate` accepts a protojson grant for SessionStore revision 1 and
-  rejects a request missing that required grant.
-- `Service.Start`, `Service.Health`, and `Service.Stop` use the
-  messages in `bundle.proto`. Health returns `healthy: true` after Start
-  and `healthy: false` after Stop. After `release_handles`, Health,
-  tool submission, and stream invocation with the released handles
-  return `NOT_FOUND`.
-- `Tool.SubmitBatch` uses the messages in `bundle.proto` with one item.
-  For `operationId: "check"`, call `SessionStore.SessionExists` with
-  `{"session":"conformance"}` and forward the tool call's context token.
-  The host reenters the bundle's Health method before completing the
-  reverse call. Return one tool completion with operation ID `check` and
-  an output reference to attachment zero. Allocate that attachment through
-  the host's `alloc_batch_buf`, write `{"exists":true}` into it, and
-  transfer it as a slab attachment so the host owns its release.
-  For `operationId: "reverse-error"`, request session `conformance-error`
-  through the same reverse RPC and propagate its `ABORTED` status to the
-  outer tool call.
-  For `operationId: "wait"`, stay pending until cancelled. While that call
-  is pending, reject another tool submission with `RESOURCE_EXHAUSTED`.
-- The test stream uses interface ID 4096 and method ID 1. It takes a
-  `bundle.ExportRef`, returns an empty terminal message (zero bytes or
-  `{}`) with zero attachments, and emits two
-  frames of shape `{ "items": [uint32, ...] }`. The first frame contains
-  `[1,2]`, and the second contains `[3,4]`. Each frame consumes two item
-  credits. The runner also cancels a fresh stream after the first frame,
-  without granting credits for the second.
-- Both cancelled calls complete exactly once with `CANCELLED`. The
-  runner retains borrowed request storage until the library finishes,
-  and checks for later frame or completion callbacks through `finish`.
+The [Native ABI v3 conformance kit](../extend/native-v3-kit.md) packages the C
+header, protobuf schemas, reference C fixture, and target runner. The
+standalone runner and `hya bundle verify --conformance <CDYLIB>` share the
+same supervised probes. Run the workspace fixtures and fault cases with
+`cargo test -p hya-tool-loader`.
 
 ## 3. Interface contract overview
 

@@ -34,8 +34,9 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 hya-bundle-prepare = { workspace = true }
 hya-provider-test-support = { workspace = true }
 
@@ -52,3 +53,8 @@ crate-type = ["cdylib"]
 [dev-dependencies.hya-native-v3-wire]
 path = "../hya-native-v3-wire"
 features = ["bundle-runtime"]
+
+[[example]]
+name = "conformance_v3"
+path = "tests/fixtures/conformance.rs"
+crate-type = ["cdylib"]

@@ -162,6 +162,11 @@ impl Request<'_> {
         }
     }
 
+    /// Share the incoming call's advisory cancellation with its handlers.
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.call.cancel
+    }
+
     /// Observe advisory cancellation.
     pub async fn cancelled(&self) {
         self.call.cancel.cancelled().await;
@@ -326,6 +331,7 @@ pub struct Host {
     call: CallFn,
     cancel: Option<CancelFn>,
     release: Option<ReleaseBatchBufFn>,
+    alloc: Option<AllocBatchBufFn>,
     counted: Option<CountedHost>,
     bundle_id: &'static str,
 }
@@ -360,7 +366,11 @@ impl Host {
         }
     }
 
-    async unsafe fn call_packet(
+    /// Send a reverse RPC with attachments.
+    ///
+    /// # Safety
+    /// The generation and originating scope must stay live through completion.
+    pub async unsafe fn call_packet(
         self,
         context: Context,
         interface: u32,
@@ -594,12 +604,42 @@ unsafe impl Sync for Callback {}
 
 impl Callback {
     fn complete(self, id: u64, response: Response) {
+        self.complete_with_host(id, response, None);
+    }
+
+    fn complete_with_host(self, id: u64, response: Response, host: Option<Host>) {
+        let mut descriptors = borrowed_attachments(&response.attachments);
+        if let Some(host) = host.filter(|host| host.alloc.is_some() && host.release.is_some()) {
+            for (index, data) in response.attachments.iter().enumerate() {
+                let Some(alloc) = host.alloc else { break };
+                if data.bytes.is_empty() {
+                    continue;
+                }
+                let mut slab_id = 0;
+                let mut out = ptr::null_mut();
+                let code = unsafe { alloc(host.ctx, data.bytes.len(), &mut slab_id, &mut out) };
+                if code != STATUS_OK {
+                    unsafe { release_slabs(attachment_table(&descriptors), host) };
+                    self.complete(id, Response::status(code));
+                    return;
+                }
+                unsafe { ptr::copy_nonoverlapping(data.bytes.as_ptr(), out, data.bytes.len()) };
+                descriptors[index] = Attachment {
+                    kind: ATTACHMENT_SLAB,
+                    bytes: Bytes {
+                        ptr: out,
+                        len: data.bytes.len(),
+                    },
+                    slab_id,
+                    media: data.media,
+                };
+            }
+        }
         let status = Status {
             code: response.code,
             message: bytes(response.message.as_bytes()),
             detail: bytes(&response.detail),
         };
-        let descriptors = borrowed_attachments(&response.attachments);
         let table = attachment_table(&descriptors);
         unsafe { (self.complete)(self.user, id, &status, bytes(&response.payload), &table) };
     }
@@ -619,6 +659,20 @@ struct Bundle {
     runtime: Option<Runtime>,
     active: Arc<Mutex<HashMap<u64, Arc<Call>>>>,
     dispatch: Option<Arc<Dispatch>>,
+    callbacks: Option<Callbacks>,
+}
+
+/// Callback for a batch of retired bundle-owned handles.
+pub type HandleRelease = dyn Fn(&[Handle]) + Send + Sync;
+
+/// Additional callbacks for a managed bundle. Both callbacks must return promptly.
+pub struct Callbacks {
+    /// Handle an advisory conduit readiness edge.
+    pub conduit_notify: Box<dyn Fn(Handle, u32) + Send + Sync>,
+    /// Retire bundle-owned handles.
+    pub release_handles: Box<HandleRelease>,
+    /// Transfer host slabs for nonempty response attachments when offered.
+    pub transfer_response_slabs: bool,
 }
 
 /// Build a Rust bundle generation and publish its C table atomically.
@@ -632,6 +686,19 @@ pub unsafe fn enter(
     host: *const HostTable,
     output: *mut BundleTable,
     configure: impl FnOnce() -> Config,
+) -> StatusCode {
+    unsafe { enter_managed(bundle_id, host, output, || (configure(), None)) }
+}
+
+/// Build a bundle generation with optional SDK lifecycle callbacks.
+///
+/// # Safety
+/// The two table pointers must follow the same contract as [`enter`].
+pub unsafe fn enter_managed(
+    bundle_id: &'static str,
+    host: *const HostTable,
+    output: *mut BundleTable,
+    configure: impl FnOnce() -> (Config, Option<Callbacks>),
 ) -> StatusCode {
     if host.is_null()
         || output.is_null()
@@ -666,10 +733,12 @@ pub unsafe fn enter(
         call: call_host,
         cancel: unsafe { (*host).cancel },
         release: unsafe { (*host).release_batch_buf },
+        alloc: unsafe { (*host).alloc_batch_buf },
         bundle_id,
     };
     let result = contain(bundle_id, || {
-        let config = configure();
+        let (config, callbacks) = configure();
+        let managed = callbacks.is_some();
         let workers = if config.concurrency == Concurrency::Concurrent {
             2
         } else {
@@ -688,6 +757,7 @@ pub unsafe fn enter(
             runtime: Some(runtime),
             active: Arc::default(),
             dispatch: Some(config.dispatch.into()),
+            callbacks,
         });
         let capacity = unsafe { (*output).struct_size } as usize;
         let size = capacity.min(size_of::<BundleTable>());
@@ -702,9 +772,9 @@ pub unsafe fn enter(
             bootstrap_encoding: config.bootstrap_encoding,
             call: Some(call),
             cancel: Some(cancel),
-            conduit_notify: None,
+            conduit_notify: managed.then_some(conduit_notify),
             grant: Some(grant),
-            release_handles: None,
+            release_handles: managed.then_some(release_handles),
             finish: Some(finish),
             invoke: Some(invoke),
             cancel_call: Some(cancel),
@@ -811,6 +881,9 @@ unsafe fn admit(
     let header = unsafe { header.read() };
     let id = header.call_id;
     let result = contain(bundle.host.bundle_id, || {
+        let (Some(dispatch), Some(runtime)) = (&bundle.dispatch, &bundle.runtime) else {
+            return Err(Response::status(STATUS_FAILED_PRECONDITION));
+        };
         let call = Arc::new(Call {
             id,
             callback: cb,
@@ -832,31 +905,26 @@ unsafe fn admit(
         }
         let header = BorrowedHeader(header);
         let host = bundle.host;
-        let active = Arc::clone(&bundle.active);
-        let dispatch = Arc::clone(
-            bundle
-                .dispatch
-                .as_ref()
-                .unwrap_or_else(|| unreachable!("live bundle dispatch")),
-        );
-        bundle
-            .runtime
+        let transfer = bundle
+            .callbacks
             .as_ref()
-            .unwrap_or_else(|| unreachable!("live bundle runtime"))
-            .spawn(async move {
-                // Capture panics from both dispatch construction and future polling.
-                let work = async {
-                    match unsafe { header.receive(host, &call) } {
-                        Some(request) => dispatch(request).await,
-                        None => Response::status(STATUS_INVALID_ARGUMENT),
-                    }
-                };
-                let response = contain_future(host.bundle_id, work)
-                    .await
-                    .unwrap_or_else(Response::internal);
-                lock(&active).remove(&id);
-                cb.complete(id, response);
-            });
+            .is_some_and(|cb| cb.transfer_response_slabs);
+        let active = Arc::clone(&bundle.active);
+        let dispatch = Arc::clone(dispatch);
+        runtime.spawn(async move {
+            // Capture panics from both dispatch construction and future polling.
+            let work = async {
+                match unsafe { header.receive(host, &call) } {
+                    Some(request) => dispatch(request).await,
+                    None => Response::status(STATUS_INVALID_ARGUMENT),
+                }
+            };
+            let response = contain_future(host.bundle_id, work)
+                .await
+                .unwrap_or_else(Response::internal);
+            lock(&active).remove(&id);
+            cb.complete_with_host(id, response, transfer.then_some(host));
+        });
         Ok(())
     })
     .unwrap_or_else(|message| Err(Response::internal(message)));
@@ -902,6 +970,28 @@ unsafe extern "C" fn grant(ctx: *mut c_void, id: u64, count: u64) -> StatusCode 
         bundle.host.log_panic(&message, bundle.log);
         STATUS_INTERNAL
     })
+}
+
+unsafe extern "C" fn conduit_notify(ctx: *mut c_void, id: Handle, edge: u32) {
+    let bundle = unsafe { &*ctx.cast::<Bundle>() };
+    if let Err(message) = contain(bundle.host.bundle_id, || {
+        if let Some(callbacks) = &bundle.callbacks {
+            (callbacks.conduit_notify)(id, edge);
+        }
+    }) {
+        bundle.host.log_panic(&message, bundle.log);
+    }
+}
+
+unsafe extern "C" fn release_handles(ctx: *mut c_void, ids: *const Handle, len: usize) {
+    let bundle = unsafe { &*ctx.cast::<Bundle>() };
+    if let Err(message) = contain(bundle.host.bundle_id, || {
+        if let (Some(callbacks), Some(ids)) = (&bundle.callbacks, unsafe { slice(ids, len) }) {
+            (callbacks.release_handles)(ids);
+        }
+    }) {
+        bundle.host.log_panic(&message, bundle.log);
+    }
 }
 
 unsafe extern "C" fn finish(ctx: *mut c_void) -> StatusCode {
@@ -1036,6 +1126,7 @@ mod tests {
                 call: unused_call,
                 cancel: None,
                 release: None,
+                alloc: None,
                 counted: None,
                 bundle_id: "acme/waker",
             },

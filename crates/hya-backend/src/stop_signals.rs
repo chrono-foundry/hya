@@ -325,7 +325,7 @@ mod tests {
             vec![
                 hya_bundle::SourceFile::new(
                     "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: {id: acme/stop-test, version: 1.0.0, publisher: acme}\nruntime: {kind: native, abi_version: 3, library: jobs.so}\n",
+                    "kind: Bundle\nschema_version: 2\nidentity: {id: acme/stop-test, version: 1.0.0, publisher: acme}\nruntime: {kind: native, abi_version: 3, library: jobs.so, required_interfaces: [{interface_id: 9, min_revision: 2}]}\n",
                 ),
                 hya_bundle::SourceFile::new("jobs.so", std::fs::read(lib)?),
             ],

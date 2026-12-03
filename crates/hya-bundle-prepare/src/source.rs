@@ -154,6 +154,12 @@ pub(crate) struct SourceRuntime {
     #[serde(default)]
     pub abi_version: Option<u32>,
     #[serde(default)]
+    pub encoding: Option<hya_bundle::NativeV3Encoding>,
+    #[serde(default)]
+    pub required_interfaces: Vec<hya_bundle::NativeV3Interface>,
+    #[serde(default)]
+    pub optional_interfaces: Vec<hya_bundle::NativeV3Interface>,
+    #[serde(default)]
     pub crate_dir: Option<String>,
     #[serde(default)]
     pub library: Option<String>,

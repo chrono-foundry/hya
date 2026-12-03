@@ -24,6 +24,7 @@ pub struct Rings {
     /// library; counted in R2, and nothing may depend on it.
     entry: Vec<String>,
     clients: Vec<String>,
+    bundle_sdk: Vec<String>,
     /// Bundle authoring/installation tooling (not core).
     bundle_tooling: Vec<String>,
     /// Repository tooling and test harnesses (not core).
@@ -41,6 +42,8 @@ enum Place {
     Ring(u8),
     Entry,
     Client,
+    BundleSdk,
+    NativeWire,
     BundleTooling,
     RepoTooling,
 }
@@ -49,6 +52,11 @@ impl Place {
     /// Whether code in `self` may depend on code in `dep`.
     fn may_depend_on(self, dep: Place) -> bool {
         match (self, dep) {
+            (Place::BundleSdk, Place::NativeWire) => true,
+            (Place::BundleSdk | Place::NativeWire, _) => false,
+            (Place::RepoTooling, _) => true,
+            (_, Place::BundleSdk) => false,
+            (_, Place::NativeWire) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
             (Place::Entry, _) => dep != Place::Entry,
@@ -56,16 +64,16 @@ impl Place {
             (Place::Client, _) => false,
             (Place::BundleTooling, Place::Ring(_) | Place::BundleTooling) => true,
             (Place::BundleTooling, _) => false,
-            (Place::RepoTooling, _) => true,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Place::Ring(0) => "R0",
+            Place::NativeWire | Place::Ring(0) => "R0",
             Place::Ring(1) => "R1",
             Place::Ring(_) | Place::Entry => "R2",
             Place::Client => "clients",
+            Place::BundleSdk => "bundle SDK",
             Place::BundleTooling => "bundle tooling",
             Place::RepoTooling => "repo tooling",
         }
@@ -80,12 +88,22 @@ impl Rings {
             (&self.r2, Place::Ring(2)),
             (&self.entry, Place::Entry),
             (&self.clients, Place::Client),
+            (&self.bundle_sdk, Place::BundleSdk),
             (&self.bundle_tooling, Place::BundleTooling),
             (&self.repo_tooling, Place::RepoTooling),
         ];
         groups
             .into_iter()
-            .flat_map(|(dirs, place)| dirs.iter().map(move |dir| (dir.as_str(), place)))
+            .flat_map(|(dirs, place)| {
+                dirs.iter().map(move |dir| {
+                    let place = if dir == "crates/hya-native-v3-wire" {
+                        Place::NativeWire
+                    } else {
+                        place
+                    };
+                    (dir.as_str(), place)
+                })
+            })
             .collect()
     }
 }
@@ -106,6 +124,7 @@ pub fn violations(
         &rings.r2,
         &rings.entry,
         &rings.clients,
+        &rings.bundle_sdk,
         &rings.bundle_tooling,
         &rings.repo_tooling,
     ]
@@ -168,12 +187,18 @@ pub fn violations(
         let own = places[dir.as_str()];
         let mut bad = BTreeSet::new();
         let mut tables = Vec::new();
-        for key in ["dependencies", "build-dependencies"] {
+        for key in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            if key == "dev-dependencies" && own != Place::BundleSdk {
+                continue;
+            }
             tables.extend(value.get(key).and_then(toml::Value::as_table));
         }
         if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
             for target in targets.values() {
-                for key in ["dependencies", "build-dependencies"] {
+                for key in ["dependencies", "build-dependencies", "dev-dependencies"] {
+                    if key == "dev-dependencies" && own != Place::BundleSdk {
+                        continue;
+                    }
                     tables.extend(target.get(key).and_then(toml::Value::as_table));
                 }
             }
@@ -504,6 +529,25 @@ impl Real {
         // 8: }
         // 9: }
         assert_eq!(production_lines(src, true), 9);
+    }
+
+    #[test]
+    fn sdk_only_depends_on_the_zero_host_dependency_wire_crate() {
+        assert!(Place::BundleSdk.may_depend_on(Place::NativeWire));
+        for place in [
+            Place::Ring(0),
+            Place::Ring(1),
+            Place::Ring(2),
+            Place::Entry,
+            Place::Client,
+            Place::BundleSdk,
+            Place::BundleTooling,
+            Place::RepoTooling,
+        ] {
+            assert!(!Place::BundleSdk.may_depend_on(place));
+            assert!(!Place::NativeWire.may_depend_on(place));
+        }
+        assert!(!Place::NativeWire.may_depend_on(Place::NativeWire));
     }
 
     #[test]

@@ -14,6 +14,29 @@ fn digest(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
 }
 
+fn requirement(interface_id: u32, min_revision: u32) -> hya_bundle::NativeV3Interface {
+    hya_bundle::NativeV3Interface {
+        interface_id,
+        min_revision,
+    }
+}
+
+fn fixture_metadata(mode: u32) -> hya_bundle::NativeV3Metadata {
+    hya_bundle::NativeV3Metadata {
+        required_interfaces: match mode {
+            3 | 13 | 14 => vec![requirement(dispatch::INTERFACE_SESSION_STORE, 1)],
+            4 => vec![requirement(dispatch::INTERFACE_HANDSHAKE, 1)],
+            _ => vec![],
+        },
+        optional_interfaces: if matches!(mode, 8 | 14) {
+            vec![]
+        } else {
+            vec![requirement(dispatch::INTERFACE_CATALOG_READER, 2)]
+        },
+        ..Default::default()
+    }
+}
+
 fn load_fixture(mode: u32) -> Result<LoadedV3, V3Failure> {
     let payload = fixture(mode);
     load(
@@ -23,6 +46,7 @@ fn load_fixture(mode: u32) -> Result<LoadedV3, V3Failure> {
         "1.0.0",
         false,
         HostRpc::default(),
+        Some(&fixture_metadata(mode)),
     )
 }
 
@@ -43,6 +67,30 @@ fn negotiates_both_bootstrap_encodings_and_preserves_opaque_pairs() {
     );
     let binary = load_fixture(8).unwrap();
     assert_eq!(binary.encoding, wire::Encoding::Protobuf);
+}
+
+#[test]
+fn uses_the_encoding_declared_in_bundle_yaml() {
+    let payload = fixture(21);
+    let metadata = hya_bundle::NativeV3Metadata {
+        encoding: Some(hya_bundle::NativeV3Encoding::Protojson),
+        optional_interfaces: vec![hya_bundle::NativeV3Interface {
+            interface_id: 6,
+            min_revision: 2,
+        }],
+        ..Default::default()
+    };
+    let loaded = load(
+        &payload,
+        &digest(&payload),
+        "acme/v3-demo",
+        "1.0.0",
+        false,
+        HostRpc::default(),
+        Some(&metadata),
+    )
+    .unwrap();
+    assert_eq!(loaded.encoding, wire::Encoding::Protojson);
 }
 
 #[test]
@@ -146,6 +194,7 @@ fn missing_terminal_callbacks_time_out_in_both_bootstrap_calls() {
             false,
             HostRpc::default(),
             timeout,
+            Some(&fixture_metadata(mode)),
         )
         .unwrap_err();
         assert!(
@@ -165,6 +214,7 @@ fn rejects_sha256_mismatch_before_attempting_to_load() {
             "1.0.0",
             false,
             HostRpc::default(),
+            None,
         ),
         Err(V3Failure::Sha256 { .. }),
     ));
@@ -213,6 +263,7 @@ fn append_only_tables_work_in_both_directions() {
             &[],
             &mut false,
             &anchor.get().conduits,
+            Some(&fixture_metadata(0)),
         )
     }
     .unwrap();
@@ -234,6 +285,7 @@ fn append_only_tables_work_in_both_directions() {
                 &[],
                 &mut false,
                 &anchor.get().conduits,
+                None,
             )
         },
         Err(V3Failure::TableSize { table: "host", .. }),
@@ -293,6 +345,7 @@ fn reuses_sha256_mapping_after_failed_negotiation() {
             "1.0.0",
             false,
             HostRpc::default(),
+            None,
         )
         .is_err()
     );
@@ -306,3 +359,5 @@ mod rpc;
 
 #[path = "tests/conduit.rs"]
 mod conduit;
+#[path = "tests/sdk.rs"]
+mod sdk;

@@ -146,6 +146,7 @@ impl PreparedCatalog {
                 return Err(BundleError::NonCanonicalPreparedCatalog);
             }
             validate_prepared_content_digests(bundle)?;
+            crate::native_v3_metadata(bundle)?;
             validate_relations(
                 &bundle.identity().id,
                 bundle.requires(),

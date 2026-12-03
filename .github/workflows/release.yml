@@ -116,6 +116,9 @@ jobs:
             cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
           fi
           cargo build --locked -p xtask --target "$TARGET"
+      - name: Build target ABI v3 conformance runner
+        if: github.ref_type == 'tag'
+        run: cargo build --release --locked -p hya-tool-loader --bin hya-abi-v3-conformance --target "$TARGET"
       - name: Verify ABI contract lock
         if: github.ref_type == 'tag'
         shell: bash
@@ -135,7 +138,10 @@ jobs:
           sdk=$(find dist-sdk -maxdepth 1 -name "hya-abi-sdk-*.tar.gz" -print)
           mv "$sdk" "dist/$(basename "${sdk%.tar.gz}")-$TARGET.tar.gz"
           mv dist-sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
-          (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
+          cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-kit --out dist \
+            --runner "target/$TARGET/release/hya-abi-v3-conformance"
+          cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-sdk --out dist
+          (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
           if [[ "$RELEASE_KIND" == "hya" ]]; then
             package_dir="hya-${VERSION}-${TARGET}"
             cargo run --locked -p xtask --target "$TARGET" -- stage-release \
@@ -143,7 +149,7 @@ jobs:
               --package-root "dist/$package_dir"
             archive="$package_dir.tar.gz"
             tar -czf "dist/$archive" -C dist "$package_dir"
-            (cd dist && shasum -a 256 "./$archive" > "SHA256SUMS-$TARGET")
+            (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
             echo "archive=$archive" >> "$GITHUB_OUTPUT"
           fi
       - name: Smoke test unified package
@@ -174,6 +180,12 @@ jobs:
           sdk = json.load(open(sys.argv[2]))
           assert "hya_version" not in sdk, f"SDK manifest must not carry hya_version: {sdk}"
           assert binary.pop("hya_version") == sys.argv[3], "hya_version mismatch"
+          assert binary.pop("abi_major") == 3
+          interfaces = binary.pop("interfaces")
+          revisions = binary.pop("revisions")
+          assert interfaces["hya.native.v3.host.SessionStore"] == 1
+          assert revisions["hya.native.v3.host.SessionStore"] >= 1
+          assert interfaces.keys() == revisions.keys()
           assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
           PY
           test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
@@ -199,6 +211,17 @@ jobs:
             HYA_RELEASES_URL="file://$releases" \
             "$installed/bin/hya" update > "$scratch/update.txt"
           grep -F "hya $VERSION is already installed" "$scratch/update.txt"
+          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
+            XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
+            HYA_RELEASES_URL="file://$releases" \
+            "$installed/bin/hya" update --force
+          mkdir "$scratch/conformance"
+          tar -xzf dist/hya-abi-v3-kit-*.tar.gz -C "$scratch/conformance"
+          (
+            cd "$scratch/conformance"
+            cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
+            "$installed/bin/hya" bundle verify --conformance ./conformance.so
+          )
       - name: Verify ABI SDK checksums
         if: github.ref_type == 'tag' && steps.release.outputs.kind == 'abi'
         shell: bash
@@ -223,10 +246,39 @@ jobs:
             dist/*SHA256SUMS-*
           if-no-files-found: error
 
+  abi-v3-kit:
+    name: standalone ABI v3 kit (${{ matrix.target }})
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-assets-${{ matrix.target }}
+          path: artifacts
+      - name: Compile and run the C fixture from the archive alone
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
+          tar -xzf artifacts/hya-abi-v3-kit-*.tar.gz -C "$scratch"
+          cd "$scratch"
+          cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
+          ./hya-abi-v3-conformance ./conformance.so
+
   release:
     name: publish GitHub release
     runs-on: ubuntu-22.04
-    needs: build
+    needs: [build, abi-v3-kit]
     if: github.ref_type == 'tag'
     environment: release
     permissions:
@@ -276,6 +328,9 @@ jobs:
             for asset in "$directory"/hya-abi-sdk-*.tar.gz; do
               cp "$asset" "staging-sdk/$(basename "$asset")"
             done
+            for asset in "$directory"/hya-abi-v3-kit-*.tar.gz "$directory"/hya-abi-v3-sdk-*.tar.gz; do
+              cp "$asset" "dist/$(basename "$asset")"
+            done
             if [[ "$release_kind" == "hya" ]]; then
               for asset in "$directory"/hya-[0-9]*.tar.gz; do
                 cp "$asset" "dist/$(basename "$asset")"
@@ -312,8 +367,10 @@ jobs:
           if [[ "$abi_changed" == "true" ]]; then
             mv staging-sdk/hya-abi-sdk-*.tar.gz dist/
             mv staging-sdk/ABI-SDK-SHA256SUMS dist/
-            (cd dist && shasum -a 256 -c ABI-SDK-SHA256SUMS)
+          else
+            grep -E '  \./hya-abi-v3-(kit|sdk)-' staging-sdk/ABI-SDK-SHA256SUMS > dist/ABI-SDK-SHA256SUMS
           fi
+          (cd dist && shasum -a 256 -c ABI-SDK-SHA256SUMS)
           if [[ "$release_kind" == "hya" ]]; then
             (cd dist && shasum -a 256 -c SHA256SUMS)
             cp CHANGELOG.md RELEASE_NOTES.md
@@ -336,23 +393,25 @@ jobs:
             } > RELEASE_NOTES.md
           fi
 
-          echo "release_kind=$release_kind" >> "$GITHUB_OUTPUT"
-          echo "abi_changed=$abi_changed" >> "$GITHUB_OUTPUT"
-          echo "abi_semver=$abi_semver" >> "$GITHUB_OUTPUT"
-          echo "abi_contract_digest=$abi_contract_digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_kind=$release_kind"
+            echo "abi_changed=$abi_changed"
+            echo "abi_semver=$abi_semver"
+            echo "abi_contract_digest=$abi_contract_digest"
+          } >> "$GITHUB_OUTPUT"
       - name: Install Cosign
-        if: steps.assemble.outputs.abi_changed == 'true'
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
-      - name: Sign ABI SDK archives with keyless Sigstore bundles
-        if: steps.assemble.outputs.abi_changed == 'true'
+      - name: Sign ABI SDK and kit archives with keyless Sigstore bundles
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          sdks=(dist/hya-abi-sdk-*.tar.gz)
-          test "${#sdks[@]}" -gt 0
-          for sdk in "${sdks[@]}"; do
-            cosign sign-blob --yes --new-bundle-format --bundle "${sdk}.sigstore.json" "$sdk"
+          kits=(dist/hya-abi-v3-kit-*.tar.gz)
+          test "${#kits[@]}" -eq 3
+          sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
+          test "${#sdks[@]}" -eq 3
+          for archive in "${kits[@]}" "${sdks[@]}" dist/hya-abi-sdk-*.tar.gz; do
+            cosign sign-blob --yes --new-bundle-format --bundle "${archive}.sigstore.json" "$archive"
           done
       - name: Attest combined checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

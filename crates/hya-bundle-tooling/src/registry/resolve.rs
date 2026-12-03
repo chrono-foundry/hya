@@ -139,26 +139,6 @@ impl ResolvedBundle {
         self.check_bundle_identity(bundle)
     }
 
-    pub(crate) fn fallback_v2(&self, target: &ArtifactTarget) -> anyhow::Result<Option<Self>> {
-        if self.artifact.abi_version != Some(hya_tool_loader::ABI_VERSION_V3) {
-            return Ok(None);
-        }
-        let target = ArtifactTarget {
-            allow_v3: false,
-            ..target.clone()
-        };
-        Ok(select_artifact(
-            &self.manifest,
-            &self.version,
-            &target,
-            digest(&target.abi_digest)?,
-        )?
-        .map(|artifact| Self {
-            artifact: artifact.clone(),
-            ..self.clone()
-        }))
-    }
-
     pub(crate) fn check_bundle_identity(&self, bundle: &hya_bundle::Bundle) -> anyhow::Result<()> {
         let identity = bundle.identity();
         anyhow::ensure!(
@@ -187,7 +167,7 @@ impl ResolvedBundle {
                 .with_context(|| format!("archive {} has no native build metadata", identity.id))?;
             anyhow::ensure!(
                 native.target == self.artifact.target
-                    && Some(native.abi_version) == self.artifact.abi_version
+                    && Some(native.abi_version) == self.artifact.major()
                     && match self.artifact.abi_digest.as_deref() {
                         Some(digest) => native.abi_digest.eq_ignore_ascii_case(digest),
                         None =>
@@ -197,6 +177,14 @@ impl ResolvedBundle {
                 "archive native build identity does not match the registry artifact for {}",
                 identity.id
             );
+            if native.abi_version == hya_tool_loader::ABI_VERSION_V3 {
+                let declared = hya_bundle::native_v3_metadata(bundle)?.unwrap_or_default();
+                anyhow::ensure!(
+                    declared == self.artifact.native_v3,
+                    "ABI v3 archive interface and encoding declarations differ from the registry for {}",
+                    identity.id
+                );
+            }
         } else {
             anyhow::ensure!(
                 native.is_none(),
@@ -247,17 +235,51 @@ fn select_artifact<'a>(
     expected_digest: [u8; 32],
 ) -> anyhow::Result<Option<&'a RegistryArtifact>> {
     let mut matching = BTreeMap::new();
+    let mut incompatible_v3 = None;
     for artifact in &release.artifacts {
+        let major = artifact.major();
+        if manifest.schema_version == 1 && major == Some(hya_tool_loader::ABI_VERSION_V3) {
+            continue;
+        }
+        anyhow::ensure!(
+            artifact
+                .abi_major
+                .zip(artifact.abi_version)
+                .is_none_or(|(major, legacy)| major == legacy),
+            "conflicting ABI majors for {}@{}",
+            manifest.id,
+            release.version
+        );
+        if major == Some(hya_tool_loader::ABI_VERSION_V3) {
+            anyhow::ensure!(
+                manifest.schema_version == 2
+                    && release.runtime_kind == "native"
+                    && artifact.abi_digest.is_none(),
+                "ABI v3 artifacts require Registry v2 and have no ABI digest"
+            );
+            artifact.native_v3.validate().map_err(anyhow::Error::msg)?;
+        } else {
+            anyhow::ensure!(
+                artifact.native_v3.is_empty(),
+                "interface metadata requires ABI v3"
+            );
+        }
         let preference = match release.runtime_kind.as_str() {
             "native" if artifact.target != target.target => None,
-            "native"
-                if target.allow_v3
-                    && artifact.abi_version == Some(hya_tool_loader::ABI_VERSION_V3) =>
-            {
-                Some(hya_tool_loader::ABI_VERSION_V3)
+            "native" if target.allow_v3 && major == Some(hya_tool_loader::ABI_VERSION_V3) => {
+                match artifact
+                    .native_v3
+                    .check_host(hya_tool_loader::ABI_V3_REVISIONS)
+                {
+                    Ok(()) => Some(hya_tool_loader::ABI_VERSION_V3),
+                    Err(error) => {
+                        incompatible_v3 = Some(error);
+                        None
+                    }
+                }
             }
             "native"
-                if artifact.abi_version == Some(target.abi_version)
+                if major == Some(target.abi_version)
                     && artifact.abi_digest.as_deref().map(digest).transpose()?
                         == Some(expected_digest) =>
             {
@@ -276,7 +298,10 @@ fn select_artifact<'a>(
             );
         }
     }
-    Ok(matching.last_key_value().map(|(_, artifact)| *artifact))
+    match (matching.last_key_value(), incompatible_v3) {
+        (None, Some(error)) => Err(error.into()),
+        (matched, _) => Ok(matched.map(|(_, artifact)| *artifact)),
+    }
 }
 
 /// Select a version and archive from a manifest without fetching its dependencies.
@@ -312,10 +337,27 @@ pub fn select(
         .last_key_value()
         .with_context(|| format!("no compatible release of {}", manifest.id))?
         .1;
+    let mut missing_interface = None;
     for release in compatible.values().rev() {
-        if let Some(artifact) = select_artifact(manifest, release, target, expected_digest)? {
-            return Ok(((*release).clone(), artifact.clone()));
+        match select_artifact(manifest, release, target, expected_digest) {
+            Ok(Some(artifact)) => {
+                if let Some((skipped, error)) = missing_interface {
+                    eprintln!(
+                        "warning: skipping {}@{skipped} because its ABI v3 artifact is incompatible ({error}); using {}@{}",
+                        manifest.id, manifest.id, release.version
+                    );
+                }
+                return Ok(((*release).clone(), artifact.clone()));
+            }
+            Ok(None) => {}
+            Err(error) if error.is::<hya_bundle::MissingNativeV3Interface>() => {
+                missing_interface.get_or_insert((&release.version, error));
+            }
+            Err(error) => return Err(error),
         }
+    }
+    if let Some((_, error)) = missing_interface {
+        return Err(error);
     }
     if newest.runtime_kind == "native" {
         return Err(RegistryError::NoMatchingNativeArtifact {
@@ -354,6 +396,12 @@ pub(super) fn select_for_install(
                     .iter()
                     .find(|release| &release.version == version)
             {
+                let recipe = release.source.as_ref().context("missing source recipe")?;
+                super::source_build::check_source_abi(
+                    recipe.abi_version,
+                    &recipe.native_v3,
+                    target,
+                )?;
                 return Ok((release.clone(), None));
             }
             Err(error)
@@ -507,6 +555,8 @@ mod tests {
         let v2 = RegistryArtifact {
             target: target.target.clone(),
             abi_version: Some(2),
+            abi_major: None,
+            native_v3: Default::default(),
             abi_digest: Some(target.abi_digest.clone()),
             filename: "v2.hyabundle".into(),
             download_url: "v2.hyabundle".into(),
@@ -515,13 +565,14 @@ mod tests {
             sigstore_bundle_url: None,
         };
         let v3 = RegistryArtifact {
-            abi_version: Some(3),
+            abi_version: None,
+            abi_major: Some(3),
             abi_digest: None,
             filename: "v3.hyabundle".into(),
             ..v2.clone()
         };
         let mut manifest = RegistryBundleManifest {
-            schema_version: 1,
+            schema_version: 2,
             id: "acme/native".into(),
             publisher: "acme".into(),
             trust_tier: "local".into(),
@@ -538,26 +589,29 @@ mod tests {
             }],
         };
 
-        assert_eq!(
-            select(&manifest, None, &target).unwrap().1.abi_version,
-            Some(3)
-        );
+        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(3));
+        manifest.schema_version = 1;
+        manifest.versions[0].artifacts[1].abi_version = Some(3);
+        manifest.versions[0].artifacts[1].abi_major = None;
+        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
+        manifest.schema_version = 2;
         manifest.versions[0].artifacts.reverse();
-        assert_eq!(
-            select(&manifest, None, &target).unwrap().1.abi_version,
-            Some(3)
-        );
+        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(3));
         target.allow_v3 = false;
-        assert_eq!(
-            select(&manifest, None, &target).unwrap().1.abi_version,
-            Some(2)
-        );
+        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
         target.allow_v3 = true;
+        let mut newer = manifest.versions[0].clone();
+        newer.version = "2.0.0".into();
+        newer.artifacts.truncate(1);
+        newer.artifacts[0].native_v3.required_interfaces = vec![hya_bundle::NativeV3Interface {
+            interface_id: u32::MAX,
+            min_revision: 1,
+        }];
+        manifest.versions.push(newer);
+        assert_eq!(select(&manifest, None, &target).unwrap().0.version, "1.0.0");
+        manifest.versions.pop();
         manifest.versions[0].artifacts[0].target = "other-target".into();
-        assert_eq!(
-            select(&manifest, None, &target).unwrap().1.abi_version,
-            Some(2)
-        );
+        assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(2));
         manifest.versions[0].artifacts[1].abi_digest = Some("f".repeat(64));
         assert!(select(&manifest, None, &target).is_err());
     }

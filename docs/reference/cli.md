@@ -390,10 +390,34 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML files in the running daemon. |
 | `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Build a deterministic public `.hyabundle` archive from a bundle source directory. |
 | `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run install and self-proof checks against a `.hyabundle` archive or source directory (`--strict` checks schema/descriptors/secret hygiene; `--protocol-smoke` verifies JS JSON-RPC `initialize`/`shutdown` parity). |
+| `hya bundle verify --conformance <CDYLIB>` | Execute the Native ABI v3 conformance profile against a compiled library in a supervised child process. |
 | `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List bundles across scopes (`NAME VERSION AGENT STATE KIND SCOPE`, or a JSON array with `--json`). |
 | `hya bundle info [--scope all\|builtin\|user\|project] [--registry <NAME_OR_URL>] [--json] <BUNDLE_ID \| PACKAGE>` | Inspect an installed bundle ID, a `.hyabundle` package file (auto-detected), or a remote registry manifest. |
 | `hya bundle search [--scope all\|builtin\|user\|project] [--remote] [--installed] [--registry <NAME_OR_URL>] [--json] <QUERY>` | Case-insensitive search across local or remote bundle, agent, skill, and tool IDs. |
 | `hya bundle schema [--scope all\|builtin\|user\|project] [--json] <BUNDLE_ID \| PACKAGE>` | Show custom URI schemes (`schemas:`) declared by a bundle. |
+
+#### Native ABI v3 conformance
+
+**Introduction.** Conformance verifies a compiled native library against the
+ABI v3 profile, including encoding, lifecycle, callbacks, cancellation,
+stream credit, handles, and conduit slab transfer.
+
+**Usage.** After compiling the C fixture from the
+[Native ABI v3 kit](../extend/native-v3-kit.md), run the following on a
+matching Unix host.
+
+```sh
+hya bundle verify --conformance ./conformance.so
+```
+
+**Interface definitions.** `--conformance` takes one positional shared library
+path. The library must export `hya_v3_entry` and implement the
+[conformance profile](../extend/native-v3-kit.md#conformance-profile).
+Success prints `ABI v3 conformance passed` and exits zero. A loader failure,
+protocol violation, crash, or timeout exits nonzero. This mode executes the
+library with the current user's permissions and leaves bundle installation
+state untouched. It conflicts with `--scope`, `--overwrite`, `--strict`,
+`--protocol-smoke`, and `--json`.
 
 #### Static registries
 
@@ -409,11 +433,11 @@ self-check flow as a local package. Registry installs resolve transitive
 | `hya bundle registry remove <NAME>` | Remove a named registry. Removing `official` disables the implicit default. |
 | `hya bundle registry refresh [NAME]` | Fetch or revalidate the selected index, or all configured indexes when omitted. |
 | `hya bundle search <QUERY> [--remote] [--installed] [--registry <NAME>]` | Search local metadata by default. A remote selector searches index IDs, summaries, tags, and capabilities and prints `NAME VERSION RUNTIME TRUST INSTALLED REGISTRY`. Pass an empty query to list the remote catalog. `--installed` filters to installed user or project bundles. |
-| `hya bundle info <TARGET> [--registry <NAME>]` | Inspect a local package or catalog entry, then look up a missing qualified ID remotely. An explicit registry selects the remote manifest and prints its v1 JSON. |
+| `hya bundle info <TARGET> [--registry <NAME>]` | Inspect a local package or catalog entry, then look up a missing qualified ID remotely. An explicit registry selects the remote manifest and prints its registry-schema JSON. |
 | `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
 | `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Resolve and install a named profile. Choose one install source from a positional target, `--profile`, or `--claude`. |
 | `hya bundle install 'git:<url>[?subdir=<path>]#<ref>' [--registry <NAME>] [--auto-toolchain] [--scope user\|project] [--overwrite] [-y]` | Build and install a native bundle from the Git commit resolved by the ref. |
-| `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for newer compatible releases and install their closures. |
+| `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for compatible releases or a preferred native ABI major at the installed version, then install their closures. |
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> [--abi-digest <HEX>] --out <DIR> [--registry <NAME>]` | Export a profile and its dependency closure from its source registry. The ABI digest defaults to the running host's digest. Use an absent or empty output directory. |
 
 The default `official` root is
@@ -429,13 +453,17 @@ installation gives the selected profile's registry first priority for its
 bundle lookups. Registry roots use HTTPS, loopback HTTP, or a local `file://`
 URL. `--registry` also accepts a direct `file://` mirror URL.
 
-Discovery uses `/.well-known/hya-registry.json` (`protocol_version: 1`). A
-missing discovery document selects `/v1/index.json`,
-`/v1/bundles/<publisher>/<name>.json`, `/v1/profiles/<name>.json`,
-`/v1/abi/<abi_digest>.json`, and `/v1/advisories.json`. The index is cached
-with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/` (default
-`$HOME/.cache/hya`). Portable archives use `target: "any"`. Native archives
-must match the Rust target triple, ABI version, and ABI digest. Downloads
+Discovery first requests `/.well-known/hya-registry-v2.json` (protocol 2)
+for the `/v2/` routes. If absent, Hya uses deprecated
+`/.well-known/hya-registry.json` and its `/v1/` routes. Commands warn on
+stderr when they use or mirror deprecated Registry v1. Its
+[sunset schedule](../extend/registry-protocol.md#registry-v1-deprecation-and-sunset)
+preserves Schema v1 through the ABI v2 coexistence window. The index is
+cached with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/`.
+Portable archives use `target: "any"`. Native archives match the Rust
+target triple. Selection prefers ABI v3 when its required interfaces and
+minimum revisions are available, then ABI v2 when the lockstep digest
+matches. Downloads
 must match the manifest's byte size and SHA-256. Official releases require
 detached Sigstore proof. Published proofs are verified before installation,
 and verified user-scope installs persist their provenance. Signed advisory lists block yanked bundle IDs and archive digests. Official
@@ -471,8 +499,10 @@ Before Cargo runs, Hya prints the resolved commit, target, and exact
 `rustc -V` string and asks for confirmation. Cargo build scripts can execute
 code as your user. For automation, `-y` (`--yes`) supplies consent. Use
 `--auto-toolchain` to install and select the pinned compiler with Rustup.
-Hya checks the resolved Cargo lock against `Cargo.lock.abi` and verifies the
-compiled library's exported ABI digest before installing it at local trust.
+For ABI v2, Hya checks the resolved Cargo lock against `Cargo.lock.abi`
+and verifies the exported ABI digest. For ABI v3, Hya checks the declared
+interfaces and uses the Rust v3 SDK selected by `compatible_abi_sdk` or
+the local override. Both source builds install at local trust.
 
 Hya caches extracted SDKs under `$XDG_CACHE_HOME/hya/abi-sdk/<digest>/` and
 Cargo artifacts under `$XDG_CACHE_HOME/hya/native-build-target/<digest>/`
@@ -544,7 +574,18 @@ JSON output shape (`hya doctor --json`):
 hya abi info [--json]
 ```
 
-Prints the running host's Lockstep Native ABI v2 identity (`hya_version`, `target`, `rustc`, `abi_version`, `abi_digest`, and `abi_id`). Use this to verify target compatibility with prebuilt `.hyabundle` packages or offline mirrors (see **[Open Static Registry Protocol v1](../extend/registry-protocol.md)**).
+Reports the running host's Native ABI v3 interface IDs and revisions
+alongside its lockstep ABI v2 identity. JSON has numeric `abi_major`,
+`interfaces` (qualified name to `u32` ID), and `revisions` (qualified
+name to `u32` revision). Legacy fields include `hya_version`, `target`,
+`rustc`, numeric `abi_version: 2`, `abi_semver`, `abi_contract_digest`,
+`abi_digest` and `abi_id`. Text output prints the same fields as
+`key=value` lines, with the maps encoded as JSON.
+
+```sh
+hya abi info --json | jq '.interfaces["hya.native.v3.host.SessionStore"],
+                         .revisions["hya.native.v3.host.SessionStore"]'
+```
 
 ### `hya completions`
 
@@ -571,16 +612,28 @@ hya completions fish | source
 hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]
 ```
 
-Downloads, SHA-256 verifies, and atomically installs a published GitHub release archive, checking the new release's native ABI before replacing any installed user bundle:
+Downloads and verifies the host release archive against SHA-256. The staged
+new executable checks installed native bundles against its own ABI and
+verifies and pre-stages any needed replacements before prefix activation.
+The bundle registry publishes replacements in one transaction and preserves
+enablement state. Preflight errors abort activation. If a daemon was running,
+Hya restarts it under the new release and restores the old prefix and bundle
+rows if restart fails.
 
-- If `abi_digest_v2` is unchanged, the user bundle registry is left untouched.
-- When the ABI changes, Hya stages and verifies native bundle replacements for the new target and ABI (including published archive checksums and Sigstore proofs where provided) and commits them in one registry transaction while preserving disabled state.
-- If a replacement is unavailable or fails verification, Hya reports the affected bundle IDs and rolls back the executable and runtime assets. A running daemon is restarted after a successful binary update.
 - `--registry` selects a configured registry name or a direct `file://` mirror.
 - `--from-source` permits pinned source builds for missing native archives (`--auto-toolchain` permits installing the exact Rust toolchain via rustup; `-y` supplies non-interactive consent).
 
 ```sh
 hya update --version v0.47.0 --registry "file://$PWD/offline"
+```
+
+For the one-time transition from Hya 0.55.x to a host with staged handover,
+install the new host with the release installer and upgrade the bundles using
+the new executable.
+
+```sh
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
+hya bundle upgrade --all -y
 ```
 
 Use `hya --version` (`-V`) to print the installed version.

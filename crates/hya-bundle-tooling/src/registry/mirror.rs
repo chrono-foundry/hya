@@ -23,6 +23,13 @@ pub async fn mirror_profile(
 ) -> anyhow::Result<()> {
     let (pos, mut profile) = find_profile(clients, profile_name).await?;
     let client = &clients[pos];
+    let protocol = client.discovery().await?.protocol_version;
+    if protocol == 1 {
+        eprintln!(
+            "warning: mirroring deprecated Registry v1 (/.well-known/hya-registry.json and /v1/)"
+        );
+    }
+    let api = format!("v{protocol}");
     let roots = profile
         .bundles
         .iter()
@@ -38,7 +45,7 @@ pub async fn mirror_profile(
     std::fs::create_dir_all(parent)?;
     let staged = tempfile::tempdir_in(parent)?;
     let root = staged.path();
-    std::fs::create_dir_all(root.join("v1/artifacts"))?;
+    std::fs::create_dir_all(root.join(format!("{api}/artifacts")))?;
 
     let mut versions = BTreeMap::new();
     for mut bundle in resolved {
@@ -48,11 +55,13 @@ pub async fn mirror_profile(
             .await?;
         bundle.check_identity(&downloaded.bytes)?;
         let artifact_path = format!(
-            "v1/artifacts/{}.hyabundle",
+            "{api}/artifacts/{}.hyabundle",
             hex::encode(super::digest(&bundle.artifact.sha256)?)
         );
         std::fs::write(root.join(&artifact_path), downloaded.bytes)?;
-        bundle.artifact.filename = artifact_path.trim_start_matches("v1/artifacts/").into();
+        bundle.artifact.filename = artifact_path
+            .trim_start_matches(&format!("{api}/artifacts/"))
+            .into();
         bundle.artifact.download_url = artifact_path.clone();
         bundle.artifact.sigstore_bundle_url = if let Some(signature) = downloaded.sigstore {
             let path = format!("{artifact_path}.sigstore.json");
@@ -68,10 +77,14 @@ pub async fn mirror_profile(
                 bundle.artifact.target.clone(),
             ),
         );
+        if protocol == 2 {
+            bundle.artifact.abi_major = bundle.artifact.major();
+            bundle.artifact.abi_version = None;
+        }
         bundle.version.artifacts = vec![bundle.artifact];
         bundle.manifest.versions = vec![bundle.version];
         atomic_json(
-            &root.join(format!("v1/bundles/{id}.json")),
+            &root.join(format!("{api}/bundles/{id}.json")),
             &bundle.manifest,
         )?;
     }
@@ -88,18 +101,18 @@ pub async fn mirror_profile(
         entry.supported_targets = vec![target.clone()];
         true
     });
-    atomic_json(&root.join("v1/index.json"), &index)?;
+    atomic_json(&root.join(format!("{api}/index.json")), &index)?;
     atomic_json(
-        &root.join(format!("v1/profiles/{}.json", profile.name)),
+        &root.join(format!("{api}/profiles/{}.json", profile.name)),
         &profile,
     )?;
 
-    let mut discovery = default_discovery("mirror".into());
+    let mut discovery = default_discovery("mirror".into(), protocol);
     discovery.abi_url_template = None;
-    let advisories_path = "v1/advisories.json";
+    let advisories_path = format!("{api}/advisories.json");
     if let Some(advisories) = client.advisories(false).await? {
-        discovery.advisories_url = Some(advisories_path.into());
-        std::fs::write(root.join(advisories_path), &advisories.bytes)?;
+        discovery.advisories_url = Some(advisories_path.clone());
+        std::fs::write(root.join(&advisories_path), &advisories.bytes)?;
         if let Some(signature) = &advisories.signature {
             std::fs::write(
                 root.join(format!("{advisories_path}.sigstore.json")),
@@ -107,7 +120,12 @@ pub async fn mirror_profile(
             )?;
         }
     }
-    atomic_json(&root.join(".well-known/hya-registry.json"), &discovery)?;
+    let discovery_path = if protocol == 1 {
+        ".well-known/hya-registry.json"
+    } else {
+        ".well-known/hya-registry-v2.json"
+    };
+    atomic_json(&root.join(discovery_path), &discovery)?;
     std::fs::rename(root, out).with_context(|| format!("publish mirror to {}", out.display()))?;
     Ok(())
 }

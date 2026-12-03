@@ -133,7 +133,7 @@ async function main() {
             ? `cdylib=${report.native.library}`
             : `mode=${report.native.mode}`;
           console.log(
-            `  native ABI: passed (${modeDetail}, symbols=[${report.native.symbols.join(",")}])`,
+            `  native ABI v${report.native.abi_major}: passed (${modeDetail}, symbols=[${report.native.symbols.join(",")}])`,
           );
         } else {
           for (const err of report.native.errors ?? [report.native.error].filter(Boolean)) {

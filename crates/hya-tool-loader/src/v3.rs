@@ -10,6 +10,8 @@ use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 #[cfg(unix)]
 mod conduit;
 #[cfg(unix)]
+pub mod conformance;
+#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod generation;
@@ -45,6 +47,48 @@ pub use rpc::{
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;
+
+/// Revisions implemented by the native v3 host on this platform.
+pub const ABI_V3_REVISIONS: &[(&str, u32, u32)] = if cfg!(unix) {
+    hya_native_v3_wire::dispatch::REVISIONS
+} else {
+    &[]
+};
+
+/// Check manifest ABI requirements without opening a native library.
+pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError> {
+    if !is_v3_bundle(bundle) {
+        return Ok(());
+    }
+    let failure = |failure| V3LoadError {
+        bundle: bundle.identity().id.clone(),
+        failure,
+    };
+    if !cfg!(unix) {
+        return Err(failure(V3Failure::Library(
+            "ABI v3 dynamic loading requires Unix".into(),
+        )));
+    }
+    if let Some(artifact) = bundle.runtime().and_then(|rt| rt.native_artifact.as_ref())
+        && (artifact.abi_version != ABI_VERSION_V3
+            || artifact.target != hya_runtime_abi::TARGET_TRIPLE)
+    {
+        return Err(failure(V3Failure::Library(format!(
+            "native artifact declares ABI {} on {}, expected ABI {ABI_VERSION_V3} on {}",
+            artifact.abi_version,
+            artifact.target,
+            hya_runtime_abi::TARGET_TRIPLE,
+        ))));
+    }
+    if let Some(metadata) = hya_bundle::native_v3_metadata(bundle)
+        .map_err(|error| failure(V3Failure::Library(error.to_string())))?
+    {
+        metadata
+            .check_host(ABI_V3_REVISIONS)
+            .map_err(|error| failure(V3Failure::Interface(error)))?;
+    }
+    Ok(())
+}
 
 /// A successfully negotiated bundle generation.
 pub struct LoadedV3 {
@@ -94,6 +138,9 @@ pub struct V3LoadError {
 /// Structured reasons a v3 library cannot activate.
 #[derive(Debug, Error)]
 pub enum V3Failure {
+    /// A declared host interface cannot be satisfied.
+    #[error(transparent)]
+    Interface(#[from] hya_bundle::MissingNativeV3Interface),
     /// The library is missing, cannot be staged or cannot be opened.
     #[error("{0}")]
     Library(String),
@@ -216,8 +263,11 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
 /// Loading or handshake negotiation fails, or a required interface is absent.
 #[cfg(unix)]
 pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV3, V3LoadError> {
+    check_bundle_v3_compatibility(bundle)?;
     let identity = bundle.identity();
     let load = || {
+        let metadata = hya_bundle::native_v3_metadata(bundle)
+            .map_err(|error| V3Failure::Library(error.to_string()))?;
         let runtime = bundle.runtime().filter(|_| is_v3_bundle(bundle));
         let library = runtime
             .and_then(|runtime| runtime.library.as_deref())
@@ -230,17 +280,6 @@ pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV
                 V3Failure::Library(format!("package carries no library at {library}"))
             })?;
         let artifact = runtime.and_then(|runtime| runtime.native_artifact.as_ref());
-        if let Some(artifact) = artifact
-            && (artifact.abi_version != ABI_VERSION_V3
-                || artifact.target != hya_runtime_abi::TARGET_TRIPLE)
-        {
-            return Err(V3Failure::Library(format!(
-                "native artifact declares ABI {} on {}, expected ABI {ABI_VERSION_V3} on {}",
-                artifact.abi_version,
-                artifact.target,
-                hya_runtime_abi::TARGET_TRIPLE
-            )));
-        }
         let payload = resource
             .source_bytes()
             .map_err(|error| V3Failure::Library(error.to_string()))?;
@@ -255,6 +294,7 @@ pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV
                     .contains(&PreparedNativeCapability::Providers)
             }),
             rpc,
+            metadata.as_ref(),
         )
     };
     load().map_err(|failure| V3LoadError {

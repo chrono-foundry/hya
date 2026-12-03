@@ -152,6 +152,7 @@ pub(crate) fn validate_versions_and_manifests(root: &Path) -> Result<()> {
         "versions.toml abi_version `{abi_version}` major version must equal ABI_VERSION_V2 ({ABI_VERSION_V2})"
     );
 
+    bundle_sdk_version(root)?;
     for name in ABI_BOUNDARY_CRATES {
         let path = root.join("crates").join(name).join("Cargo.toml");
         let raw = fs::read_to_string(&path)?;
@@ -170,6 +171,23 @@ pub(crate) fn validate_versions_and_manifests(root: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The Rust SDK owns its version independently of ABI v2 and host releases.
+pub(crate) fn bundle_sdk_version(root: &Path) -> Result<String> {
+    let path = root.join("crates/hya-bundle-sdk/Cargo.toml");
+    let table: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
+    let package = &table["package"];
+    ensure!(
+        package["metadata"]["hya"]["version-reference"].as_str() == Some("bundle-sdk"),
+        r#"{} must declare version-reference = "bundle-sdk""#,
+        path.display()
+    );
+    let version = package["version"]
+        .as_str()
+        .context("missing Rust bundle SDK version")?;
+    semver::Version::parse(version)?;
+    Ok(version.to_owned())
 }
 
 fn parse_semver_major(version: &str) -> Result<u64> {

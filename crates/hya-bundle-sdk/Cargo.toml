@@ -1,0 +1,29 @@
+[package]
+name = "hya-bundle-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "bundle-sdk"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+hya-native-v3-wire = { path = "../hya-native-v3-wire", features = ["bundle-runtime"] }
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[[example]]
+name = "native_v3"
+crate-type = ["cdylib"]
