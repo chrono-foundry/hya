@@ -8,7 +8,7 @@ use hya_bundle::BuiltinBundleSelection;
 use hya_engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
 use hya_proto::{AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind};
 use hya_provider::ProviderRouter;
-use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_provider_test_support::{FakeProvider, FakeStep, oauth_round_retry_route};
 use hya_store::{SessionStore, bench};
 use hya_tool::PermissionModel;
 use serde::{Deserialize, Serialize};
@@ -25,10 +25,11 @@ pub(super) struct Counters {
     decoder_allocations_per_frame: u64,
     live_part_appended_frames: u64,
     stalled_queue_events: u64,
+    wire_body_serializations: u64,
 }
 
 impl Counters {
-    fn rows(&self) -> [(&'static str, u64); 7] {
+    fn rows(&self) -> [(&'static str, u64); 8] {
         [
             ("statements", self.statements),
             ("transactions", self.transactions),
@@ -40,6 +41,7 @@ impl Counters {
                 "decoder_allocations_per_frame",
                 self.decoder_allocations_per_frame,
             ),
+            ("wire_body_serializations", self.wire_body_serializations),
         ]
     }
 }
@@ -64,7 +66,7 @@ pub(super) fn check(limit: &Counters) -> anyhow::Result<()> {
             if ok { "PASS" } else { "FAIL" }
         );
     }
-    println!("Pending probes: stream conversions, wire encodes");
+    println!("Pending probe: stream conversions");
     ensure!(passed, "structural performance regression");
     Ok(())
 }
@@ -77,9 +79,6 @@ async fn fixture(
     dir: &Path,
     name: &str,
 ) -> anyhow::Result<(Arc<SessionEngine>, AgentSpec, SessionId)> {
-    std::fs::write(dir.join("input.txt"), "benchmark fixture\n")?;
-    let db = dir.join(name);
-    let store = SessionStore::connect(db.to_str().context("database path")?).await?;
     let mut first_round = (0..32)
         .map(|_| FakeStep::Text("fixture ".into()))
         .collect::<Vec<_>>();
@@ -95,9 +94,27 @@ async fn fixture(
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]);
+    fixture_with_router(
+        dir,
+        name,
+        ProviderRouter::new().with(Arc::new(fake)),
+        "fake/model",
+    )
+    .await
+}
+
+async fn fixture_with_router(
+    dir: &Path,
+    name: &str,
+    router: ProviderRouter,
+    model: &str,
+) -> anyhow::Result<(Arc<SessionEngine>, AgentSpec, SessionId)> {
+    std::fs::write(dir.join("input.txt"), "benchmark fixture\n")?;
+    let db = dir.join(name);
+    let store = SessionStore::connect(db.to_str().context("database path")?).await?;
     let agent = AgentSpec {
         name: AgentName::new(BARE_AGENT_ID),
-        model: ModelRef::new("fake/model"),
+        model: ModelRef::new(model),
         system_prompt: "Benchmark".into(),
         workdir: dir.into(),
         reasoning: None,
@@ -106,7 +123,7 @@ async fn fixture(
     settings.set_builtin_bundles(BuiltinBundleSelection::bare());
     let built = build_session_engine_without_project_plugins(
         store,
-        ProviderRouter::new().with(Arc::new(fake)),
+        router,
         &agent,
         BTreeMap::new(),
         Vec::new(),
@@ -201,7 +218,36 @@ async fn measure(dir: &Path) -> anyhow::Result<Counters> {
         live_part_appended_frames,
         stalled_queue_events,
         decoder_allocations_per_frame: super::decoder::allocations_per_frame()?,
+        wire_body_serializations: retry_body_serializations(dir).await?,
     })
+}
+
+async fn retry_body_serializations(dir: &Path) -> anyhow::Result<u64> {
+    use hya_proto::bench::phase;
+
+    let (route, requests) = oauth_round_retry_route("fixture").await;
+    let router = ProviderRouter::new().with_http(Arc::new(route));
+    let (engine, agent, session) = fixture_with_router(dir, "retry.db", router, "fixture").await?;
+    let counter = phase::WIRE_BODY_SERIALIZATIONS;
+    phase::set_enabled(true);
+    let before = phase::counters()[counter];
+    let result = turn(&engine, &agent, session).await;
+    phase::set_enabled(false);
+    result?;
+    ensure!(
+        requests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("retry requests poisoned"))?
+            .len()
+            == 3,
+        "expected three HTTP attempts across the two opens"
+    );
+    let serializations = phase::counters()[counter] - before;
+    ensure!(
+        serializations > 0,
+        "wire serialization probe did not record the request"
+    );
+    Ok(serializations)
 }
 
 #[cfg(test)]

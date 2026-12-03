@@ -167,9 +167,12 @@ fn hook_context(session: hya_proto::SessionId) -> hya_engine::hooks::ChatParamsC
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "serial release baseline; requires HYA_BENCH_WORKSPACE_LIB"]
-async fn read_in_code_workspace_chat_params() {
+async fn workspace_chat_params() -> (
+    hya_engine::HookChain,
+    hya_proto::SessionId,
+    Arc<hya_engine::SessionEngine>,
+    tempfile::TempDir,
+) {
     use crate::host_runtime::AppHostRuntime;
     use hya_engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
     use hya_proto::{Event, OwnerRunId, SessionId, SessionKind};
@@ -225,8 +228,19 @@ async fn read_in_code_workspace_chat_params() {
     host.attach_engine(&engine);
     let registrations =
         hya_tool_loader::load_v2_from_path("hya/workspace-files", &library, host).unwrap();
-    let chain = Arc::new(HookChain::of_hooks(registrations.hooks));
+    let chain = HookChain::of_hooks(registrations.hooks);
     assert!(chain.handles(hya_engine::HookPoint::ChatParams));
+    (chain, session, engine, dir)
+}
+
+#[path = "request_setup_perf_tests.rs"]
+mod request_setup;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "serial release baseline; requires HYA_BENCH_WORKSPACE_LIB"]
+async fn read_in_code_workspace_chat_params() {
+    let (chain, session, _engine, _dir) = workspace_chat_params().await;
+    let chain = Arc::new(chain);
 
     for bytes in [1_200_000, 2_400_000] {
         let request = Arc::new(context(bytes));

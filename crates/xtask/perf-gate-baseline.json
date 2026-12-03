@@ -8,7 +8,8 @@
       "live_text_deltas": 33,
       "decoder_allocations_per_frame": 40,
       "live_part_appended_frames": 49,
-      "stalled_queue_events": 32
+      "stalled_queue_events": 32,
+      "wire_body_serializations": 1
     }
   },
   "release": {

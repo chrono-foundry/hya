@@ -403,10 +403,15 @@ impl HookChain {
         context: ChatParamsContext,
         request: &mut hya_provider::CompletionRequest,
     ) {
-        let mut state = ChatParamsState {
-            request,
-            top_p: None,
-        };
+        self.chat_params_with_edits(context, request).await;
+    }
+
+    pub(crate) async fn chat_params_with_edits(
+        &self,
+        context: ChatParamsContext,
+        request: &mut hya_provider::CompletionRequest,
+    ) -> super::chat_params::ChatParamsEdits {
+        let mut state = ChatParamsState::new(request);
         for entry in self
             .entries
             .iter()
@@ -441,6 +446,7 @@ impl HookChain {
                 warn(entry.hook.as_ref(), "chat.params", &error);
             }
         }
+        state.finish()
     }
 
     /// `tool.execute.before`: rewrites arguments; the first veto wins.

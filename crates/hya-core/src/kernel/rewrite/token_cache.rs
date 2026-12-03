@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::AddAssign;
 
+use hya_proto::bench::phase::{self, TOKEN_ESTIMATE, Timer};
 use hya_proto::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
     tool_result_text,
@@ -7,148 +9,464 @@ use hya_proto::context::{
 use hya_proto::context_tokens::{
     CalibratedTokenizer, TokenAccounting, TokenAccountingMode, Tokenizer,
 };
-use hya_proto::{Message, Part, PartId, ToolPartState};
+use hya_proto::{Message, MessageId, Part, PartId, ToolPartState};
+use hya_provider::CompletionRequest;
 use hya_tool::rewrite::ModelWindow;
-use serde_json::Value;
 
-/// Reuses unchanged part estimates across rounds of a single turn.
-#[derive(Default)]
-pub struct RoundTokenCache {
-    parts: HashMap<PartId, CountedPart>,
-}
+use crate::kernel::request::part_id;
+use serde_json::Value;
 
 // Matches the ABI estimator's charge for a replayed image.
 const IMAGE_TOKENS: usize = 5_000;
 
-struct CountedPart {
-    part: Part,
-    tokens: usize,
-    provider_data_only: bool,
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    without_images: usize,
+    with_omission_notices: usize,
+    signed: usize,
+    provider_data: usize,
+    reasoning_content: usize,
+    google_thought: usize,
+}
+
+impl AddAssign for Counts {
+    fn add_assign(&mut self, other: Self) {
+        self.without_images += other.without_images;
+        self.with_omission_notices += other.with_omission_notices;
+        self.signed += other.signed;
+        self.provider_data += other.provider_data;
+        self.reasoning_content += other.reasoning_content;
+        self.google_thought += other.google_thought;
+    }
+}
+
+// Each record covers the content and eviction revisions of this rendered
+// message. The renderer drops a part's memo at either revision boundary.
+#[derive(Default)]
+pub(crate) struct MessageMemo {
+    parts: HashMap<PartId, Counts>,
+    subtotals: Vec<Counts>,
+    image_ids: HashSet<PartId>,
+    summary: MessageCounts,
+}
+
+impl MessageMemo {
+    pub(crate) fn truncate(&mut self, from: usize) {
+        self.subtotals.truncate(from);
+    }
+
+    pub(crate) fn forget_part(&mut self, id: PartId) {
+        self.parts.remove(&id);
+        self.image_ids.remove(&id);
+    }
+
+    pub(crate) fn replace_part(&mut self, index: usize, id: PartId) {
+        self.forget_part(id);
+        self.truncate(index);
+    }
+
+    pub(crate) fn update(&mut self, message: &Message) {
+        self.count_message(message, matches!(message, Message::Assistant { .. }));
+    }
+
+    fn count_message(&mut self, message: &Message, memoize: bool) {
+        let _timer = Timer::new(TOKEN_ESTIMATE);
+        self.summary.turn_boundary = false;
+        self.summary.counts = match message {
+            Message::System { content, .. } => {
+                let tokens = text_tokens(content);
+                Counts {
+                    without_images: tokens,
+                    with_omission_notices: tokens,
+                    ..Counts::default()
+                }
+            }
+            Message::User { parts, .. } | Message::Assistant { parts, .. } => {
+                self.summary.turn_boundary = matches!(message, Message::User { .. })
+                    && current_turn_start(std::slice::from_ref(message)).is_some();
+                let mut counts = self.subtotals.last().copied().unwrap_or_default();
+                for part in &parts[self.subtotals.len()..] {
+                    let id = part_id(part);
+                    counts += match self.parts.get(&id) {
+                        Some(&count) => count,
+                        None => {
+                            let count = count_part(part, &mut self.image_ids);
+                            // User rows can contain file IDs supplied independently
+                            // of the projected parts. They are rendered as a unit.
+                            if memoize {
+                                self.parts.insert(id, count);
+                            }
+                            count
+                        }
+                    };
+                    self.subtotals.push(counts);
+                }
+                counts
+            }
+        };
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MessageCounts {
+    counts: Counts,
+    turn_boundary: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    counts: Counts,
+    turn_start: Option<usize>,
+    reported: Option<(usize, usize)>,
+    assistant: Option<usize>,
+}
+
+impl Prefix {
+    fn append(&mut self, index: usize, message: &Message, summary: MessageCounts) {
+        self.counts += summary.counts;
+        if summary.turn_boundary {
+            self.turn_start = Some(index);
+            self.counts.signed = 0;
+        }
+        if let Message::Assistant {
+            last_round, tokens, ..
+        } = message
+        {
+            self.assistant = Some(index);
+            if let Some(usage) = last_round
+                .as_ref()
+                .or(tokens.as_ref())
+                .filter(|u| !u.is_zero())
+            {
+                self.reported =
+                    Some((index, usize::try_from(usage.prompt()).unwrap_or(usize::MAX)));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImageAdjustment {
+    omitted: usize,
+    active: usize,
+}
+
+fn attachment_tokens(part: &Part, images: &ToolImageReplay<'_>) -> usize {
+    if let Part::Tool {
+        id,
+        state: ToolPartState::Completed { output, .. },
+        ..
+    } = part
+    {
+        return images
+            .attachments(id, output, |_, _| true)
+            .map(|(_, _, notice)| notice.as_deref().map_or(IMAGE_TOKENS, text_tokens))
+            .sum();
+    }
+    0
+}
+
+fn count_part(part: &Part, image_ids: &mut HashSet<PartId>) -> Counts {
+    use ReasoningReplayPolicy::{GoogleThought, ReasoningContent, SignedCurrentTurn};
+    if let Part::Reasoning {
+        text,
+        provider_data,
+        ..
+    } = part
+    {
+        let data = provider_data.as_ref().map_or(0, json_tokens);
+        let full = text_tokens(text) + data;
+        return Counts {
+            signed: if SignedCurrentTurn.replays(Some(0), 1, part) {
+                full
+            } else {
+                0
+            },
+            provider_data: data,
+            reasoning_content: if ReasoningContent.replays(None, 0, part) {
+                full
+            } else {
+                0
+            },
+            google_thought: if GoogleThought.replays(None, 0, part) {
+                full
+            } else {
+                0
+            },
+            ..Counts::default()
+        };
+    }
+    let base = estimate_part(part);
+    let unsupported = attachment_tokens(part, &ToolImageReplay::new(&[], false));
+    if unsupported != 0 {
+        image_ids.insert(part_id(part));
+    }
+    Counts {
+        without_images: base + unsupported,
+        with_omission_notices: base + attachment_tokens(part, &ToolImageReplay::new(&[], true)),
+        ..Counts::default()
+    }
+}
+
+/// Rolling message subtotals. Only the newest assistant's last step can
+/// replace an omission notice with an image or an over-budget notice.
+#[derive(Default)]
+pub(crate) struct RoundTokenCache {
+    pub(crate) messages: HashMap<MessageId, MessageMemo>,
+    prefixes: Vec<Prefix>,
+    images: Option<ImageAdjustment>,
+    image_owners: HashMap<PartId, Vec<usize>>,
+    image_log: Vec<(usize, PartId)>,
 }
 
 impl RoundTokenCache {
-    pub(super) fn clear(&mut self) {
-        self.parts.clear();
-    }
-
-    pub(super) fn tokens(
-        &mut self,
-        messages: &[Message],
-        window: ModelWindow,
-        mode: TokenAccountingMode,
-        stale: bool,
-    ) -> usize {
-        let images = ToolImageReplay::new(messages, window.sends_tool_images);
-        let reported = (!stale && mode != TokenAccountingMode::Estimate)
-            .then(|| {
-                messages
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(index, message)| {
-                        let Message::Assistant {
-                            last_round, tokens, ..
-                        } = message
-                        else {
-                            return None;
-                        };
-                        let usage = last_round.as_ref().or(tokens.as_ref())?;
-                        (!usage.is_zero())
-                            .then(|| (index, usize::try_from(usage.prompt()).unwrap_or(usize::MAX)))
-                    })
-            })
-            .flatten();
-        let turn_start = current_turn_start(messages);
-        let mut estimate = 0;
-        let mut prefix = 0;
-        for (index, message) in messages.iter().enumerate() {
-            estimate += match message {
-                Message::User { parts, .. } | Message::Assistant { parts, .. } => parts
-                    .iter()
-                    .map(|part| {
-                        if matches!(part, Part::Reasoning { .. })
-                            && !window.reasoning_replay.replays(turn_start, index, part)
-                        {
-                            return 0;
-                        }
-                        let tokens = self.part_tokens(
-                            part,
-                            window.reasoning_replay == ReasoningReplayPolicy::ProviderData,
-                        );
-                        if let Part::Tool {
-                            id,
-                            state: ToolPartState::Completed { output, .. },
-                            ..
-                        } = part
-                        {
-                            // Replay is round-dependent even when the result is unchanged.
-                            tokens
-                                + images
-                                    .attachments(id, output, |_, _| true)
-                                    .map(|(_, _, notice)| {
-                                        notice.as_deref().map_or(IMAGE_TOKENS, text_tokens)
-                                    })
-                                    .sum::<usize>()
-                        } else {
-                            tokens
-                        }
-                    })
-                    .sum::<usize>(),
-                Message::System { content, .. } => text_tokens(content),
+    pub(crate) fn update(&mut self, messages: &[Message], from: usize) {
+        let _timer = Timer::new(TOKEN_ESTIMATE);
+        self.prefixes.truncate(from);
+        while self
+            .image_log
+            .last()
+            .is_some_and(|(index, _)| *index >= from)
+        {
+            let Some((_, id)) = self.image_log.pop() else {
+                break;
             };
-            if reported.is_some_and(|(anchor, _)| anchor == index) {
-                prefix = estimate;
-            }
-        }
-        let Some((_, reported)) = reported else {
-            return estimate;
-        };
-        let anchored = reported.saturating_add(estimate - prefix);
-        match mode {
-            TokenAccountingMode::Estimate => estimate,
-            TokenAccountingMode::Provider => anchored,
-            TokenAccountingMode::Auto => {
-                // Same plausibility window as TokenAccounting. Pressure
-                // always uses at least the local estimate in Auto mode.
-                if window.usage_reporting
-                    && (prefix == 0 || (0.5..=2.0).contains(&(reported as f64 / prefix as f64)))
-                {
-                    estimate.max(anchored)
-                } else {
-                    estimate
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.image_owners.entry(id)
+            {
+                entry.get_mut().pop();
+                if entry.get().is_empty() {
+                    entry.remove();
                 }
             }
         }
+        let mut prefix = self.prefixes.last().copied().unwrap_or_default();
+        for (index, message) in messages.iter().enumerate().skip(from) {
+            let memo = &self.messages[&message.id()];
+            prefix.append(index, message, memo.summary);
+            self.prefixes.push(prefix);
+            for &id in &memo.image_ids {
+                self.image_owners.entry(id).or_default().push(index);
+                self.image_log.push((index, id));
+            }
+        }
+        self.images = self.image_adjustment(messages, prefix.assistant, messages.len());
     }
 
-    fn part_tokens(&mut self, part: &Part, provider_data_only: bool) -> usize {
-        let (id, provider_data_only) = match part {
-            Part::Text { id, .. } => (*id, false),
-            Part::Reasoning { id, .. } => (*id, provider_data_only),
-            // Attachment-bearing results can contain megabytes of image data.
-            Part::Tool {
-                id,
-                state: ToolPartState::Completed { output, .. },
-                ..
-            } if output.get("attachments").is_none() => (*id, false),
-            _ => return estimate_part(part, false),
-        };
-        if let Some(cached) = self.parts.get(&id)
-            && cached.provider_data_only == provider_data_only
-            && same_part(&cached.part, part)
-        {
-            return cached.tokens;
-        }
-        let tokens = estimate_part(part, provider_data_only);
-        self.parts.insert(
-            id,
-            CountedPart {
-                part: part.clone(),
-                tokens,
-                provider_data_only,
+    pub(crate) fn len(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    pub(crate) fn stable_prefix(&self) -> Option<usize> {
+        self.prefixes.last().and_then(|prefix| prefix.assistant)
+    }
+
+    pub(crate) fn totals(&self) -> TranscriptTokens {
+        let total = self.prefixes.last().copied().unwrap_or_default();
+        let anchor = total
+            .reported
+            .map(|(index, reported)| (self.prefixes[index], reported));
+        TranscriptTokens {
+            total,
+            anchor,
+            images: if self.len() == 0 {
+                Some(ImageAdjustment::default())
+            } else {
+                self.images
             },
-        );
-        tokens
+        }
+    }
+
+    pub(crate) fn with_suffix(&self, messages: &[Message], cut: usize) -> TranscriptTokens {
+        if cut == messages.len() && cut == self.len() {
+            return self.totals();
+        }
+        let mut total = cut
+            .checked_sub(1)
+            .map_or_else(Prefix::default, |i| self.prefixes[i]);
+        for (index, message) in messages.iter().enumerate().skip(cut) {
+            let mut memo = MessageMemo::default();
+            // Hook-supplied parts need not have unique IDs within their message.
+            memo.count_message(message, false);
+            total.append(index, message, memo.summary);
+        }
+        // Admission uses the local estimate. Provider usage is only compared
+        // with the unpatched transcript during rewrite preflight.
+        TranscriptTokens {
+            total,
+            anchor: None,
+            images: self.image_adjustment(messages, total.assistant, cut),
+        }
+    }
+
+    fn image_adjustment(
+        &self,
+        messages: &[Message],
+        assistant: Option<usize>,
+        shared: usize,
+    ) -> Option<ImageAdjustment> {
+        let mut result = ImageAdjustment::default();
+        let Some(index) = assistant else {
+            return Some(result);
+        };
+        let message = &messages[index];
+        let Message::Assistant {
+            parts,
+            last_step_start: Some(start),
+            ..
+        } = message
+        else {
+            return Some(result);
+        };
+        let omitted = ToolImageReplay::new(&[], true);
+        let images = ToolImageReplay::new(std::slice::from_ref(message), true);
+        for part in parts.iter().skip(*start) {
+            if matches!(
+                part,
+                Part::Tool {
+                    state: ToolPartState::Completed { .. },
+                    ..
+                }
+            ) && self
+                .image_owners
+                .get(&part_id(part))
+                .is_some_and(|owners| owners.iter().any(|&owner| owner < shared && owner != index))
+            {
+                // Replay keys are PartIds. An imported transcript can reuse
+                // an ID in another message, making that image round-dependent too.
+                return None;
+            }
+            if index < shared {
+                result.omitted += attachment_tokens(part, &omitted);
+                result.active += attachment_tokens(part, &images);
+            }
+        }
+        // The hook's suffix is already being counted. Include all its parts
+        // here so replay also handles repeated IDs within that replacement.
+        for message in &messages[shared..] {
+            if let Message::Assistant { parts, .. } | Message::User { parts, .. } = message {
+                for part in parts {
+                    result.omitted += attachment_tokens(part, &omitted);
+                    result.active += attachment_tokens(part, &images);
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TranscriptTokens {
+    total: Prefix,
+    anchor: Option<(Prefix, usize)>,
+    images: Option<ImageAdjustment>,
+}
+
+impl TranscriptTokens {
+    fn estimate(self, prefix: Prefix, window: ModelWindow) -> Option<usize> {
+        let counts = prefix.counts;
+        let base = if window.sends_tool_images {
+            let tokens = counts.with_omission_notices;
+            if prefix.assistant == self.total.assistant {
+                let adjustment = self.images?;
+                tokens - adjustment.omitted + adjustment.active
+            } else {
+                tokens
+            }
+        } else {
+            counts.without_images
+        };
+        let reasoning = match window.reasoning_replay {
+            ReasoningReplayPolicy::None => 0,
+            ReasoningReplayPolicy::ProviderData => counts.provider_data,
+            ReasoningReplayPolicy::ReasoningContent => counts.reasoning_content,
+            ReasoningReplayPolicy::GoogleThought => counts.google_thought,
+            ReasoningReplayPolicy::SignedCurrentTurn => {
+                if prefix.turn_start.is_some() && prefix.turn_start == self.total.turn_start {
+                    counts.signed
+                } else {
+                    0
+                }
+            }
+        };
+        Some(base + reasoning)
+    }
+
+    pub(crate) fn pressure(self, window: ModelWindow, mode: TokenAccountingMode) -> Option<usize> {
+        let estimate = self.estimate(self.total, window)?;
+        let Some((prefix, reported)) = self.anchor else {
+            return Some(estimate);
+        };
+        let prefix = self.estimate(prefix, window)?;
+        let anchored = reported.saturating_add(estimate - prefix);
+        Some(match mode {
+            TokenAccountingMode::Estimate => estimate,
+            TokenAccountingMode::Provider => anchored,
+            // Pressure in Auto mode has always used the local count as a floor.
+            TokenAccountingMode::Auto
+                if window.usage_reporting
+                    && (prefix == 0
+                        || (0.5..=2.0).contains(&(reported as f64 / prefix as f64))) =>
+            {
+                estimate.max(anchored)
+            }
+            TokenAccountingMode::Auto => estimate,
+        })
+    }
+}
+
+/// Local context estimate for all candidate attempts of one composed request.
+/// Reported usage influences rewrite pressure only.
+#[derive(Default)]
+pub struct RequestTokenEstimate {
+    totals: Option<TranscriptTokens>,
+    overhead: Option<usize>,
+    edited_windows: Vec<(ReasoningReplayPolicy, bool, usize)>,
+}
+
+impl RequestTokenEstimate {
+    pub(crate) fn new(totals: Option<TranscriptTokens>, overhead: usize) -> Self {
+        Self {
+            totals,
+            overhead: Some(overhead),
+            ..Self::default()
+        }
+    }
+
+    /// Estimate this request's input tokens for the candidate's replay settings.
+    /// When history is replaced, use the reference estimator once per replay configuration.
+    pub fn estimate(&mut self, request: &CompletionRequest, window: ModelWindow) -> usize {
+        let _timer = Timer::new(TOKEN_ESTIMATE);
+        if let Some(count) = self
+            .totals
+            .and_then(|totals| totals.estimate(totals.total, window))
+        {
+            return self.overhead.unwrap_or_default() + count;
+        }
+        let policy = window.reasoning_replay;
+        let images = window.sends_tool_images;
+        if let Some((_, _, count)) = self
+            .edited_windows
+            .iter()
+            .find(|(r, i, _)| *r == policy && *i == images)
+        {
+            return *count;
+        }
+        phase::count(phase::REQUEST_TOKEN_FULL_SCANS, 1);
+        let accounting = TokenAccounting::default().with_tool_images(images);
+        let count = match self.overhead {
+            Some(overhead) => {
+                overhead + accounting.estimate_with_reasoning_policy(&request.messages, policy)
+            }
+            None => accounting.estimate_request(
+                &request.messages,
+                request.system.as_deref(),
+                &request.tools,
+                policy,
+            ),
+        };
+        self.edited_windows.push((policy, images, count));
+        count
     }
 }
 
@@ -176,91 +494,10 @@ pub(super) fn uncached_tokens(
     }
 }
 
-// serde_json equality treats object order and the sign of zero as irrelevant.
-// Neither is discarded when estimating the JSON as serialized.
-fn same_part(a: &Part, b: &Part) -> bool {
-    match (a, b) {
-        (
-            Part::Tool {
-                name: a_name,
-                state:
-                    ToolPartState::Completed {
-                        input: a_in,
-                        output: a_out,
-                        ..
-                    },
-                ..
-            },
-            Part::Tool {
-                name: b_name,
-                state:
-                    ToolPartState::Completed {
-                        input: b_in,
-                        output: b_out,
-                        ..
-                    },
-                ..
-            },
-        ) => a_name == b_name && same_json(a_in, b_in) && same_json(a_out, b_out),
-        (
-            Part::Reasoning {
-                text: a_text,
-                provider_data: a_data,
-                ..
-            },
-            Part::Reasoning {
-                text: b_text,
-                provider_data: b_data,
-                ..
-            },
-        ) => {
-            a_text == b_text
-                && match (a_data, b_data) {
-                    (Some(a), Some(b)) => same_json(a, b),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        // Pending, running and failed tools are cheap and can change in place.
-        (Part::Tool { .. }, _) => false,
-        _ => a == b,
-    }
-}
-
-fn same_json(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|((k1, v1), (k2, v2))| k1 == k2 && same_json(v1, v2))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b))
-        }
-        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
-            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
-        }
-        _ => a == b,
-    }
-}
-
-// Estimate the isolated part. Context-dependent replay is applied in tokens().
-fn estimate_part(part: &Part, provider_data_only: bool) -> usize {
+fn estimate_part(part: &Part) -> usize {
     match part {
         Part::Text { text, .. } => text_tokens(text),
-        Part::Reasoning {
-            text,
-            provider_data,
-            ..
-        } => {
-            let text = if provider_data_only {
-                0
-            } else {
-                text_tokens(text)
-            };
-            text + provider_data.as_ref().map_or(0, json_tokens)
-        }
+        Part::Reasoning { .. } => unreachable!("reasoning uses its replay-specific counts"),
         Part::Media {
             media_type, data, ..
         } => {
@@ -390,8 +627,6 @@ fn text_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_proto::{MessageId, TokenUsage, ToolCallId};
-    use serde_json::json;
 
     #[test]
     fn ascii_classes_match_the_abi_estimator() -> Result<(), std::str::Utf8Error> {
@@ -435,105 +670,96 @@ mod tests {
     }
 
     #[test]
-    fn round_cache_tracks_pressure_after_rewrites_and_route_changes() {
-        let text_id = PartId::new();
-        let tool_id = PartId::new();
-        let call_id = ToolCallId::new();
-        let user_id = MessageId::new();
-        let assistant_id = MessageId::new();
-        let reasoning_id = PartId::new();
-        let media_id = PartId::new();
-        let mut cache = RoundTokenCache::default();
-        for (text, output) in [
-            ("aaaaaaaaa", json!({"output":"one LONG TOOL answer"})),
-            ("a  a  a  ", json!({"output":"----"})),
-            ("a  a  a  ", json!({"output":"----"})),
-            (
-                "a  a  a  ",
-                json!({"output":"----","attachments":[{"mime":"image/png","url":"data:image/png;base64,A"}]}),
-            ),
-            (
-                "aaaaa漢",
-                json!({"output":"evicted", "metadata":{"attachmentsTruncated":true}}),
-            ),
-        ] {
-            let messages = [
-                Message::User {
-                    id: user_id,
-                    parts: vec![
-                        Part::Text {
-                            id: text_id,
-                            text: text.into(),
-                        },
-                        Part::Media {
-                            id: media_id,
-                            media_type: "image/png".into(),
-                            data: "...".into(),
-                            filename: None,
-                        },
-                    ],
+    fn last_message_tool_patch_reuses_prefix_except_for_image_aliases_on_vision_routes() {
+        use hya_proto::{ModelRef, ToolCallId};
+        use serde_json::json;
+
+        fn assistant(id: MessageId, parts: Vec<Part>) -> Message {
+            Message::Assistant {
+                id,
+                parts,
+                agent: "build".into(),
+                model: "provider/model".into(),
+                finish: None,
+                tokens: None,
+                last_round: None,
+                last_step_start: Some(0),
+            }
+        }
+
+        fn tool(id: PartId, output: Value) -> Part {
+            Part::Tool {
+                id,
+                call_id: ToolCallId::new(),
+                name: "read".into(),
+                state: ToolPartState::Completed {
+                    input: json!({"path":"src/lib.rs"}),
+                    output,
+                    time_ms: 1,
                 },
-                Message::Assistant {
-                    id: assistant_id,
-                    agent: "agent".into(),
-                    model: "provider/model".into(),
-                    parts: vec![
-                        Part::Reasoning {
-                            id: reasoning_id,
-                            text: "hidden thoughts".into(),
-                            provider_data: Some(json!({"type": "reasoning_content", "x": "y"})),
-                        },
-                        Part::Tool {
-                            id: tool_id,
-                            call_id,
-                            name: "test".into(),
-                            state: ToolPartState::Completed {
-                                input: json!({"empty":0}),
-                                output,
-                                time_ms: 0,
-                            },
-                            provider_data: None,
-                        },
-                    ],
-                    last_step_start: Some(0),
-                    last_round: Some(TokenUsage {
-                        input: 6000,
-                        ..TokenUsage::default()
+                provider_data: None,
+            }
+        }
+
+        let image_id = PartId::new();
+        let latest = MessageId::new();
+        let ordinary_id = PartId::new();
+        let history = vec![
+            assistant(
+                MessageId::new(),
+                vec![tool(
+                    image_id,
+                    json!({
+                        "output": "previous image",
+                        "attachments": [{"mime":"image/png","url":"data:image/png;base64,AAA"}]
                     }),
-                    tokens: None,
-                    finish: None,
-                },
-                Message::System {
-                    id: MessageId::new(),
-                    content: "a notice".into(),
-                },
-            ];
-            for mode in [
-                TokenAccountingMode::Estimate,
-                TokenAccountingMode::Provider,
-                TokenAccountingMode::Auto,
-            ] {
-                for reasoning_replay in [
-                    ReasoningReplayPolicy::None,
-                    ReasoningReplayPolicy::ReasoningContent,
-                    ReasoningReplayPolicy::ProviderData,
-                ] {
-                    for flag in [false, true] {
-                        let window = ModelWindow {
-                            max_context: 100_000,
-                            usage_reporting: flag,
-                            reasoning_replay,
-                            sends_tool_images: flag,
-                        };
-                        let accounting = TokenAccounting::new(mode).with_tool_images(flag);
-                        for stale in [false, true] {
-                            assert_eq!(
-                                cache.tokens(&messages, window, mode, stale),
-                                uncached_tokens(&accounting, &messages, window, stale)
-                            );
-                        }
-                    }
-                }
+                )],
+            ),
+            assistant(latest, vec![tool(ordinary_id, json!("original"))]),
+        ];
+        let mut cache = RoundTokenCache::default();
+        for message in &history {
+            cache
+                .messages
+                .entry(message.id())
+                .or_default()
+                .update(message);
+        }
+        cache.update(&history, 0);
+
+        for (tool_id, aliases_image) in [(ordinary_id, false), (image_id, true)] {
+            let mut messages = history.clone();
+            messages[1] = assistant(latest, vec![tool(tool_id, json!("edited"))]);
+            let request = crate::kernel::request::request_with_messages(
+                "",
+                vec![],
+                &ModelRef::new("provider/model"),
+                messages,
+                None,
+            );
+            let mut estimate =
+                RequestTokenEstimate::new(Some(cache.with_suffix(&request.messages, 1)), 0);
+            let policy = ReasoningReplayPolicy::None;
+            for sends_tool_images in [false, true] {
+                let window = ModelWindow {
+                    max_context: 100_000,
+                    reasoning_replay: policy,
+                    sends_tool_images,
+                    usage_reporting: false,
+                };
+                let expected = TokenAccounting::default()
+                    .with_tool_images(sends_tool_images)
+                    .estimate_request(
+                        &request.messages,
+                        request.system.as_deref(),
+                        &request.tools,
+                        policy,
+                    );
+                assert_eq!(estimate.estimate(&request, window), expected);
+                assert_eq!(
+                    estimate.edited_windows.len(),
+                    usize::from(aliases_image && sends_tool_images)
+                );
             }
         }
     }

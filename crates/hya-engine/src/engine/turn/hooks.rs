@@ -14,7 +14,9 @@ use crate::{CoreError, kernel::Failure};
 
 pub(super) struct OpenRequest<'a> {
     pub(super) routes: &'a mut TurnRoutes,
-    pub(super) request: &'a CompletionRequest,
+    pub(super) request: &'a mut CompletionRequest,
+    pub(super) body_cache: &'a mut hya_provider::http::RequestBodyCache,
+    pub(super) tokens: &'a mut crate::kernel::request::RequestTokenEstimate,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
 }
@@ -128,14 +130,7 @@ impl TurnHook for Route<'_> {
     async fn open(&mut self, input: &mut OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
         match self
             .engine
-            .stream_with_explicit_route(
-                input.routes,
-                input.request,
-                input.session,
-                input.message,
-                self.route,
-                self.candidate,
-            )
+            .stream_with_explicit_route(input, self.route, self.candidate)
             .await
         {
             Ok((stream, index)) => {

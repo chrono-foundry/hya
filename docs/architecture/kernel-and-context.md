@@ -101,6 +101,76 @@ requires zero hook lookups under locks and zero new hook chains per live
 frame. The turn's cache holds weak references. Accepted observer deliveries
 retain the chains they use through dispatch.
 
+### Preparing a completion request
+
+A turn keeps the rendered transcript between rounds to reuse text and tool
+payloads. The cache follows the exact projection cut used by context preflight.
+New events identify changed parts. The current assistant's step boundary,
+transient notices, tool output eviction, compaction and rewrites, and model
+attribution can also change what an existing row sends.
+
+**Usage.** Request reuse is automatic in `hya --bare` and with the installed
+`default` profile. For example, run `hya --bare exec "Read Cargo.toml and
+summarize the workspace"`. The round after the read tool retains earlier
+rendered parts, adds the tool result, and gives each HTTP candidate the same
+message and schema buffers. Run the [E4 preparation check](../contributing/perf-harness.md)
+to observe the difference.
+
+**Host interfaces.** `RenderedTranscriptCache::update` takes the agent, an
+immutable `Projection`, the requested model, attachment data, and the complete
+set of payload invalidations from the preceding cut. The store tracks those
+invalidations alongside the in-process projection fold. It returns the ordered `&[Message]`.
+Initial rendering needs only the projection. The engine temporarily moves the
+contiguous message buffer into the round request, then reclaims it after
+streaming and request accounting. `CompletionRequestView<'_>` lends that request
+and its tool schemas to `ProviderRouter::stream_view` or the equivalent
+resolved-route entry point. These return canonical `BatchEventStream` events.
+HTTP encoding applies candidate and wire metadata for the synchronous encoder
+call, then restores the round metadata before sending the encoded body.
+Non-HTTP routes receive an owned `CompletionRequest` through `Provider::stream`.
+
+The renderer drops a part's token counts when its content or eviction
+revision changes and repairs the affected message and transcript subtotals.
+The latest user text resets the signed-reasoning subtotal, while a harness
+notice leaves that subtotal in the current turn. Tool image results carry
+omission-notice counts in the base subtotal. The latest assistant's last
+step supplies the adjustment for replayed and over-budget images.
+
+`before_round_cached` uses those subtotals to measure rewrite pressure.
+Provider accounting adds the estimated suffix to the latest reported prompt
+usage. Auto accounting also checks that the provider reported between half and
+twice the local prefix estimate and uses the local estimate as a floor.
+`RenderedTranscriptCache::request_tokens` prepares the local admission
+estimate for the composed request. Each candidate selects its own reasoning
+and image replay rules and checks the result plus `max_output_tokens`
+against its context window.
+
+`RenderedTranscriptCache::request_sha256` checkpoints the streaming SHA-256
+state before the mutable message suffix. A change to the instructions,
+schemas, or an earlier message invalidates that checkpoint. For example, a
+tool result appended to the active assistant can reuse the digest state of
+every earlier message. `StepStarted.view.request_sha256` remains the lowercase
+hex SHA-256 of compact canonical JSON `[system, tools, messages]` with
+recursively sorted object keys and preserved array order.
+
+A `params_only` chat-params hook can patch scalar settings such as `system`.
+`last_message` exposes the last message, while `full_history` exposes the whole
+history and schemas. Host hook adapters read through `ChatParamsState::request`
+and apply scalar edits through `patch_scalars(ChatParamsScalarPatch)`. For
+example, a plugin changing only `max_output_tokens` keeps the transcript
+subtotals and SHA-256 checkpoint in use across rounds. The adapter uses
+`replace_messages(scope, Vec<Message>)` and `replace_tools(Vec<ToolSchema>)`
+for scoped replacements. Unrestricted `request_mut` access invalidates
+transcript reuse. Scoped changes apply to
+the current round and retries. The next round uses the original buffers and
+updates them from the projection. For the current round, a last-message
+replacement can reuse earlier token subtotals and hash state. Entire history
+replacements use the reference token estimator, with results shared across
+attempts with the same replay settings. A replacement that aliases a replayed
+image ID in the shared history also uses the reference estimator on routes
+that send tool images. Request-local instructions or schemas
+are counted for the composed request.
+
 ### Composing the installed bundle set
 
 | Surface / Capability | Official `default` profile installed (`profile = "full"`) | Empty set (`--bare`, `profile = "bare"`) | `--bare --pure` |
@@ -334,3 +404,26 @@ Anthropic route. When a login adds or changes an OAuth credential, the
 published route selects the newly saved issuer's registered OAuth flow. The
 provider's configured protocol and base URL still govern requests.
 Concurrent OAuth refreshes for the same provider share one in-flight request.
+
+### HTTP request bodies across retries
+
+HTTP completion routes prepare one JSON body for each engine request revision,
+route publication, served model ID, reasoning effort, and set of extra
+headers. Each transport attempt sends the same bytes with
+`Content-Type: application/json` by default. The route resolves authentication
+again for every attempt, so a refreshed bearer after a 401 or 403 applies
+to the next POST. An engine round retry with the same request reuses the
+prepared body as well.
+
+This happens automatically for ordinary turns, including routes supplied by
+native provider bundles. For example, when an attempt receives a 401 and
+the refreshed attempt receives a 503 that exhausts the HTTP retry budget,
+the next engine open can resend those bytes with the new bearer. Native
+protocols still return a JSON value from their encoder and can change it
+and the extra headers through `Protocol::post_encode` before serialization.
+
+The built-in OpenAI Chat route keeps encoded message and tool-schema
+segments for the duration of the turn. It reuses the unchanged transcript
+prefix and updates replay-dependent segments when reasoning becomes
+visible or the active tool-image round changes. The outgoing JSON retains
+the same field order and content as the OpenAI Chat value encoder.

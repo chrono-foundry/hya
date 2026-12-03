@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_proto::{
-    ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, Message, MessageId, ModelRef,
-    PartId, PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
+    ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartId,
+    PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
-use hya_provider::{CompletionRequest, ProviderRetryClass, router::BatchEventStream};
+use hya_provider::{
+    CompletionRequest, ProviderRetryClass, http::RequestBodyCache, router::BatchEventStream,
+};
 use hya_tool::AgentDef;
 use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
@@ -21,16 +23,18 @@ use super::super::{
     session_workdir,
 };
 use super::hooks::{self as turn_hooks, OpenRequest, TurnHook};
-use super::messages::{AttachmentData, projection_to_messages, prompt_digests, system_prompt};
+use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
 use super::tool_gate::{ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::TurnBinding;
 use crate::error::CoreError;
+use crate::hooks::chat_params::ChatParamsEdits;
 use crate::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
     activation_hook_for, replace_activation_hooks,
 };
+use crate::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use crate::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
 use crate::runtime_registry::CompiledResourceView;
@@ -319,8 +323,12 @@ impl SessionEngine {
             depth,
             recorded_digests,
             prompt,
-            token_cache: kernel::RoundTokenCache::default(),
-            prepared_messages: None,
+            request_tokens: RequestTokenEstimate::default(),
+            prompt_revision: 0,
+            transcript: RenderedTranscriptCache::default(),
+            request_bodies: RequestBodyCache::default(),
+            transcript_changes: self.store.track_transcript(session),
+            request_edits: ChatParamsEdits::default(),
             tool_state: ToolState::default(),
             nested_engine: None,
             root_session_cache: None,
@@ -393,9 +401,12 @@ struct EngineHarness<'a> {
     /// Prompt digests last recorded in `TurnBindingRecorded`.
     recorded_digests: (String, String),
     prompt: RoundPrompt,
-    token_cache: kernel::RoundTokenCache,
-    /// Preflight's rendered transcript, keyed by the projection's last event.
-    prepared_messages: Option<(u64, Vec<Message>)>,
+    request_tokens: RequestTokenEstimate,
+    prompt_revision: u64,
+    transcript: RenderedTranscriptCache,
+    request_bodies: RequestBodyCache,
+    transcript_changes: hya_store::TranscriptChanges,
+    request_edits: ChatParamsEdits,
     tool_state: ToolState,
     /// Engine handle for nested tool calls, cloned once per turn on first use.
     nested_engine: Option<Arc<SessionEngine>>,
@@ -434,7 +445,8 @@ struct RoundPrompt {
     workdir: PathBuf,
     initial_context: Option<String>,
     system: String,
-    tools: Vec<ToolSchema>,
+    // Empty when the unchanged schemas are already in the last round's offered set.
+    tools: Option<Vec<ToolSchema>>,
     digests: (String, String),
     overhead_tokens: usize,
 }
@@ -462,7 +474,7 @@ impl RoundPrompt {
             workdir,
             initial_context,
             system,
-            tools,
+            tools: Some(tools),
             digests,
             overhead_tokens,
         })
@@ -470,6 +482,22 @@ impl RoundPrompt {
 }
 
 impl EngineHarness<'_> {
+    fn refresh_transcript(&mut self, projection: &Projection) {
+        let changes = self
+            .transcript
+            .seq()
+            .and_then(|seq| self.transcript_changes.take(seq, projection.last_seq));
+        self.transcript.update(
+            &self.live_agent.name,
+            projection,
+            &self.model,
+            &self.attachments,
+            changes.as_deref(),
+        );
+        self.request_bodies
+            .invalidate_from(self.transcript.unchanged_prefix());
+    }
+
     async fn prepare_prompt(&mut self, projection: &Projection) -> Result<(), CoreError> {
         let workdir = projection
             .session
@@ -503,7 +531,7 @@ impl EngineHarness<'_> {
                 &self.model,
             )
             .await;
-        if key_matches && tools == self.prompt.tools {
+        if key_matches && tools == self.prompt.tools.as_deref().unwrap_or(&self.offered) {
             return Ok(());
         }
         let system = system_prompt(
@@ -513,6 +541,7 @@ impl EngineHarness<'_> {
             &tools,
             self.binding.tools(),
         );
+        self.prompt_revision += 1;
         self.prompt = RoundPrompt::new(
             generation,
             self.model.clone(),
@@ -745,8 +774,13 @@ impl Harness for EngineHarness<'_> {
             );
         }
         self.parent_session = projection.session.parent;
-        self.attachments = engine.attachment_data(self.session, projection).await?;
+        engine
+            .attachment_data(self.session, projection, &mut self.attachments)
+            .await?;
         self.prepare_prompt(projection).await?;
+        let route = self.routes.resolve(&self.model);
+        let window = route.as_deref().map(resolved_window);
+        self.refresh_transcript(projection);
         let errors = HostErrors::default();
         let log = TurnLog {
             engine,
@@ -758,24 +792,11 @@ impl Harness for EngineHarness<'_> {
             model: &self.model,
             attachments: &self.attachments,
         };
-        let route = self.routes.resolve(&self.model);
         let models = TurnModels {
             router: &self.routes.router,
             resolved: Some((&self.model, route.as_deref())),
             errors: &errors,
         };
-        let window = route.as_deref().map(resolved_window);
-        self.prepared_messages = window.filter(|window| window.max_context > 0).map(|_| {
-            (
-                projection.last_seq,
-                projection_to_messages(
-                    &self.live_agent,
-                    projection,
-                    &self.model,
-                    &self.attachments,
-                ),
-            )
-        });
         let cx = RewriteCtx {
             session: self.session,
             message: self.message,
@@ -791,11 +812,7 @@ impl Harness for EngineHarness<'_> {
             models: Some(&models),
             hooks: Some(engine),
         };
-        let messages = self
-            .prepared_messages
-            .as_ref()
-            .map_or(&[][..], |(_, messages)| messages);
-        kernel::before_round_cached(cx, &engine.rewriters, messages, &mut self.token_cache)
+        kernel::before_round_cached(cx, &engine.rewriters, &self.transcript)
             .await
             .map_err(|error| errors.into_error(error))
     }
@@ -833,26 +850,17 @@ impl Harness for EngineHarness<'_> {
                 .await?;
             self.recorded_digests.clone_from(&self.prompt.digests);
         }
-        let messages = self
-            .prepared_messages
-            .take()
-            .filter(|(seq, _)| *seq == view.projection.last_seq)
-            .map_or_else(
-                || {
-                    projection_to_messages(
-                        &self.live_agent,
-                        view.projection,
-                        &self.model,
-                        &self.attachments,
-                    )
-                },
-                |(_, messages)| messages,
-            );
+        if self.transcript.seq() != Some(view.projection.last_seq) {
+            self.refresh_transcript(view.projection);
+        }
         let mut request = kernel::request::request_with_messages(
             &self.prompt.system,
-            self.prompt.tools.clone(),
+            self.prompt
+                .tools
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut self.offered)),
             &self.model,
-            messages,
+            self.transcript.take_messages(),
             effort,
         );
         if let Some(hooks) = engine
@@ -862,8 +870,8 @@ impl Harness for EngineHarness<'_> {
             let root_session = engine
                 .request_root_session(session, &mut self.root_session_cache)
                 .await;
-            hooks
-                .chat_params(
+            self.request_edits = hooks
+                .chat_params_with_edits(
                     ChatParamsContext {
                         session,
                         root_session,
@@ -874,13 +882,66 @@ impl Harness for EngineHarness<'_> {
                 )
                 .await;
         }
-        self.offered = request.tools.clone();
+        let same_prompt = !self.request_edits.untracked
+            && self.request_edits.tools.is_none()
+            && request.system.as_deref() == Some(self.prompt.system.as_str());
+        self.request_tokens = self.transcript.request_tokens(
+            &request,
+            self.request_edits
+                .unchanged_messages(request.messages.len()),
+            same_prompt.then_some(self.prompt.overhead_tokens),
+        );
+        self.request_bodies.begin_request(
+            self.request_edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+            (!self.request_edits.untracked && self.request_edits.tools.is_none())
+                .then_some(self.prompt_revision),
+        );
         Ok(request)
+    }
+
+    fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError> {
+        let edits = &self.request_edits;
+        self.transcript.request_sha256(
+            request,
+            (!edits.untracked && edits.tools.is_none()).then_some(self.prompt_revision),
+            edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+        )
+    }
+
+    fn reclaim_request(&mut self, request: CompletionRequest) {
+        let mut edits = std::mem::take(&mut self.request_edits);
+        self.request_bodies.invalidate_from(
+            edits
+                .unchanged_messages(request.messages.len())
+                .unwrap_or(0),
+        );
+        self.prompt.tools = edits.tools.take();
+        if edits.untracked {
+            // A process hook may have edited the lent buffers in place.
+            self.transcript = RenderedTranscriptCache::default();
+            if self.prompt.tools.is_none() {
+                self.prompt_revision += 1;
+                self.prompt.overhead_tokens = self.engine.token_accounting.estimate_request(
+                    &[],
+                    Some(&self.prompt.system),
+                    &request.tools,
+                    hya_proto::context::ReasoningReplayPolicy::None,
+                );
+            }
+        } else {
+            self.transcript
+                .reclaim_messages(edits.restore_messages(request.messages));
+        }
+        self.offered = request.tools;
     }
 
     async fn open(
         &mut self,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
     ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError> {
         let engine = self.engine;
         let (session, message) = (self.session, self.message);
@@ -935,6 +996,8 @@ impl Harness for EngineHarness<'_> {
         let mut input = OpenRequest {
             routes: &mut self.routes,
             request,
+            body_cache: &mut self.request_bodies,
+            tokens: &mut self.request_tokens,
             session,
             message,
         };
@@ -946,18 +1009,13 @@ impl Harness for EngineHarness<'_> {
             }
             if let Some(model) = &self.serving_model {
                 return Ok((
-                    engine
-                        .stream_model_candidate(input.routes, request, model, session, message)
-                        .await?,
+                    engine.stream_model_candidate(&mut input, model).await?,
                     model.clone(),
                 ));
             }
             Ok(engine
                 .stream_with_model_fallback(
-                    input.routes,
-                    request,
-                    session,
-                    message,
+                    &mut input,
                     RequestLineage {
                         agent: self.stable_id.as_str(),
                         root_session_cache: &mut self.root_session_cache,

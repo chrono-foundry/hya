@@ -29,6 +29,9 @@
 //!   uncommitted events, so they read the cache but never write it back.
 
 mod cow;
+mod transcript;
+
+pub use transcript::{TranscriptChange, TranscriptChanges};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +161,7 @@ struct Entries {
     idle: LinkedHashMap<SessionId, Entry>,
     pinned: LinkedHashMap<SessionId, Entry>,
     pins: HashMap<SessionId, Pin>,
+    transcript_journals: HashMap<SessionId, transcript::Journal>,
     bytes: usize,
     pinned_bytes: usize,
     budget: usize,
@@ -234,6 +238,9 @@ impl Entries {
     }
 
     fn clear(&mut self) {
+        for journal in self.transcript_journals.values_mut() {
+            *journal = transcript::Journal::default();
+        }
         while let Some((_, entry)) = self
             .idle
             .pop_front()
@@ -388,6 +395,7 @@ impl ProjectionCache {
                 idle: LinkedHashMap::new(),
                 pinned: LinkedHashMap::new(),
                 pins: HashMap::new(),
+                transcript_journals: HashMap::new(),
                 bytes: 0,
                 pinned_bytes: 0,
                 budget: DEFAULT_PROJECTION_CACHE_BYTES,
@@ -416,6 +424,17 @@ impl ProjectionCache {
         ProjectionPinGuard {
             cache: Arc::clone(self),
             session,
+        }
+    }
+
+    pub(crate) fn track_transcript(self: &Arc<Self>, session: SessionId) -> TranscriptChanges {
+        self.entries()
+            .transcript_journals
+            .insert(session, transcript::Journal::default());
+        TranscriptChanges {
+            cache: Arc::clone(self),
+            session,
+            epoch: self.reducers_epoch(),
         }
     }
 
@@ -925,6 +944,9 @@ impl ProjectionCache {
                 return false;
             }
         }
+        if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+            journal.record(base_seq, entry.last_seq(), &env.event);
+        }
         let due = committed && entry.snapshot_due(self.snapshot_interval());
         if committed && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
             entries.set_pinned_bytes(session, entry.bytes);
@@ -961,10 +983,15 @@ impl ProjectionCache {
             unpersisted = prepared.applied;
         }
         let mut tail = tail.peekable();
+        let mut transcript_changes = None;
         if !prepared.tail.is_empty() || tail.peek().is_some() {
-            if Arc::strong_count(&projection) == 2 {
+            {
                 let mut entries = self.entries();
-                if can_publish()
+                if !prepared.rebuilt && entries.transcript_journals.contains_key(&session) {
+                    transcript_changes = Some(transcript::Journal::at(projection.last_seq));
+                }
+                if Arc::strong_count(&projection) == 2
+                    && can_publish()
                     && Arc::ptr_eq(&reducers, &self.reducers())
                     && entries.get(session).is_some_and(|entry| {
                         entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
@@ -981,14 +1008,18 @@ impl ProjectionCache {
             if !std::ptr::eq(old, current) {
                 bytes = projection_size::projection_bytes(current);
             }
-            for env in &prepared.tail {
+            let mut apply = |env: &Envelope| {
+                let from = current.last_seq;
                 projection_size::apply(current, &mut bytes, env, &reducers);
+                if let Some(changes) = &mut transcript_changes
+                    && current.last_seq > from
+                {
+                    changes.record(from, current.last_seq, &env.event);
+                }
                 unpersisted += 1;
-            }
-            for env in tail {
-                projection_size::apply(current, &mut bytes, env, &reducers);
-                unpersisted += 1;
-            }
+            };
+            prepared.tail.iter().for_each(&mut apply);
+            tail.for_each(apply);
         }
         let mut folded = Folded {
             projection,
@@ -1027,6 +1058,13 @@ impl ProjectionCache {
             folded.applied = 0;
             folded.rebuilt = false;
             return (folded, base.persisted_seq, base.unpersisted, true);
+        }
+        if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+            if let Some(changes) = transcript_changes {
+                journal.extend(changes);
+            } else if folded.rebuilt {
+                *journal = transcript::Journal::at(folded.projection.last_seq);
+            }
         }
         entries.insert(
             session,

@@ -56,7 +56,7 @@ run's data when revising a rule.
 
 | Profile | Workload and driver |
 | --- | --- |
-| Structural | One in-process bare turn with a scripted provider, 32 text deltas followed by 16 reads, then a final text delta. A real session SSE subscriber reads through a durable fence, and an exclusive SQLite lock holds a second fixture at peak backlog. A separate warmed OpenAI Chat content frame fixture counts decoder allocations. |
+| Structural | One in-process bare turn with a scripted provider, 32 text deltas followed by 16 reads, then a final text delta. A real session SSE subscriber reads through a durable fence, and an exclusive SQLite lock holds a second fixture at peak backlog. A warmed OpenAI Chat content frame fixture counts decoder allocations. A loopback provider fixture verifies one body serialization across an OAuth refresh and an engine round retry. |
 | `text-8` | Eight bare streams, 5,000 logical tokens/s each, 5,000 marked text frames per step, per-session SSE, zero tools. |
 | `tool-fanout` | One bare stream with the same token rate, one step with 2,560 reads, then a short model response. This profile measures the full step with actual reads. |
 | `global-128` | 128 bare text streams and one global SSE subscriber. Select explicitly and record on the reference host. This case exposes marker loss even when resync counts are low. |
@@ -166,8 +166,8 @@ The command evaluates all nine SLOs on each supplied sample.
 `structural` keyed by milestone, and `release` keyed by milestone then
 profile. Every structural row has unsigned integer `statements`,
 `transactions`, `projection_clones`, `live_text_deltas`,
-`decoder_allocations_per_frame`, `live_part_appended_frames`, and
-`stalled_queue_events`. Each release row has integer `reps`
+`decoder_allocations_per_frame`, `live_part_appended_frames`,
+`stalled_queue_events`, and `wire_body_serializations`. Each release row has integer `reps`
 and a `metrics` object. Each metric has numeric `min`, `median`,
 and `max`. The required metrics are `delta_p95_ms`, `delta_p99_ms`,
 `step_p95_ms`, `step_p99_ms`, `peak_rss_mib`, `resyncs`, and

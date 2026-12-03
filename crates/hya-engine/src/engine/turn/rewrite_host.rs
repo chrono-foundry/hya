@@ -18,11 +18,12 @@ use hya_tool::rewrite::{
 
 use super::super::summary::summary_messages;
 use super::super::{AgentSpec, SessionEngine};
-use super::messages::{AttachmentData, projection_to_messages};
+use super::messages::AttachmentData;
 use crate::error::CoreError;
 use crate::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
 };
+use crate::kernel::request::projection_to_messages;
 
 /// The window of `model`'s route, when it advertises one.
 pub(in crate::engine) fn model_window(
@@ -163,7 +164,7 @@ pub(in crate::engine) struct TurnTranscript<'a> {
 impl Transcript for TurnTranscript<'_> {
     async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
         Ok(projection_to_messages(
-            self.agent,
+            &self.agent.name,
             projection,
             self.model,
             self.attachments,

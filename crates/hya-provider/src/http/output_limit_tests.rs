@@ -49,7 +49,7 @@ fn request(model: &str, max: Option<u32>, reasoning: Option<ReasoningEffort>) ->
 }
 
 fn body(route: &HttpProvider, req: CompletionRequest) -> Value {
-    route.prepare_request(req).unwrap().1
+    route.encoded_body(req).unwrap()
 }
 
 #[test]

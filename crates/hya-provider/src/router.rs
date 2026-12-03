@@ -14,6 +14,71 @@ use crate::{
 #[cfg(feature = "http-client")]
 use crate::HttpProvider;
 
+/// A candidate's routing metadata and an exclusive loan of the round's
+/// request buffers. HTTP encoders can read the original ABI v2 request in
+/// place, including protocols supplied by native bundles.
+pub struct CompletionRequestView<'a> {
+    request: &'a mut CompletionRequest,
+    model: &'a ModelRef,
+    reasoning: Option<crate::ReasoningEffort>,
+    #[cfg(feature = "http-client")]
+    body_cache: Option<&'a mut crate::http::RequestBodyCache>,
+}
+
+impl<'a> CompletionRequestView<'a> {
+    /// Select a model and effort without copying conversation or tools.
+    pub fn new(
+        request: &'a mut CompletionRequest,
+        model: &'a ModelRef,
+        reasoning: Option<crate::ReasoningEffort>,
+    ) -> Self {
+        Self {
+            request,
+            model,
+            reasoning,
+            #[cfg(feature = "http-client")]
+            body_cache: None,
+        }
+    }
+
+    /// Reuse prepared HTTP bodies and incremental wire segments for this turn.
+    #[cfg(feature = "http-client")]
+    #[must_use]
+    pub fn with_body_cache(mut self, cache: &'a mut crate::http::RequestBodyCache) -> Self {
+        self.body_cache = Some(cache);
+        self
+    }
+
+    /// Selected candidate model.
+    pub fn model(&self) -> &ModelRef {
+        self.model
+    }
+
+    /// The round's shared prompt, history, tools and output budget.
+    pub fn request(&self) -> &CompletionRequest {
+        self.request
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) fn encode<T>(
+        self,
+        encode: impl FnOnce(&mut CompletionRequest, Option<&mut crate::http::RequestBodyCache>) -> T,
+    ) -> T {
+        let request = self.request;
+        let model = std::mem::replace(&mut request.model, self.model.clone());
+        let reasoning = std::mem::replace(&mut request.reasoning, self.reasoning);
+        let max_output_tokens = request.max_output_tokens;
+        let headers = std::mem::take(&mut request.headers);
+        request.headers.clone_from(&headers);
+        let result = encode(request, self.body_cache);
+        request.model = model;
+        request.reasoning = reasoning;
+        request.max_output_tokens = max_output_tokens;
+        request.headers = headers;
+        result
+    }
+}
+
 /// Canonical events produced together by one upstream read.
 pub type BatchEventStream = BoxStream<'static, Result<Vec<Event>, ProviderError>>;
 
@@ -274,6 +339,19 @@ impl ProviderRouter {
         route.stream_batches(req, session, message).await
     }
 
+    /// Resolve the first matching model route and stream a borrowed request.
+    pub async fn stream_view(
+        &self,
+        request: CompletionRequestView<'_>,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let route = self
+            .route(request.model())
+            .ok_or_else(|| ProviderError::UnknownModel(request.model().to_string()))?;
+        route.stream_view(request, session, message).await
+    }
+
     /// Compact via the resolved provider's `/responses/compact` when available.
     ///
     /// Returns `Ok(None)` when the route has no compact support (caller falls back).
@@ -331,6 +409,28 @@ impl ResolvedRoute {
         if let Some(http) = &self.http {
             return http.stream_batches(request, session, message).await;
         }
+        let events = self.provider.stream(request, session, message).await?;
+        Ok(Box::pin(events.map(|item| item.map(|event| vec![event]))))
+    }
+
+    /// Preflight a candidate and lend its buffers to the HTTP encoder.
+    pub async fn stream_view(
+        &self,
+        mut view: CompletionRequestView<'_>,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        crate::preflight(&self.caps, view.request)?;
+        if !self.caps.reasoning_request {
+            view.reasoning = None;
+        }
+        #[cfg(feature = "http-client")]
+        if let Some(http) = &self.http {
+            return http.stream_view(view, session, message).await;
+        }
+        let mut request = view.request.clone();
+        request.model.clone_from(view.model);
+        request.reasoning = view.reasoning;
         let events = self.provider.stream(request, session, message).await?;
         Ok(Box::pin(events.map(|item| item.map(|event| vec![event]))))
     }

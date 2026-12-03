@@ -56,7 +56,9 @@ pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
 pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
 pub use project::{Project, ProjectSummary, normalize_project_path};
-pub use projection_cache::{DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard};
+pub use projection_cache::{
+    DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard, TranscriptChange, TranscriptChanges,
+};
 #[doc(hidden)]
 pub use projection_size::{ProjectionHeapDelta, measure_projection_reducer};
 pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_terminal_events};
@@ -138,6 +140,12 @@ impl SessionStore {
     /// Pin a session's projection for the lifetime of a turn or background operation.
     pub fn pin_projection(&self, session: SessionId) -> ProjectionPinGuard {
         self.projections.pin(session)
+    }
+
+    /// Track payload changes folded in memory while a session's turn is active.
+    /// The turn admission gate permits a single cursor per session.
+    pub fn track_transcript(&self, session: SessionId) -> TranscriptChanges {
+        self.projections.track_transcript(session)
     }
 
     /// Whether pinned projection demand has reached the admission high-water mark.

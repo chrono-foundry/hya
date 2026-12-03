@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 struct HashWriter {
     hash: Sha256,
     pending: [u8; 1024],
@@ -16,7 +17,7 @@ struct HashWriter {
 
 impl HashWriter {
     fn bytes(&mut self, bytes: &[u8]) {
-        if bytes.len() > self.pending.len() - self.len {
+        if bytes.len() >= self.pending.len() - self.len {
             self.drain();
         }
         if bytes.len() >= self.pending.len() {
@@ -408,7 +409,7 @@ fn message(writer: &mut HashWriter, message: &Message) -> serde_json::Result<()>
     Ok(())
 }
 
-pub(super) fn hash(request: &CompletionRequest) -> serde_json::Result<String> {
+fn start(request: &CompletionRequest) -> serde_json::Result<HashWriter> {
     let mut writer = HashWriter {
         hash: Sha256::new(),
         pending: [0; 1024],
@@ -421,9 +422,88 @@ pub(super) fn hash(request: &CompletionRequest) -> serde_json::Result<String> {
     }
     writer.bytes(b",");
     writer.array(&request.tools, tool)?;
-    writer.bytes(b",");
-    writer.array(&request.messages, message)?;
-    writer.bytes(b"]");
+    writer.bytes(b",[");
+    Ok(writer)
+}
+
+fn append(writer: &mut HashWriter, messages: &[Message], from: usize) -> serde_json::Result<()> {
+    for (index, item) in messages.iter().enumerate() {
+        if from != 0 || index != 0 {
+            writer.bytes(b",");
+        }
+        message(writer, item)?;
+    }
+    Ok(())
+}
+
+fn finish(mut writer: HashWriter, messages: &[Message], from: usize) -> serde_json::Result<String> {
+    append(&mut writer, &messages[from..], from)?;
+    writer.bytes(b"]]");
     writer.drain();
     Ok(format!("{:x}", writer.hash.finalize()))
+}
+
+pub(super) fn hash(request: &CompletionRequest) -> serde_json::Result<String> {
+    finish(start(request)?, &request.messages, 0)
+}
+
+#[derive(Default)]
+pub(super) struct HashCheckpoint {
+    prefix: Option<Checkpoint>,
+}
+
+struct Checkpoint {
+    system: Option<String>,
+    prompt_revision: u64,
+    messages: usize,
+    writer: HashWriter,
+}
+
+impl HashCheckpoint {
+    pub(super) fn invalidate_from(&mut self, index: usize) {
+        if self
+            .prefix
+            .as_ref()
+            .is_some_and(|prefix| index < prefix.messages)
+        {
+            self.prefix = None;
+        }
+    }
+
+    pub(super) fn hash(
+        &mut self,
+        request: &CompletionRequest,
+        prompt_revision: Option<u64>,
+        cut: usize,
+    ) -> serde_json::Result<String> {
+        let Some(prompt_revision) = prompt_revision else {
+            return hash(request);
+        };
+        if self.prefix.as_ref().is_none_or(|prefix| {
+            prefix.prompt_revision != prompt_revision
+                || prefix.system != request.system
+                || prefix.messages > cut
+        }) {
+            self.prefix = Some(Checkpoint {
+                writer: start(request)?,
+                system: request.system.clone(),
+                prompt_revision,
+                messages: 0,
+            });
+        }
+        let Some(prefix) = &mut self.prefix else {
+            unreachable!("the prefix was initialized above")
+        };
+        if prefix.messages != 0 {
+            use hya_proto::bench::phase;
+            phase::count(phase::REQUEST_HASH_PREFIX_HITS, 1);
+        }
+        append(
+            &mut prefix.writer,
+            &request.messages[prefix.messages..cut],
+            prefix.messages,
+        )?;
+        prefix.messages = cut;
+        finish(prefix.writer.clone(), &request.messages, cut)
+    }
 }

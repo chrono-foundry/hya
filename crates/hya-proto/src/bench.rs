@@ -130,7 +130,16 @@ pub mod phase {
     }
 
     /// Counter names, indexed by the constants below.
-    pub const COUNTER_NAMES: [&str; 4] = ["cache_miss", "snapshot_bytes", "rows", "row_bytes"];
+    pub const COUNTER_NAMES: [&str; 8] = [
+        "cache_miss",
+        "snapshot_bytes",
+        "rows",
+        "row_bytes",
+        "request_hash_prefix_hits",
+        "request_token_full_scans",
+        "admitted_input_tokens",
+        "wire_body_serializations",
+    ];
     /// Projection read found no cached base.
     pub const CACHE_MISS: usize = 0;
     /// Durable snapshot payload bytes decoded.
@@ -140,7 +149,18 @@ pub mod phase {
     /// Payload bytes of those rows.
     pub const ROW_BYTES: usize = 3;
 
-    static COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Request hashes that reuse a checkpoint containing at least one message.
+    pub const REQUEST_HASH_PREFIX_HITS: usize = 4;
+    /// Candidate context estimates that tokenize the full history.
+    pub const REQUEST_TOKEN_FULL_SCANS: usize = 5;
+    /// Input token estimates summed over candidate context checks.
+    pub const ADMITTED_INPUT_TOKENS: usize = 6;
+
+    /// Completed HTTP request bodies serialized, before any transport attempts.
+    pub const WIRE_BODY_SERIALIZATIONS: usize = 7;
+
+    static COUNTERS: [AtomicU64; COUNTER_NAMES.len()] =
+        [const { AtomicU64::new(0) }; COUNTER_NAMES.len()];
 
     /// Add `value` to `counter` when phase timing is enabled.
     #[inline]
@@ -152,7 +172,7 @@ pub mod phase {
 
     /// Cumulative counters.
     #[must_use]
-    pub fn counters() -> [u64; 4] {
+    pub fn counters() -> [u64; COUNTER_NAMES.len()] {
         std::array::from_fn(|i| COUNTERS[i].load(Ordering::Relaxed))
     }
 

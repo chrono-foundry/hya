@@ -171,10 +171,7 @@ for line in sys.stdin:
                     agent,
                     message: MessageId::new(),
                 },
-                &mut ChatParamsState {
-                    request: &mut request,
-                    top_p: None,
-                },
+                &mut ChatParamsState::new(&mut request),
             )
             .await;
         assert_eq!(request.model.as_str(), expected);
@@ -418,10 +415,7 @@ for line in sys.stdin:
         agent: None,
         message: MessageId::new(),
     };
-    let mut state = ChatParamsState {
-        request: &mut original,
-        top_p: None,
-    };
+    let mut state = ChatParamsState::new(&mut original);
     let (guard_out, ()) = tokio::join!(
         guard_adapter.tool_execute_before(NativeToolBeforeInput {
             session: SessionId::new(),

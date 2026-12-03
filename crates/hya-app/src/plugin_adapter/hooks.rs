@@ -21,8 +21,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use hya_engine::hooks::{
-    BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState,
-    HookChain, HookEntry, HookMode, HostHook, HostToolHook,
+    BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScalarPatch, ChatParamsScope,
+    ChatParamsState, HookChain, HookEntry, HookMode, HostHook, HostToolHook,
 };
 use hya_plugin::PreparedPlugin;
 use hya_plugin::messages::ChatParamsScope as WireScope;
@@ -531,7 +531,7 @@ impl ChatParamsHook for PluginHostAdapter {
                 WireScope::LastMessage => ChatParamsScope::LastMessage,
                 WireScope::FullHistory => ChatParamsScope::FullHistory,
             };
-            let request = &mut state.request;
+            let request = state.request();
             let params = ChatParamsParams {
                 session: context.session,
                 root_session: Some(context.root_session),
@@ -572,32 +572,27 @@ impl ChatParamsHook for PluginHostAdapter {
                         tracing::warn!(plugin = %conn.id(), %label, "invalid chat.params reasoning_effort");
                         continue;
                     };
-                    Some(effort)
+                    Some(Some(effort))
                 }
-                Some(None) => None,
-                None => request.reasoning,
+                Some(None) => Some(None),
+                None => None,
             };
-            if let Some(model) = patch.model {
-                request.model = model;
-            }
-            if let Some(system) = patch.system {
-                request.system = system;
-            }
-            request.temperature = patch.temperature.unwrap_or(request.temperature);
-            state.top_p = patch.top_p.unwrap_or(state.top_p);
-            request.max_output_tokens =
-                patch.max_output_tokens.unwrap_or(request.max_output_tokens);
-            request.reasoning = reasoning;
-            if let Some(extra) = patch.extra {
-                request.headers = extra;
-            }
+            state.patch_scalars(ChatParamsScalarPatch {
+                model: patch.model,
+                system: patch.system,
+                temperature: patch.temperature,
+                top_p: patch.top_p,
+                max_output_tokens: patch.max_output_tokens,
+                reasoning,
+                headers: patch.extra,
+            });
             if let Some(messages) = patch.messages {
-                scope.replace_messages(&mut request.messages, messages);
+                state.replace_messages(scope, messages);
             }
             if scope == ChatParamsScope::FullHistory
                 && let Some(tools) = patch.tools
             {
-                request.tools = tools;
+                state.replace_tools(tools);
             }
         }
     }

@@ -11,7 +11,11 @@ use super::View;
 use super::rewrite::{CRITERIA_CHECKPOINT, is_criteria_checkpoint};
 use crate::CoreError;
 
+mod cache;
 mod canonical;
+pub use super::rewrite::token_cache::RequestTokenEstimate;
+pub use cache::RenderedTranscriptCache;
+pub(crate) use cache::part_id;
 
 /// Prompt image data by blob hash (`data:` URLs), loaded from the session's
 /// blob table for the messages a request sends.
@@ -111,38 +115,59 @@ pub fn projection_to_messages(
                     }))
         })
         .filter(|m| !(m.role == Role::Assistant && sent_parts(m).is_empty()))
-        .map(|m| match m.role {
-            Role::User => Message::User {
-                id: m.id,
-                parts: user_parts(m, attachments),
-            },
-            Role::Assistant => Message::Assistant {
-                id: m.id,
-                agent: agent.clone(),
-                model: m.served_model().cloned().unwrap_or_else(|| model.clone()),
-                parts: map_parts(sent_parts(m)),
-                finish: m.finish,
-                tokens: m.tokens,
-                last_round: m.usage.as_ref().map(|usage| usage.last_round),
-                // Only the turn's own message: a new turn's message is created
-                // (empty) before its first request, so no older step counts.
-                last_step_start: m
-                    .last_step_start
-                    .filter(|_| visible_assistant.is_some_and(|assistant| assistant.id == m.id))
-                    .map(|start| start.saturating_sub(m.folded_parts)),
-            },
-            // Keep harness notices in the conversation on providers that
-            // hoist system messages into the top-level instructions.
-            Role::System if deadline_stage(m) || is_kernel_notice_row(m) => Message::User {
-                id: m.id,
-                parts: map_parts(&m.parts),
-            },
-            Role::System => Message::System {
-                id: m.id,
-                content: collect_text(&m.parts),
-            },
+        .map(|row| {
+            render_message(
+                row,
+                agent,
+                model,
+                attachments,
+                visible_assistant.is_some_and(|assistant| assistant.id == row.id),
+                deadline_stage(row) || is_kernel_notice_row(row),
+            )
         })
         .collect()
+}
+
+fn render_message(
+    row: &MessageProjection,
+    agent: &hya_proto::AgentName,
+    model: &ModelRef,
+    attachments: &AttachmentData,
+    active: bool,
+    notice_as_user: bool,
+) -> Message {
+    match row.role {
+        Role::User => Message::User {
+            id: row.id,
+            parts: user_parts(row, attachments),
+        },
+        Role::Assistant => Message::Assistant {
+            id: row.id,
+            agent: agent.clone(),
+            model: row.served_model().unwrap_or(model).clone(),
+            parts: map_parts(sent_parts(row)),
+            finish: row.finish,
+            tokens: row.tokens,
+            last_round: row.usage.as_ref().map(|usage| usage.last_round),
+            last_step_start: last_step_start(row, active),
+        },
+        // Keep harness notices in the conversation on providers that
+        // hoist system messages into the top-level instructions.
+        Role::System if notice_as_user => Message::User {
+            id: row.id,
+            parts: map_parts(&row.parts),
+        },
+        Role::System => Message::System {
+            id: row.id,
+            content: collect_text(&row.parts),
+        },
+    }
+}
+
+fn last_step_start(row: &MessageProjection, active: bool) -> Option<usize> {
+    row.last_step_start
+        .filter(|_| active)
+        .map(|start| start.saturating_sub(row.folded_parts))
 }
 
 /// A bare-mode notice sent only until the model answers it: a run-deadline
@@ -285,48 +310,49 @@ fn is_context_reference(file: &Value, media_type: &str) -> bool {
 
 /// Convert stored parts without changing their provider payloads.
 pub fn map_parts(parts: &[PartProjection]) -> Vec<Part> {
-    parts
-        .iter()
-        .map(|p| match p {
-            PartProjection::Text { id, text } => Part::Text {
-                id: *id,
-                text: text.clone(),
-            },
-            PartProjection::Reasoning {
-                id,
-                text,
-                provider_data,
-                ..
-            } => Part::Reasoning {
-                id: *id,
-                text: text.clone(),
-                provider_data: provider_data.clone(),
-            },
-            PartProjection::Tool {
-                id,
-                call,
-                name,
-                state,
-                eviction_notice,
-                provider_data,
-            } => Part::Tool {
-                id: *id,
-                call_id: *call,
-                name: name.clone(),
-                state: match (state, eviction_notice) {
-                    (ToolPartState::Completed { input, time_ms, .. }, Some(notice)) => {
-                        ToolPartState::Completed {
-                            input: input.clone(),
-                            output: Value::String(notice.clone()),
-                            time_ms: *time_ms,
-                        }
+    parts.iter().map(map_part).collect()
+}
+
+fn map_part(part: &PartProjection) -> Part {
+    match part {
+        PartProjection::Text { id, text } => Part::Text {
+            id: *id,
+            text: text.clone(),
+        },
+        PartProjection::Reasoning {
+            id,
+            text,
+            provider_data,
+            ..
+        } => Part::Reasoning {
+            id: *id,
+            text: text.clone(),
+            provider_data: provider_data.clone(),
+        },
+        PartProjection::Tool {
+            id,
+            call,
+            name,
+            state,
+            eviction_notice,
+            provider_data,
+        } => Part::Tool {
+            id: *id,
+            call_id: *call,
+            name: name.clone(),
+            state: match (state, eviction_notice) {
+                (ToolPartState::Completed { input, time_ms, .. }, Some(notice)) => {
+                    ToolPartState::Completed {
+                        input: input.clone(),
+                        output: Value::String(notice.clone()),
+                        time_ms: *time_ms,
                     }
-                    _ => state.clone(),
-                },
-                provider_data: provider_data.clone(),
+                }
+                _ => state.clone(),
             },
-        })
-        .collect()
+            provider_data: provider_data.clone(),
+        },
+    }
 }
 
 /// A prompt image as recorded on a user message (no bytes).
