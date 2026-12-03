@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["http-client"]
-http-client = ["dep:reqwest", "dep:eventsource-stream", "dep:httpdate"]
+http-client = ["dep:reqwest", "dep:httpdate"]
 
 [dependencies]
 hya-proto = { workspace = true }
@@ -25,7 +25,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 reqwest = { workspace = true, optional = true }
-eventsource-stream = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
 url = "2"
 secrecy = { workspace = true }

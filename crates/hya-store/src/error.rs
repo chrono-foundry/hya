@@ -14,6 +14,12 @@ pub enum StoreError {
     /// Underlying sqlx/SQLite I/O or query error.
     #[error("sqlite: {0}")]
     Sqlite(#[source] Arc<sqlx::Error>),
+    /// A queued submission cannot fit in the store's WAL.
+    #[error("submission exceeds the {ceiling}-byte WAL limit")]
+    WalPayloadTooLarge {
+        /// Configured WAL ceiling in bytes.
+        ceiling: u64,
+    },
     /// Migration runner failure while applying `migrations/`.
     #[error("migrate: {0}")]
     Migrate(#[source] Arc<sqlx::migrate::MigrateError>),
@@ -157,7 +163,7 @@ pub enum StoreError {
     /// Corrupt `project` / `project_root` row data.
     #[error("project data: {0}")]
     ProjectData(String),
-    /// A bounded storage operation exceeded its timeout while the store was degraded or stalled.
+    /// A bounded storage operation exceeded its timeout.
     #[error("storage timeout during {operation} after {timeout:?}")]
     StorageTimeout {
         /// Bounded operation name.

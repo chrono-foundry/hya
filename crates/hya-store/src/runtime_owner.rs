@@ -80,7 +80,7 @@ impl RuntimeOwnerState {
         Ok(())
     }
 
-    fn require(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+    pub(super) fn require(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         let claim = self
             .claim
             .lock()

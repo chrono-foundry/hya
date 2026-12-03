@@ -805,7 +805,19 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
     let stream = payloads(&collector.await.unwrap());
     let pos =
         |p: &dyn Fn(&str, &Value) -> bool| stream.iter().position(|(k, v, _)| p(k, v)).unwrap();
-    let started = pos(&|k, v| k == "partStarted" && v["part"] == json!(ok_part));
+    let starts: Vec<_> = stream
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, value, _))| kind == "partStarted" && value["part"] == json!(ok_part))
+        .collect();
+    let [
+        (live_start, (_, live_part, false)),
+        (durable_start, (_, durable_part, true)),
+    ] = starts.as_slice()
+    else {
+        panic!("expected live start followed by its durable counterpart: {starts:?}");
+    };
+    assert_eq!(live_part, durable_part);
     let appended = pos(&|k, v| k == "partAppended" && v["part"] == json!(ok_part));
     let running = pos(&|k, v| {
         k == "toolStateChanged"
@@ -822,14 +834,9 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
             && v["part"] == json!(err_part)
             && v["state"] == json!("TOOL_EXECUTION_STATE_ERROR")
     });
-    assert!(started < appended && appended < running && running < done);
-    assert!(
-        !stream[appended].2
-            && stream[started].2
-            && stream[running].2
-            && stream[done].2
-            && stream[failed].2
-    );
+    assert!(*live_start < appended && appended < *durable_start);
+    assert!(*durable_start < running && running < done);
+    assert!(!stream[appended].2 && stream[running].2 && stream[done].2 && stream[failed].2);
 
     // gRPC stream receives identical live argument deltas, and gRPC reads/replay match HTTP.
     let grpc_frames = tokio::time::timeout(Duration::from_secs(5), async {

@@ -1,23 +1,25 @@
 //! Ordered append queue and single writer task for bounded synchronous commits.
 //!
 //! File-backed read-write stores route appends through one writer task running
-//! one `BEGIN IMMEDIATE` SQLite transaction per operation, with event sequence
-//! numbers assigned in writer order.
+//! bounded groups of submissions in `BEGIN IMMEDIATE` transactions, with event
+//! sequence numbers assigned in writer order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use hya_proto::{Envelope, Event, EventSeq, SessionId, now_millis};
-use sqlx::SqlitePool;
+use hya_proto::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::StoreError;
+use crate::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
 use crate::projection_cache::{Folded, PreparedFold, ProjectionCache};
+use crate::wal::{self, WalCheckpointer};
 
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,12 +27,27 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time with an active write and no SQLite commit progress before degrading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum wait for fallback-guarded store reads regardless of write health.
+/// Maximum wait for bounded store reads regardless of write health.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum wait for the append queue to drain to disk on process exit.
 pub const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A healthy administrative transaction can hold the barrier longer than a
+// caller's configured stall limit for a writer group.
+const RAW_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_GROUP_OPS: usize = 256;
+static APPEND_SQL: LazyLock<[String; MAX_GROUP_OPS.ilog2() as usize + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|power| {
+        let mut sql = String::from(
+            "INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?)",
+        );
+        for _ in 1..(1 << power) {
+            sql.push_str(", (?, ?, ?, ?)");
+        }
+        sql
+    })
+});
 const RETRY_BASE: Duration = Duration::from_millis(25);
 const RETRY_MAX: Duration = Duration::from_millis(250);
 
@@ -150,18 +167,47 @@ pub struct WriteQueueMetrics {
     pub queued_bytes: usize,
     /// Bytes charged to the two admission budgets.
     pub charged_bytes: usize,
-    /// Time from submission to writer selection for the last numbered batch.
+    /// Time from submission to writer selection for the last selected batch.
     pub last_wait: Duration,
+    /// Number of cold raw writer barriers requested.
+    pub raw_tx_requests: u64,
+    /// Time spent waiting for raw writer barriers, including cancelled requests.
+    pub raw_tx_wait: Duration,
+    /// Completed writer groups and time spent processing them.
+    pub writer_groups: u64,
+    /// Elapsed time from successful writer acquisition through commit.
+    pub writer_time: Duration,
+    /// Completed guarded/mutation/snapshot operations, including rejected guards.
+    pub durable_ops: u64,
+    /// Snapshot upserts executed after grouping by session.
+    pub snapshot_upserts: u64,
+    /// Time spent on non-event work within durable submissions, including savepoints.
+    pub auxiliary_time: Duration,
+    /// Time spent checking guarded appends and writing their events and blobs.
+    pub guarded_time: Duration,
+    /// Portion of auxiliary time spent on fences for fence-only appends.
+    pub fence_time: Duration,
+    /// Portion of auxiliary time spent on guards and claims in guarded batches.
+    pub batch_guard_time: Duration,
+    /// Portion of auxiliary time spent writing file blobs in guarded appends.
+    pub guarded_blob_time: Duration,
+    /// Portion of auxiliary time spent executing standalone bundle-state mutations.
+    pub bundle_state_time: Duration,
+    /// Portion of auxiliary time spent executing standalone bundle-claim mutations.
+    pub bundle_claim_time: Duration,
+    /// Portion of auxiliary time spent executing snapshot upserts.
+    pub snapshot_time: Duration,
     /// Whether the queue reports degraded durability.
     pub degraded: bool,
 }
 
 pub(super) struct QueuedOp {
+    durable: Option<DurableWrite>,
     blobs: Vec<(SessionId, String, Vec<u8>)>,
     pub(super) events: Vec<(SessionId, Envelope, String)>,
 }
 
-type Ack = oneshot::Sender<Result<Vec<Envelope>, StoreError>>;
+type Ack = oneshot::Sender<Result<WriteResult, StoreError>>;
 
 struct QueueEntry {
     op: Arc<QueuedOp>,
@@ -174,15 +220,20 @@ struct QueueEntry {
 }
 
 impl QueueEntry {
-    fn acknowledge(&mut self) {
+    fn acknowledge(&mut self, committed: bool, mut result: WriteResult) {
         if let Some(tx) = self.waiter.take().filter(|tx| !tx.is_closed()) {
-            let envelopes = self
-                .op
-                .events
-                .iter()
-                .map(|(_, env, _)| env.clone())
-                .collect();
-            let _ = tx.send(Ok(envelopes));
+            if self.op.durable.is_none() && result.envelopes.is_empty() {
+                result.envelopes = if committed && let Some(op) = Arc::get_mut(&mut self.op) {
+                    op.events.drain(..).map(|(_, env, _)| env).collect()
+                } else {
+                    self.op
+                        .events
+                        .iter()
+                        .map(|(_, env, _)| env.clone())
+                        .collect()
+                };
+            }
+            let _ = tx.send(Ok(result));
         }
     }
 }
@@ -292,12 +343,16 @@ struct QueueState {
     ever_degraded: Option<String>,
     flush_halted: Option<String>,
     identity_halted: Option<String>,
-    // Numbered prefix: the executing head and any acknowledged degraded tail.
+    // A group containing guarded events assigns all its sequences in SQLite order.
+    dynamic_active: bool,
+    // Active group and any numbered, RAM-acknowledged tail.
+    publishing: bool,
     queue: VecDeque<QueueEntry>,
     bulk: VecDeque<QueueEntry>,
     interactive: VecDeque<QueueEntry>,
     interactive_streak: usize,
     last_wait: Duration,
+    metrics: WriteQueueMetrics,
 }
 
 impl QueueState {
@@ -306,9 +361,11 @@ impl QueueState {
     }
 
     fn raw_can_start(&self) -> bool {
-        !self.raw_tx_active
-            && self.queue.is_empty()
-            && self.bulk.is_empty()
+        !self.raw_tx_active && self.queue.is_empty() && self.raw_has_priority()
+    }
+
+    fn raw_has_priority(&self) -> bool {
+        self.bulk.is_empty()
             && (self.interactive.is_empty() || self.interactive_streak == INTERACTIVE_BURST)
     }
 
@@ -324,32 +381,33 @@ impl QueueState {
         self.queue.iter().chain(&self.bulk).chain(&self.interactive)
     }
 
-    fn number_next(&mut self) -> bool {
-        let entry = if self.bulk.is_empty() || self.interactive_streak < INTERACTIVE_BURST {
-            self.interactive.pop_front()
-        } else {
-            None
-        };
-        let mut entry = if let Some(entry) = entry {
+    fn interactive_next(&self) -> bool {
+        !self.interactive.is_empty()
+            && (self.bulk.is_empty() || self.interactive_streak < INTERACTIVE_BURST)
+    }
+
+    fn take_next(&mut self) -> Option<QueueEntry> {
+        let entry = if self.interactive_next() {
             self.interactive_streak = (self.interactive_streak + 1).min(INTERACTIVE_BURST);
-            entry
-        } else if let Some(entry) = self.bulk.pop_front() {
+            self.interactive.pop_front()?
+        } else {
+            let entry = self.bulk.pop_front()?;
             self.interactive_streak = 0;
             entry
-        } else {
-            return false;
         };
         self.last_wait = entry.submitted_at.elapsed();
-        let Some(op) = Arc::get_mut(&mut entry.op) else {
-            unreachable!("unnumbered queue entries own their payload");
-        };
-        for (_, env, _) in &mut op.events {
-            self.next_seq += 1;
-            env.seq = EventSeq(self.next_seq);
-            env.ts_millis = now_millis();
-        }
-        self.queue.push_back(entry);
-        true
+        Some(entry)
+    }
+}
+
+fn number_entry(next_seq: &mut u64, entry: &mut QueueEntry) {
+    let Some(op) = Arc::get_mut(&mut entry.op) else {
+        unreachable!("unnumbered queue entries own their payload");
+    };
+    for (_, env, _) in &mut op.events {
+        *next_seq += 1;
+        env.seq = EventSeq(*next_seq);
+        env.ts_millis = now_millis();
     }
 }
 
@@ -357,6 +415,7 @@ struct Inner {
     db_path: PathBuf,
     db_identity: FileIdentity,
     writer_pool: SqlitePool,
+    wal: Arc<WalCheckpointer>,
     projections: Arc<ProjectionCache>,
     write_timeout: Duration,
     bulk_budget: LaneBudget,
@@ -379,27 +438,59 @@ struct DropStop(Arc<Inner>);
 pub(crate) struct RawTxGuard {
     inner: Arc<Inner>,
     active: bool,
-    max_seq: u64,
-    recorded_sessions: HashMap<SessionId, u64>,
-    confirmed_commit: bool,
+    waiting_since: Option<Instant>,
 }
 
 impl RawTxGuard {
-    pub(crate) fn record_event(&mut self, session: SessionId, seq: u64) {
-        self.max_seq = self.max_seq.max(seq);
-        self.recorded_sessions
-            .entry(session)
-            .and_modify(|max| *max = (*max).max(seq))
-            .or_insert(seq);
+    pub(crate) fn finish_commit(self, committed: &[(SessionId, Envelope)]) {
+        let mut st = self.inner.state();
+        for (session, env) in committed {
+            st.next_seq = st.next_seq.max(env.seq.0);
+            st.committed_seqs.record(*session, env.seq.0);
+            self.inner.projections.apply_envelope(*session, env, false);
+        }
     }
 
-    pub(crate) fn finish_commit(mut self, committed: &[(SessionId, Envelope)]) {
-        self.confirmed_commit = true;
-        if !committed.is_empty() {
-            let mut st = self.inner.state();
-            for (session, env) in committed {
-                st.committed_seqs.record(*session, env.seq.0);
-                self.inner.projections.apply_envelope(*session, env, false);
+    // The single writer connection processes the dropped transaction's rollback
+    // before this read. The barrier still prevents queue sequence assignment.
+    pub(crate) async fn resolve_commit(
+        self,
+        committed: &[(SessionId, Envelope)],
+    ) -> Result<bool, StoreError> {
+        let Some((session, last)) = committed.last() else {
+            return Ok(false);
+        };
+        let result = run_with_timeout("resolve_raw_commit", self.inner.write_timeout, async {
+            let row = sqlx::query("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
+                .bind(last.seq.0 as i64)
+                .fetch_optional(&self.inner.writer_pool)
+                .await?;
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let matches = row.try_get::<Vec<u8>, _>(0)? == session.storage_key()
+                && row.try_get::<i64, _>(2)? == last.ts_millis
+                && serde_json::from_str::<Event>(&row.try_get::<String, _>(1)?)? == last.event;
+            if matches {
+                Ok(true)
+            } else {
+                Err(StoreError::InvalidEvent(format!(
+                    "conflicting raw commit at sequence {}",
+                    last.seq.0
+                )))
+            }
+        })
+        .await;
+        match result {
+            Ok(true) => {
+                self.finish_commit(committed);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                let mut st = self.inner.state();
+                halt_flusher_locked(&self.inner, &mut st, &error.to_string());
+                Err(error)
             }
         }
     }
@@ -408,14 +499,8 @@ impl RawTxGuard {
 impl Drop for RawTxGuard {
     fn drop(&mut self) {
         let mut st = self.inner.state();
-        st.next_seq = st.next_seq.max(self.max_seq);
-        if !self.confirmed_commit && !self.recorded_sessions.is_empty() {
-            for (&session, &seq) in &self.recorded_sessions {
-                st.committed_seqs.record(session, seq);
-            }
-            self.inner
-                .projections
-                .remove_all(self.recorded_sessions.keys().copied());
+        if let Some(start) = self.waiting_since {
+            st.metrics.raw_tx_wait += start.elapsed();
         }
         if self.active {
             st.raw_tx_active = false;
@@ -453,6 +538,7 @@ pub(crate) enum FoldOutcome {
 impl Drop for DropStop {
     fn drop(&mut self) {
         self.0.shutdown.notify_one();
+        self.0.wal.stop();
     }
 }
 
@@ -468,15 +554,28 @@ impl WriteQueue {
         projections: Arc<ProjectionCache>,
         write_timeout: Duration,
         config: WriteQueueConfig,
+        wal: Arc<WalCheckpointer>,
     ) -> Result<Self, StoreError> {
         let id_path = db_path.clone();
-        let db_identity =
-            crate::run_on_detached_thread(move || FileIdentity::read(&id_path)).await?;
+        let (db_identity, wal_bytes) = crate::run_on_detached_thread(move || {
+            let identity = FileIdentity::read(&id_path)?;
+            let mut wal_path = id_path.into_os_string();
+            wal_path.push("-wal");
+            let bytes = match std::fs::metadata(wal_path) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(sqlx::Error::Io(error).into()),
+            };
+            Ok((identity, bytes))
+        })
+        .await?;
+        wal.initialize(wal_bytes).await?;
         let next_seq = read_disk_high_water(&writer_pool).await?;
         let inner = Arc::new(Inner {
             db_path,
             db_identity,
             writer_pool,
+            wal,
             projections,
             write_timeout,
             bulk_budget: LaneBudget::new(
@@ -492,6 +591,7 @@ impl WriteQueue {
             wake: Notify::new(),
             queue_progress: Notify::new(),
         });
+        inner.wal.start();
         let writer = Arc::clone(&inner);
         tokio::spawn(async move {
             tokio::select! {
@@ -501,6 +601,10 @@ impl WriteQueue {
             }
         });
         Ok(Self(Arc::new(DropStop(inner))))
+    }
+
+    pub(crate) fn wal_needs_truncate(&self) -> bool {
+        self.0.0.wal.needs_truncate()
     }
 
     pub(crate) fn write_timeout(&self) -> Duration {
@@ -521,7 +625,7 @@ impl WriteQueue {
         let mut metrics = WriteQueueMetrics {
             last_wait: st.last_wait,
             degraded: st.degraded.is_some(),
-            ..Default::default()
+            ..st.metrics
         };
         for entry in st.entries() {
             metrics.depth += 1;
@@ -529,6 +633,19 @@ impl WriteQueue {
             metrics.charged_bytes += entry.byte_budget.num_permits();
         }
         metrics
+    }
+
+    pub(crate) fn degraded_cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
+        let inner = &self.0.0;
+        let st = inner.state();
+        st.degraded.as_ref()?;
+        let base = inner.projections.get(session)?;
+        // The commit watermark advances before the writer runs reducers.
+        // During that interval, a stale cached base needs a disk fold.
+        if st.publishing && base.projection.last_seq < st.committed_seqs.get(session) {
+            return None;
+        }
+        Some(base.projection)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -627,16 +744,15 @@ impl WriteQueue {
         &self,
     ) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, RawTxGuard), StoreError> {
         let inner = &self.0.0;
-        #[cfg(test)]
         let started = Instant::now();
         let mut guard = {
-            inner.state().raw_tx_waiters += 1;
+            let mut st = inner.state();
+            st.raw_tx_waiters += 1;
+            st.metrics.raw_tx_requests += 1;
             RawTxGuard {
                 inner: Arc::clone(inner),
                 active: false,
-                max_seq: 0,
-                recorded_sessions: HashMap::new(),
-                confirmed_commit: false,
+                waiting_since: Some(started),
             }
         };
         loop {
@@ -654,6 +770,8 @@ impl WriteQueue {
                     st.raw_tx_waiters -= 1;
                     st.raw_tx_active = true;
                     guard.active = true;
+                    guard.waiting_since = None;
+                    st.metrics.raw_tx_wait += started.elapsed();
                 }
                 guard.active
             };
@@ -677,9 +795,9 @@ impl WriteQueue {
             return Err(StoreError::StoreDegraded { reason });
         }
         let tx = run_with_timeout("begin_transaction", inner.write_timeout, async {
-            inner
-                .writer_pool
-                .begin_with("BEGIN IMMEDIATE")
+            let conn = inner.writer_pool.acquire().await?;
+            inner.wal.prepare_write(false).await?;
+            Transaction::begin(conn, Some("BEGIN IMMEDIATE".into()))
                 .await
                 .map_err(StoreError::from)
         })
@@ -687,8 +805,6 @@ impl WriteQueue {
         if let Some(error) = inner.state().halt_error() {
             return Err(error);
         }
-        #[cfg(test)]
-        read_in_code_tests::record_raw_acquired(started);
         Ok((tx, guard))
     }
 
@@ -817,13 +933,24 @@ impl WriteQueue {
     }
 
     /// Submit one bulk blob+event append batch.
+    pub(crate) fn check_payload_bytes(&self, bytes: usize) -> Result<(), StoreError> {
+        let ceiling = self.0.0.wal.ceiling();
+        if bytes as u64 >= ceiling {
+            return Err(StoreError::WalPayloadTooLarge { ceiling });
+        }
+        Ok(())
+    }
+
     pub(crate) async fn submit(
         &self,
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
         let submit_t = hya_proto::bench::phase::start();
-        let result = self.submit_inner(blobs, events, false).await;
+        let result = self
+            .submit_inner(blobs, events, false, None, 0)
+            .await
+            .map(|result| result.envelopes);
         hya_proto::bench::phase::end(hya_proto::bench::phase::SUBMIT, submit_t);
         result
     }
@@ -834,8 +961,71 @@ impl WriteQueue {
         session: SessionId,
         event: Event,
     ) -> Result<Vec<Envelope>, StoreError> {
-        self.submit_inner(Vec::new(), vec![(session, event)], true)
+        self.submit_inner(Vec::new(), vec![(session, event)], true, None, 0)
             .await
+            .map(|result| result.envelopes)
+    }
+
+    pub(super) async fn submit_durable(
+        &self,
+        op: DurableWrite,
+        bytes: usize,
+        blobs: Vec<(SessionId, String, Vec<u8>)>,
+        events: Vec<(SessionId, Event)>,
+    ) -> Result<WriteResult, StoreError> {
+        self.submit_inner(blobs, events, false, Some(op), bytes)
+            .await
+    }
+
+    pub(super) async fn persist_snapshot(
+        &self,
+        session: SessionId,
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        let inner = &self.0.0;
+        let budget = &inner.bulk_budget;
+        let bytes = payload.len();
+        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
+        let Ok(op_budget) = Arc::clone(&budget.ops).try_acquire_owned() else {
+            return Ok(());
+        };
+        let Ok(byte_budget) = Arc::clone(&budget.bytes).try_acquire_many_owned(charge) else {
+            return Ok(());
+        };
+        let (tx, rx) = oneshot::channel();
+        let wait = {
+            let mut st = inner.state();
+            if st.raw_tx_active || st.raw_tx_waiters != 0 || st.degraded.is_some() {
+                return Ok(());
+            }
+            let idle = st.is_empty();
+            st.bulk.push_back(QueueEntry {
+                op: Arc::new(QueuedOp {
+                    durable: Some(DurableWrite::Snapshot {
+                        session,
+                        seq,
+                        payload,
+                    }),
+                    events: Vec::new(),
+                    blobs: Vec::new(),
+                }),
+                waiter: idle.then_some(tx),
+                cache_applied: false,
+                submitted_at: Instant::now(),
+                bytes,
+                _op_budget: op_budget,
+                byte_budget,
+            });
+            idle
+        };
+        inner.wake.notify_one();
+        // A projection read is never held up by a busy writer.
+        if wait {
+            rx.await
+                .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))??;
+        }
+        Ok(())
     }
 
     async fn submit_inner(
@@ -843,9 +1033,11 @@ impl WriteQueue {
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
         interactive: bool,
-    ) -> Result<Vec<Envelope>, StoreError> {
-        if blobs.is_empty() && events.is_empty() {
-            return Ok(Vec::new());
+        durable: Option<DurableWrite>,
+        auxiliary_bytes: usize,
+    ) -> Result<WriteResult, StoreError> {
+        if durable.is_none() && blobs.is_empty() && events.is_empty() {
+            return Ok(WriteResult::default());
         }
         let submitted_at = Instant::now();
         let inner = &self.0.0;
@@ -862,12 +1054,20 @@ impl WriteQueue {
         })?;
         // Measure before allocating serialized payloads so byte waiters keep
         // only their input events and blobs.
-        let mut count = ByteCount(blobs.iter().map(|(_, _, content)| content.len()).sum());
+        let mut count = ByteCount(
+            auxiliary_bytes
+                + blobs
+                    .iter()
+                    .map(|(_, _, content)| content.len())
+                    .sum::<usize>(),
+        );
         for (_, event) in &events {
             crate::validate_event_for_append(event)?;
             serde_json::to_writer(&mut count, event)?;
         }
         let bytes = count.0;
+        let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
+        self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
         let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
         let byte_budget = Arc::clone(&budget.bytes)
             .acquire_many_owned(charge)
@@ -892,6 +1092,7 @@ impl WriteQueue {
         let (tx, rx) = oneshot::channel();
         let entry = QueueEntry {
             op: Arc::new(QueuedOp {
+                durable,
                 blobs,
                 events: serialized,
             }),
@@ -902,29 +1103,39 @@ impl WriteQueue {
             _op_budget: op_budget,
             byte_budget,
         };
-        loop {
-            let notified = inner.queue_progress.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut st = inner.state();
-                if let Some(error) = st.halt_error() {
-                    return Err(error);
-                }
-                if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
-                    if interactive {
-                        st.interactive.push_back(entry);
-                    } else {
-                        st.bulk.push_back(entry);
+        run_with_timeout("write_queue_raw_barrier", RAW_BARRIER_TIMEOUT, async {
+            loop {
+                let notified = inner.queue_progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut st = inner.state();
+                    if let Some(error) = st.halt_error() {
+                        return Err(error);
                     }
-                    if st.acknowledge_in_ram {
-                        acknowledge_degraded(inner, &mut st);
+                    if let Some(reason) = &st.degraded
+                        && entry.op.durable.is_some()
+                    {
+                        return Err(StoreError::StoreDegraded {
+                            reason: reason.clone(),
+                        });
                     }
-                    break;
+                    if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
+                        if interactive {
+                            st.interactive.push_back(entry);
+                        } else {
+                            st.bulk.push_back(entry);
+                        }
+                        if st.acknowledge_in_ram {
+                            acknowledge_degraded(inner, &mut st);
+                        }
+                        return Ok(());
+                    }
                 }
+                notified.await;
             }
-            notified.await;
-        }
+        })
+        .await?;
         inner.wake.notify_one();
         rx.await
             .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))?
@@ -935,13 +1146,50 @@ fn sanitize_reason(reason: &str) -> String {
     reason.replace(['\n', '\r'], " ").trim().to_string()
 }
 
+fn estimated_wal_footprint(entry: &QueueEntry) -> u64 {
+    const PER_ROW_WAL_OVERHEAD: u64 = 4096;
+    let hash_bytes: usize = entry.op.blobs.iter().map(|(_, hash, _)| hash.len()).sum();
+    let rows = (entry.op.blobs.len() + entry.op.events.len()) as u64;
+    let payload = (entry.bytes + hash_bytes) as u64;
+    payload
+        .saturating_mul(2)
+        .saturating_add(rows.saturating_mul(PER_ROW_WAL_OVERHEAD))
+}
+
 fn acknowledge_degraded(inner: &Inner, st: &mut QueueState) {
-    while st.number_next() {}
+    if st.publishing || st.dynamic_active {
+        return;
+    }
+    while let Some(mut entry) = st.take_next() {
+        if entry.op.durable.is_some() {
+            if let Some(tx) = entry.waiter {
+                let Some(reason) = st.degraded.as_ref() else {
+                    unreachable!("RAM acknowledgements require degradation");
+                };
+                let _ = tx.send(Err(StoreError::StoreDegraded {
+                    reason: reason.clone(),
+                }));
+            }
+            continue;
+        }
+        number_entry(&mut st.next_seq, &mut entry);
+        st.queue.push_back(entry);
+    }
     for entry in &mut st.queue {
+        if entry.op.durable.is_some() {
+            continue;
+        }
+        // Leave room for WAL frame and B-tree page/index overhead. Large
+        // submissions need a durable result before publishing their effects
+        // or the tail so they can never be RAM-acknowledged and later fail
+        // to fit in an empty WAL.
+        if estimated_wal_footprint(entry) >= inner.wal.ceiling() / 2 {
+            break;
+        }
         if !entry.cache_applied {
             entry.cache_applied = true;
             apply_cache(&inner.projections, &entry.op, true);
-            entry.acknowledge();
+            entry.acknowledge(false, WriteResult::default());
         }
     }
 }
@@ -1088,45 +1336,82 @@ fn queued_unpersisted_totals(st: &QueueState) -> (u64, u64) {
     (events, bytes)
 }
 
-enum OpOutcome {
-    Committed,
-    Halted(String),
+type SubmissionResult = Result<(), StoreError>;
+
+struct BatchCompletion {
+    results: Vec<Result<WriteResult, StoreError>>,
+    halt: Option<String>,
+}
+
+enum BatchOutcome {
+    Complete(BatchCompletion),
     IdentityHalted(String),
+    MixedCommitFailed(StoreError),
     Retry(String),
 }
 
 async fn run_writer_task(inner: &Inner) {
     let mut backoff = RETRY_BASE;
+    let mut ops = Vec::with_capacity(MAX_GROUP_OPS);
+    let mut high_water = 0;
+    let mut dynamic = false;
     loop {
-        let op = {
+        if ops.is_empty() {
             let notified = inner.wake.notified();
-            let head = {
+            {
                 let mut st = inner.state();
-                if st.flush_halted.is_some()
-                    || st.raw_tx_active
-                    || (st.raw_tx_waiters != 0 && st.raw_can_start())
-                {
-                    None
-                } else {
-                    if st.queue.is_empty() {
-                        st.number_next();
+                if st.flush_halted.is_none() && !st.raw_tx_active {
+                    let numbered = st.queue.len();
+                    while st.queue.len() < MAX_GROUP_OPS
+                        && !(st.raw_tx_waiters != 0 && st.raw_has_priority())
+                    {
+                        let Some(entry) = st.take_next() else { break };
+                        st.queue.push_back(entry);
                     }
-                    st.queue.front().map(|entry| Arc::clone(&entry.op))
+
+                    high_water = st.next_seq;
+                    dynamic = st
+                        .queue
+                        .iter()
+                        .skip(numbered)
+                        .any(|entry| entry.op.durable.is_some() && !entry.op.events.is_empty());
+                    st.dynamic_active = dynamic;
+                    if !dynamic {
+                        let mut next_seq = st.next_seq;
+                        for entry in st.queue.iter_mut().skip(numbered) {
+                            number_entry(&mut next_seq, entry);
+                        }
+                        st.next_seq = next_seq;
+                    }
+                    ops.extend(
+                        st.queue
+                            .iter()
+                            .take(MAX_GROUP_OPS)
+                            .map(|entry| Arc::clone(&entry.op)),
+                    );
                 }
-            };
-            let Some(op) = head else {
+            }
+            if ops.is_empty() {
                 notified.await;
                 continue;
-            };
-            op
-        };
+            }
+        }
+
+        let durable_ops = ops.iter().filter(|op| op.durable.is_some()).count();
+        let mixed = durable_ops != 0;
         let tx_t = hya_proto::bench::phase::start();
         let executed = {
             let execute = async {
                 match verify_file_identity(&inner.db_path, inner.db_identity) {
-                    Ok(()) => execute_op_on_disk(&inner.writer_pool, &op).await,
-                    Err(IdentityFault::Halted(reason)) => Ok(OpOutcome::IdentityHalted(reason)),
-                    Err(IdentityFault::Transient(reason)) => Ok(OpOutcome::Retry(reason)),
+                    Ok(()) if mixed => {
+                        execute_mixed_with_wal_limit(inner, &ops, dynamic.then_some(high_water))
+                            .await
+                    }
+                    Ok(()) => execute_with_wal_limit(inner, &ops)
+                        .await
+                        .map(BatchOutcome::Complete),
+                    Err(IdentityFault::Halted(reason)) => Ok(BatchOutcome::IdentityHalted(reason)),
+                    Err(IdentityFault::Transient(reason)) => Ok(BatchOutcome::Retry(reason)),
                 }
             };
             tokio::pin!(execute);
@@ -1136,70 +1421,228 @@ async fn run_writer_task(inner: &Inner) {
                 _ = tokio::time::sleep(inner.write_timeout) => {
                     let reason = format!("write exceeded {:?} synchronous commit limit", inner.write_timeout);
                     degrade_locked(inner, &mut inner.state(), &reason);
-                    // A commit can still finish after the deadline. Keep polling
-                    // the same transaction so its outcome is never ambiguous.
+                    // A late commit can still succeed. Keep polling the same transaction.
                     execute.await
                 }
             }
         };
         hya_proto::bench::phase::end(hya_proto::bench::phase::SQLITE_TX, tx_t);
-        drop(op);
 
+        {
+            let mut st = inner.state();
+            st.metrics.writer_groups += 1;
+            st.metrics.durable_ops += durable_ops as u64;
+        }
         let reason = match executed {
-            Ok(OpOutcome::Committed) => {
+            Ok(BatchOutcome::Complete(completion)) => {
+                publish_batch(inner, &mut ops, completion);
                 backoff = RETRY_BASE;
+                continue;
+            }
+            Ok(BatchOutcome::IdentityHalted(reason)) => {
                 let mut st = inner.state();
-                let Some(mut entry) = st.queue.pop_front() else {
-                    unreachable!("only the writer removes its active head");
-                };
-                for (session, env, _) in &entry.op.events {
-                    st.committed_seqs.record(*session, env.seq.0);
+                if mixed {
+                    retain_ordinary_for_retry(
+                        &mut st,
+                        &mut ops,
+                        StoreError::StoreDegraded {
+                            reason: reason.clone(),
+                        },
+                    );
                 }
-                if !entry.cache_applied {
-                    let apply_t = hya_proto::bench::phase::start();
-                    apply_cache(&inner.projections, &entry.op, false);
-                    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
-                }
-                // Resume commit acknowledgments on the first successful disk write.
-                // Health clears once the already acknowledged prefix is durable.
-                st.acknowledge_in_ram = false;
-                if st.queue.is_empty() && st.flush_halted.is_none() {
-                    st.degraded = None;
-                }
-                if st.is_empty() {
-                    st.interactive_streak = 0;
-                }
-                entry.acknowledge();
-                inner.queue_progress.notify_waiters();
+                halt_identity_locked(inner, &mut st, &reason);
+                ops.clear();
                 continue;
             }
-            Ok(OpOutcome::Halted(reason)) => {
-                halt_flusher_locked(inner, &mut inner.state(), &reason);
+            Ok(BatchOutcome::MixedCommitFailed(error)) if dynamic => {
+                // The outcome of COMMIT is ambiguous. A guarded op may have
+                // consumed sequences and changed claim state on disk.
+                halt_ambiguous_mixed_batch(inner, &mut ops, error);
                 continue;
             }
-            Ok(OpOutcome::IdentityHalted(reason)) => {
-                halt_identity_locked(inner, &mut inner.state(), &reason);
-                continue;
+            Ok(BatchOutcome::MixedCommitFailed(error)) => {
+                let reason = error.to_string();
+                retain_ordinary_for_retry(&mut inner.state(), &mut ops, error);
+                reason
             }
-            Ok(OpOutcome::Retry(reason)) => reason,
+            Ok(BatchOutcome::Retry(reason)) => {
+                if mixed {
+                    retain_ordinary_for_retry(
+                        &mut inner.state(),
+                        &mut ops,
+                        StoreError::StoreDegraded {
+                            reason: reason.clone(),
+                        },
+                    );
+                }
+                reason
+            }
+            Err(error) if mixed => {
+                let reason = error.to_string();
+                if is_event_log_pk_conflict(&error) {
+                    halt_ambiguous_mixed_batch(inner, &mut ops, error);
+                    continue;
+                }
+                retain_ordinary_for_retry(&mut inner.state(), &mut ops, error);
+                reason
+            }
             Err(error) if error.is_storage_fault() => error.to_string(),
             Err(error) => {
-                let mut st = inner.state();
-                if st.queue.front().is_some_and(|entry| entry.cache_applied) {
-                    halt_flusher_locked(inner, &mut st, &error.to_string());
-                } else {
-                    if let Some(tx) = st.queue.pop_front().and_then(|entry| entry.waiter) {
-                        let _ = tx.send(Err(error));
-                    }
-                    inner.queue_progress.notify_waiters();
-                }
+                // A failure of the transaction itself has no isolated submission
+                // to reject. Preserve the outstanding prefix for reporting.
+                halt_flusher_locked(inner, &mut inner.state(), &error.to_string());
+                ops.clear();
                 continue;
             }
         };
+        // Entries never leave the numbered prefix during an attempt. Keep the
+        // same group ahead of both lanes throughout backoff and recovery.
         degrade_locked(inner, &mut inner.state(), &reason);
         tokio::time::sleep(backoff).await;
+        let mut st = inner.state();
+        if st.flush_halted.is_some() {
+            ops.clear();
+        } else if st.is_empty() {
+            st.acknowledge_in_ram = false;
+            st.degraded = None;
+        }
         backoff = (backoff * 2).min(RETRY_MAX);
     }
+}
+
+fn retain_ordinary_for_retry(st: &mut QueueState, ops: &mut Vec<Arc<QueuedOp>>, error: StoreError) {
+    let count = ops.len();
+    ops.clear();
+    let mut retained = VecDeque::new();
+    for mut entry in st.queue.drain(..count) {
+        if entry.op.durable.is_some() {
+            if let Some(tx) = entry.waiter.take() {
+                let _ = tx.send(Err(error.clone()));
+            }
+        } else {
+            if st.dynamic_active {
+                number_entry(&mut st.next_seq, &mut entry);
+            }
+            retained.push_back(entry);
+        }
+    }
+    retained.append(&mut st.queue);
+    st.queue = retained;
+    st.dynamic_active = false;
+}
+
+fn halt_ambiguous_mixed_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, error: StoreError) {
+    let mut st = inner.state();
+    let reason = error.to_string();
+    // Leave already acknowledged ordinary entries available for replay and
+    // reject unacknowledged entries without assigning speculative sequences.
+    st.publishing = true;
+    halt_flusher_locked(inner, &mut st, &reason);
+    st.queue.retain_mut(|entry| {
+        if let Some(tx) = entry.waiter.take() {
+            let _ = tx.send(Err(error.clone()));
+        }
+        entry.cache_applied
+    });
+    while let Some(entry) = st.take_next() {
+        if let Some(tx) = entry.waiter {
+            let _ = tx.send(Err(StoreError::StoreDegraded {
+                reason: reason.clone(),
+            }));
+        }
+    }
+    st.publishing = false;
+    st.dynamic_active = false;
+    ops.clear();
+}
+
+fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: BatchCompletion) {
+    let mut apply = [false; MAX_GROUP_OPS];
+    {
+        let mut st = inner.state();
+        st.publishing = true;
+        for (i, (op, result)) in ops.iter().zip(&completion.results).enumerate() {
+            if let Ok(result) = result {
+                st.acknowledge_in_ram = false;
+                apply[i] = !st.queue[i].cache_applied;
+                for (session, env) in committed_envelopes(op, result) {
+                    st.next_seq = st.next_seq.max(env.seq.0);
+                    st.committed_seqs.record(session, env.seq.0);
+                }
+            }
+        }
+        // Keep the active prefix in place until publication completes. Every
+        // read starting after these watermarks can see the committed rows.
+    }
+    let apply_t = hya_proto::bench::phase::start();
+    for ((op, result), apply) in ops.iter().zip(&completion.results).zip(apply) {
+        if apply && let Ok(result) = result {
+            for (session, env) in committed_envelopes(op, result) {
+                inner.projections.apply_envelope(session, env, false);
+            }
+            if result.snapshot_written
+                && let Some(DurableWrite::Snapshot { session, seq, .. }) = &op.durable
+            {
+                inner.projections.mark_persisted(*session, *seq);
+            }
+        }
+    }
+    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
+    // Return ownership to the queue before moving envelopes to the waiters.
+    ops.clear();
+
+    let mut st = inner.state();
+    let mut retained = Vec::new();
+    for result in completion.results {
+        let Some(mut entry) = st.queue.pop_front() else {
+            unreachable!("only the writer removes the active group");
+        };
+        match result {
+            Ok(result) => entry.acknowledge(true, result),
+            Err(error) if entry.cache_applied => {
+                completion.halt.get_or_insert_with(|| error.to_string());
+                retained.push(entry);
+            }
+            Err(error) => {
+                if let Some(tx) = entry.waiter.take() {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        }
+    }
+    for entry in retained.into_iter().rev() {
+        st.queue.push_front(entry);
+    }
+    st.publishing = false;
+    st.dynamic_active = false;
+    if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
+        halt_flusher_locked(inner, &mut st, &reason);
+    } else if st.is_empty() && st.flush_halted.is_none() {
+        st.acknowledge_in_ram = false;
+        st.degraded = None;
+    } else if st.acknowledge_in_ram {
+        acknowledge_degraded(inner, &mut st);
+        if st.is_empty() && st.flush_halted.is_none() {
+            st.acknowledge_in_ram = false;
+            st.degraded = None;
+        }
+    } else if st.queue.is_empty() && st.flush_halted.is_none() {
+        st.degraded = None;
+    }
+    if st.is_empty() {
+        st.interactive_streak = 0;
+    }
+    inner.queue_progress.notify_waiters();
+}
+
+fn committed_envelopes<'a>(
+    op: &'a QueuedOp,
+    result: &'a WriteResult,
+) -> impl Iterator<Item = (SessionId, &'a Envelope)> {
+    op.events
+        .iter()
+        .enumerate()
+        .map(|(i, (session, env, _))| (*session, result.envelopes.get(i).unwrap_or(env)))
 }
 
 fn is_event_log_pk_conflict(error: &StoreError) -> bool {
@@ -1209,15 +1652,25 @@ fn is_event_log_pk_conflict(error: &StoreError) -> bool {
     let sqlx::Error::Database(db) = sqlx_err.as_ref() else {
         return false;
     };
-    db.code()
-        .and_then(|c| c.parse::<u32>().ok())
-        .is_some_and(|c| c == 1555 || ((c & 0xff) == 19 && db.message().contains("event_log.seq")))
+    db.message().contains("event_log.seq")
+        && db
+            .code()
+            .and_then(|c| c.parse::<u32>().ok())
+            .is_some_and(|c| c & 0xff == 19)
+}
+
+enum Landing {
+    Absent,
+    Matching,
+    Conflict(u64),
 }
 
 async fn verify_events_already_landed(
-    pool: &SqlitePool,
+    tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
-) -> Result<bool, StoreError> {
+) -> Result<Landing, StoreError> {
+    let mut first_match = None;
+    let mut missing = false;
     for (session, envelope, payload) in &op.events {
         let seq = i64::try_from(envelope.seq.0).map_err(|_| {
             StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
@@ -1225,68 +1678,641 @@ async fn verify_events_already_landed(
         let row: Option<(Vec<u8>, String, i64)> =
             sqlx::query_as("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
                 .bind(seq)
-                .fetch_optional(pool)
+                .fetch_optional(&mut **tx)
                 .await?;
-        let Some((disk_session, disk_payload, disk_ts)) = row else {
-            return Ok(false);
-        };
-        if disk_session != session.storage_key()
-            || disk_payload != *payload
-            || disk_ts != envelope.ts_millis
-        {
-            return Ok(false);
+        match row {
+            Some((disk_session, disk_payload, disk_ts))
+                if disk_session == session.storage_key()
+                    && disk_payload == *payload
+                    && disk_ts == envelope.ts_millis =>
+            {
+                first_match.get_or_insert(envelope.seq.0);
+            }
+            Some(_) => return Ok(Landing::Conflict(envelope.seq.0)),
+            None => missing = true,
         }
     }
-    Ok(true)
+    Ok(match first_match {
+        Some(seq) if missing => Landing::Conflict(seq),
+        Some(_) => Landing::Matching,
+        // Blob-only submissions are replayable via INSERT OR IGNORE.
+        None => Landing::Absent,
+    })
 }
 
-async fn execute_op_on_disk(pool: &SqlitePool, op: &QueuedOp) -> Result<OpOutcome, StoreError> {
-    #[cfg(test)]
-    let writer_start = Instant::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    #[cfg(test)]
-    read_in_code_tests::record_queued_acquired(writer_start, !op.blobs.is_empty());
-    for (session, hash, content) in &op.blobs {
-        sqlx::query(
-            "INSERT OR IGNORE INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
-        )
-        .bind(session.storage_key())
-        .bind(hash)
-        .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
-        .bind(content.as_slice())
-        .execute(&mut *tx)
-        .await?;
+enum BatchAttempt {
+    Written(Vec<SubmissionResult>),
+    Rejected(StoreError),
+    Isolate,
+    Aborted { index: usize, error: StoreError },
+    Verify,
+    Conflict { prefix: usize, seq: u64 },
+}
+
+async fn execute_with_wal_limit(
+    inner: &Inner,
+    ops: &[Arc<QueuedOp>],
+) -> Result<BatchCompletion, StoreError> {
+    let mut count = ops.len();
+    let mut force = false;
+    loop {
+        match execute_batch_on_disk(inner, &ops[..count], force).await {
+            // A single submission that can't fit in an empty WAL is rejected
+            // atomically. Smaller prefixes preserve the order of the queue.
+            Err(error) if wal::hit_ceiling(&error) => {
+                if force {
+                    if count == 1 {
+                        return Ok(BatchCompletion {
+                            results: vec![Err(StoreError::WalPayloadTooLarge {
+                                ceiling: inner.wal.ceiling(),
+                            })],
+                            halt: None,
+                        });
+                    }
+                    count /= 2;
+                }
+                force = true;
+            }
+            result => return result,
+        }
     }
+}
+
+async fn execute_mixed_with_wal_limit(
+    inner: &Inner,
+    ops: &[Arc<QueuedOp>],
+    high_water: Option<u64>,
+) -> Result<BatchOutcome, StoreError> {
+    let mut count = ops.len();
+    let mut force = false;
+    loop {
+        match execute_mixed_batch(inner, &ops[..count], high_water, force).await {
+            Err(error) if wal::hit_ceiling(&error) => {
+                if force {
+                    if count == 1 {
+                        return Ok(BatchOutcome::Complete(BatchCompletion {
+                            results: vec![Err(StoreError::WalPayloadTooLarge {
+                                ceiling: inner.wal.ceiling(),
+                            })],
+                            halt: None,
+                        }));
+                    }
+                    count /= 2;
+                }
+                force = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn execute_mixed_batch(
+    inner: &Inner,
+    ops: &[Arc<QueuedOp>],
+    high_water: Option<u64>,
+    force: bool,
+) -> Result<BatchOutcome, StoreError> {
+    let mut snapshots = HashMap::new();
+    for (index, op) in ops.iter().enumerate() {
+        if let Some(DurableWrite::Snapshot { session, seq, .. }) = &op.durable {
+            let latest = snapshots.entry(*session).or_insert((*seq, index));
+            *latest = (*latest).max((*seq, index));
+        }
+    }
+
+    let mut aborted = HashMap::new();
+    'retry: loop {
+        let mut conn = inner.writer_pool.acquire().await?;
+        inner.wal.prepare_write(force).await?;
+        #[cfg(test)]
+        let writer_start = Instant::now();
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let acquired = Instant::now();
+        let mut work = WriteQueueMetrics::default();
+
+        let mut results = Vec::with_capacity(ops.len());
+        let mut next_seq = high_water.unwrap_or_default();
+        let mut failures = FailedSessions::default();
+        for (index, op) in ops.iter().enumerate() {
+            let kind = op.durable.as_ref();
+            if let Some(error) = aborted
+                .get(&index)
+                .cloned()
+                .or_else(|| failures.dependency_error(op))
+            {
+                if kind.is_none() {
+                    failures.record(op);
+                }
+                results.push(Err(error));
+                continue;
+            }
+            if let Some(DurableWrite::Snapshot { session, .. }) = kind
+                && snapshots[session].1 != index
+            {
+                results.push(Ok(WriteResult::default()));
+                continue;
+            }
+            let started = Instant::now();
+            sqlx::query("SAVEPOINT append_op").execute(&mut *tx).await?;
+            let mut event_time = Duration::ZERO;
+            let mut blob_time = Duration::ZERO;
+            let result = match kind {
+                Some(kind) => {
+                    write_durable_submission(
+                        &mut tx,
+                        op,
+                        kind,
+                        next_seq,
+                        &mut event_time,
+                        &mut blob_time,
+                    )
+                    .await
+                }
+                None if high_water.is_some() => {
+                    async {
+                        insert_blobs(&mut tx, &op.blobs).await?;
+                        let envelopes = write_numbered_events(&mut tx, op, next_seq).await?;
+                        Ok(WriteResult {
+                            envelopes,
+                            ..WriteResult::default()
+                        })
+                    }
+                    .await
+                }
+                None => write_submission(&mut tx, op, false)
+                    .await
+                    .map(|()| WriteResult::default()),
+            };
+            match &result {
+                Ok(result) => {
+                    sqlx::query("RELEASE SAVEPOINT append_op")
+                        .execute(&mut *tx)
+                        .await?;
+                    if let Some(env) = result.envelopes.last() {
+                        next_seq = env.seq.0;
+                    }
+                }
+                Err(error)
+                    if error.is_storage_fault()
+                        || is_event_log_pk_conflict(error)
+                        || wal::hit_ceiling(error) =>
+                {
+                    return Err(error.clone());
+                }
+                Err(error) => {
+                    if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT append_op")
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        if sqlite_autocommit(&mut tx).await? {
+                            aborted.insert(index, error.clone());
+                            drop(tx);
+                            conn.close_on_drop();
+                            continue 'retry;
+                        }
+                        return Err(rollback.into());
+                    }
+                    sqlx::query("RELEASE SAVEPOINT append_op")
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            let elapsed = started.elapsed();
+            if kind.is_some() {
+                work.auxiliary_time += elapsed - event_time;
+            }
+            match kind {
+                Some(DurableWrite::Guarded(guards)) => {
+                    work.guarded_time += elapsed;
+                    work.guarded_blob_time += blob_time;
+                    let guard_time = elapsed - event_time - blob_time;
+                    if guards.fence_only() {
+                        work.fence_time += guard_time;
+                    } else {
+                        work.batch_guard_time += guard_time;
+                    }
+                }
+                Some(DurableWrite::Mutation(MutationKind::BundleClaim, _)) => {
+                    work.bundle_claim_time += elapsed
+                }
+                Some(DurableWrite::Mutation(MutationKind::BundleState, _)) => {
+                    work.bundle_state_time += elapsed
+                }
+                Some(DurableWrite::Mutation(MutationKind::Other, _)) => {}
+                Some(DurableWrite::Snapshot { .. }) => {
+                    work.snapshot_time += elapsed;
+                    work.snapshot_upserts += 1;
+                }
+                None if result.is_err() => failures.record(op),
+                None => {}
+            }
+            results.push(result);
+        }
+
+        for (index, op) in ops.iter().enumerate() {
+            if let Some(DurableWrite::Snapshot { session, .. }) = &op.durable
+                && snapshots[session].1 != index
+                && let Err(error) = &results[snapshots[session].1]
+            {
+                results[index] = Err(error.clone());
+            }
+        }
+        #[cfg(test)]
+        let commit_start = Instant::now();
+        if let Err(error) = tx.commit().await {
+            conn.close_on_drop();
+            let error: StoreError = error.into();
+            if wal::hit_ceiling(&error) {
+                return Err(error);
+            }
+            return Ok(BatchOutcome::MixedCommitFailed(error));
+        }
+        #[cfg(test)]
+        read_in_code_tests::record_commit(writer_start, commit_start);
+        let mut st = inner.state();
+        st.metrics.writer_time += acquired.elapsed();
+        st.metrics.auxiliary_time += work.auxiliary_time;
+        st.metrics.guarded_time += work.guarded_time;
+        st.metrics.fence_time += work.fence_time;
+        st.metrics.batch_guard_time += work.batch_guard_time;
+        st.metrics.guarded_blob_time += work.guarded_blob_time;
+        st.metrics.bundle_state_time += work.bundle_state_time;
+        st.metrics.bundle_claim_time += work.bundle_claim_time;
+        st.metrics.snapshot_time += work.snapshot_time;
+        st.metrics.snapshot_upserts += work.snapshot_upserts;
+        return Ok(BatchOutcome::Complete(BatchCompletion {
+            results,
+            halt: None,
+        }));
+    }
+}
+
+async fn write_durable_submission(
+    tx: &mut Transaction<'_, Sqlite>,
+    op: &QueuedOp,
+    kind: &DurableWrite,
+    seq: u64,
+    event_time: &mut Duration,
+    blob_time: &mut Duration,
+) -> Result<WriteResult, StoreError> {
+    match kind {
+        DurableWrite::Guarded(guards) => {
+            let now = now_millis();
+            let acquired = guards.check_and_acquire(tx, now).await?;
+            if !op.blobs.is_empty() {
+                let started = Instant::now();
+                let result = insert_blobs(tx, &op.blobs).await;
+                *blob_time = started.elapsed();
+                result?;
+            }
+            let started = Instant::now();
+            let envelopes = write_numbered_events(tx, op, seq).await;
+            *event_time = started.elapsed();
+            let envelopes = envelopes?;
+            guards.release(tx, now).await?;
+            Ok(WriteResult {
+                envelopes,
+                value: Some(Box::new(acquired)),
+                ..WriteResult::default()
+            })
+        }
+        DurableWrite::Mutation(_, mutation) => {
+            let value = mutation.execute(tx).await?;
+            Ok(WriteResult {
+                value: Some(value),
+                ..WriteResult::default()
+            })
+        }
+        DurableWrite::Snapshot {
+            session,
+            seq,
+            payload,
+        } => {
+            let snapshot_written =
+                crate::projection_cache::persist_snapshot(tx, *session, *seq, payload).await?;
+            Ok(WriteResult {
+                snapshot_written,
+                ..WriteResult::default()
+            })
+        }
+    }
+}
+
+async fn write_numbered_events(
+    tx: &mut Transaction<'_, Sqlite>,
+    op: &QueuedOp,
+    mut seq: u64,
+) -> Result<Vec<Envelope>, StoreError> {
+    let mut envelopes = Vec::with_capacity(op.events.len());
+    for (session, env, payload) in &op.events {
+        seq += 1;
+        let (seq, ts_millis) =
+            crate::insert_event_in_tx(tx, *session, &env.event, Some((seq, now_millis(), payload)))
+                .await?;
+        envelopes.push(Envelope {
+            seq,
+            ts_millis,
+            event: env.event.clone(),
+        });
+    }
+    Ok(envelopes)
+}
+
+async fn execute_batch_on_disk(
+    inner: &Inner,
+    ops: &[Arc<QueuedOp>],
+    force: bool,
+) -> Result<BatchCompletion, StoreError> {
+    let pool = &inner.writer_pool;
+    let wal = &inner.wal;
+    let mut conn = pool.acquire().await?;
+    wal.prepare_write(force).await?;
+    let mut verify = false;
+    let mut optimistic = ops.len() > 1;
+    let mut aborted = HashMap::new();
+    loop {
+        #[cfg(test)]
+        let writer_start = Instant::now();
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let acquired = Instant::now();
+
+        let attempt = if optimistic {
+            match write_optimistic_batch(&mut tx, ops).await {
+                Ok(()) => Ok(BatchAttempt::Written(
+                    (0..ops.len()).map(|_| Ok(())).collect(),
+                )),
+                Err(error) if is_event_log_pk_conflict(&error) => Ok(BatchAttempt::Verify),
+                Err(error) if error.is_storage_fault() => Err(error),
+                Err(_) => Ok(BatchAttempt::Isolate),
+            }
+        } else {
+            write_batch(&mut tx, ops, verify, &aborted).await
+        };
+        if let Ok(BatchAttempt::Written(results)) = attempt {
+            #[cfg(test)]
+            let commit_start = Instant::now();
+            if let Err(error) = tx.commit().await {
+                conn.close_on_drop();
+                return Err(error.into());
+            }
+            #[cfg(test)]
+            read_in_code_tests::record_commit(writer_start, commit_start);
+            inner.state().metrics.writer_time += acquired.elapsed();
+            return Ok(BatchCompletion {
+                results: results
+                    .into_iter()
+                    .map(|result| result.map(|()| WriteResult::default()))
+                    .collect(),
+                halt: None,
+            });
+        }
+        let mut rollback = tx.rollback().await;
+        let retire = rollback.is_err();
+        if retire {
+            // SQLite may have ended the transaction before SQLx could roll it
+            // back. Its transaction depth is then stale.
+            conn.close_on_drop();
+            if attempt.is_ok() && sqlite_autocommit(&mut conn).await? {
+                rollback = Ok(());
+            }
+        }
+        match attempt? {
+            BatchAttempt::Rejected(error) => {
+                rollback?;
+                return Ok(BatchCompletion {
+                    results: vec![Err(error)],
+                    halt: None,
+                });
+            }
+            BatchAttempt::Isolate => {
+                rollback?;
+                optimistic = false;
+            }
+            BatchAttempt::Aborted { index, error } => {
+                rollback?;
+                aborted.insert(index, error);
+            }
+            BatchAttempt::Verify => {
+                rollback?;
+                optimistic = false;
+                verify = true;
+            }
+            BatchAttempt::Conflict { prefix, seq } => {
+                return Ok(BatchCompletion {
+                    results: (0..prefix).map(|_| Ok(WriteResult::default())).collect(),
+                    halt: Some(format!("foreign writer conflict on event_log.seq {seq}")),
+                });
+            }
+            BatchAttempt::Written(_) => unreachable!(),
+        }
+        if retire {
+            drop(conn);
+            conn = pool.acquire().await?;
+        }
+    }
+}
+
+async fn sqlite_autocommit(conn: &mut sqlx::SqliteConnection) -> Result<bool, StoreError> {
+    let mut handle = conn.lock_handle().await?;
+    // The locked handle grants exclusive access to the live connection.
+    Ok(unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) != 0 })
+}
+
+#[derive(Default)]
+struct FailedSessions {
+    sessions: HashSet<SessionId>,
+    created: HashSet<SessionId>,
+}
+
+impl FailedSessions {
+    fn dependency_error(&self, op: &QueuedOp) -> Option<StoreError> {
+        op.blobs
+            .iter()
+            .map(|(session, _, _)| session)
+            .chain(op.events.iter().map(|(session, _, _)| session))
+            .find(|session| self.sessions.contains(*session))
+            .or_else(|| {
+                op.events.iter().find_map(|(_, env, _)| match &env.event {
+                    Event::SessionCreated {
+                        parent: Some(parent),
+                        ..
+                    } if self.created.contains(parent) => Some(parent),
+                    _ => None,
+                })
+            })
+            .map(|session| {
+                StoreError::InvalidEvent(format!(
+                    "an earlier submission in the same writer group failed for session {session}"
+                ))
+            })
+    }
+
+    fn record(&mut self, op: &QueuedOp) {
+        self.sessions
+            .extend(op.blobs.iter().map(|(session, _, _)| *session));
+        for (session, env, _) in &op.events {
+            self.sessions.insert(*session);
+            if let Event::SessionCreated { session, .. } = env.event {
+                self.created.insert(session);
+                self.sessions.insert(session);
+            }
+        }
+    }
+}
+
+async fn write_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    ops: &[Arc<QueuedOp>],
+    verify: bool,
+    aborted: &HashMap<usize, StoreError>,
+) -> Result<BatchAttempt, StoreError> {
+    let mut results = Vec::with_capacity(ops.len());
+    let mut failures = FailedSessions::default();
+    let mut landed_prefix = 0;
+    // The outer transaction already isolates a singleton submission.
+    let savepoint = ops.len() > 1;
+    while results.len() < ops.len() {
+        let i = results.len();
+        let op = &ops[i];
+        if verify {
+            match verify_events_already_landed(tx, op).await? {
+                Landing::Matching => {
+                    if landed_prefix == i {
+                        landed_prefix += 1;
+                    }
+                    results.push(Ok(()));
+                    continue;
+                }
+                Landing::Conflict(seq) => {
+                    return Ok(BatchAttempt::Conflict {
+                        prefix: landed_prefix,
+                        seq,
+                    });
+                }
+                Landing::Absent => {}
+            }
+        }
+
+        let result = if let Some(error) = aborted.get(&i) {
+            Err(error.clone())
+        } else if let Some(error) = failures.dependency_error(op) {
+            Err(error)
+        } else {
+            match write_submission(tx, op, savepoint).await {
+                Err(error) if !verify && is_event_log_pk_conflict(&error) => {
+                    return Ok(BatchAttempt::Verify);
+                }
+                Err(error) if error.is_storage_fault() => return Err(error),
+                Err(error) if !savepoint => return Ok(BatchAttempt::Rejected(error)),
+                Err(error) => {
+                    if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT append_op")
+                        .execute(&mut **tx)
+                        .await
+                    {
+                        if sqlite_autocommit(tx).await? {
+                            // Replay the entire group in a fresh transaction,
+                            // rejecting the submission that ended this one.
+                            return Ok(BatchAttempt::Aborted { index: i, error });
+                        }
+                        return Err(rollback.into());
+                    }
+                    sqlx::query("RELEASE SAVEPOINT append_op")
+                        .execute(&mut **tx)
+                        .await?;
+                    Err(error)
+                }
+                Ok(()) => Ok(()),
+            }
+        };
+        if result.is_err() {
+            failures.record(op);
+        }
+        results.push(result);
+    }
+    Ok(BatchAttempt::Written(results))
+}
+
+fn append_only_event(op: &QueuedOp) -> Option<&(SessionId, Envelope, String)> {
+    if op.blobs.is_empty()
+        && let [event] = op.events.as_slice()
+        && !crate::materialize::updates_side_tables(&event.1.event)
+    {
+        Some(event)
+    } else {
+        None
+    }
+}
+
+// A failed optimistic attempt is rolled back in full. The isolated pass
+// then runs each submission in order to identify failures and their dependents.
+async fn write_optimistic_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    mut ops: &[Arc<QueuedOp>],
+) -> SubmissionResult {
+    while let Some((first, rest)) = ops.split_first() {
+        let ready = ops
+            .iter()
+            .take_while(|op| append_only_event(op).is_some())
+            .count();
+        if ready == 0 {
+            write_submission(tx, first, false).await?;
+            ops = rest;
+            continue;
+        }
+        let (mut run, rest) = ops.split_at(ready);
+        ops = rest;
+        while !run.is_empty() {
+            let power = run.len().ilog2();
+            let (chunk, rest) = run.split_at(1 << power);
+            run = rest;
+            let rows = chunk.len();
+            let mut query = sqlx::query(&APPEND_SQL[power as usize]);
+            for op in chunk {
+                let Some((session, env, payload)) = append_only_event(op) else {
+                    unreachable!("only append-only submissions were selected");
+                };
+                query = crate::bind_event_insert(
+                    query,
+                    *session,
+                    Some(env.seq.0),
+                    env.ts_millis,
+                    payload,
+                )?;
+            }
+            if query.execute(&mut **tx).await?.rows_affected() != rows as u64 {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_submission(
+    tx: &mut Transaction<'_, Sqlite>,
+    op: &QueuedOp,
+    savepoint: bool,
+) -> SubmissionResult {
+    if savepoint {
+        sqlx::query("SAVEPOINT append_op")
+            .execute(&mut **tx)
+            .await?;
+    }
+    insert_blobs(tx, &op.blobs).await?;
     for (session, envelope, payload) in &op.events {
-        match crate::insert_event_in_tx(
-            &mut tx,
+        crate::insert_event_in_tx(
+            tx,
             *session,
             &envelope.event,
             Some((envelope.seq.0, envelope.ts_millis, payload)),
         )
-        .await
-        {
-            Ok(_) => {}
-            Err(error) if is_event_log_pk_conflict(&error) => {
-                let conflicted_seq = envelope.seq.0;
-                drop(tx);
-                return if verify_events_already_landed(pool, op).await? {
-                    Ok(OpOutcome::Committed)
-                } else {
-                    Ok(OpOutcome::Halted(format!(
-                        "foreign writer conflict on event_log.seq {conflicted_seq}"
-                    )))
-                };
-            }
-            Err(error) => return Err(error),
-        }
+        .await?;
     }
-    #[cfg(test)]
-    let commit_start = Instant::now();
-    tx.commit().await?;
-    #[cfg(test)]
-    read_in_code_tests::record_commit(writer_start, commit_start);
-    Ok(OpOutcome::Committed)
+    if savepoint {
+        sqlx::query("RELEASE SAVEPOINT append_op")
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn read_disk_high_water(pool: &SqlitePool) -> Result<u64, StoreError> {

@@ -114,10 +114,12 @@ async fn perf_writer_closed() {
     let secs = env_list("PERF_SECS", "5")[0] as u64;
     let reps = env_list("PERF_REPS", "1")[0];
     phase::set_enabled(true);
+    hya_store::bench::set_commit_timing(true);
     for c in env_list("PERF_C", "1,32,1000") {
         for rep in 0..reps {
             let (store, ids) = fresh_store(&dir.0.join(format!("e2-{c}-{rep}.db")), c).await;
             let p0 = phase::snapshot();
+            let commits_before = hya_store::bench::commit_timing();
             let deadline = Instant::now() + Duration::from_secs(secs);
             let started = Instant::now();
             let tasks = ids
@@ -145,6 +147,16 @@ async fn perf_writer_closed() {
                 lat.extend(task.await.unwrap());
             }
             let elapsed = started.elapsed().as_secs_f64();
+            let commits_after = hya_store::bench::commit_timing();
+            let commits = commits_after.commits - commits_before.commits;
+            let slow_commits = commits_after.slow_commits - commits_before.slow_commits;
+            let commit_ns = commits_after.nanos - commits_before.nanos;
+            let slow_commit_ns = commits_after.slow_nanos - commits_before.slow_nanos;
+            assert!(
+                commits > 0 && commit_ns > 0,
+                "missing SQLite COMMIT timings"
+            );
+            let writer_commit_slow_time_share = slow_commit_ns as f64 / commit_ns as f64;
             lat.sort_unstable();
             let pct = |f: f64| lat[((lat.len() as f64 * f) as usize).min(lat.len() - 1)];
             let degraded = !matches!(store.health(), StoreHealth::Healthy);
@@ -153,7 +165,7 @@ async fn perf_writer_closed() {
             let slow_share = lat.iter().filter(|l| **l > 1000).sum::<u64>() as f64
                 / lat.iter().sum::<u64>() as f64;
             println!(
-                "E2a c={c} rep={rep} slow_over_1ms={slow} slow_time_share={slow_share:.2} events={} events_per_s={:.0} lat_us_p50={} p99={} max={} degraded={degraded} rss_mb={} {}",
+                "E2a c={c} rep={rep} slow_over_1ms={slow} slow_time_share={slow_share:.2} writer_commits={commits} writer_commits_over_1ms={slow_commits} writer_commit_ns={commit_ns} writer_commit_over_1ms_ns={slow_commit_ns} writer_commit_slow_time_share={writer_commit_slow_time_share:.6} events={} events_per_s={:.0} lat_us_p50={} p99={} max={} degraded={degraded} rss_mb={} {}",
                 lat.len(),
                 lat.len() as f64 / elapsed,
                 pct(0.5),
@@ -164,6 +176,7 @@ async fn perf_writer_closed() {
             );
         }
     }
+    hya_store::bench::set_commit_timing(false);
 }
 
 /// E2b: open loop at `PERF_RATE` events/s across 1,000 sessions: queue depth,

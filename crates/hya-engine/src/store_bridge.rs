@@ -2,15 +2,13 @@
 //! [`ActorClaim`] in the `hya/session-fence` claim namespace, and every append
 //! it makes commits only while that claim is current.
 
-use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
-use hya_store::{
-    BundleClaim, SessionStore, StoreError, StoreTransaction, append_event_in_transaction,
-};
+use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId};
+use hya_store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
 use serde_json::Value;
 
 use crate::error::CoreError;
 
-fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
+pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {
         bundle: hya_proto::SESSION_FENCE_CLAIMS.to_owned(),
         claim_key: claim.actor_id.to_string(),
@@ -27,24 +25,36 @@ fn owner_to_string(owner: OwnerRunId) -> String {
     owner.as_uuid().to_string()
 }
 
-pub(crate) async fn fence_actor_claim(
-    tx: &mut StoreTransaction<'_>,
-    claim: &ActorClaim,
-) -> Result<(), StoreError> {
-    SessionStore::fence_bundle_claim_in_tx_at(tx, &claim_to_bundle(claim), now_millis()).await
+/// One result's blobs, outcome events, and any events staged with the result.
+pub struct ToolResultBatch {
+    /// Original file contents keyed by hash in the source session.
+    pub blobs: Vec<FileBlob>,
+    /// Outcome and file events for the source session.
+    pub events: Vec<Event>,
+    /// Events staged with this result, each naming its own target session.
+    pub staged: Vec<Event>,
 }
 
-/// Fenced append operations on [`SessionStore`].
+/// Durable and fenced append operations on [`SessionStore`].
 #[allow(async_fn_in_trait)]
 pub trait SessionStoreExt {
-    /// Append a tool result's events on `session` and the events staged with
-    /// it (each on its own session) in one transaction, fenced by `claim`.
-    async fn commit_tool_result_with_staged(
+    /// Commit all results in one transaction, optionally fenced by the actor claim.
+    /// Each result's events are followed by its staged events on their own sessions.
+    /// Fenced and staged results wait for SQLite commit. Others use the normal
+    /// append queue acknowledgment policy.
+    async fn commit_tool_results(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        results: Vec<ToolResultBatch>,
+    ) -> Result<Vec<Envelope>, CoreError>;
+
+    /// Append events and wait for SQLite commit under an optional actor claim.
+    async fn commit_durable(
         &self,
         claim: Option<&ActorClaim>,
         session: SessionId,
         events: Vec<Event>,
-        staged: Vec<Event>,
     ) -> Result<Vec<Envelope>, CoreError>;
 
     /// Fail unless `claim` is the current fence of its session.
@@ -63,34 +73,49 @@ pub trait SessionStoreExt {
 }
 
 impl SessionStoreExt for SessionStore {
-    async fn commit_tool_result_with_staged(
+    async fn commit_tool_results(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        results: Vec<ToolResultBatch>,
+    ) -> Result<Vec<Envelope>, CoreError> {
+        let durable = claim.is_some() || results.iter().any(|result| !result.staged.is_empty());
+        let mut blobs = Vec::new();
+        let mut events = Vec::new();
+        for ToolResultBatch {
+            blobs: prior,
+            events: outcome,
+            staged,
+        } in results
+        {
+            validate_fenced_events(claim, session, &outcome)?;
+            blobs.extend(prior);
+            events.extend(outcome.into_iter().map(|event| (session, event)));
+            for event in staged {
+                let target = event.session().ok_or_else(|| {
+                    StoreError::BundleClaimData("staged event has no session".into())
+                })?;
+                events.push((target, event));
+            }
+        }
+        if durable {
+            append_durably(self, claim, session, blobs, events).await
+        } else {
+            Ok(self
+                .append_events_batch_with_blobs(session, blobs, events)
+                .await?)
+        }
+    }
+
+    async fn commit_durable(
         &self,
         claim: Option<&ActorClaim>,
         session: SessionId,
         events: Vec<Event>,
-        staged: Vec<Event>,
     ) -> Result<Vec<Envelope>, CoreError> {
-        let mut batch: Vec<(SessionId, Event)> =
-            events.into_iter().map(|ev| (session, ev)).collect();
-        for event in staged {
-            let target = event.session().ok_or_else(|| {
-                CoreError::Store(StoreError::BundleClaimData(
-                    "staged event has no session".into(),
-                ))
-            })?;
-            batch.push((target, event));
-        }
-        let Some(claim) = claim else {
-            return Ok(self.append_events_batch(batch).await?);
-        };
-        let mut tx = self.begin_transaction().await?;
-        fence_actor_claim(&mut tx, claim).await?;
-        let mut envelopes = Vec::with_capacity(batch.len());
-        for (target, event) in batch {
-            envelopes.push(append_event_in_transaction(&mut tx, target, event).await?);
-        }
-        tx.commit().await?;
-        Ok(envelopes)
+        validate_fenced_events(claim, session, &events)?;
+        let events = events.into_iter().map(|event| (session, event)).collect();
+        append_durably(self, claim, session, Vec::new(), events).await
     }
 
     async fn validate_actor_claim(&self, claim: &ActorClaim) -> Result<(), CoreError> {
@@ -107,26 +132,52 @@ impl SessionStoreExt for SessionStore {
         session: SessionId,
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, CoreError> {
+        self.commit_durable(Some(claim), session, events).await
+    }
+}
+
+fn validate_fenced_events(
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    events: &[Event],
+) -> Result<(), CoreError> {
+    if let Some(claim) = claim {
         if claim.actor_id != session {
-            return Err(CoreError::Store(StoreError::BundleClaimData(format!(
+            return Err(StoreError::BundleClaimData(format!(
                 "fenced append claim actor `{}` does not match target session `{session}`",
                 claim.actor_id
-            ))));
+            ))
+            .into());
         }
         if events.iter().any(|event| event.session() != Some(session)) {
-            return Err(CoreError::Store(StoreError::BundleClaimData(
-                "fenced append event session mismatch".to_string(),
-            )));
+            return Err(
+                StoreError::BundleClaimData("fenced append event session mismatch".into()).into(),
+            );
         }
-        let mut tx = self.begin_transaction().await?;
-        fence_actor_claim(&mut tx, claim).await?;
-        let mut envelopes = Vec::with_capacity(events.len());
-        for event in events {
-            envelopes.push(append_event_in_transaction(&mut tx, session, event).await?);
-        }
-        tx.commit().await?;
-        Ok(envelopes)
     }
+    Ok(())
+}
+
+async fn append_durably(
+    store: &SessionStore,
+    claim: Option<&ActorClaim>,
+    session: SessionId,
+    blobs: Vec<FileBlob>,
+    events: Vec<(SessionId, Event)>,
+) -> Result<Vec<Envelope>, CoreError> {
+    let blobs = blobs
+        .into_iter()
+        .map(|(hash, content)| (session, hash, content))
+        .collect();
+    let (envelopes, _) = store
+        .append_guarded(GuardedAppend {
+            fence: claim.map(claim_to_bundle),
+            blobs,
+            events,
+            ..GuardedAppend::default()
+        })
+        .await?;
+    Ok(envelopes)
 }
 
 #[cfg(test)]
@@ -136,6 +187,80 @@ mod tests {
     use hya_store::{ExitDrainReport, StoreHealth, WriteQueueConfig};
     use std::num::{NonZeroU16, NonZeroU32};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn multi_result_commit_rolls_back_blobs_and_staged_events_on_failure() {
+        let session = SessionId::new();
+        let other = SessionId::new();
+        let dir = std::env::temp_dir().join(format!("hya-result-rollback-{session}"));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("test.db");
+        let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+        let seed = Event::SessionTitled {
+            session,
+            title: "seed".into(),
+        };
+        assert_eq!(store.append_event(session, &seed).await.unwrap().0.0, 1);
+        let first = || ToolResultBatch {
+            blobs: vec![("snapshot".into(), b"before".to_vec())],
+            events: vec![Event::SessionTitled {
+                session,
+                title: "first".into(),
+            }],
+            staged: vec![Event::SessionTitled {
+                session: other,
+                title: "staged".into(),
+            }],
+        };
+        let second = || ToolResultBatch {
+            blobs: Vec::new(),
+            events: vec![Event::SessionTitled {
+                session,
+                title: "second".into(),
+            }],
+            staged: Vec::new(),
+        };
+        let mut invalid = second();
+        invalid.staged.push(Event::Extension {
+            session: other,
+            bundle: "".into(),
+            kind: "invalid".into(),
+            payload: Value::Null,
+        });
+        assert!(matches!(
+            store
+                .commit_tool_results(None, session, vec![first(), invalid])
+                .await,
+            Err(CoreError::Store(StoreError::InvalidEvent(_)))
+        ));
+        assert_eq!(store.replay(session).await.unwrap().len(), 1);
+        let next = store.append_event(session, &seed).await.unwrap().0;
+        assert_eq!(next.0, 2);
+        assert!(store.replay(other).await.unwrap().is_empty());
+        assert_eq!(store.file_blob(session, "snapshot").await.unwrap(), None);
+
+        let committed = store
+            .commit_tool_results(None, session, vec![first(), second()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            committed.as_slice(),
+            [Envelope { event: Event::SessionTitled { title: first, .. }, .. },
+             Envelope { event: Event::SessionTitled { session: target, title: staged }, .. },
+             Envelope { event: Event::SessionTitled { title: second, .. }, .. }]
+            if first == "first" && *target == other && staged == "staged" && second == "second"
+        ));
+        assert_eq!(
+            store
+                .file_blob(session, "snapshot")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&b"before"[..])
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn fenced_writes_stay_durable_under_bulk_overload() {
@@ -211,6 +336,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.health(), StoreHealth::Healthy);
+        assert_eq!(store.write_queue_metrics().unwrap().raw_tx_requests, 0);
         assert_eq!(
             store.drain_for_exit(Duration::ZERO).await,
             ExitDrainReport::Clean

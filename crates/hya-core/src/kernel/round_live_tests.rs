@@ -4,19 +4,29 @@ use super::*;
 use futures::stream;
 use hya_proto::ToolName;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct Trace(Mutex<Vec<(Instant, bool, Event)>>);
+struct Trace(Mutex<Vec<(Instant, bool, Event)>>, AtomicUsize);
 
 #[async_trait]
 impl Emit for Trace {
     async fn emit(&self, _: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
         self.0.lock().unwrap().extend(
             events
                 .into_iter()
                 .map(|event| (Instant::now(), true, event)),
         );
         Ok(())
+    }
+
+    async fn emit_before_tools(
+        &self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<(), CoreError> {
+        self.emit(session, events).await
     }
 
     fn live(&self, event: Event) {
@@ -88,7 +98,7 @@ impl TextPart {
             complete,
             self.session,
             self.message,
-            events,
+            events.map(|item| item.map(|event| vec![event])).boxed(),
             &mut drained,
             cancel,
         )
@@ -253,8 +263,8 @@ async fn replacement_follows_all_live_text() {
             (false, "raw ".into()),
             (false, "café".into()),
             (false, "clean 🌿".into()),
-            (true, "clean 🌿".into()),
             (false, "still streaming".into()),
+            (true, "clean 🌿".into()),
             (true, "still streaming".into()),
         ]
     );
@@ -310,24 +320,65 @@ async fn buffered_tool_input_precedes_request() {
 
     let trace = trace.0.into_inner().unwrap();
     assert!(matches!(trace.as_slice(), [
-        (_, true, Event::ToolInputStart { .. }),
+        (_, false, Event::ToolInputStart { .. }),
         (_, false, Event::ToolInputDelta { delta: first, .. }),
         (_, false, Event::ToolInputDelta { delta: tail, .. }),
+        (_, true, Event::ToolInputStart { .. }),
         (_, true, Event::ToolCallRequested { input: requested, .. }),
     ] if first == "{" && tail == "\"path\":\"café\"}" && *requested == input));
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancel_and_provider_error_flush_before_persisting_open_text() {
+async fn cancel_and_provider_error_flush_the_batch_and_open_parts() {
     for cancelled in [true, false] {
-        let part = TextPart::new();
+        let ids = TextPart::new();
+        let TextPart {
+            session,
+            message,
+            part,
+        } = ids;
+        let tool = PartId::new();
+        let reasoning = PartId::new();
+        let call = ToolCallId::new();
+        let name = ToolName::new("read");
+        let start = Event::ToolInputStart {
+            session,
+            message,
+            part: tool,
+            call,
+            name: name.clone(),
+        };
+        let request = Event::ToolCallRequested {
+            session,
+            message,
+            part: tool,
+            call,
+            name,
+            input: serde_json::json!({"path": "a.txt"}),
+            provider_data: None,
+        };
+        let think = Event::ReasoningStart {
+            session,
+            message,
+            part: reasoning,
+            reason: None,
+        };
         let trace = Trace::default();
         let cancel = CancellationToken::new();
         let cancel_in_stream = cancel.clone();
         let events = stream::iter([
-            Ok(part.start()),
-            Ok(part.delta("first")),
-            Ok(part.delta("尾")),
+            Ok(ids.start()),
+            Ok(ids.delta("first")),
+            Ok(ids.delta("尾")),
+            Ok(start.clone()),
+            Ok(think.clone()),
+            Ok(Event::ReasoningDelta {
+                session,
+                message,
+                part: reasoning,
+                delta: "thinking".into(),
+            }),
+            Ok(request.clone()),
         ])
         .chain(stream::once(async move {
             if cancelled {
@@ -338,19 +389,82 @@ async fn cancel_and_provider_error_flush_before_persisting_open_text() {
                 Err(ProviderError::StreamInterrupted("test".into()))
             }
         }));
-        let (result, finish) = part.drain(&trace, None, events.boxed(), &cancel).await;
+        let (result, finish) = ids.drain(&trace, None, events.boxed(), &cancel).await;
         assert_eq!(result.is_ok(), cancelled);
         assert_eq!(finish, cancelled.then_some(FinishReason::Cancelled));
 
-        let trace = trace.0.into_inner().unwrap();
-        assert!(matches!(trace.as_slice(), [
-            (_, false, Event::TextStart { .. }),
-            (_, false, Event::TextDelta { delta: first, .. }),
-            (_, false, Event::TextDelta { delta: tail, .. }),
-            (_, true, Event::TextStart { .. }),
-            (_, true, Event::TextReplace { text, .. }),
-            (_, true, Event::TextEnd { .. }),
-        ] if first == "first" && tail == "尾" && text == "first尾"));
+        assert_eq!(trace.1.load(Ordering::Relaxed), 1);
+        let (durable, live): (Vec<_>, Vec<_>) = trace
+            .0
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .partition(|(_, durable, _)| *durable);
+        assert!(matches!(live.as_slice(), [
+            (_, _, Event::TextStart { .. }),
+            (_, _, Event::TextDelta { delta: first, .. }),
+            (_, _, Event::TextDelta { delta: tail, .. }),
+            (_, _, Event::ToolInputStart { .. }),
+            (_, _, Event::ReasoningStart { .. }),
+            (_, _, Event::ReasoningDelta { .. }),
+        ] if first == "first" && tail == "尾"));
+        let durable: Vec<_> = durable.into_iter().map(|(_, _, event)| event).collect();
+        assert_eq!(
+            durable,
+            [
+                ids.start(),
+                start,
+                think,
+                request,
+                Event::TextReplace {
+                    session,
+                    message,
+                    part,
+                    text: "first尾".into()
+                },
+                ids.end(),
+                Event::ReasoningReplace {
+                    session,
+                    message,
+                    part: reasoning,
+                    text: "thinking".into()
+                },
+                Event::ReasoningEnd {
+                    session,
+                    message,
+                    part: reasoning,
+                    provider_data: None
+                },
+            ]
+        );
+        let started = Event::MessageStarted {
+            session,
+            message,
+            role: Role::Assistant,
+            agent: None,
+            model: None,
+        };
+        let fold_order = |events: Vec<Event>| {
+            let envelopes: Vec<_> = std::iter::once(started.clone())
+                .chain(events)
+                .enumerate()
+                .map(|(idx, event)| hya_proto::Envelope {
+                    seq: hya_proto::EventSeq(idx as u64 + 1),
+                    ts_millis: 0,
+                    event,
+                })
+                .collect();
+            hya_proto::Projection::from_events(&envelopes)
+                .session
+                .messages[0]
+                .parts
+                .iter()
+                .map(hya_proto::PartProjection::id)
+                .collect::<Vec<_>>()
+        };
+        let live_order = fold_order(live.into_iter().map(|(_, _, event)| event).collect());
+        assert_eq!(live_order, [part, tool, reasoning]);
+        assert_eq!(fold_order(durable), live_order);
     }
 }
 
@@ -424,7 +538,7 @@ async fn interleaved_parts_share_one_paced_stream() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn interleaved_durable_starts_follow_the_buffered_tail() {
+async fn interleaved_live_starts_follow_the_buffered_tail() {
     let text = TextPart::new();
     let other = PartId::new();
     let trace = Trace::default();
@@ -457,8 +571,107 @@ async fn interleaved_durable_starts_follow_the_buffered_tail() {
         (_, false, Event::TextStart { .. }),
         (_, false, Event::TextDelta { delta: first, .. }),
         (_, false, Event::TextDelta { delta: before_tool, .. }),
-        (_, true, Event::ToolInputStart { .. }),
+        (_, false, Event::ToolInputStart { .. }),
         (_, false, Event::TextDelta { delta: before_reasoning, .. }),
-        (_, true, Event::ReasoningStart { .. }),
+        (_, false, Event::ReasoningStart { .. }),
     ] if first == "first" && before_tool == " café" && before_reasoning == " 尾"));
+}
+
+#[tokio::test]
+async fn cancellation_inside_request_commit_skips_inline_tools() {
+    use crate::kernel::{Scope, ToolGate, WorkspaceWatches, execute_calls};
+    use hya_store::SessionStore;
+
+    struct CancelDuringCommit<'a> {
+        store: &'a SessionStore,
+        cancel: &'a CancellationToken,
+    }
+    #[async_trait]
+    impl Emit for CancelDuringCommit<'_> {
+        async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
+            self.store.append_events(session, events).await?;
+            Ok(())
+        }
+
+        async fn emit_before_tools(
+            &self,
+            session: SessionId,
+            events: Vec<Event>,
+        ) -> Result<(), CoreError> {
+            self.cancel.cancel();
+            self.emit(session, events).await
+        }
+
+        fn live(&self, _: Event) {}
+    }
+
+    struct NoExternalTools;
+    #[async_trait]
+    impl ToolGate for NoExternalTools {
+        async fn call(&mut self, _: ToolCall) -> Result<(), CoreError> {
+            panic!("unexpected external tool")
+        }
+    }
+
+    let store = SessionStore::connect_memory().await.unwrap();
+    let cancel = CancellationToken::new();
+    let emit = CancelDuringCommit {
+        store: &store,
+        cancel: &cancel,
+    };
+    let TextPart {
+        session,
+        message,
+        part,
+    } = TextPart::new();
+    let call = ToolCallId::new();
+    let request = Event::ToolCallRequested {
+        session,
+        message,
+        part,
+        call,
+        name: ToolName::new("todo"),
+        input: serde_json::json!({"ops": [{"op": "add", "text": "must not run"}]}),
+        provider_data: None,
+    };
+    let mut drained = Drained::default();
+    drain(
+        &emit,
+        None,
+        session,
+        message,
+        stream::iter([Ok(vec![request.clone()])]).boxed(),
+        &mut drained,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(cancel.is_cancelled());
+    assert_eq!(drained.tool_calls.len(), 1);
+    let scope = Scope {
+        watches: &WorkspaceWatches::default(),
+        store: &store,
+        emit: &emit,
+        complete: None,
+        provider: &hya_provider::ProviderRouter::new(),
+        session,
+        message,
+    };
+    execute_calls(
+        &scope,
+        &ModelRef::new("fake"),
+        &mut NoExternalTools,
+        drained.tool_calls,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let events: Vec<_> = store
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|env| env.event)
+        .collect();
+    assert_eq!(events, [request]);
 }

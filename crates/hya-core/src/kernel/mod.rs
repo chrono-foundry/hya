@@ -27,7 +27,9 @@ use hya_proto::{
     Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
     TokenUsage,
 };
-use hya_provider::{CompletionRequest, EventStream, ProviderRouter, invalid_tool_arguments};
+use hya_provider::{
+    CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
+};
 use hya_store::SessionStore;
 use hya_tool::ToolError;
 use hya_tool::rewrite::SessionLog;
@@ -217,7 +219,13 @@ fn replays_last_step_reasoning(
 pub trait Emit: Send + Sync {
     /// Append `events` to the session log as one batch, then publish them.
     async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError>;
-    /// Publish without persisting (text and reasoning deltas).
+    /// Commit the round's events durably before dispatching any tool.
+    async fn emit_before_tools(
+        &self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<(), CoreError>;
+    /// Publish without persisting (part starts and deltas).
     fn live(&self, event: Event);
 }
 
@@ -243,7 +251,7 @@ pub trait Harness: ToolGate {
     async fn open(
         &mut self,
         request: &CompletionRequest,
-    ) -> Result<Option<(EventStream, ModelRef)>, CoreError>;
+    ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError>;
     /// A round attempt completed.
@@ -326,6 +334,9 @@ async fn execute_calls(
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
     for call in calls {
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Some(error) = invalid_tool_arguments(&call.input) {
             let outcome = Err(format!(
                 "arguments are not valid JSON: {error}. Nothing was run; call the tool \
@@ -359,9 +370,6 @@ async fn execute_calls(
             model_todo(scope, call).await?;
         } else {
             gate.call(call).await?;
-        }
-        if cancel.is_cancelled() {
-            break;
         }
     }
     Ok(())
@@ -483,7 +491,7 @@ pub async fn drive(
                         }],
                     )
                     .await?;
-                    match round::collect(
+                    match round::collect_batches(
                         emit, complete, session, message, step, &served, stream, cancel,
                     )
                     .await

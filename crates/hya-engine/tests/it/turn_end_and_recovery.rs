@@ -586,22 +586,34 @@ async fn stop_mid_turn(
     session: SessionId,
     provider: &ScriptProvider,
 ) {
+    let mut live = engine.bus().subscribe_stream();
     provider.script(session, Script::Hang);
     let turn = {
         let e = engine.clone();
         tokio::spawn(async move { e.run_turn(session, &agent, CancellationToken::new()).await })
     };
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            open_tool_parts(&engine, session).await == 1
-        })
-        .await
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let env = live.recv().await.unwrap();
+            if matches!(env.event, Event::ToolInputStart { session: target, .. } if target == session) {
+                assert_eq!(env.seq.0, 0);
+                break;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(open_tool_parts(&engine, session).await, 0);
     engine
         .stop_for_restart(Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Cancelled);
+    let log = engine.store().replay(session).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|env| matches!(env.event, Event::ToolInputStart { .. }))
+            .count(),
+        1
+    );
 }
 
 fn tool_event_order(log: &[Envelope]) -> Vec<&Event> {

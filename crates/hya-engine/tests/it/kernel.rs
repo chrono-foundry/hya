@@ -3385,6 +3385,138 @@ fn init_git(dir: &Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
+struct CountedWrite {
+    tool: Arc<dyn Tool>,
+    starts: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl Tool for CountedWrite {
+    fn name(&self) -> &str {
+        self.tool.name()
+    }
+
+    fn schema(&self) -> ToolSchema {
+        self.tool.schema()
+    }
+
+    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        self.starts
+            .lock()
+            .unwrap()
+            .push(hya_store::bench::snapshot().transactions);
+        self.tool.execute(ctx, input).await
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses isolated process-wide SQLite counters"]
+async fn tool_batch_transaction_counts() {
+    let dir = super::support::TestDir::new("tool-batch");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "before").unwrap();
+    let db = dir.path().join("hya.db");
+    let _counters = hya_store::bench::enable();
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    hya_store::bench::warm(&store).await.unwrap();
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path":"a.txt","content":"first"}),
+            },
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path":"a.txt","content":"second"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        text("done"),
+    ]);
+    let mut fx = fixture_with_store(work, provider, store).await;
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let write = fx
+        .tools
+        .iter_mut()
+        .find(|tool| tool.name() == "write")
+        .unwrap();
+    *write = Arc::new(CountedWrite {
+        tool: write.clone(),
+        starts: starts.clone(),
+    });
+
+    let request_start = Mutex::new(None);
+    fx.turn_with_publish("edit twice", &CancellationToken::new(), &|env| {
+        if env.seq.0 == 0 && matches!(env.event, Event::ToolInputStart { .. }) {
+            request_start
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| hya_store::bench::snapshot().transactions);
+        }
+    })
+    .await
+    .unwrap();
+
+    let starts = starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    // StepFinished commits between the request batch and the first execution.
+    let request_transactions = starts[0] - request_start.into_inner().unwrap().unwrap() - 1;
+    let completion_transactions = starts[1] - starts[0];
+    assert_eq!(request_transactions, 1);
+    assert_eq!(completion_transactions, 1);
+    println!(
+        "requests=2 request_transactions={request_transactions} mutating_completion_transactions={completion_transactions}"
+    );
+
+    let viewer = SessionStore::connect_read_only(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let log = viewer.replay(fx.session).await.unwrap();
+    let snapshot = log
+        .windows(3)
+        .find_map(|window| match window {
+            [
+                Envelope {
+                    event:
+                        Event::FilesChanged {
+                            call: Some(changed),
+                            files,
+                            ..
+                        },
+                    ..
+                },
+                Envelope {
+                    event:
+                        Event::ToolResult {
+                            call: completed, ..
+                        },
+                    ..
+                },
+                Envelope {
+                    event:
+                        Event::FilesObserved {
+                            external: false, ..
+                        },
+                    ..
+                },
+            ] if changed == completed => match &files[0].before {
+                FileState::Stored { hash, .. } => Some(hash),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("mutation commits a snapshot, result and observations");
+    assert_eq!(
+        viewer
+            .file_blob(fx.session, snapshot)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&b"before"[..])
+    );
+}
+
 #[tokio::test]
 async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     // 1. Inside git: write, edit, bash, identical write record prior blobs and stamps.

@@ -25,6 +25,8 @@ use crate::{
     RouteCredential,
 };
 
+pub use crate::router::BatchEventStream;
+
 const MAX_REQUEST_ATTEMPTS: usize = 3;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -195,6 +197,31 @@ pub struct ModelLimitOverride {
 }
 
 impl HttpProvider {
+    /// Open an SSE response and yield its decoded events in per-read batches.
+    pub async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let (req, body) = self.prepare_request(req)?;
+        let url = self
+            .protocol
+            .endpoint_url(&self.base_url, req.model.as_str());
+        let resp = self
+            .core
+            .send_request(
+                &url,
+                &body,
+                &req.headers,
+                Some(req.model.as_str()),
+                self.core.retry.max_attempts,
+            )
+            .await?;
+        let decoder = self.protocol.decoder(session, message, req.reasoning);
+        Ok(stream::start(resp, decoder, self.stream_idle_timeout))
+    }
+
     /// Build a route speaking `protocol` at `base_url` with an optional Hya
     /// credential (an empty token counts as none) and the models claimed by
     /// this route.
@@ -939,22 +966,9 @@ impl Provider for HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
-        let (req, body) = self.prepare_request(req)?;
-        let url = self
-            .protocol
-            .endpoint_url(&self.base_url, req.model.as_str());
-        let resp = self
-            .core
-            .send_request(
-                &url,
-                &body,
-                &req.headers,
-                Some(req.model.as_str()),
-                self.core.retry.max_attempts,
-            )
-            .await?;
-        let decoder = self.protocol.decoder(session, message, req.reasoning);
-        Ok(stream::start(resp, decoder, self.stream_idle_timeout))
+        self.stream_batches(req, session, message)
+            .await
+            .map(crate::router::flatten_batches)
     }
 
     async fn compact_responses(

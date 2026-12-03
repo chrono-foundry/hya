@@ -11,6 +11,7 @@ use crate::bench;
 use crate::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock, runtime_owner_lock_error,
 };
+use crate::wal::{self, WalCheckpointer, WalProgress};
 use crate::{
     DatabasePaths, ExitDrainReport, OPEN_TIMEOUT, ProjectionCache, READ_TIMEOUT, SessionStore,
     StoreError, StoreHealth, WRITE_TIMEOUT, WriteQueueConfig, WriteQueueMetrics, database_paths,
@@ -138,6 +139,20 @@ impl SessionStore {
             })
     }
 
+    fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
+        SqlitePoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
+            .max_lifetime(None)
+            .idle_timeout(None)
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    conn.lock_handle().await?.remove_progress_handler();
+                    Ok(true)
+                })
+            })
+    }
+
     /// Current durability health of this store (`Healthy` or `Degraded`).
     #[must_use]
     pub fn health(&self) -> StoreHealth {
@@ -147,13 +162,13 @@ impl SessionStore {
         }
     }
 
-    /// Configured bound for fallback-guarded reads (`READ_TIMEOUT` in production).
+    /// Configured bound for bounded store reads (`READ_TIMEOUT` in production).
     #[must_use]
     pub fn read_timeout(&self) -> Duration {
         self.read_timeout
     }
 
-    /// Test-only helper to open a store with custom synchronous write and fallback read bounds.
+    /// Test-only helper to open a store with custom synchronous write and read bounds.
     #[doc(hidden)]
     pub async fn connect_with_timeouts(
         path: &str,
@@ -179,7 +194,16 @@ impl SessionStore {
             .map_err(|source| runtime_owner_lock_error(Some(Path::new(path)), source))?;
         match paths {
             Some(paths) => {
-                Self::connect_file(paths, None, false, write_timeout, read_timeout, config).await
+                Self::connect_file(
+                    paths,
+                    None,
+                    false,
+                    write_timeout,
+                    read_timeout,
+                    config,
+                    wal::DEFAULT_CEILING,
+                )
+                .await
             }
             None => Self::connect_memory().await,
         }
@@ -194,14 +218,16 @@ impl SessionStore {
         Self::connect_with_timeouts(path, timeout, timeout).await
     }
 
-    async fn connect_file(
+    pub(super) async fn connect_file(
         paths: DatabasePaths,
         lock: Option<RuntimeOwnerLock>,
         fresh: bool,
         write_timeout: Duration,
         read_timeout: Duration,
         config: WriteQueueConfig,
+        wal_ceiling: u64,
     ) -> Result<Self, StoreError> {
+        let progress = Arc::new(WalProgress::new(wal_ceiling));
         let writer_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .create_if_missing(true)
@@ -216,12 +242,22 @@ impl SessionStore {
         } else {
             writer_opts.journal_mode(SqliteJournalMode::Wal)
         };
-        let mut writer_pool_options =
-            Self::writer_pool_options().acquire_timeout(FILE_POOL_WAIT_TIMEOUT);
-        if bench::is_enabled() {
-            writer_pool_options = writer_pool_options
-                .after_connect(|connection, _| Box::pin(bench::install(connection)));
-        }
+        let writer_opts = progress.writer_options(writer_opts)?;
+        let install_progress = Arc::clone(&progress);
+        let trace = bench::is_enabled();
+        let time_commit = bench::commit_timing_enabled();
+        let writer_pool_options = Self::writer_pool_options()
+            .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
+            .after_connect(move |connection, _| {
+                let progress = Arc::clone(&install_progress);
+                Box::pin(async move {
+                    progress.install(connection).await?;
+                    if trace || time_commit {
+                        bench::install(connection, trace, time_commit).await?;
+                    }
+                    Ok(())
+                })
+            });
         let writer_pool = writer_pool_options
             .connect_with(writer_opts.clone())
             .await?;
@@ -242,17 +278,11 @@ impl SessionStore {
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(FILE_POOL_WAIT_TIMEOUT);
-        let mut read_pool_options = SqlitePoolOptions::new()
-            .max_connections(4)
-            .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
-            // Closing the last connection of a WAL database checkpoints under an exclusive lock.
-            .max_lifetime(None)
-            .idle_timeout(None);
+            .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT));
+        let mut read_pool_options = Self::read_pool_options(4);
         if bench::is_enabled() {
             read_pool_options = read_pool_options
-                .after_connect(|connection, _| Box::pin(bench::install(connection)));
+                .after_connect(|connection, _| Box::pin(bench::install(connection, true, false)));
         }
         let interactive_reads = read_pool_options
             .clone()
@@ -260,6 +290,14 @@ impl SessionStore {
             .connect_lazy_with(read_opts.clone());
         let read_pool = read_pool_options.connect_lazy_with(read_opts);
 
+        let checkpointer = WalCheckpointer::open(
+            SqliteConnectOptions::new()
+                .filename(&paths.database)
+                .synchronous(SqliteSynchronous::Normal),
+            progress,
+            read_timeout,
+        )
+        .await?;
         let projections = Arc::new(ProjectionCache::new());
         let write_queue = write_queue::WriteQueue::start(
             paths.database.clone(),
@@ -267,6 +305,7 @@ impl SessionStore {
             Arc::clone(&projections),
             write_timeout,
             config,
+            checkpointer,
         )
         .await?;
         let runtime_owner = RuntimeOwnerState::file(paths);
@@ -353,6 +392,7 @@ impl SessionStore {
                 write_timeout,
                 read_timeout,
                 WriteQueueConfig::default(),
+                wal::DEFAULT_CEILING,
             )
             .await
         })
@@ -507,16 +547,8 @@ impl SessionStore {
         let opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(FILE_POOL_WAIT_TIMEOUT);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
-            // Closing the last connection of a WAL database checkpoints under an exclusive lock.
-            .max_lifetime(None)
-            .idle_timeout(None)
-            .connect_with(opts)
-            .await?;
+            .busy_timeout(READ_TIMEOUT);
+        let pool = Self::read_pool_options(8).connect_with(opts).await?;
         let db_display = paths.database.display().to_string();
         Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {

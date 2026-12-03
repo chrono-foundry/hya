@@ -1060,9 +1060,10 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
                 prior.append_events(s, events).await.unwrap();
             }
         }
-        let store = SessionStore::connect_with_write_timeout(
+        let store = SessionStore::connect_with_timeouts(
             db.to_str().unwrap(),
             Duration::from_millis(50),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -1123,9 +1124,10 @@ async fn cold_read_during_catchup_and_straddling_degradation_preserve_parity() {
     {
         let case = FaultCase::new("cold-fold-straddling-degradation");
         let db = case.db_path("hya.db");
-        let store = SessionStore::connect_with_write_timeout(
+        let store = SessionStore::connect_with_timeouts(
             db.to_str().unwrap(),
             Duration::from_millis(60),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -1972,12 +1974,12 @@ async fn queued_blobs_and_baseline_accounting_parity_and_overflow() {
 }
 
 #[tokio::test]
-async fn read_timeouts_healthy_blob_waits_while_degraded_cold_read_times_out() {
+async fn read_timeouts_bound_healthy_blob_and_degraded_cold_reads() {
     let _gate = clock_gate().read().await;
 
-    // 1. Healthy file_blob_bytes waits past read_timeout (30ms) across a 90ms read stall.
+    // 1. Healthy file_blob_bytes returns a timeout during a longer read stall.
     {
-        let case = FaultCase::new("healthy-blob-read-waits");
+        let case = FaultCase::new("healthy-blob-read-timeout");
         let db = case.db_path("hya.db");
         let cold = SessionId::new();
         {
@@ -1993,19 +1995,20 @@ async fn read_timeouts_healthy_blob_waits_while_degraded_cold_read_times_out() {
         )
         .await
         .unwrap();
-        case.policy.stall_main_reads_ms.store(90, Ordering::Relaxed);
-        let started = Instant::now();
-        let bytes = tokio::time::timeout(Duration::from_secs(2), store.file_blob_bytes(cold))
-            .await
-            .unwrap()
-            .unwrap();
-        let elapsed = started.elapsed();
+        case.policy
+            .stall_main_reads_ms
+            .store(300, Ordering::Relaxed);
+        let error = store.file_blob_bytes(cold).await.unwrap_err();
         case.policy.stall_main_reads_ms.store(0, Ordering::Relaxed);
-        assert!(
-            elapsed >= Duration::from_millis(70),
-            "expected healthy stall wait, got {elapsed:?}"
-        );
-        assert_eq!(bytes, 0);
+        assert!(matches!(
+            error,
+            StoreError::StorageTimeout {
+                operation: "file_blob_bytes",
+                timeout,
+            } if timeout == Duration::from_millis(30)
+        ));
+        assert_eq!(store.health(), StoreHealth::Healthy);
+        assert_eq!(store.file_blob_bytes(cold).await.unwrap(), 0);
     }
 
     // 2. Fresh store degraded cold read times out with StorageTimeout("read_projection").
@@ -2127,7 +2130,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
     assert_eq!(seq1, EventSeq(1));
     assert_eq!(store.read_projection(session).await.unwrap().last_seq, 1);
 
-    // (a) Drop without commit after insert advances high-water.
+    // (a) Dropping a rolled-back insert leaves its sequence available.
     let dropped_seq = {
         let mut tx = store.begin_transaction().await.unwrap();
         let env = hya_store::append_event_in_transaction(
@@ -2153,7 +2156,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
         )
         .await
         .unwrap();
-    assert!(seq_after_drop > dropped_seq);
+    assert_eq!(seq_after_drop, dropped_seq);
 
     // (b) Commit error (ENOSPC) after insert releases guard cleanly.
     let mut tx_err = store.begin_transaction().await.unwrap();
@@ -2168,7 +2171,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
     .await
     .map(|e| e.seq);
     case.policy.enospc.store(true, Ordering::Relaxed);
-    let _ = tx_err.commit().await;
+    let enospc_commit = tx_err.commit().await;
     case.policy.enospc.store(false, Ordering::Relaxed);
     let (seq_after_err, _) = store
         .append_event(
@@ -2181,7 +2184,8 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
         .await
         .unwrap();
     if let Ok(enospc_seq) = enospc_seq {
-        assert!(seq_after_err > enospc_seq);
+        let expected = enospc_seq.0 + u64::from(enospc_commit.is_ok());
+        assert_eq!(seq_after_err, EventSeq(expected));
     }
 
     // (c) Cancelled `begin_transaction()` while waiting behind a held op.
@@ -2214,7 +2218,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
     wait_until_healthy(&store, Duration::from_secs(5)).await;
 
     // (d) Cancelled `commit()` finishing Ok(()) while reader inspects interim state:
-    //     guard releases, warm fold rewarms to include the unconfirmed commit, high-water advances.
+    //     guard releases and the confirmed commit advances the warm fold and high-water.
     let _ = store.read_projection(session).await.unwrap();
     let mut tx_cancel = store.begin_transaction().await.unwrap();
     let archive = hya_store::append_event_in_transaction(
@@ -2309,7 +2313,7 @@ async fn raw_tx_high_water_and_cancelled_commit_guard_and_warm_rewarm() {
         .await
         .unwrap()
         .unwrap();
-        assert!(tail_seq > archive2.seq);
+        assert_eq!(tail_seq, archive2.seq);
         case.policy.enospc.store(false, Ordering::Relaxed);
         wait_until_healthy(&store, Duration::from_secs(5)).await;
     }

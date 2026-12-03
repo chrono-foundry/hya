@@ -3,6 +3,7 @@
 use hya_proto::now_millis;
 use sqlx::Row;
 
+use crate::durable_write::MutationKind;
 use crate::{SessionStore, StoreError};
 
 /// One saved allow-always grant persisted for a project.
@@ -25,20 +26,28 @@ pub struct SavedPermission {
 impl SessionStore {
     /// Insert a grant if the id is new (`INSERT OR IGNORE`); no-op on conflict.
     pub async fn save_permission(&self, entry: &SavedPermission) -> Result<(), StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO saved_permission \
+        self.mutate(
+            MutationKind::Other,
+            entry.id.len() + entry.project_id.len() + entry.action.len() + entry.resource.len(),
+            entry.clone(),
+            |entry, conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO saved_permission \
              (id, project_id, action, resource, time_created) VALUES (?, ?, ?, ?, ?)",
+                    )
+                    .bind(&entry.id)
+                    .bind(&entry.project_id)
+                    .bind(&entry.action)
+                    .bind(&entry.resource)
+                    .bind(entry.time_created_ms.unwrap_or_else(now_millis))
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
         )
-        .bind(&entry.id)
-        .bind(&entry.project_id)
-        .bind(&entry.action)
-        .bind(&entry.resource)
-        .bind(entry.time_created_ms.unwrap_or_else(now_millis))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 
     /// List grants, optionally filtered to one `project_id` (all projects when `None`).
@@ -80,13 +89,16 @@ impl SessionStore {
 
     /// Delete a grant by id (no error if the row is already absent).
     pub async fn remove_saved_permission(&self, id: &str) -> Result<(), StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        sqlx::query("DELETE FROM saved_permission WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.mutate(MutationKind::Other, id.len(), id.to_owned(), |id, conn| {
+            Box::pin(async move {
+                sqlx::query("DELETE FROM saved_permission WHERE id = ?")
+                    .bind(id)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
     }
 }
 

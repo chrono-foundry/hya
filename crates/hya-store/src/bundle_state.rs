@@ -3,6 +3,7 @@
 use hya_proto::now_millis;
 use sqlx::Row;
 
+use crate::durable_write::MutationKind;
 use crate::{SessionStore, StoreError, StoreTransaction};
 
 /// One row stored in `bundle_state`.
@@ -56,16 +57,15 @@ impl SessionStore {
         key: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let key = key.to_owned();
-        self.run_read_bounded("get_bundle_state", async move {
+        self.run_read_bounded("get_bundle_state", async |conn| {
             let value = sqlx::query_scalar::<_, Vec<u8>>(
                 "SELECT value FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
             )
             .bind(bundle)
             .bind(key)
-            .fetch_optional(pool)
+            .fetch_optional(conn)
             .await?;
             Ok(value)
         })
@@ -96,11 +96,10 @@ impl SessionStore {
         key: &str,
     ) -> Result<Option<BundleStateEntry>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let pool = self.read_pool_checked()?;
         let bundle_owned = bundle.to_owned();
         let scope_owned = scope.to_owned();
         let key_owned = key.to_owned();
-        self.run_read_bounded("get_scoped_bundle_state_entry", async move {
+        self.run_read_bounded("get_scoped_bundle_state_entry", async |conn| {
             let row = sqlx::query(
                 "SELECT bundle, scope, key, value, version, updated_at \
                  FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?",
@@ -108,7 +107,7 @@ impl SessionStore {
             .bind(bundle_owned)
             .bind(scope_owned)
             .bind(key_owned)
-            .fetch_optional(pool)
+            .fetch_optional(conn)
             .await?;
             row.map(decode_entry).transpose()
         })
@@ -141,10 +140,15 @@ impl SessionStore {
         key: &str,
         value: &[u8],
     ) -> Result<(), StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        Self::set_bundle_state_in_tx(&mut tx, bundle, key, value).await?;
-        tx.commit().await?;
-        Ok(())
+        self.mutate(
+            MutationKind::BundleState,
+            bundle.len() + key.len() + value.len(),
+            (bundle.to_owned(), key.to_owned(), value.to_vec()),
+            |(bundle, key, value), conn| {
+                Box::pin(Self::set_bundle_state_on(conn, bundle, key, value))
+            },
+        )
+        .await
     }
 
     /// JSON-encode and upsert a value for `(bundle, "", key)` inside a `BEGIN IMMEDIATE` transaction.
@@ -185,9 +189,19 @@ impl SessionStore {
         expected_version: Option<u64>,
     ) -> Result<BundleStateEntry, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let mut tx = self.begin_transaction().await?;
-        let now = now_millis();
-        let row = match expected_version {
+        self.mutate(
+            MutationKind::BundleState,
+            bundle.len() + scope.len() + key.len() + value.len(),
+            (
+                bundle.to_owned(),
+                scope.to_owned(),
+                key.to_owned(),
+                value.to_vec(),
+            ),
+            move |(bundle, scope, key, value), conn| {
+                Box::pin(async move {
+                    let now = now_millis();
+                    let row = match expected_version {
             None => {
                 sqlx::query(
                     "INSERT INTO bundle_state (bundle, scope, key, value, version, updated_at) \
@@ -203,7 +217,7 @@ impl SessionStore {
                 .bind(key)
                 .bind(value)
                 .bind(now)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(conn)
                 .await?
             }
             Some(0) => {
@@ -218,7 +232,7 @@ impl SessionStore {
                 .bind(key)
                 .bind(value)
                 .bind(now)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(conn)
                 .await?
             }
             Some(expected) => {
@@ -239,20 +253,22 @@ impl SessionStore {
                 .bind(scope)
                 .bind(key)
                 .bind(expected_i64)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(conn)
                 .await?
             }
         };
-        let Some(row) = row else {
-            return Err(StoreError::BundleStateConflict {
-                bundle: bundle.to_owned(),
-                scope: scope.to_owned(),
-                key: key.to_owned(),
-            });
-        };
-        let entry = decode_entry(row)?;
-        tx.commit().await?;
-        Ok(entry)
+                    let Some(row) = row else {
+                        return Err(StoreError::BundleStateConflict {
+                            bundle: bundle.clone(),
+                            scope: scope.clone(),
+                            key: key.clone(),
+                        });
+                    };
+                    decode_entry(row)
+                })
+            },
+        )
+        .await
     }
 
     /// Atomically compare-and-set `(bundle, "", key)` by raw byte payload inside a
@@ -274,47 +290,60 @@ impl SessionStore {
         new_value: Option<&[u8]>,
     ) -> Result<bool, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let mut tx = self.begin_transaction().await?;
-        let now = now_millis();
-        let transitioned = match (expected, new_value) {
-            (None, None) => {
-                let exists: Option<i64> = sqlx::query_scalar(
+        self.mutate(
+            MutationKind::BundleState,
+            bundle.len()
+                + key.len()
+                + expected.map_or(0, <[u8]>::len)
+                + new_value.map_or(0, <[u8]>::len),
+            (
+                bundle.to_owned(),
+                key.to_owned(),
+                expected.map(<[u8]>::to_vec),
+                new_value.map(<[u8]>::to_vec),
+            ),
+            move |(bundle, key, expected, new_value), conn| {
+                Box::pin(async move {
+                    let now = now_millis();
+                    let transitioned = match (expected.as_deref(), new_value.as_deref()) {
+                        (None, None) => {
+                            let exists: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
                 )
                 .bind(bundle)
                 .bind(key)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(conn)
                 .await?;
-                exists.is_none()
-            }
-            (None, Some(next)) => {
-                let res = sqlx::query(
-                    "INSERT OR IGNORE INTO bundle_state \
+                            exists.is_none()
+                        }
+                        (None, Some(next)) => {
+                            let res = sqlx::query(
+                                "INSERT OR IGNORE INTO bundle_state \
                      (bundle, scope, key, value, version, updated_at) \
                      VALUES (?, '', ?, ?, 1, ?)",
-                )
-                .bind(bundle)
-                .bind(key)
-                .bind(next)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                res.rows_affected() == 1
-            }
-            (Some(prev), None) => {
-                let res = sqlx::query(
-                    "DELETE FROM bundle_state \
+                            )
+                            .bind(bundle)
+                            .bind(key)
+                            .bind(next)
+                            .bind(now)
+                            .execute(conn)
+                            .await?;
+                            res.rows_affected() == 1
+                        }
+                        (Some(prev), None) => {
+                            let res = sqlx::query(
+                                "DELETE FROM bundle_state \
                      WHERE bundle = ? AND scope = '' AND key = ? AND value = ?",
-                )
-                .bind(bundle)
-                .bind(key)
-                .bind(prev)
-                .execute(&mut *tx)
-                .await?;
-                res.rows_affected() == 1
-            }
-            (Some(prev), Some(next)) => {
-                let res = sqlx::query(
+                            )
+                            .bind(bundle)
+                            .bind(key)
+                            .bind(prev)
+                            .execute(conn)
+                            .await?;
+                            res.rows_affected() == 1
+                        }
+                        (Some(prev), Some(next)) => {
+                            let res = sqlx::query(
                     "UPDATE bundle_state SET value = ?, version = version + 1, updated_at = ? \
                      WHERE bundle = ? AND scope = '' AND key = ? AND value = ?",
                 )
@@ -323,13 +352,16 @@ impl SessionStore {
                 .bind(bundle)
                 .bind(key)
                 .bind(prev)
-                .execute(&mut *tx)
+                .execute(conn)
                 .await?;
-                res.rows_affected() == 1
-            }
-        };
-        tx.commit().await?;
-        Ok(transitioned)
+                            res.rows_affected() == 1
+                        }
+                    };
+                    Ok(transitioned)
+                })
+            },
+        )
+        .await
     }
 
     /// Delete `(bundle, "", key)`. Returns `true` if a row existed.
@@ -351,16 +383,25 @@ impl SessionStore {
         key: &str,
     ) -> Result<bool, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let mut tx = self.begin_transaction().await?;
-        let res =
-            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?")
-                .bind(bundle)
-                .bind(scope)
-                .bind(key)
-                .execute(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        Ok(res.rows_affected() > 0)
+        self.mutate(
+            MutationKind::BundleState,
+            bundle.len() + scope.len() + key.len(),
+            (bundle.to_owned(), scope.to_owned(), key.to_owned()),
+            move |(bundle, scope, key), conn| {
+                Box::pin(async move {
+                    let res = sqlx::query(
+                        "DELETE FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?",
+                    )
+                    .bind(bundle)
+                    .bind(scope)
+                    .bind(key)
+                    .execute(conn)
+                    .await?;
+                    Ok(res.rows_affected() > 0)
+                })
+            },
+        )
+        .await
     }
 
     /// Delete all unscoped entries for `bundle` whose keys start with `prefix`
@@ -375,23 +416,31 @@ impl SessionStore {
         prefix: &str,
     ) -> Result<u64, StoreError> {
         validate_bundle(bundle)?;
-        let mut tx = self.begin_transaction().await?;
-        let res = if prefix.is_empty() {
-            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = ''")
-                .bind(bundle)
-                .execute(&mut *tx)
-                .await?
-        } else {
-            sqlx::query(
+        self.mutate(
+            MutationKind::BundleState,
+            bundle.len() + prefix.len(),
+            (bundle.to_owned(), prefix.to_owned()),
+            move |(bundle, prefix), conn| {
+                Box::pin(async move {
+                    let res = if prefix.is_empty() {
+                        sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = ''")
+                            .bind(bundle)
+                            .execute(conn)
+                            .await?
+                    } else {
+                        sqlx::query(
                 "DELETE FROM bundle_state WHERE bundle = ? AND scope = '' AND instr(key, ?) = 1",
             )
             .bind(bundle)
             .bind(prefix)
-            .execute(&mut *tx)
+            .execute(conn)
             .await?
-        };
-        tx.commit().await?;
-        Ok(res.rows_affected())
+                    };
+                    Ok(res.rows_affected())
+                })
+            },
+        )
+        .await
     }
 
     /// List unscoped keys for `bundle` matching optional `prefix`, sorted lexicographically.
@@ -404,10 +453,9 @@ impl SessionStore {
         prefix: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
         validate_bundle(bundle)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
-        self.run_read_bounded("list_bundle_state_keys", async move {
+        self.run_read_bounded("list_bundle_state_keys", async |conn| {
             let keys = match prefix {
                 Some(prefix) => {
                     sqlx::query_scalar::<_, String>(
@@ -416,7 +464,7 @@ impl SessionStore {
                     )
                     .bind(bundle)
                     .bind(prefix)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?
                 }
                 None => {
@@ -425,7 +473,7 @@ impl SessionStore {
                          WHERE bundle = ? AND scope = '' ORDER BY key",
                     )
                     .bind(bundle)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?
                 }
             };
@@ -458,11 +506,10 @@ impl SessionStore {
         prefix: Option<&str>,
     ) -> Result<Vec<BundleStateEntry>, StoreError> {
         validate_bundle(bundle)?;
-        let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
         let scope = scope.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
-        self.run_read_bounded("list_scoped_bundle_state", async move {
+        self.run_read_bounded("list_scoped_bundle_state", async |conn| {
             let rows =
                 match prefix {
                     Some(prefix) => sqlx::query(
@@ -472,7 +519,7 @@ impl SessionStore {
                     .bind(bundle)
                     .bind(scope)
                     .bind(prefix)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?,
                     None => sqlx::query(
                         "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
@@ -480,7 +527,7 @@ impl SessionStore {
                     )
                     .bind(bundle)
                     .bind(scope)
-                    .fetch_all(pool)
+                    .fetch_all(conn)
                     .await?,
                 };
             rows.into_iter().map(decode_entry).collect()
@@ -518,6 +565,15 @@ impl SessionStore {
         key: &str,
         value: &[u8],
     ) -> Result<(), StoreError> {
+        Self::set_bundle_state_on(tx, bundle, key, value).await
+    }
+
+    async fn set_bundle_state_on(
+        conn: &mut sqlx::SqliteConnection,
+        bundle: &str,
+        key: &str,
+        value: &[u8],
+    ) -> Result<(), StoreError> {
         validate_bundle_and_key(bundle, key)?;
         sqlx::query(
             "INSERT INTO bundle_state (bundle, scope, key, value, version, updated_at) \
@@ -531,7 +587,7 @@ impl SessionStore {
         .bind(key)
         .bind(value)
         .bind(now_millis())
-        .execute(&mut **tx)
+        .execute(conn)
         .await?;
         Ok(())
     }

@@ -11,7 +11,7 @@ use hya_store::StoreHealth;
 use super::SessionEngine;
 use crate::error::CoreError;
 use crate::hooks::{HookChain, activation_hook_for};
-use crate::store_bridge::SessionStoreExt as _;
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -190,12 +190,11 @@ impl SessionEngine {
         &self,
         actor_claim: Option<&ActorClaim>,
         session: SessionId,
-        events: Vec<Event>,
-        staged: Vec<Event>,
+        result: ToolResultBatch,
     ) -> Result<(), CoreError> {
         let envelopes = self
             .store
-            .commit_tool_result_with_staged(actor_claim, session, events, staged)
+            .commit_tool_results(actor_claim, session, vec![result])
             .await?;
         self.emit_committed(envelopes).await;
         Ok(())

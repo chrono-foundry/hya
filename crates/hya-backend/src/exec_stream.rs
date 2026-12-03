@@ -7,8 +7,8 @@
 //! to durable seqs (`seq == 0` frames are live-only and never persisted),
 //! deduplicated by seq — concurrent writers (turn loop, resident batches,
 //! mailbox) can publish out of seq order, so arrival order is usually but not
-//! strictly ascending — with an unbounded healthy startup catch-up
-//! (`ReplayPass::Initial`) and `read_timeout()`-bounded lag and final replays.
+//! strictly ascending — with a startup catch-up (`ReplayPass::Initial`) and
+//! lag and final replays, all bounded by the store's `read_timeout()`.
 //! The resulting stream contains what was broadcast plus what the final read's
 //! SQL snapshot and acknowledged queue tail show (an event whose producer was
 //! cancelled and whose SQLite COMMIT lands after that final snapshot is not in
@@ -156,7 +156,7 @@ pub(crate) async fn bounded_replay(
 /// Which pass invoked [`stream_until_done`]'s replay callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayPass {
-    /// Startup catch-up before live streaming begins (uses unbounded healthy `SessionStore::replay`).
+    /// Startup catch-up before live streaming begins (uses `SessionStore::replay`).
     Initial,
     /// Mid-stream lag resync (uses [`bounded_replay`] cut off at `read_timeout()`).
     Lag,
@@ -756,31 +756,17 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let lock = lock_wal_reads(&db)?;
-            let unlocker = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                drop(lock);
-            });
-            let started = std::time::Instant::now();
-            let initial = StreamScope::Single(root)
-                .replay(&store, ReplayPass::Initial)
-                .await?;
-            unlocker.join().unwrap();
-            assert!(
-                started.elapsed() >= std::time::Duration::from_millis(60) && initial.len() == 1
-            );
-
+            // The store bounds every read, so both passes time out while readers are locked out.
             let held = lock_wal_reads(&db)?;
-            assert!(matches!(
-                StreamScope::Single(root)
-                    .replay(&store, ReplayPass::Lag)
-                    .await
-                    .unwrap_err(),
-                StoreError::StorageTimeout {
-                    operation: "replay",
-                    ..
-                }
-            ));
+            for pass in [ReplayPass::Initial, ReplayPass::Lag] {
+                assert!(matches!(
+                    StreamScope::Single(root)
+                        .replay(&store, pass)
+                        .await
+                        .unwrap_err(),
+                    StoreError::StorageTimeout { .. }
+                ));
+            }
 
             let out = SharedBuf::default();
             let mut printer = JsonStreamPrinter::new(out.clone(), StreamScope::Single(root));

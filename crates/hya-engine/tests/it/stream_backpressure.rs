@@ -1,34 +1,37 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hya_core::{
     CoreError,
     kernel::{Emit, round},
 };
+use hya_engine::SessionStoreExt as _;
 use hya_proto::{Event, FinishReason, MessageId, ModelRef, SessionId};
-use hya_provider::{
-    CompletionRequest, Decoder, HttpProvider, OpenAiChatDecoder, OpenAiChatProtocol, Protocol,
-    Provider, ProviderError, ReasoningEffort,
-};
+use hya_provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
 use hya_store::SessionStore;
 use serde_json::{Value, json};
 use sqlx::{Connection as _, sqlite::SqliteConnectOptions};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
-    sync::oneshot,
-    time::{sleep, timeout},
+    sync::{Notify, oneshot},
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Default)]
+struct Live {
+    started: Notify,
+    appended: Notify,
+    committing: Notify,
+    input: Mutex<String>,
+}
+
 struct StoreEmit {
     store: SessionStore,
-    live_input: Arc<std::sync::Mutex<String>>,
+    live: Arc<Live>,
 }
 
 #[async_trait::async_trait]
@@ -38,70 +41,39 @@ impl Emit for StoreEmit {
         Ok(())
     }
 
+    async fn emit_before_tools(
+        &self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> Result<(), CoreError> {
+        self.live.committing.notify_one();
+        self.store.commit_durable(None, session, events).await?;
+        Ok(())
+    }
+
     fn live(&self, event: Event) {
-        if let Event::ToolInputDelta { delta, .. } = event {
-            self.live_input.lock().unwrap().push_str(&delta);
+        match event {
+            Event::ToolInputStart { .. } => self.live.started.notify_one(),
+            Event::ToolInputDelta { delta, .. } => {
+                self.live.input.lock().unwrap().push_str(&delta);
+                self.live.appended.notify_one();
+            }
+            _ => {}
         }
     }
 }
 
-struct ObservedProtocol(Arc<AtomicUsize>);
-
-impl Protocol for ObservedProtocol {
-    fn kind(&self) -> &str {
-        "observed"
-    }
-
-    fn description(&self) -> &str {
-        "OpenAI Chat with an SSE intake counter"
-    }
-
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        OpenAiChatProtocol.encode(req)
-    }
-
-    fn decoder(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        _: Option<ReasoningEffort>,
-    ) -> Box<dyn Decoder> {
-        Box::new(ObservedDecoder {
-            decoder: OpenAiChatDecoder::new(session, message),
-            frames: self.0.clone(),
-        })
-    }
-}
-
-struct ObservedDecoder {
-    decoder: OpenAiChatDecoder,
-    frames: Arc<AtomicUsize>,
-}
-
-impl Decoder for ObservedDecoder {
-    fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
-        let result = self.decoder.push(data);
-        self.frames.fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
-    fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
-        self.decoder.finish()
-    }
-}
-
 #[tokio::test]
-async fn http_stream_backpressures_through_round_and_write_queue() {
+async fn http_tool_input_streams_while_its_durable_batch_waits_for_sqlite() {
     let dir = crate::support::TestDir::new("http-backpressure");
     let db = dir.path().join("turn.db");
     let store =
         SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_secs(10))
             .await
             .unwrap();
-
-    // Use the production 1 MiB budget. In the first round one oversized event
+    // Use the production 1 MiB budget. In the first round one oversized decoded batch
     // claims all of it, with the peer silent until released. In the second
-    // round only one normal event fits, with one additional frame of lookahead.
+    // round only one normal batch fits, with one additional batch of lookahead.
     for oversized in [true, false] {
         timeout(
             Duration::from_secs(15),
@@ -120,7 +92,13 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         .map(|index| {
             let head = if index == 0 { "{\"text\":\"" } else { "" };
             let tail = if index == 7 { "\"}" } else { "" };
-            let bytes = if oversized && index == 0 { 1100 } else { 600 } * 1024;
+            // Keep the wire frame under the limit while the decoded batch,
+            // including its event storage, claims the full queue budget.
+            let bytes = if oversized && index == 0 {
+                1024 * 1024 - 256
+            } else {
+                600 * 1024
+            };
             format!("{head}{index}{}{tail}", "x".repeat(bytes))
         })
         .collect();
@@ -166,20 +144,17 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         socket.write_all(head.as_bytes()).await.unwrap();
         socket.write_all(first.as_bytes()).await.unwrap();
         begin_burst.await.unwrap();
-        if oversized {
-            socket.write_all(frames.remove(0).as_bytes()).await.unwrap();
-            resume_peer.await.unwrap();
-        }
+        socket.write_all(frames.remove(0).as_bytes()).await.unwrap();
+        resume_peer.await.unwrap();
         for frame in frames {
             socket.write_all(frame.as_bytes()).await.unwrap();
         }
         socket.write_all(final_frames.as_bytes()).await.unwrap();
     });
 
-    let frames_read = Arc::new(AtomicUsize::new(0));
     let provider = HttpProvider::new(
         "observed",
-        Arc::new(ObservedProtocol(frames_read.clone())),
+        Arc::new(OpenAiChatProtocol),
         &url,
         None,
         ["m".into()],
@@ -189,8 +164,7 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
     let session = SessionId::new();
     let message = MessageId::new();
     let model = ModelRef::new("observed/m");
-    // A second SQLite connection blocks the head append while the write
-    // timeout is still open. The round waits for durable ToolInputStart.
+    // The second writer holds SQLite's write lock throughout live streaming.
     let mut writer =
         sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db))
             .await
@@ -200,7 +174,7 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         .await
         .unwrap();
     let stream = provider
-        .stream(
+        .stream_batches(
             CompletionRequest {
                 model: model.clone(),
                 system: None,
@@ -216,13 +190,13 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         )
         .await
         .unwrap();
-    let live_input = Arc::new(std::sync::Mutex::new(String::new()));
+    let live = Arc::new(Live::default());
     let emitter = StoreEmit {
         store: store.clone(),
-        live_input: live_input.clone(),
+        live: live.clone(),
     };
     let collecting = tokio::spawn(async move {
-        round::collect(
+        round::collect_batches(
             &emitter,
             None,
             session,
@@ -234,30 +208,16 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         )
         .await
     });
-    timeout(Duration::from_secs(5), async {
-        while store.write_queue_metrics().unwrap().depth != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the durable tool start should be queued");
+    live.started.notified().await;
     burst.send(()).unwrap();
-    let expected_intake = if oversized { 2 } else { 3 };
-    timeout(Duration::from_secs(5), async {
-        while frames_read.load(Ordering::Relaxed) < expected_intake {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("provider intake should reach its byte budget");
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(frames_read.load(Ordering::Relaxed), expected_intake);
-    assert!(!collecting.is_finished());
-    assert_eq!(store.write_queue_metrics().unwrap().depth, 1);
+    live.appended.notified().await;
+    assert!(!live.input.lock().unwrap().is_empty());
+    assert!(store.replay(session).await.unwrap().is_empty());
 
-    if oversized {
-        resume.send(()).unwrap();
-    }
+    resume.send(()).unwrap();
+    live.committing.notified().await;
+    assert!(!collecting.is_finished());
+    assert!(store.replay(session).await.unwrap().is_empty());
     sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
     let result = collecting
         .await
@@ -272,10 +232,9 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         "the completed call preserved every input fragment"
     );
     assert!(
-        *live_input.lock().unwrap() == expected_input,
+        *live.input.lock().unwrap() == expected_input,
         "the round published every input fragment"
     );
-    assert_eq!(frames_read.load(Ordering::Relaxed), 11);
     let events = store.replay(session).await.unwrap();
     assert_eq!(
         events

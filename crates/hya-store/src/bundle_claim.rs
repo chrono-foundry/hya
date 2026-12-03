@@ -7,6 +7,7 @@
 use hya_proto::{OwnerRunId, now_millis};
 use sqlx::Row;
 
+use crate::durable_write::MutationKind;
 use crate::{SessionStore, StoreError, StoreTransaction};
 
 /// Active or recovered bundle-scoped lease/claim.
@@ -109,13 +110,32 @@ impl SessionStore {
         metadata: Option<&serde_json::Value>,
         now_ms: i64,
     ) -> Result<BundleClaim, StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        let claim = Self::acquire_bundle_claim_in_tx_at(
-            &mut tx, bundle, claim_key, owner, ttl_ms, metadata, now_ms,
+        let bytes = bundle.len()
+            + claim_key.len()
+            + owner.len()
+            + metadata.map_or(0, |value| value.to_string().len());
+        self.mutate(
+            MutationKind::BundleClaim,
+            bytes,
+            (
+                bundle.to_owned(),
+                claim_key.to_owned(),
+                owner.to_owned(),
+                metadata.cloned(),
+            ),
+            move |(bundle, claim_key, owner, metadata), conn| {
+                Box::pin(Self::acquire_bundle_claim_on(
+                    conn,
+                    bundle,
+                    claim_key,
+                    owner,
+                    ttl_ms,
+                    metadata.as_ref(),
+                    now_ms,
+                ))
+            },
         )
-        .await?;
-        tx.commit().await?;
-        Ok(claim)
+        .await
     }
 
     /// Atomically acquire a lease inside an open [`StoreTransaction`].
@@ -125,6 +145,18 @@ impl SessionStore {
     /// [`StoreError::BundleClaimData`] for invalid inputs, or SQLite errors.
     pub async fn acquire_bundle_claim_in_tx_at(
         tx: &mut StoreTransaction<'_>,
+        bundle: &str,
+        claim_key: &str,
+        owner: &str,
+        ttl_ms: Option<u64>,
+        metadata: Option<&serde_json::Value>,
+        now_ms: i64,
+    ) -> Result<BundleClaim, StoreError> {
+        Self::acquire_bundle_claim_on(tx, bundle, claim_key, owner, ttl_ms, metadata, now_ms).await
+    }
+
+    pub(super) async fn acquire_bundle_claim_on(
+        conn: &mut sqlx::SqliteConnection,
         bundle: &str,
         claim_key: &str,
         owner: &str,
@@ -163,7 +195,7 @@ impl SessionStore {
         .bind(now_ms)
         .bind(now_ms)
         .bind(now_ms)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
 
         match row {
@@ -200,11 +232,38 @@ impl SessionStore {
         metadata: Option<&serde_json::Value>,
         now_ms: i64,
     ) -> Result<BundleClaim, StoreError> {
+        let bytes = claim.bundle.len()
+            + claim.claim_key.len()
+            + claim.owner.len()
+            + metadata.map_or(0, |value| value.to_string().len());
+        self.mutate(
+            MutationKind::BundleClaim,
+            bytes,
+            (claim.clone(), metadata.cloned()),
+            move |(claim, metadata), conn| {
+                Box::pin(Self::renew_bundle_claim_on(
+                    conn,
+                    claim,
+                    ttl_ms,
+                    metadata.as_ref(),
+                    now_ms,
+                ))
+            },
+        )
+        .await
+    }
+
+    async fn renew_bundle_claim_on(
+        conn: &mut sqlx::SqliteConnection,
+        claim: &BundleClaim,
+        ttl_ms: Option<u64>,
+        metadata: Option<&serde_json::Value>,
+        now_ms: i64,
+    ) -> Result<BundleClaim, StoreError> {
         validate_claim_args(&claim.bundle, &claim.claim_key, &claim.owner)?;
         let epoch = epoch_to_i64(claim.epoch)?;
         let expires_at = compute_expires_at(now_ms, ttl_ms);
         let metadata_json = metadata.map(serde_json::to_string).transpose()?;
-        let mut tx = self.begin_transaction().await?;
         let row = sqlx::query(
             "UPDATE bundle_claim SET \
                  expires_at = ?, \
@@ -223,7 +282,7 @@ impl SessionStore {
         .bind(&claim.owner)
         .bind(epoch)
         .bind(now_ms)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(conn)
         .await?;
         let Some(row) = row else {
             return Err(StoreError::StaleBundleClaim {
@@ -231,9 +290,7 @@ impl SessionStore {
                 claim_key: claim.claim_key.clone(),
             });
         };
-        let renewed = decode_claim(row)?;
-        tx.commit().await?;
-        Ok(renewed)
+        decode_claim(row)
     }
 
     /// Release a lease matching `claim`'s exact `(bundle, claim_key, owner, epoch)`.
@@ -256,10 +313,14 @@ impl SessionStore {
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        Self::release_bundle_claim_in_tx_at(&mut tx, claim, now_ms).await?;
-        tx.commit().await?;
-        Ok(())
+        let bytes = claim.bundle.len() + claim.claim_key.len() + claim.owner.len();
+        self.mutate(
+            MutationKind::BundleClaim,
+            bytes,
+            claim.clone(),
+            move |claim, conn| Box::pin(Self::release_bundle_claim_on(conn, claim, now_ms)),
+        )
+        .await
     }
 
     /// Release a lease inside an open [`StoreTransaction`].
@@ -268,6 +329,14 @@ impl SessionStore {
     /// Returns [`StoreError::StaleBundleClaim`] when fenced out, or SQLite errors.
     pub async fn release_bundle_claim_in_tx_at(
         tx: &mut StoreTransaction<'_>,
+        claim: &BundleClaim,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        Self::release_bundle_claim_on(tx, claim, now_ms).await
+    }
+
+    pub(super) async fn release_bundle_claim_on(
+        conn: &mut sqlx::SqliteConnection,
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
@@ -282,7 +351,7 @@ impl SessionStore {
         .bind(&claim.claim_key)
         .bind(&claim.owner)
         .bind(epoch)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
         if updated.rows_affected() == 1 {
             return Ok(());
@@ -295,7 +364,7 @@ impl SessionStore {
         .bind(&claim.claim_key)
         .bind(&claim.owner)
         .bind(epoch)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
         if state.as_deref() == Some("released") {
             return Ok(());
@@ -331,33 +400,41 @@ impl SessionStore {
                 "bundle identifier must not be empty".to_string(),
             ));
         }
-        let mut tx = self.begin_transaction().await?;
-        let res = match bundle {
-            Some(bundle) => {
-                sqlx::query(
-                    "UPDATE bundle_claim SET state = 'released', updated_at = ? \
+        self.mutate(
+            MutationKind::BundleClaim,
+            bundle.map_or(0, str::len),
+            bundle.map(str::to_owned),
+            move |bundle, conn| {
+                Box::pin(async move {
+                    let res = match bundle.as_deref() {
+                        Some(bundle) => {
+                            sqlx::query(
+                                "UPDATE bundle_claim SET state = 'released', updated_at = ? \
                      WHERE bundle = ? AND state = 'active' \
                        AND expires_at IS NOT NULL AND expires_at <= ?",
-                )
-                .bind(now_ms)
-                .bind(bundle)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "UPDATE bundle_claim SET state = 'released', updated_at = ? \
+                            )
+                            .bind(now_ms)
+                            .bind(bundle)
+                            .bind(now_ms)
+                            .execute(conn)
+                            .await?
+                        }
+                        None => {
+                            sqlx::query(
+                                "UPDATE bundle_claim SET state = 'released', updated_at = ? \
                      WHERE state = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
-                )
-                .bind(now_ms)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?
-            }
-        };
-        tx.commit().await?;
-        Ok(res.rows_affected())
+                            )
+                            .bind(now_ms)
+                            .bind(now_ms)
+                            .execute(conn)
+                            .await?
+                        }
+                    };
+                    Ok(res.rows_affected())
+                })
+            },
+        )
+        .await
     }
 
     /// Take over an active claim under runtime ownership (startup crash recovery),
@@ -376,20 +453,33 @@ impl SessionStore {
         ttl_ms: Option<u64>,
         metadata: Option<&serde_json::Value>,
     ) -> Result<(BundleClaim, u64), StoreError> {
-        self.require_runtime_owner(owner_run_id)?;
-        let mut tx = self.begin_transaction().await?;
-        let res = Self::takeover_bundle_claim_in_tx_at(
-            &mut tx,
-            bundle,
-            claim_key,
-            new_owner,
-            ttl_ms,
-            metadata,
-            now_millis(),
+        let bytes = bundle.len()
+            + claim_key.len()
+            + new_owner.len()
+            + metadata.map_or(0, |value| value.to_string().len());
+        self.mutate_owned(
+            owner_run_id,
+            MutationKind::BundleClaim,
+            bytes,
+            (
+                bundle.to_owned(),
+                claim_key.to_owned(),
+                new_owner.to_owned(),
+                metadata.cloned(),
+            ),
+            move |(bundle, claim_key, new_owner, metadata), conn| {
+                Box::pin(Self::takeover_bundle_claim_on(
+                    conn,
+                    bundle,
+                    claim_key,
+                    new_owner,
+                    ttl_ms,
+                    metadata.as_ref(),
+                    now_millis(),
+                ))
+            },
         )
-        .await?;
-        tx.commit().await?;
-        Ok(res)
+        .await
     }
 
     /// Take over an active claim inside an open [`StoreTransaction`] (caller must hold runtime ownership).
@@ -399,6 +489,19 @@ impl SessionStore {
     /// [`StoreError::BundleClaimData`] for invalid inputs, or SQLite errors.
     pub async fn takeover_bundle_claim_in_tx_at(
         tx: &mut StoreTransaction<'_>,
+        bundle: &str,
+        claim_key: &str,
+        new_owner: &str,
+        ttl_ms: Option<u64>,
+        metadata: Option<&serde_json::Value>,
+        now_ms: i64,
+    ) -> Result<(BundleClaim, u64), StoreError> {
+        Self::takeover_bundle_claim_on(tx, bundle, claim_key, new_owner, ttl_ms, metadata, now_ms)
+            .await
+    }
+
+    async fn takeover_bundle_claim_on(
+        conn: &mut sqlx::SqliteConnection,
         bundle: &str,
         claim_key: &str,
         new_owner: &str,
@@ -426,7 +529,7 @@ impl SessionStore {
         .bind(now_ms)
         .bind(bundle)
         .bind(claim_key)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(conn)
         .await?;
         let Some(row) = row else {
             return Err(StoreError::BundleClaimUnavailable {
@@ -489,20 +592,27 @@ impl SessionStore {
         claim: &BundleClaim,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        Self::fence_bundle_claim_on(tx, claim, now_ms).await
+    }
+
+    pub(super) async fn fence_bundle_claim_on(
+        conn: &mut sqlx::SqliteConnection,
+        claim: &BundleClaim,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         validate_claim_args(&claim.bundle, &claim.claim_key, &claim.owner)?;
         let epoch = epoch_to_i64(claim.epoch)?;
-        let current = sqlx::query(
-            "UPDATE bundle_claim SET state = state \
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM bundle_claim \
              WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ? \
-               AND state = 'active' AND (expires_at IS NULL OR expires_at > ?) \
-             RETURNING claim_key",
+               AND state = 'active' AND (expires_at IS NULL OR expires_at > ?)",
         )
         .bind(&claim.bundle)
         .bind(&claim.claim_key)
         .bind(&claim.owner)
         .bind(epoch)
         .bind(now_ms)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *conn)
         .await?;
         if current.is_some() {
             Ok(())

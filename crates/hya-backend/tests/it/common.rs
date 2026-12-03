@@ -82,32 +82,50 @@ pub fn assert_success(label: &str, output: &Output) {
 /// fsyncs, which can outlast the 5s open bound (ADR-0036) on a busy disk:
 /// serve then fails and exec runs in memory, persisting nothing.
 pub fn create_db(db: &Path) -> TestResult {
+    use sqlx::{ConnectOptions as _, Connection as _};
     let path = db.to_string_lossy().into_owned();
     // On its own thread, so callers inside a tokio runtime can use it too.
     std::thread::spawn(move || -> Result<(), String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| err.to_string())?;
-        let store = runtime.block_on(hya_store::SessionStore::connect(&path));
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| err.to_string())
+        };
+        let store = runtime()?.block_on(hya_store::SessionStore::connect(&path));
+        // Dropping the runtime ends the store's tasks; their connections then
+        // close concurrently. The last close checkpoints under a database lock
+        // and removes the WAL, and the next open must not wait on it, so close
+        // one more connection on its own until one is last.
         drop(store.map_err(|err| format!("create {path}: {err}"))?);
-        // The store's writer task holds the last pool handle, so dropping the
-        // runtime closes the connection.
-        drop(runtime);
-        Ok(())
+        runtime()?.block_on(async {
+            let wal = PathBuf::from(format!("{path}-wal"));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while wal.exists() {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for {path} to close"));
+                }
+                let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(Duration::from_secs(60))
+                    .connect()
+                    .await
+                    .map_err(|err| format!("reopen {path}: {err}"))?;
+                // Only a connection that has read through the WAL removes it on close.
+                sqlx::query("SELECT count(*) FROM sqlite_schema")
+                    .fetch_one(&mut conn)
+                    .await
+                    .map_err(|err| format!("read {path}: {err}"))?;
+                conn.close()
+                    .await
+                    .map_err(|err| format!("close {path}: {err}"))?;
+            }
+            Ok(())
+        })
     })
     .join()
     .map_err(|_| "database creation panicked")??;
-    // The last close checkpoints under a database lock and then removes the
-    // WAL; the next open must not wait on it.
-    let mut wal = db.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal = PathBuf::from(wal);
-    wait_until(
-        "the created database to close",
-        Duration::from_secs(60),
-        || !wal.exists(),
-    )
+    Ok(())
 }
 
 /// A database command that falls back to memory (ADR-0036) still exits 0, so
