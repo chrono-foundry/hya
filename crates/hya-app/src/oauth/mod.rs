@@ -17,13 +17,24 @@ use crate::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
 use crate::config;
 
 pub use ensure::{
-    ensure_access_token, ensure_access_token_in, force_refresh_access_token,
+    OAuthStatus, ensure_access_token, ensure_access_token_in, force_refresh_access_token,
     force_refresh_access_token_in, oauth_status_in,
 };
 pub(crate) use ensure::{ensure_access_token_cached, force_refresh_access_token_cached};
 pub use models_catalog::fetch_oauth_models;
 
 pub use hya_provider::OAuthError;
+
+/// Unverified JWT payload claims, for reading non-secret facts out of a token.
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// Options for `oauth login`.
 #[derive(Debug, Clone)]

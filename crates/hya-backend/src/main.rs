@@ -1303,7 +1303,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             let (label, caps) = match &command {
                 auth_cmd::AuthCommand::Login { .. } => ("hya auth login", FlagCaps::BUNDLES_AND_DB),
                 auth_cmd::AuthCommand::Logout { .. } => ("hya auth logout", FlagCaps::DB_ONLY),
-                auth_cmd::AuthCommand::Status { .. } => ("hya auth status", FlagCaps::NONE),
+                auth_cmd::AuthCommand::List { .. } => ("hya auth list", FlagCaps::NONE),
             };
             validate_flag_caps(&cli, label, caps)?;
             let db = absolute_db(resolve_default_db(cli.db.as_deref()));

@@ -21,15 +21,23 @@ pub(super) fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthErro
     Ok(Arc::clone(CLIENT.get_or_init(|| built)))
 }
 
-/// Non-secret status line for `oauth status`.
+/// Non-secret facts about one saved credential, for `hya auth list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthStatus {
+    /// Provider id the credential is saved under.
     pub provider: String,
+    /// `api` or `oauth`.
     pub kind: String,
+    /// OAuth type, for OAuth credentials.
     pub oauth_type: Option<String>,
+    /// RFC 3339 access-token expiry, for OAuth credentials.
     pub expires_at: Option<String>,
+    /// Whether the access token has expired.
     pub expired: bool,
+    /// Account id the flow saved, for OAuth credentials.
     pub account_id: Option<String>,
+    /// `email` claim of the saved ID token, when there is one.
+    pub email: Option<String>,
 }
 
 /// Ensure a valid access token for `provider` in the user data directory,
@@ -282,9 +290,15 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
                 expires_at: None,
                 expired: false,
                 account_id: None,
+                email: None,
             }),
             AuthCredential::OAuth(oauth) => {
                 let expired = is_expired(&oauth.expires_at, Duration::from_secs(0)).unwrap_or(true);
+                let email = oauth
+                    .id_token
+                    .as_deref()
+                    .and_then(super::decode_jwt_payload)
+                    .and_then(|claims| Some(claims.get("email")?.as_str()?.to_owned()));
                 out.push(OAuthStatus {
                     provider: p,
                     kind: "oauth".into(),
@@ -292,6 +306,7 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
                     expires_at: Some(oauth.expires_at),
                     expired,
                     account_id: oauth.account_id,
+                    email,
                 });
             }
         }
@@ -513,7 +528,7 @@ mod tests {
                 refresh_token: "r".into(),
                 expires_at: expires.clone(),
                 account_id: None,
-                id_token: None,
+                id_token: Some("e30.eyJlbWFpbCI6Im1lQGV4YW1wbGUuY29tIn0.sig".into()),
             }),
         )
         .unwrap();
@@ -522,6 +537,7 @@ mod tests {
         let grok = statuses.iter().find(|s| s.provider == "grok").unwrap();
         assert_eq!(grok.kind, "oauth");
         assert_eq!(grok.oauth_type.as_deref(), Some("grok-build"));
+        assert_eq!(grok.email.as_deref(), Some("me@example.com"));
         assert!(!grok.expired);
     }
 

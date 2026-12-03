@@ -40,11 +40,16 @@ hya auth login chatgpt --oauth chatgpt-plan
 # xAI SuperGrok / Grok Build
 hya auth login grok --oauth grok-build
 
-# Check login status anytime
-hya auth status
+# See each provider, its credential, and the signed-in account
+hya auth list
+
+# Log out one provider id
+hya auth logout grok
 ```
 
 Add `--browser` if you want Hya to open the login URL in your default browser automatically.
+
+Each provider id holds one credential. To use two accounts of the same service, sign in under two provider ids, for example `hya auth login grok-work --oauth grok-build`.
 
 ---
 
