@@ -198,9 +198,9 @@ fn count_wal_write_locks(trace: &[VfsEvent]) -> usize {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn session_store_does_not_retire_connection_after_max_lifetime_or_idle() {
+async fn idle_reader_retires_without_checkpointing_and_writer_stays_open() {
     let _gate = clock_gate().write().await;
-    let case = FaultCase::new("no-max-lifetime-retire");
+    let case = FaultCase::new("idle-reader-retire");
     let db = case.db_path("hya.db");
     let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
     let session = SessionId::new();
@@ -218,11 +218,11 @@ async fn session_store_does_not_retire_connection_after_max_lifetime_or_idle() {
     let ro = SessionStore::connect_read_only(db.to_str().unwrap())
         .await
         .unwrap();
-    let _ = ro.session_exists(session).await.unwrap();
 
     let mut tx0 = store.begin_transaction().await.unwrap();
-    advance_monotonic_secs(1830);
+    tokio::time::sleep(Duration::from_millis(15)).await;
     case.policy.take_trace();
+    advance_monotonic_secs(1830);
 
     hya_store::append_event_in_transaction(
         &mut tx0,
@@ -250,31 +250,30 @@ async fn session_store_does_not_retire_connection_after_max_lifetime_or_idle() {
     tokio::time::sleep(Duration::from_millis(15)).await;
 
     let trace = case.policy.take_trace();
-    let closed = trace
+    let closes = trace
         .iter()
-        .any(|e| e.kind == FileKind::MainDb && e.op == "xClose");
+        .filter(|e| e.kind == FileKind::MainDb && e.op == "xClose")
+        .count();
     let locked_excl = trace.iter().any(|e| {
         e.kind == FileKind::MainDb && e.op == "xLock" && e.arg == i64::from(SQLITE_LOCK_EXCLUSIVE)
     });
     let hit_busy = trace
         .iter()
         .any(|e| e.kind == FileKind::MainDb && e.op == "xLock" && e.rc == SQLITE_BUSY);
+    assert_eq!(
+        closes, 1,
+        "exactly the idle reader should retire: {trace:?}"
+    );
     assert!(
-        !closed && !locked_excl && !hit_busy,
-        "unexpected WAL close/retirement after 1830s jump: {trace:?}"
+        !locked_excl
+            && !hit_busy
+            && !trace
+                .iter()
+                .any(|e| e.kind == FileKind::Wal && e.op == "xDelete"),
+        "retiring the reader must leave WAL maintenance to the writer: {trace:?}"
     );
 
-    case.policy.take_trace();
-    let _ = ro.session_exists(session).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    let trace_ro = case.policy.take_trace();
-    assert!(
-        !trace_ro
-            .iter()
-            .any(|e| (e.kind == FileKind::MainDb && e.op == "xClose")
-                || (e.kind == FileKind::Wal && e.op == "xDelete")),
-        "read-only pool retired a connection: {trace_ro:?}"
-    );
+    assert!(ro.session_exists(session).await.unwrap());
 }
 
 #[tokio::test]

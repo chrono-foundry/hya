@@ -289,3 +289,66 @@ async fn database_uri_rejection_lexical_validation_and_literal_punctuation() {
     let reader = SessionStore::connect_read_only(path).await.unwrap();
     assert_eq!(reader.replay(session).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn warm_read_only_projection_observes_another_process() {
+    const DB: &str = "HYA_TEST_READ_ONLY_PROJECTION_DB";
+    const SESSION: &str = "HYA_TEST_READ_ONLY_PROJECTION_SESSION";
+    let append_title = |session| Event::SessionTitled {
+        session,
+        title: "external commit".into(),
+    };
+    if let Ok(db) = std::env::var(DB) {
+        let session = std::env::var(SESSION).unwrap().parse().unwrap();
+        let writer = SessionStore::connect_runtime(&db).await.unwrap();
+        writer.claim_runtime_owner(OwnerRunId::new()).unwrap();
+        writer
+            .append_event(session, &append_title(session))
+            .await
+            .unwrap();
+        return;
+    }
+
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    let session = SessionId::new();
+    let seed = SessionStore::connect(&db).await.unwrap();
+    let (initial_seq, _) = seed
+        .append_event(
+            session,
+            &Event::SessionArchived {
+                session,
+                archived: 1.into(),
+            },
+        )
+        .await
+        .unwrap();
+    drop(seed);
+    let reader = SessionStore::connect_read_only(&db).await.unwrap();
+    assert_eq!(
+        reader
+            .read_projection_shared(session)
+            .await
+            .unwrap()
+            .last_seq,
+        initial_seq.0
+    );
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime_connect::warm_read_only_projection_observes_another_process",
+        ])
+        .env(DB, &db)
+        .env(SESSION, session.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    let projection = reader.read_projection_shared(session).await.unwrap();
+    assert_eq!(projection.last_seq, initial_seq.0 + 1);
+    assert_eq!(projection.session.title.as_deref(), Some("external commit"));
+}

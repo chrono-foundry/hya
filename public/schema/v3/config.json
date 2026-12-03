@@ -182,6 +182,15 @@
       ],
       "description": "Context-window settings (`context:` block)."
     },
+    "projection_cache_budget_bytes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 1,
+      "description": "Estimated in-process projection cache budget in bytes (default 1610612736)."
+    },
     "admission": {
       "$ref": "#/$defs/AdmissionFile",
       "description": "Process-wide stream, step, and leaf tool admission."

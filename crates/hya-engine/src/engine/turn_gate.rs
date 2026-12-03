@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use hya_proto::{FinishCause, MessageId, SessionId};
 use hya_runtime_abi::TurnStart;
+use hya_store::{ProjectionPinGuard, SessionStore};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -69,14 +70,23 @@ struct GateState {
 }
 
 /// Per-engine registry of the one active turn per session.
-#[derive(Default)]
 pub(crate) struct TurnGate {
     state: Mutex<GateState>,
+    store: SessionStore,
     next_id: AtomicU64,
     released: Notify,
 }
 
 impl TurnGate {
+    pub(crate) fn new(store: SessionStore) -> Self {
+        Self {
+            state: Mutex::default(),
+            store,
+            next_id: AtomicU64::default(),
+            released: Notify::new(),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
         match self.state.lock() {
             Ok(guard) => guard,
@@ -98,6 +108,13 @@ impl TurnGate {
         if state.active.contains_key(&session) {
             return Err(CoreError::TurnAlreadyActive { session });
         }
+        if self.store.projection_cache_under_pressure() {
+            return Err(hya_tool::ToolError::Overloaded(
+                "pinned projections reached the cache memory high-water mark".into(),
+            )
+            .into());
+        }
+        let projection_pin = self.store.pin_projection(session);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         state.active.insert(
             session,
@@ -116,6 +133,7 @@ impl TurnGate {
             gate: Arc::clone(self),
             session,
             id,
+            _projection_pin: projection_pin,
         })
     }
 
@@ -377,6 +395,7 @@ pub struct TurnLease {
     gate: Arc<TurnGate>,
     session: SessionId,
     id: u64,
+    _projection_pin: ProjectionPinGuard,
 }
 
 impl TurnLease {
@@ -552,13 +571,52 @@ impl SessionEngine {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn turn_admission_reopens_when_projection_pin_is_released() {
+        use hya_proto::Event;
+        use std::num::NonZeroUsize;
+
+        let store = SessionStore::connect_memory()
+            .await
+            .expect("store")
+            .with_projection_cache_budget(NonZeroUsize::new(4096).expect("budget"));
+        let gate = Arc::new(TurnGate::new(store.clone()));
+        let active = SessionId::new();
+        let next = SessionId::new();
+        let lease = gate.try_acquire(active).expect("first turn");
+        store
+            .append_event(
+                active,
+                &Event::SessionTitled {
+                    session: active,
+                    title: "x".repeat(8192),
+                },
+            )
+            .await
+            .expect("append title");
+        store
+            .read_projection_shared(active)
+            .await
+            .expect("fold oversized active session");
+
+        assert!(matches!(
+            gate.try_acquire(next),
+            Err(CoreError::Tool(error)) if matches!(&*error, hya_tool::ToolError::Overloaded(_))
+        ));
+        assert!(store.projection_cache_bytes() <= 4096);
+        drop(lease);
+        assert!(gate.try_acquire(next).is_ok());
+    }
+
     /// C3: When `cancel()` or `begin_drain()` records a cause under the gate
     /// lock and drops the lock before signalling the old token, a concurrent
     /// `bind_cancel` that wins the lock in between MUST still observe the
     /// recorded cause / drain and return an already-cancelled token.
-    #[test]
-    fn bind_cancel_honors_recorded_cause_and_drain_before_old_token_fires() {
-        let gate = Arc::new(TurnGate::default());
+    #[tokio::test]
+    async fn bind_cancel_honors_recorded_cause_and_drain_before_old_token_fires() {
+        let gate = Arc::new(TurnGate::new(
+            SessionStore::connect_memory().await.expect("store"),
+        ));
         let session = SessionId::new();
         let lease = gate.try_acquire(session).expect("acquire");
 

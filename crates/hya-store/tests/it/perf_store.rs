@@ -449,10 +449,12 @@ async fn perf_projection_cache() {
             let reads = (s * passes) as f64;
             let elapsed = started.elapsed().as_secs_f64();
             let c = phase::counters();
+            let misses = c[phase::CACHE_MISS] - c0[phase::CACHE_MISS];
+            let cache_bytes = store.projection_cache_bytes();
             println!(
-                "E3 s={s} rep={rep} reads={reads} us_per_read={:.1} miss_rate={:.3} rows_per_read={:.1} row_bytes_per_read={:.0} snapshot_bytes_per_read={:.0} rss_mb={}->{} {}",
+                "E3 s={s} rep={rep} reads={reads} us_per_read={:.1} misses={misses} miss_rate={:.3} rows_per_read={:.1} row_bytes_per_read={:.0} snapshot_bytes_per_read={:.0} cache_bytes={cache_bytes} rss_mb={}->{} {}",
                 elapsed / reads * 1e6,
-                (c[phase::CACHE_MISS] - c0[phase::CACHE_MISS]) as f64 / reads,
+                misses as f64 / reads,
                 (c[phase::ROWS] - c0[phase::ROWS]) as f64 / reads,
                 (c[phase::ROW_BYTES] - c0[phase::ROW_BYTES]) as f64 / reads,
                 (c[phase::SNAPSHOT_BYTES] - c0[phase::SNAPSHOT_BYTES]) as f64 / reads,
@@ -460,6 +462,13 @@ async fn perf_projection_cache() {
                 rss_mb(),
                 phase_delta(&p0, &phase::snapshot()),
             );
+            assert!(cache_bytes <= hya_store::DEFAULT_PROJECTION_CACHE_BYTES);
+            if logs.is_none() && s == 1_000 {
+                assert_eq!(
+                    misses, 0,
+                    "the default budget fits the 1,000-session fixture"
+                );
+            }
             drop(store);
         }
     }

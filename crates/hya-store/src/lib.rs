@@ -24,6 +24,7 @@ mod permission;
 mod preferences;
 mod project;
 mod projection_cache;
+mod projection_size;
 mod recovery;
 mod runtime_owner;
 mod wal;
@@ -54,6 +55,9 @@ pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
 pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
 pub use project::{Project, ProjectSummary, normalize_project_path};
+pub use projection_cache::{DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard};
+#[doc(hidden)]
+pub use projection_size::{ProjectionHeapDelta, measure_projection_reducer};
 pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_terminal_events};
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use write_queue::{
@@ -77,6 +81,7 @@ pub struct SessionStore {
     runtime_owner: Arc<RuntimeOwnerState>,
     projections: Arc<ProjectionCache>,
     read_only: bool,
+    project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
     exit_reported: Arc<std::sync::atomic::AtomicBool>,
     /// In-memory stores only: an idle connection that keeps the database
@@ -119,6 +124,31 @@ tokio::task_local! {
 }
 
 impl SessionStore {
+    /// Configure the estimated projection heap budget before starting runtime work.
+    /// All clones of this store share the budget.
+    #[must_use]
+    pub fn with_projection_cache_budget(self, bytes: std::num::NonZeroUsize) -> Self {
+        self.projections.set_budget(bytes.get());
+        self
+    }
+
+    /// Pin a session's projection for the lifetime of a turn or background operation.
+    pub fn pin_projection(&self, session: SessionId) -> ProjectionPinGuard {
+        self.projections.pin(session)
+    }
+
+    /// Whether pinned projection demand has reached the admission high-water mark.
+    #[must_use]
+    pub fn projection_cache_under_pressure(&self) -> bool {
+        self.projections.under_pressure()
+    }
+
+    /// Estimated cached projection bytes, including pending spills and retired shared versions.
+    #[must_use]
+    pub fn projection_cache_bytes(&self) -> usize {
+        self.projections.bytes()
+    }
+
     /// Run reads on the reserved pool for an interactive request.
     pub async fn with_interactive_reads<T>(
         &self,
@@ -187,6 +217,7 @@ impl SessionStore {
         Ok(StoreTransaction {
             tx,
             committed_events: Vec::new(),
+            raw_sql: false,
             guard,
             _marker: std::marker::PhantomData,
         })
@@ -416,18 +447,21 @@ impl SessionStore {
         {
             return Ok(true);
         }
-        let pool = match self.read_pool_checked() {
-            Ok(pool) => pool,
-            Err(StoreError::StoreDegraded { .. }) if cached_exists() => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM event_log WHERE session_id = ? LIMIT 1)",
-        )
-        .bind(session.storage_key())
-        .fetch_one(pool)
-        .await?;
-        Ok(exists != 0)
+        let result = self
+            .run_read_bounded("session_exists", async |conn| {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM event_log WHERE session_id = ? LIMIT 1)",
+                )
+                .bind(session.storage_key())
+                .fetch_one(conn)
+                .await?;
+                Ok(exists != 0)
+            })
+            .await;
+        match result {
+            Err(StoreError::StoreDegraded { .. }) if cached_exists() => Ok(true),
+            result => result,
+        }
     }
 
     /// Return direct child session ids of `parent` in creation order, using the
@@ -571,6 +605,7 @@ impl SessionStore {
                 "pending_resume",
                 "projection_snapshot",
                 "file_blob",
+                "session_file_change",
             ] {
                 sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                     .bind(tree_key.as_slice())
@@ -587,8 +622,10 @@ impl SessionStore {
         .bind(session.storage_key())
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        self.projections.remove_all(sessions.iter().copied());
+        let sessions = tx.commit_inner(sessions).await?;
+        if self.write_queue.is_none() {
+            self.projections.remove_all(sessions.iter().copied());
+        }
         Ok((deleted, sessions))
     }
 
@@ -703,13 +740,13 @@ impl SessionStore {
         &self,
         conn: &mut SqliteConnection,
         session: SessionId,
-        base_override: Option<projection_cache::Base>,
+        base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let reducers = self.projections.reducers();
+        let (reducers, epoch) = self.projections.reducer_generation();
         let signature = reducers.signature();
         let base = match base_override {
-            Some(base) => Some(base),
-            None => match self.projections.get(session) {
+            Some((base, generation)) if generation == epoch => Some(base),
+            _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => {
                     hya_proto::bench::phase::count(hya_proto::bench::phase::CACHE_MISS, 1);
@@ -719,6 +756,7 @@ impl SessionStore {
                             persisted_seq: projection.last_seq,
                             unpersisted: 0,
                             projection: Arc::new(projection),
+                            bytes: None,
                         })
                 }
             },
@@ -726,10 +764,11 @@ impl SessionStore {
         let (persisted_seq, unpersisted) = base
             .as_ref()
             .map_or((0, 0), |base| (base.persisted_seq, base.unpersisted));
+        let bytes = base.as_ref().and_then(|base| base.bytes);
         let prepared =
             projection_cache::fold(conn, session, base.map(|base| base.projection), reducers)
                 .await?;
-        Ok((prepared, persisted_seq, unpersisted))
+        Ok((prepared.with_base_bytes(bytes), persisted_seq, unpersisted))
     }
 
     async fn run_bounded<F, T>(
@@ -786,7 +825,10 @@ impl SessionStore {
     ) -> Result<T, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let result = tokio::time::timeout_at(deadline, async {
-            let mut conn = self.read_pool_checked()?.acquire().await?;
+            let pool = self.read_pool_checked()?;
+            let started = bench::start_read_pool_acquire();
+            let mut conn = pool.acquire().await?;
+            bench::record_read_pool_acquire(started);
             if self.write_queue.is_some() || self.read_only {
                 // Cancelling an async wait does not stop SQLite's worker in
                 // the middle of a long step. Interrupt VM work at the same deadline.
@@ -815,10 +857,10 @@ impl SessionStore {
         &self,
         queue: &write_queue::WriteQueue,
         session: SessionId,
-        base_override: Option<projection_cache::Base>,
+        base_override: Option<(projection_cache::Base, u64)>,
         timeout: Option<Duration>,
     ) -> Result<write_queue::FoldOutcome, StoreError> {
-        let snapshot = queue.begin_fold(session);
+        let snapshot = queue.begin_fold();
         let limit = timeout.unwrap_or_else(|| {
             if snapshot.was_degraded {
                 self.read_timeout.min(queue.write_timeout())
@@ -850,6 +892,27 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError> {
+        loop {
+            let epoch = self.projections.reducers_epoch();
+            let result = self.cached_projection_at_epoch(session, epoch).await;
+            if self.projections.reducers_epoch() == epoch {
+                return result;
+            }
+        }
+    }
+
+    async fn cached_projection_at_epoch(
+        &self,
+        session: SessionId,
+        reducers_epoch: u64,
+    ) -> Result<Arc<Projection>, StoreError> {
+        if let Some(projection) = self
+            .write_queue
+            .as_ref()
+            .and_then(|queue| queue.cached_projection(session))
+        {
+            return Ok(projection);
+        }
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
@@ -857,13 +920,18 @@ impl SessionStore {
                         self.load_prepared_projection(conn, session, None).await
                     })
                     .await?;
-                let (folded, p, u) = self.projections.advance(session, prepared, p, u, &[]);
+                let (folded, p, u, _) = self.projections.advance(
+                    session,
+                    prepared,
+                    p,
+                    u,
+                    std::iter::empty(),
+                    None,
+                    || true,
+                );
                 (folded.projection, p, u, true)
             }
             Some(queue) => {
-                if let Some(projection) = queue.degraded_cached_projection(session) {
-                    return Ok(projection);
-                }
                 let outcome = match self.fold_once_with_queue(queue, session, None, None).await {
                     Ok(cached @ write_queue::FoldOutcome::Cached { .. }) => cached,
                     Ok(write_queue::FoldOutcome::Uncached {
@@ -871,19 +939,20 @@ impl SessionStore {
                         persisted_seq,
                         unpersisted,
                     }) => {
-                        if let Some(projection) = queue.degraded_cached_projection(session) {
-                            return Ok(projection);
-                        }
                         let first_projection = Arc::clone(&folded.projection);
                         match self
                             .fold_once_with_queue(
                                 queue,
                                 session,
-                                Some(projection_cache::Base {
-                                    projection: folded.projection,
-                                    persisted_seq,
-                                    unpersisted,
-                                }),
+                                Some((
+                                    projection_cache::Base {
+                                        projection: folded.projection,
+                                        persisted_seq,
+                                        unpersisted,
+                                        bytes: None,
+                                    },
+                                    reducers_epoch,
+                                )),
                                 Some(self.read_timeout),
                             )
                             .await
@@ -895,7 +964,7 @@ impl SessionStore {
                             Err(error) => return Err(error),
                         }
                     }
-                    Err(error @ StoreError::StoreDegraded { .. }) => {
+                    Err(error) if error.is_storage_fault() => {
                         if let Some(projection) = queue.degraded_cached_projection(session) {
                             return Ok(projection);
                         }
@@ -922,47 +991,57 @@ impl SessionStore {
             }
         };
         let last_seq = projection.last_seq;
-        if allow_snapshot
+        let can_snapshot = allow_snapshot
             && INTERACTIVE_READ.try_with(|()| ()).is_err()
             && !self.read_only
+            && !self
+                .write_queue
+                .as_ref()
+                .is_some_and(write_queue::WriteQueue::wal_needs_truncate);
+        let write_timeout = self
+            .write_queue
+            .as_ref()
+            .map_or(WRITE_TIMEOUT, write_queue::WriteQueue::write_timeout);
+        if can_snapshot {
+            self.projections
+                .spill_pinned(&self.writer_pool, write_timeout)
+                .await;
+        }
+        let pinned_uncached = can_snapshot
             && last_seq > persisted_seq
-            && unpersisted >= self.projections.snapshot_interval()
+            && self.projections.is_pinned_uncached(session);
+        if can_snapshot
+            && last_seq > persisted_seq
+            && (unpersisted >= self.projections.snapshot_interval() || pinned_uncached)
         {
-            let signature = self.projections.reducers().signature();
-            match projection.encode_snapshot_with(&signature) {
-                Ok(payload) => {
-                    let persist_res = if let Some(queue) = &self.write_queue {
-                        if queue.wal_needs_truncate() {
-                            Ok(())
-                        } else {
-                            self.run_bounded(
-                                "persist_snapshot",
-                                true,
-                                queue.persist_snapshot(session, last_seq, payload),
-                            )
-                            .await
+            let persist_res = if let Some(queue) = &self.write_queue {
+                self.run_bounded(
+                    "persist_snapshot",
+                    true,
+                    queue.request_snapshot(session, &projection, reducers_epoch),
+                )
+                .await
+            } else {
+                async {
+                    let reducers = self.projections.reducers();
+                    if self.projections.reducers_epoch() == reducers_epoch {
+                        let payload = projection.encode_snapshot_with(&reducers.signature())?;
+                        let mut conn = self.writer_pool.acquire().await?;
+                        if projection_cache::persist_snapshot(
+                            &mut conn, session, last_seq, &payload,
+                        )
+                        .await?
+                        {
+                            self.projections
+                                .mark_persisted(session, last_seq, reducers_epoch);
                         }
-                    } else {
-                        async {
-                            let mut conn = self.writer_pool.acquire().await?;
-                            if projection_cache::persist_snapshot(
-                                &mut conn, session, last_seq, &payload,
-                            )
-                            .await?
-                            {
-                                self.projections.mark_persisted(session, last_seq);
-                            }
-                            Ok(())
-                        }
-                        .await
-                    };
-                    if let Err(error) = persist_res {
-                        tracing::debug!(%session, "projection snapshot not persisted: {error}");
                     }
+                    Ok(())
                 }
-                Err(error) => {
-                    tracing::debug!(%session, "projection snapshot not encoded: {error}");
-                }
+                .await
+            };
+            if let Err(error) = persist_res {
+                tracing::debug!(%session, "projection snapshot not persisted: {error}");
             }
         }
         Ok(projection)
@@ -981,14 +1060,29 @@ impl SessionStore {
         sessions
     }
 
+    /// Sessions with materialized placement records, without scanning the event log.
+    pub async fn indexed_session_ids(&self) -> Result<Vec<SessionId>, StoreError> {
+        self.run_read_bounded("indexed_session_ids", async |conn| {
+            let keys = sqlx::query_scalar::<_, Vec<u8>>("SELECT id FROM session")
+                .fetch_all(conn)
+                .await?;
+            keys.iter().map(|key| decode_session_key(key)).collect()
+        })
+        .await
+    }
+
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+        let rows = self
+            .run_read_bounded("list_sessions", async |conn| {
+                Ok(sqlx::query(
+                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-        )
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+                )
+                .fetch_all(conn)
+                .await?)
+            })
+            .await?;
         session_infos(rows)
     }
 
@@ -1002,15 +1096,19 @@ impl SessionStore {
         let Some(project) = project else {
             return self.list_sessions().await;
         };
-        let rows = sqlx::query(
+        let rows = self
+            .run_read_bounded("list_sessions_in", async |conn| {
+                Ok(sqlx::query(
             "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
              FROM event_log e JOIN session s ON s.id = e.session_id \
              WHERE s.project_id = ? \
              GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
         )
         .bind(project.to_string())
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+        .fetch_all(conn)
+        .await?)
+            })
+            .await?;
         session_infos(rows)
     }
 
@@ -1025,21 +1123,69 @@ impl SessionStore {
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows = sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-             FROM event_log e JOIN session s ON s.id = e.session_id \
-             WHERE s.project_id = ? AND (? IS NULL OR e.session_id != ?) \
-             GROUP BY e.session_id HAVING MAX(e.ts) >= ? \
-             ORDER BY updated DESC, e.session_id DESC LIMIT ?",
-        )
-        .bind(project.to_string())
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(since_millis)
-        .bind(limit)
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
+        let rows = self
+            .run_read_bounded("list_sessions_in_since", async |conn| {
+                Ok(sqlx::query(
+                "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
+                 FROM event_log e JOIN session s ON s.id = e.session_id \
+                 WHERE s.project_id = ? AND e.session_id IS NOT ? \
+                 GROUP BY e.session_id HAVING MAX(e.ts) >= ? \
+                 ORDER BY updated DESC, e.session_id DESC LIMIT ?",
+            )
+            .bind(project.to_string())
+            .bind(exclude.map(|s| s.storage_key()))
+            .bind(since_millis)
+            .bind(limit)
+            .fetch_all(conn)
+            .await?)
+            })
+            .await?;
         session_infos(rows)
+    }
+
+    /// Recent Project sessions, ordered by last event timestamp and then session
+    /// key descending. Both the cutoff and the optional exclusion precede the limit.
+    pub async fn project_session_changes(
+        &self,
+        project: ProjectId,
+        since_millis: i64,
+        limit: usize,
+        exclude: Option<SessionId>,
+    ) -> Result<Vec<hya_proto::ProjectSessionChange>, StoreError> {
+        if !self.project_changes_indexed {
+            return Ok(self
+                .list_sessions_in_since(project, since_millis, limit, exclude)
+                .await?
+                .into_iter()
+                .map(|row| hya_proto::ProjectSessionChange {
+                    session: row.session,
+                    updated_ms: row.updated_millis,
+                })
+                .collect());
+        }
+
+        self.run_read_bounded("project_session_changes", async |conn| {
+            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT id, last_event_ts FROM session \
+                 WHERE project_id = ? AND last_event_ts >= ? AND id IS NOT ? \
+                 ORDER BY last_event_ts DESC, id DESC LIMIT ?",
+            )
+            .bind(project.to_string())
+            .bind(since_millis)
+            .bind(exclude.map(|s| s.storage_key()))
+            .bind(limit.clamp(1, 200) as i64)
+            .fetch_all(conn)
+            .await?;
+            rows.into_iter()
+                .map(|(key, updated_ms)| {
+                    Ok(hya_proto::ProjectSessionChange {
+                        session: decode_session_key(&key)?,
+                        updated_ms,
+                    })
+                })
+                .collect()
+        })
+        .await
     }
 
     /// Most recent file changes made by sessions of one Project since
@@ -1048,7 +1194,7 @@ impl SessionStore {
     /// 1..=200). `exclude` leaves one session's changes out before picking the
     /// last writer.
     ///
-    /// One bounded query over `files_changed` rows: no projection replay. The
+    /// One bounded query against the Project activity index. The
     /// change time is the event's append timestamp; `created` is true when the
     /// path did not exist before that change.
     pub async fn project_file_changes(
@@ -1058,45 +1204,48 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<hya_proto::ProjectFileChange>, StoreError> {
-        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows = sqlx::query(
-            "SELECT session_id, ts, path, before_kind FROM ( \
-               SELECT e.session_id AS session_id, e.ts AS ts, \
-                      json_extract(f.value, '$.path') AS path, \
-                      json_extract(f.value, '$.before.kind') AS before_kind, \
+        let query = if self.project_changes_indexed {
+            "SELECT session_id, ts, path, created FROM ( \
+               SELECT f.session_id, f.ts, f.path, f.created, \
+                      ROW_NUMBER() OVER (PARTITION BY f.path ORDER BY f.ts DESC, f.seq DESC) AS rn \
+               FROM session s CROSS JOIN session_file_change f ON f.session_id = s.id \
+               WHERE s.project_id = ?1 AND s.last_event_ts >= ?2 AND f.ts >= ?2 AND s.id IS NOT ?3 \
+             ) WHERE rn = 1 ORDER BY ts DESC, path ASC LIMIT ?4"
+        } else {
+            // Read-only v2 stores may still be on migrations 1–4.
+            "SELECT session_id, ts, path, created FROM ( \
+               SELECT e.session_id, e.ts, f.value ->> '$.path' AS path, \
+                      (f.value ->> '$.before.kind') IS 'absent' AS created, \
                       ROW_NUMBER() OVER ( \
-                        PARTITION BY json_extract(f.value, '$.path') \
-                        ORDER BY e.ts DESC, e.seq DESC \
+                        PARTITION BY f.value ->> '$.path' ORDER BY e.ts DESC, e.seq DESC, f.key \
                       ) AS rn \
-               FROM event_log e \
-               JOIN session s ON s.id = e.session_id, \
+               FROM event_log e JOIN session s ON s.id = e.session_id, \
                     json_each(e.payload, '$.files') f \
-               WHERE s.project_id = ? AND e.ts >= ? \
-                 AND (? IS NULL OR e.session_id != ?) \
-                 AND json_extract(e.payload, '$.type') = 'files_changed' \
-             ) WHERE rn = 1 AND path IS NOT NULL \
-             ORDER BY ts DESC, path ASC LIMIT ?",
-        )
-        .bind(project.to_string())
-        .bind(since_millis)
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(exclude.map(|s| s.storage_key()))
-        .bind(limit)
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key: Vec<u8> = row.try_get("session_id")?;
-            let session = decode_session_key(&key)?;
-            let before_kind: Option<String> = row.try_get("before_kind")?;
-            out.push(hya_proto::ProjectFileChange {
-                path: row.try_get("path")?,
-                session,
-                changed_ms: row.try_get("ts")?,
-                created: before_kind.as_deref() == Some("absent"),
-            });
-        }
-        Ok(out)
+               WHERE s.project_id = ? AND e.ts >= ? AND e.session_id IS NOT ? \
+                 AND e.payload ->> '$.type' = 'files_changed' \
+             ) WHERE rn = 1 AND path IS NOT NULL ORDER BY ts DESC, path ASC LIMIT ?"
+        };
+
+        self.run_read_bounded("project_file_changes", async |conn| {
+            let rows: Vec<(Vec<u8>, i64, String, bool)> = sqlx::query_as(query)
+                .bind(project.to_string())
+                .bind(since_millis)
+                .bind(exclude.map(|s| s.storage_key()))
+                .bind(limit.clamp(1, 200) as i64)
+                .fetch_all(conn)
+                .await?;
+            rows.into_iter()
+                .map(|(key, changed_ms, path, created)| {
+                    Ok(hya_proto::ProjectFileChange {
+                        path,
+                        session: decode_session_key(&key)?,
+                        changed_ms,
+                        created,
+                    })
+                })
+                .collect()
+        })
+        .await
     }
 
     /// One session's [`SessionInfo`] (log bounds and event count), without
@@ -1105,13 +1254,17 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Option<SessionInfo>, StoreError> {
-        let row = sqlx::query(
-            "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+        let row = self
+            .run_read_bounded("session_info", async |conn| {
+                Ok(sqlx::query(
+                    "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log WHERE session_id = ?",
-        )
-        .bind(session.storage_key())
-        .fetch_one(self.read_pool_checked()?)
-        .await?;
+                )
+                .bind(session.storage_key())
+                .fetch_one(conn)
+                .await?)
+            })
+            .await?;
         let n: i64 = row.try_get("n")?;
         if n == 0 {
             return Ok(None);
@@ -1229,6 +1382,7 @@ pub(crate) async fn insert_event_in_tx(
 pub struct StoreTransaction<'a> {
     tx: sqlx::Transaction<'static, sqlx::Sqlite>,
     committed_events: Vec<(SessionId, Envelope)>,
+    raw_sql: bool,
     guard: Option<write_queue::RawTxGuard>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
@@ -1252,6 +1406,7 @@ impl std::ops::Deref for StoreTransaction<'_> {
 
 impl std::ops::DerefMut for StoreTransaction<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.raw_sql = true;
         &mut self.tx
     }
 }
@@ -1262,6 +1417,9 @@ impl<'a> StoreTransaction<'a> {
     }
 
     pub(crate) fn record_event(&mut self, session: SessionId, envelope: Envelope) {
+        if let Some(guard) = &mut self.guard {
+            guard.record_session(session);
+        }
         self.committed_events.push((session, envelope));
     }
 
@@ -1270,11 +1428,7 @@ impl<'a> StoreTransaction<'a> {
     /// Resolves `tx.commit()` and releases the raw-transaction guard inside a spawned task so
     /// cancelling the caller's future never releases the guard while SQLite COMMIT is in flight.
     pub async fn commit(self) -> Result<(), StoreError> {
-        if self.guard.is_none() {
-            self.tx.commit().await?;
-            return Ok(());
-        }
-        self.commit_then(async {}).await
+        self.commit_inner(Vec::new()).await.map(drop)
     }
 
     /// Submit this transaction and run `on_commit` after SQLite and the warm
@@ -1287,14 +1441,58 @@ impl<'a> StoreTransaction<'a> {
         self,
         on_commit: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        self.commit_with_deleted_then(Vec::new(), on_commit)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    async fn commit_inner(self, deleted: Vec<SessionId>) -> Result<Vec<SessionId>, StoreError> {
+        self.commit_with_deleted_then(deleted, async {})
+            .await
+            .map(|(deleted, ())| deleted)
+    }
+
+    async fn commit_with_deleted_then<T: Send + 'static>(
+        self,
+        deleted: Vec<SessionId>,
+        on_commit: impl Future<Output = T> + Send + 'static,
+    ) -> Result<(Vec<SessionId>, T), StoreError> {
         let Self {
-            tx,
-            committed_events,
-            guard,
+            mut tx,
+            mut committed_events,
+            raw_sql,
+            mut guard,
             ..
         } = self;
         let handle = tokio::spawn(async move {
-            match (tx.commit().await, guard) {
+            let guard = guard.take();
+            if raw_sql && guard.is_some() {
+                // Savepoints can roll back registered appends and reuse their sequences.
+                let mut surviving = Vec::new();
+                for (session, env) in committed_events {
+                    let exists = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM event_log
+                         WHERE seq = ? AND session_id = ? AND ts = ? AND payload = ?)",
+                    )
+                    .bind(env.seq.0 as i64)
+                    .bind(session.storage_key())
+                    .bind(env.ts_millis)
+                    .bind(serde_json::to_string(&env.event)?)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if exists {
+                        surviving.push((session, env));
+                    }
+                }
+                committed_events = surviving;
+            }
+            let result = tx.commit().await;
+            // Publish deletion before releasing the writer barrier, even if COMMIT
+            // reports an ambiguous error. A rollback can only cause a cache miss.
+            if let Some(guard) = &guard {
+                guard.purge_deleted(&deleted);
+            }
+            match (result, guard) {
                 (Ok(()), Some(guard)) => guard.finish_commit(&committed_events),
                 (Ok(()), None) => {}
                 (Err(error), Some(guard)) => {
@@ -1304,14 +1502,14 @@ impl<'a> StoreTransaction<'a> {
                 }
                 (Err(error), None) => return Err(StoreError::from(error)),
             }
-            Ok(on_commit.await)
+            Ok((deleted, on_commit.await))
         });
         handle.await.map_err(|err| {
             StoreError::from(sqlx::Error::Protocol(format!("commit task failed: {err}")))
         })?
     }
 
-    /// Roll back the transaction and release the append-queue barrier without updating cache state.
+    /// Roll back the transaction and invalidate watermarks for sessions it touched.
     pub async fn rollback(mut self) -> Result<(), StoreError> {
         self.tx.rollback().await?;
         drop(self.guard.take());

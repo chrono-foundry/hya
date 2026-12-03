@@ -61,12 +61,29 @@ impl Projection {
         &self,
         reducer_signature: &str,
     ) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(&SnapshotRef {
-            projection: self,
-            todo_last_id: self.session.todo_last_id,
-            file_revision: self.session.file_revision,
-            reducer_signature,
-        })
+        let mut bytes = Vec::with_capacity(128);
+        self.write_snapshot_with(&mut bytes, reducer_signature)?;
+        Ok(bytes)
+    }
+
+    /// Write the same durable snapshot as [`Self::encode_snapshot_with`] to a sink.
+    ///
+    /// # Errors
+    /// Returns a serialization or sink write error.
+    pub fn write_snapshot_with(
+        &self,
+        writer: impl std::io::Write,
+        reducer_signature: &str,
+    ) -> Result<(), serde_json::Error> {
+        serde_json::to_writer(
+            writer,
+            &SnapshotRef {
+                projection: self,
+                todo_last_id: self.session.todo_last_id,
+                file_revision: self.session.file_revision,
+                reducer_signature,
+            },
+        )
     }
 
     /// Decode a snapshot written by [`Projection::encode_snapshot`] under the

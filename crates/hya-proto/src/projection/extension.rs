@@ -60,6 +60,16 @@ pub trait ProjectionReducer: Send + Sync {
         let _ = (seq, ts_millis);
         self.fold_extension(projection, session, kind, payload);
     }
+
+    /// Apply the extension through targeted state access. Return false without
+    /// mutating state when the reducer requires a full projection.
+    fn fold_extension_sparse(
+        &self,
+        _state: &mut dyn crate::ProjectionExtensionState,
+        _event: &crate::Envelope,
+    ) -> bool {
+        false
+    }
 }
 
 /// Immutable-friendly registry of bundle [`ProjectionReducer`]s.

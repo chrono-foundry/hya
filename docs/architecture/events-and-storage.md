@@ -30,6 +30,75 @@ The first live subscriber allocates the `EventBus` ring. A subscription receives
 - Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v2 `ProjectionReducer` into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
 - `Projection::apply` is idempotent on `seq <= last_seq`, allowing `hya-store` to cache serialized `projection_snapshot` checkpoints in SQLite and replay only the tail of new events on read.
 
+### Projection cache budget
+
+Each open `SessionStore` shares one in-process projection cache with its clones.
+On a file-backed read-write store, the cache records the exact committed
+sequence for each verified entry. The writer advances it as commits publish.
+`read_projection_shared(session).await` returns the cached `Arc<Projection>`
+directly when its sequence matches the committed log plus any acknowledged
+in-memory tail. A cold or evicted entry and an entry invalidated by rollback
+must be verified by a SQLite fold. The read folds outside the write queue
+mutex. It installs the result only if the publication epoch still matches
+the epoch captured before the SQLite read. Event publication, rollback
+invalidation, and session-tree deletion advance the epoch. A reducer
+generation change discards the previous fold's base before retrying. Read-only
+connections always validate the anchor and read the tail from SQLite so they
+see commits made by the owning process.
+
+A unique cached view advances in place. While a caller holds a view, the
+cache shares its transcript and bundle state with the writer. For example,
+if the caller holds a view while the writer appends a text delta, the cache
+copies the affected message and materializes the updated transcript when a
+reader requests it. The reader releases the cache mutex before materializing
+and replaces the entry only if its captured version is still current. The budget charges the base view and the changed state.
+After materialization it keeps charging the earlier view until its readers
+release it.
+
+The host reducer adapter implements
+`ProjectionReducer::fold_extension_sparse(&self, state: &mut dyn ProjectionExtensionState, event: &Envelope) -> bool`.
+The adapter returns `true` after applying an extension event through
+`state.update_bundle` for each changed bundle and `state.replace_tool_outputs`
+for changed eviction notices. The default implementation returns `false`
+without mutating state, which requests the full `Projection` for reducers
+that need arbitrary access. Native bundles still use ABI v2
+`ProjectionReducer::apply` on their own JSON value.
+
+Idle projections are evicted in least recently used order. Turns and active
+services pin sessions through reference-counted guards. If an active projection
+cannot fit after idle eviction, the cache declines the insertion and attempts
+to persist a snapshot of the least recently used pinned projection without
+outstanding reader references. It evicts that version after the write succeeds.
+The next read can start from the snapshot and fold the remaining events.
+Oversized projections are served on demand. A pinned projection that grows past
+the budget on append is charged while its replacement waits for a checkpoint.
+Spill work probes a bounded number of pinned entries at a time and serializes
+each checkpoint before borrowing the SQLite writer.
+
+For example, a store that is expected to retain 2 GiB of folded state can use
+this Config v3 setting. Restart the backend to apply it.
+
+```toml
+schema_version = 3
+projection_cache_budget_bytes = 2147483648
+```
+
+The optional top-level field is a positive integer in bytes and defaults to
+`1610612736`. Rust callers can use
+`SessionStore::with_projection_cache_budget(NonZeroUsize) -> SessionStore`
+during setup. `SessionStore::pin_projection(SessionId) -> ProjectionPinGuard`
+acquires a hold and dropping the guard releases it.
+`SessionStore::projection_cache_under_pressure() -> bool` reports whether
+estimated pinned demand plus retired shared versions has reached 90% of the
+budget. Turn admission uses the existing overload error in that case.
+`SessionStore::projection_cache_bytes() -> usize` includes cache entries,
+pending oversized checkpoints, and replaced versions still held by readers.
+Uncached reads, temporary replay allocations, and SQLite memory have separate
+lifetimes. The store updates the heap
+estimate from changed messages and bundle state. Native reducer adapters report
+the bundles and tool notices they modify, including observer updates. A generic
+reducer with unrestricted access to the projection requires a fresh estimate.
+
 ---
 
 ## 2. SQLite v2 Schema Overview (`hya-store`, `format_version = 2`)
@@ -86,13 +155,59 @@ A submission that cannot fit in an empty WAL fails atomically with
 `StoreError::WalPayloadTooLarge { ceiling: u64 }`. A reader that keeps
 truncation busy can delay durability, using the storage-stall behavior below.
 
-Projection folds, event replays, and the bounded blob and bundle-state reads
-use `SessionStore::read_timeout() -> Duration` even with a healthy writer
-or a read-only store. A missed deadline returns
+File-backed stores size the general read pool from available CPU parallelism,
+with a minimum of 22 and a maximum of 24 connections. A file-backed writer also
+reserves two read connections for interactive requests. File readers retire
+after 60 seconds idle and have no maximum lifetime. Reader retirement skips
+SQLite's close-time checkpoint. The pinned writer and its dedicated
+checkpointer own WAL maintenance.
+
+Projection folds, event replays, session summaries, Project activity, and the
+bounded blob and bundle-state reads use
+`SessionStore::read_timeout() -> Duration` even with a healthy writer or a
+read-only store. This deadline includes connection acquisition. For example,
+`project_file_changes` called through the default file store has up to five
+seconds to acquire a reader and execute its query. A missed deadline returns
 `StoreError::StorageTimeout { operation: &'static str, timeout: Duration }`.
 While the append queue is degraded, these reads also respect the write
 timeout. The checkpoint policy uses internal constants and requires no
 configuration.
+
+To measure successful bounded read acquisitions in a Rust benchmark, call
+`hya_store::bench::set_read_pool_timing(true)` and take the difference between
+two `hya_store::bench::read_pool_acquire_histogram() -> [u64; 101]` snapshots.
+Bucket `i` counts acquisitions in `[10i, 10(i+1))` microseconds, with all
+durations at or above 1 ms in bucket 100. For example, if the 99th percentile
+falls in bucket 4, it lies between 40 µs inclusive and 50 µs exclusive.
+
+### Project activity queries
+
+The Project activity tool shows recent sessions and the latest change to
+each path. Migration 0005 backfills the last event timestamp into
+`session.last_event_ts` and the latest file change per session and path into
+`session_file_change`. A session with no events has a NULL activity timestamp
+and is excluded from recent results. The separate `session.updated_at`
+placement metadata is preserved. SQLite maintains both indexes when the writer
+appends events. Deleting a session tree removes its file-change rows with its
+events. Read-only handles detect migration 0005 when they open. A handle
+opened on migrations 1–4 keeps querying the event log until it is reopened
+after a writer upgrades the database.
+
+Both store methods take `(project: ProjectId, since_millis: i64, limit: usize,
+exclude: Option<SessionId>)` and return a `Result<Vec<_>, StoreError>`.
+
+- `project_session_changes` returns `ProjectSessionChange { session: SessionId,
+  updated_ms: i64 }` rows, ordered by timestamp and session storage key descending.
+- `project_file_changes` returns `ProjectFileChange { path: String, session:
+  SessionId, changed_ms: i64, created: bool }` rows, ordered by timestamp
+  descending and path ascending. The latest timestamp and then the greatest
+  event sequence determine the result for a path.
+
+The cutoff is inclusive and each limit is clamped to 1–200. Exclusion happens
+before ranking and limiting. For example, passing `Some(current_session)`
+and a limit of 20 returns up to 20 recent sessions and 20 changed paths from
+the other sessions. A path changed by both the current session and another
+session is attributed to the most recent eligible writer.
 
 ### Bounded append queue & graceful exit drain
 
@@ -143,11 +258,21 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
 - Snapshot writes coalesce by session within a group, keeping the
   greatest sequence and using the most recent submission to break ties. The
   upsert checks the event anchor and protects a newer row from older folds.
-  Projection reads can enqueue a snapshot and return while the writer
-  processes other work. They skip snapshots when queue capacity is unavailable
-  or a raw transaction has priority. Extension event lookups use the SQLite
-  read pool and return `StoreDegraded` while acknowledged events may still be
-  waiting for disk.
+  SQLite folds and committed appends request a checkpoint when the cached
+  projection reaches its snapshot interval. The writer coalesces deferred
+  requests by session up to the configured bulk operation limit. Pending
+  requests carry metadata only. After the raw transaction barrier, the
+  writer encodes the latest eligible committed view still in the cache.
+  A single staging slot with the same byte limit as the bulk lane holds an
+  encoded checkpoint while the lane is full. Returning bulk capacity wakes
+  the writer. Encoding stops at the staging limit. The cache records the
+  skipped sequence and waits at least 1,024 more events before retrying an
+  oversized checkpoint. Exit draining includes pending requests and staged bytes. Cache spills also checkpoint.
+  Extension event lookups use the SQLite read pool and return
+  `StoreDegraded` while acknowledged events may still be waiting for disk.
+- Raw transactions that access SQLite directly verify their recorded appends
+  before commit so savepoint rollbacks and reused sequences publish only
+  surviving events.
 - Session deletion, startup recovery, and Project CRUD use a raw writer
   barrier. Bulk submissions waiting behind a raw barrier return
   `StoreError::StorageTimeout` after a two-second admission deadline. This

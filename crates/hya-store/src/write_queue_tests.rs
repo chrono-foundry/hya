@@ -1591,3 +1591,678 @@ async fn extension_lookup_refuses_a_degraded_disk_only_view() {
         [session]
     );
 }
+
+#[tokio::test]
+async fn delete_epoch_rejects_an_in_flight_cold_fold() {
+    let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let queue = store.write_queue.as_ref().unwrap();
+    let session = SessionId::new();
+    let events = store
+        .append_events(session, title(session, "before deletion".into()))
+        .await
+        .unwrap();
+
+    // Pause the miss between fetching the SQLite rows and publishing them.
+    let snapshot = queue.begin_fold();
+    let (prepared, p, u) = store
+        .run_read_bounded("test_fold", async |conn| {
+            store.load_prepared_projection(conn, session, None).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.final_seq(), events[0].seq.0);
+    assert!(store.delete_session(session).await.unwrap());
+    assert!(matches!(
+        queue.finish_fold(session, snapshot, prepared, p, u),
+        FoldOutcome::Uncached { .. }
+    ));
+    assert!(store.projections.get(session).is_none());
+    assert_eq!(
+        store
+            .read_projection_shared(session)
+            .await
+            .unwrap()
+            .last_seq,
+        0
+    );
+}
+
+#[tokio::test]
+async fn cold_fold_and_rollback_keep_exact_watermarks_after_many_sessions() {
+    let (db, store, external) = Db::open(WRITE_TIMEOUT).await;
+    let session = SessionId::new();
+    let mut tx = store.begin_transaction().await.unwrap();
+    let event = |title: &str| Event::SessionTitled {
+        session,
+        title: title.into(),
+    };
+    let first = crate::append_event_in_transaction(&mut tx, session, event("committed"))
+        .await
+        .unwrap();
+    let history = (0..4100).map(|_| SessionId::new()).collect::<Vec<_>>();
+    for &historical in &history {
+        crate::append_event_in_transaction(
+            &mut tx,
+            historical,
+            Event::SessionTitled {
+                session: historical,
+                title: "historical".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    external.close().await.unwrap();
+    store.writer_pool.close().await;
+    drop(store);
+
+    let path = db.0.join("test.db");
+    let store = SessionStore::connect(path.to_str().unwrap()).await.unwrap();
+    let queue = store.write_queue.as_ref().unwrap();
+    let warm = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(warm.last_seq, first.seq.0);
+    for historical in history {
+        store.read_projection_shared(historical).await.unwrap();
+    }
+    assert!(Arc::ptr_eq(
+        &warm,
+        &queue.cached_projection(session).unwrap()
+    ));
+
+    for explicit in [true, false] {
+        let mut tx = store.begin_transaction().await.unwrap();
+        let pending = crate::append_event_in_transaction(&mut tx, session, event("rolled back"))
+            .await
+            .unwrap();
+        assert!(pending.seq > first.seq);
+        if explicit {
+            tx.rollback().await.unwrap();
+        } else {
+            drop(tx);
+        }
+        assert!(queue.cached_projection(session).is_none());
+        assert_eq!(store.read_projection_shared(session).await.unwrap(), warm);
+        assert!(queue.cached_projection(session).is_some());
+    }
+
+    let (seq, _) = store
+        .append_event(session, &event("writer batch"))
+        .await
+        .unwrap();
+    store.read_pool.close().await;
+    let visible = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(visible.last_seq, seq.0);
+    assert_eq!(visible.session.title.as_deref(), Some("writer batch"));
+}
+
+#[tokio::test]
+async fn savepoint_rollback_never_publishes_rolled_back_envelopes() {
+    let (db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let session = SessionId::new();
+    let titled = |title: &str| Event::SessionTitled {
+        session,
+        title: title.into(),
+    };
+    store
+        .append_event(session, &titled("initial"))
+        .await
+        .unwrap();
+    store.read_projection_shared(session).await.unwrap();
+    let reader = SessionStore::connect_read_only(db.0.join("test.db").to_str().unwrap())
+        .await
+        .unwrap();
+    reader.read_projection_shared(session).await.unwrap();
+
+    for reuse_sequence in [false, true] {
+        let mut tx = store.begin_transaction().await.unwrap();
+        let before = crate::append_event_in_transaction(&mut tx, session, titled("survives"))
+            .await
+            .unwrap();
+        sqlx::query("SAVEPOINT inner_append")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let phantom = crate::append_event_in_transaction(&mut tx, session, titled("rolled back"))
+            .await
+            .unwrap();
+        sqlx::query("ROLLBACK TO inner_append")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (expected, title) = if reuse_sequence {
+            let reused = crate::append_event_in_transaction(&mut tx, session, titled("reused"))
+                .await
+                .unwrap();
+            assert_eq!(reused.seq, phantom.seq);
+            (reused, "reused")
+        } else {
+            (before, "survives")
+        };
+        tx.commit().await.unwrap();
+        let rw = store.read_projection_shared(session).await.unwrap();
+        let ro = reader.read_projection_shared(session).await.unwrap();
+        assert_eq!(rw, ro);
+        assert_eq!(rw.last_seq, expected.seq.0);
+        assert_eq!(rw.session.title.as_deref(), Some(title));
+        assert!(Arc::ptr_eq(
+            &rw,
+            &store.read_projection_shared(session).await.unwrap()
+        ));
+    }
+}
+
+mod projection_contention {
+    use super::*;
+    #[tokio::test]
+    async fn projection_mutation_allocations() {
+        use hya_proto::{MessageId, PartId, Role};
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let queue = store.write_queue.as_ref().unwrap();
+        for messages in [16, 1024] {
+            let session = SessionId::new();
+            let message = MessageId::new();
+            let part = PartId::new();
+            let mut events = Vec::new();
+            for _ in 0..messages {
+                let id = MessageId::new();
+                let part = PartId::new();
+                events.extend([
+                    Event::MessageStarted {
+                        session,
+                        message: id,
+                        role: Role::Assistant,
+                        agent: None,
+                        model: None,
+                    },
+                    Event::TextStart {
+                        session,
+                        message: id,
+                        part,
+                    },
+                    Event::TextDelta {
+                        session,
+                        message: id,
+                        part,
+                        delta: "x".repeat(512),
+                    },
+                ]);
+            }
+            for bundle in ["one", "two", "three", "four"] {
+                events.push(Event::Extension {
+                    session,
+                    bundle: bundle.into(),
+                    kind: "seed".into(),
+                    payload: serde_json::Value::String("e".repeat(messages * 128)),
+                });
+            }
+            events.extend([
+                Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                },
+                Event::TextStart {
+                    session,
+                    message,
+                    part,
+                },
+            ]);
+            let mut tx = store.begin_transaction().await.unwrap();
+            for event in events {
+                crate::append_event_in_transaction(&mut tx, session, event)
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+            let held = store.read_projection_shared(session).await.unwrap();
+            let env = Envelope {
+                seq: EventSeq(held.last_seq + 1),
+                ts_millis: 1,
+                event: Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "delta".into(),
+                },
+            };
+            let cache = &queue.0.0.projections;
+            let bytes = super::read_in_code_tests::count_allocations(|| {
+                cache.apply_envelope(session, &env, true);
+            });
+            let extension = Envelope {
+                seq: EventSeq(env.seq.0 + 1),
+                ts_millis: 2,
+                event: Event::Extension {
+                    session,
+                    bundle: "touched".into(),
+                    kind: "append".into(),
+                    payload: serde_json::Value::String("small".into()),
+                },
+            };
+            let extension_bytes = super::read_in_code_tests::count_allocations(|| {
+                cache.apply_envelope(session, &extension, true);
+            });
+            eprintln!(
+                "messages={messages} allocated={bytes}, extension allocated={extension_bytes}"
+            );
+            assert!(bytes < 8192 && extension_bytes < 8192);
+            let mut expected = Projection {
+                session: held.session.clone(),
+                extensions: held.extensions.clone(),
+                last_seq: held.last_seq,
+            };
+            expected.apply(&env);
+            expected.apply(&extension);
+            let mut delta = env;
+            for seq in extension.seq.0 + 1..=extension.seq.0 + 8 {
+                delta.seq = EventSeq(seq);
+                let bytes = super::read_in_code_tests::count_allocations(|| {
+                    cache.apply_envelope(session, &delta, true);
+                });
+                assert!(
+                    bytes < 8192,
+                    "consecutive writer event allocated {bytes} bytes"
+                );
+                expected.apply(&delta);
+            }
+            assert_eq!(*cache.get(session).unwrap().projection, expected);
+            assert_eq!(held.session.messages.len(), messages + 1);
+            assert_eq!(held.extensions.len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "wall-clock benchmark; run this test alone"]
+    async fn projection_miss_lock_timing() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let queue = store.write_queue.as_ref().unwrap();
+        let session = SessionId::new();
+        store
+            .append_events(session, title(session, "base".into()))
+            .await
+            .unwrap();
+        let base = store.read_projection_shared(session).await.unwrap();
+        let mut tx = store.begin_transaction().await.unwrap();
+        for _ in 0..512 {
+            crate::append_event_in_transaction(
+                &mut tx,
+                session,
+                title(session, "tail".repeat(32)).remove(0),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        let phase = hya_proto::bench::phase::FOLD_LOCKED;
+        hya_proto::bench::phase::set_enabled(true);
+        for _ in 0..5 {
+            let mut times = Vec::new();
+            for _ in 0..21 {
+                queue.0.0.projections.remove_all([session]);
+                let before = hya_proto::bench::phase::snapshot()[phase].1;
+                let snapshot = queue.begin_fold();
+                let prepared = crate::projection_cache::fold(
+                    &mut conn,
+                    session,
+                    Some(Arc::clone(&base)),
+                    queue.0.0.projections.reducers(),
+                )
+                .await
+                .unwrap();
+                let _ = queue.finish_fold(session, snapshot, prepared, 0, 0);
+                times.push(hya_proto::bench::phase::snapshot()[phase].1 - before);
+            }
+            times.sort_unstable();
+            eprintln!(
+                "miss locked ns min/median/max={}/{}/{}",
+                times[0], times[10], times[20]
+            );
+            assert!(
+                times[10] < 2_000,
+                "median miss queue lock hold was {} ns",
+                times[10]
+            );
+        }
+        hya_proto::bench::phase::set_enabled(false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_publishes_while_a_sqlite_tail_reducer_is_paused() {
+        type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+        struct PausedReducer(Mutex<Option<Gate>>);
+
+        impl hya_proto::ProjectionReducer for PausedReducer {
+            fn bundle_id(&self) -> &str {
+                "paused"
+            }
+
+            fn fold_extension(
+                &self,
+                _: &mut Projection,
+                _: SessionId,
+                _: &str,
+                _: &serde_json::Value,
+            ) {
+                if let Some((entered, resume)) = self.0.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+            }
+        }
+
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let queue = store.write_queue.as_ref().unwrap().clone();
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        store.register_projection_reducer(Arc::new(PausedReducer(Mutex::new(Some((
+            entered, paused,
+        ))))));
+        let session = SessionId::new();
+        store
+            .append_events(session, title(session, "base".into()))
+            .await
+            .unwrap();
+        let base = store.read_projection_shared(session).await.unwrap();
+        store.projections.remove_all([session]);
+        let tail = Event::Extension {
+            session,
+            bundle: "paused".into(),
+            kind: "gate".into(),
+            payload: serde_json::Value::Null,
+        };
+        let tail_seq = store.append_event(session, &tail).await.unwrap().0;
+        let snapshot = queue.begin_fold();
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        let prepared = crate::projection_cache::fold(
+            &mut conn,
+            session,
+            Some(base),
+            store.projection_reducers(),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let fold = tokio::task::spawn_blocking(move || {
+            queue.finish_fold(session, snapshot, prepared, 0, 0)
+        });
+        running.await.unwrap();
+        let append = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .append_events(session, title(session, "after tail".into()))
+                    .await
+            }
+        });
+        let mut append = append;
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut append).await;
+        resume.send(()).unwrap();
+        assert!(matches!(fold.await.unwrap(), FoldOutcome::Uncached { .. }));
+        let events = result
+            .expect("append completed while fold was paused")
+            .unwrap()
+            .unwrap();
+        assert!(events[0].seq.0 > tail_seq.0);
+        let projection = store.read_projection_shared(session).await.unwrap();
+        assert_eq!(projection.last_seq, events[0].seq.0);
+        assert_eq!(projection.session.title.as_deref(), Some("after tail"));
+    }
+
+    #[tokio::test]
+    async fn periodic_snapshot_encodes_once_after_raw_writer_contention() {
+        let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
+        let store = store.with_projection_snapshot_interval(1);
+        let queue = store.write_queue.as_ref().unwrap();
+        let session = SessionId::new();
+        let seq = store
+            .append_event(session, &title(session, "snapshot".into()).remove(0))
+            .await
+            .unwrap()
+            .0;
+        let raw = store.begin_transaction().await.unwrap();
+        let before = queue.0.0.snapshot_encodes.load(Ordering::Relaxed);
+        let projection = store.read_projection_shared(session).await.unwrap();
+        assert_eq!(projection.last_seq, seq.0);
+        for _ in 0..3 {
+            assert_eq!(
+                store
+                    .read_projection_shared(session)
+                    .await
+                    .unwrap()
+                    .last_seq,
+                seq.0
+            );
+        }
+        let busy_encodes = queue.0.0.snapshot_encodes.load(Ordering::Relaxed) - before;
+        raw.commit().await.unwrap();
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            loop {
+                if let Some(snapshot) =
+                    crate::projection_cache::load_snapshot(&mut observer, session, "")
+                        .await
+                        .unwrap()
+                {
+                    assert_eq!(snapshot, *projection);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let total_encodes = queue.0.0.snapshot_encodes.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "snapshot encodes while busy={busy_encodes}, total={total_encodes}, discarded={}",
+            total_encodes - 1
+        );
+        assert_eq!((busy_encodes, total_encodes), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn periodic_snapshot_retains_encoded_bytes_when_bulk_capacity_is_full() {
+        let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
+        let queue = store.write_queue.as_ref().unwrap();
+        let inner = &queue.0.0;
+        let session = SessionId::new();
+        store
+            .append_events(session, title(session, "checkpoint".into()))
+            .await
+            .unwrap();
+        let projection = store.read_projection_shared(session).await.unwrap();
+        store.projections.set_snapshot_interval(1);
+        let epoch = store.projections.reducers_epoch();
+        let charge = inner.bulk_budget.max_bytes;
+        let occupied = inner
+            .reserve_admission(&inner.bulk_budget.bytes, charge)
+            .await
+            .unwrap();
+        let mut snapshot = Box::pin(queue.request_snapshot(session, &projection, epoch));
+        assert!(poll!(&mut snapshot).is_pending());
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            while inner.state().snapshot_ready.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+        assert!(!inner.state().is_drained());
+        drop(occupied);
+        tokio::time::timeout(WRITE_TIMEOUT, snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+        let disk = crate::projection_cache::load_snapshot(&mut observer, session, "")
+            .await
+            .unwrap()
+            .expect("queued checkpoint persisted");
+        assert_eq!(disk, *projection);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reducer_change_rebuilds_the_racing_read_and_warm_cache() {
+        type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+        struct Versioned(u32, Mutex<Option<Gate>>);
+
+        impl hya_proto::ProjectionReducer for Versioned {
+            fn bundle_id(&self) -> &str {
+                "versioned"
+            }
+            fn version(&self) -> u32 {
+                self.0
+            }
+            fn fold_extension(
+                &self,
+                view: &mut Projection,
+                _: SessionId,
+                _: &str,
+                _: &serde_json::Value,
+            ) {
+                if let Some((entered, resume)) = self.1.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+                view.extensions
+                    .insert("versioned".into(), serde_json::json!(self.0));
+            }
+        }
+
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let session = SessionId::new();
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        store.register_projection_reducer(Arc::new(Versioned(
+            1,
+            Mutex::new(Some((entered, paused))),
+        )));
+        store
+            .append_events(
+                session,
+                vec![Event::Extension {
+                    session,
+                    bundle: "versioned".into(),
+                    kind: "init".into(),
+                    payload: serde_json::Value::Null,
+                }],
+            )
+            .await
+            .unwrap();
+        let reading = tokio::spawn({
+            let store = store.clone();
+            async move { store.read_projection_shared(session).await.unwrap() }
+        });
+        tokio::time::timeout(WRITE_TIMEOUT, running)
+            .await
+            .unwrap()
+            .unwrap();
+        store.register_projection_reducer(Arc::new(Versioned(2, Mutex::new(None))));
+        resume.send(()).unwrap();
+        let racing = reading.await.unwrap();
+        let warm = store
+            .write_queue
+            .as_ref()
+            .unwrap()
+            .cached_projection(session)
+            .unwrap();
+        assert_eq!(racing.extensions["versioned"], 2);
+        assert!(Arc::ptr_eq(&racing, &warm));
+    }
+
+    #[tokio::test]
+    async fn pending_checkpoints_are_bounded_and_drained_after_raw_transaction() {
+        let (_db, store, mut observer) = Db::open_with_ops(WRITE_TIMEOUT, 2).await;
+        let queue = store.write_queue.as_ref().unwrap();
+        let sessions = std::array::from_fn::<_, 6, _>(|_| SessionId::new());
+        for session in sessions {
+            store
+                .append_events(session, title(session, "checkpoint".into()))
+                .await
+                .unwrap();
+        }
+        store.projections.set_snapshot_interval(1);
+        let raw = store.begin_transaction().await.unwrap();
+        store.projections.set_budget(1);
+        store.read_projection_shared(sessions[0]).await.unwrap();
+        assert!(queue.0.0.state().pending_snapshots.is_empty());
+        store
+            .projections
+            .set_budget(crate::projection_cache::DEFAULT_PROJECTION_CACHE_BYTES);
+        for session in sessions {
+            store.read_projection_shared(session).await.unwrap();
+        }
+        assert_eq!(queue.0.0.state().pending_snapshots.len(), 2);
+        assert!(matches!(
+            store.drain_for_exit(Duration::ZERO).await,
+            ExitDrainReport::Unpersisted { .. }
+        ));
+        raw.commit().await.unwrap();
+        assert!(matches!(
+            store.drain_for_exit(WRITE_TIMEOUT).await,
+            ExitDrainReport::Clean
+        ));
+        let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_snapshot")
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+        assert_eq!(persisted, 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_checkpoint_stops_at_byte_limit_and_backs_off() {
+        let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
+        let queue = store.write_queue.as_ref().unwrap();
+        let inner = &queue.0.0;
+        let session = SessionId::new();
+        let limit = inner.bulk_budget.max_bytes as usize;
+        store
+            .append_events(
+                session,
+                vec![Event::Extension {
+                    session,
+                    bundle: "large".into(),
+                    kind: "seed".into(),
+                    payload: serde_json::Value::String("x".repeat(limit * 16)),
+                }],
+            )
+            .await
+            .unwrap();
+        let view = store.read_projection_shared(session).await.unwrap();
+        let mut buffer = SnapshotBuffer {
+            bytes: Vec::new(),
+            limit,
+        };
+        let error = view.write_snapshot_with(&mut buffer, "").unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+        assert!(buffer.bytes.capacity() <= limit);
+        assert!(buffer.bytes.len() < limit);
+        store.projections.set_snapshot_interval(1);
+        queue
+            .request_snapshot(session, &view, store.projections.reducers_epoch())
+            .await
+            .unwrap();
+        assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+
+        store
+            .append_events(session, title(session, "after rejection".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.drain_for_exit(WRITE_TIMEOUT).await,
+            ExitDrainReport::Clean
+        ));
+        assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+        assert!(
+            crate::projection_cache::load_snapshot(&mut observer, session, "")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

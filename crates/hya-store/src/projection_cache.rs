@@ -5,8 +5,8 @@
 //! levels, both pure caches of the event log (never a source of truth):
 //!
 //! - an in-process map `session -> Arc<Projection>` shared by every clone of a
-//!   [`crate::SessionStore`], advanced on read by folding only the events
-//!   after the cached projection's `last_seq`;
+//!   [`crate::SessionStore`], advanced by writer publication and SQLite
+//!   folds of events after the cached projection's `last_seq`;
 //! - durable rows in `projection_snapshot`, written every
 //!   [`DEFAULT_SNAPSHOT_INTERVAL`] newly folded events, so a restarted process
 //!   folds only the tail instead of the whole log.
@@ -19,7 +19,7 @@
 //!   global AUTOINCREMENT assigned under SQLite's single writer, so commit
 //!   order equals `seq` order and every event with `seq <= last_seq` of a
 //!   session is visible once the event at `last_seq` is.
-//! - Every fold re-reads the base's anchor event (`seq = last_seq` of the same
+//! - Every SQLite fold re-reads the base's anchor event (`seq = last_seq` of the same
 //!   session). A missing anchor — deleted session, restored older database —
 //!   discards the base and folds the full log.
 //! - A durable snapshot is trusted only under the running
@@ -28,11 +28,14 @@
 //! - Folds inside a writer transaction may see the transaction's own
 //!   uncommitted events, so they read the cache but never write it back.
 
+mod cow;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use futures::TryStreamExt as _;
+use hashlink::LinkedHashMap;
 use hya_proto::{
     Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, ProjectionReducer,
     ProjectionReducerRegistry, SessionId,
@@ -40,32 +43,285 @@ use hya_proto::{
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row as _, SqliteConnection};
 
-use crate::StoreError;
+use crate::{StoreError, projection_size};
 
 /// Newly folded events after which a read persists a durable snapshot.
 pub(crate) const DEFAULT_SNAPSHOT_INTERVAL: u64 = 1_024;
 
-/// Sessions kept in the in-process cache; the least recently read is evicted.
-const MAX_CACHED_PROJECTIONS: usize = 256;
+/// Default estimated projection heap budget (1.5 GiB per store).
+pub const DEFAULT_PROJECTION_CACHE_BYTES: usize = 1_610_612_736;
 
 /// Shared in-process projection cache (one per opened database).
 pub(crate) struct ProjectionCache {
-    entries: Mutex<HashMap<SessionId, Entry>>,
+    entries: Mutex<Entries>,
     reducers: RwLock<Arc<ProjectionReducerRegistry>>,
     reducers_epoch: AtomicU64,
-    clock: AtomicU64,
     snapshot_interval: AtomicU64,
+    spill: Arc<tokio::sync::Mutex<()>>,
+    spill_requests: AtomicU64,
+    #[cfg(test)]
+    materialization_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-#[derive(Clone)]
 struct Entry {
     projection: Arc<Projection>,
-    /// `last_seq` of the durable snapshot row this process last wrote or
-    /// loaded for the session (0: none known).
+    overlay: Option<Arc<cow::Overlay>>,
+    view_bytes: usize,
     persisted_seq: u64,
-    /// Events folded since that durable snapshot.
+    skipped_snapshot_seq: u64,
     unpersisted: u64,
-    last_used: u64,
+    // None means no exact disk watermark. It is evicted with the projection.
+    committed_seq: Option<u64>,
+    bytes: usize,
+}
+
+impl Entry {
+    fn base(&self) -> Base {
+        Base {
+            projection: Arc::clone(&self.projection),
+            persisted_seq: self.persisted_seq,
+            unpersisted: self.unpersisted,
+            bytes: Some(self.view_bytes),
+        }
+    }
+
+    fn last_seq(&self) -> u64 {
+        self.overlay
+            .as_ref()
+            .map_or(self.projection.last_seq, |overlay| overlay.last_seq())
+    }
+
+    fn snapshot_due(&self, interval: u64) -> bool {
+        let seq = self.last_seq();
+        let interval = if self.skipped_snapshot_seq == 0 {
+            interval
+        } else {
+            interval.max(DEFAULT_SNAPSHOT_INTERVAL)
+        };
+        self.committed_seq == Some(seq)
+            && seq > self.persisted_seq.max(self.skipped_snapshot_seq)
+            && self.unpersisted >= interval
+    }
+
+    fn materialize(&mut self) {
+        if let Some(overlay) = self.overlay.take() {
+            let base = std::mem::take(&mut self.projection);
+            self.projection = Arc::new(Arc::unwrap_or_clone(overlay).materialize(base));
+            self.view_bytes = projection_size::projection_bytes(&self.projection);
+            self.bytes = self.view_bytes;
+        }
+    }
+
+    fn apply(&mut self, env: &Envelope, reducers: &ProjectionReducerRegistry) {
+        let shared = Arc::strong_count(&self.projection) > 1;
+        if shared
+            && (self.overlay.is_some()
+                || !self.projection.session.messages.is_empty()
+                || !self.projection.extensions.is_empty()
+                || self.projection.session.revert.is_some())
+        {
+            let overlay = self
+                .overlay
+                .get_or_insert_with(|| Arc::new(cow::Overlay::new(&self.projection)));
+            if Arc::make_mut(overlay).apply(&self.projection, env, reducers) {
+                self.bytes = self.view_bytes + overlay.bytes();
+                return;
+            }
+        }
+        self.materialize();
+        if shared
+            && self.projection.session.messages.is_empty()
+            && self.projection.extensions.is_empty()
+            && self.projection.session.revert.is_none()
+        {
+            self.projection = Arc::new(cow::metadata(&self.projection));
+            self.bytes = projection_size::projection_bytes(&self.projection);
+        }
+        let old = Arc::as_ptr(&self.projection);
+        let projection = Arc::make_mut(&mut self.projection);
+        if !std::ptr::eq(old, projection) {
+            self.bytes = projection_size::projection_bytes(projection);
+        }
+        projection_size::apply(projection, &mut self.bytes, env, reducers);
+        self.view_bytes = self.bytes;
+    }
+}
+
+#[derive(Default)]
+struct Pin {
+    count: usize,
+    /// Last estimate, including sessions too large to retain in the cache.
+    bytes: usize,
+}
+
+struct Entries {
+    idle: LinkedHashMap<SessionId, Entry>,
+    pinned: LinkedHashMap<SessionId, Entry>,
+    pins: HashMap<SessionId, Pin>,
+    bytes: usize,
+    pinned_bytes: usize,
+    budget: usize,
+    spill_target: Option<(SessionId, usize)>,
+    oversized: LinkedHashMap<SessionId, Entry>,
+    retained: LinkedHashMap<usize, (Weak<Projection>, usize)>,
+    retained_bytes: usize,
+}
+
+impl Entries {
+    fn get(&mut self, session: SessionId) -> Option<&mut Entry> {
+        self.idle
+            .to_back(&session)
+            .or_else(|| self.pinned.to_back(&session))
+    }
+
+    fn remove(&mut self, session: SessionId, owned_refs: usize) -> Option<Entry> {
+        let entry = self
+            .idle
+            .remove(&session)
+            .or_else(|| self.pinned.remove(&session))?;
+        self.retire(&entry, owned_refs);
+        Some(entry)
+    }
+
+    fn retire(&mut self, entry: &Entry, owned_refs: usize) {
+        self.bytes -= entry.bytes;
+        if Arc::strong_count(&entry.projection) > owned_refs {
+            let key = Arc::as_ptr(&entry.projection) as usize;
+            if self
+                .retained
+                .insert(key, (Arc::downgrade(&entry.projection), entry.view_bytes))
+                .is_none()
+            {
+                self.retained_bytes += entry.view_bytes;
+            }
+        }
+    }
+
+    fn reap_retained(&mut self, limit: usize) {
+        for _ in 0..self.retained.len().min(limit) {
+            let Some((key, (projection, bytes))) = self.retained.pop_front() else {
+                break;
+            };
+            if projection.strong_count() == 0 {
+                self.retained_bytes -= bytes;
+            } else {
+                self.retained.insert(key, (projection, bytes));
+            }
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.bytes + self.retained_bytes
+    }
+
+    fn spill_target(&mut self) -> Option<usize> {
+        let (requester, target) = self.spill_target?;
+        if !self.pins.contains_key(&requester)
+            || self.pinned.contains_key(&requester)
+            || self.pinned_bytes + self.retained_bytes <= self.budget
+        {
+            self.spill_target = None;
+            return None;
+        }
+        Some(target)
+    }
+
+    fn set_pinned_bytes(&mut self, session: SessionId, bytes: usize) {
+        if let Some(pin) = self.pins.get_mut(&session) {
+            self.pinned_bytes = self.pinned_bytes - pin.bytes + bytes;
+            pin.bytes = bytes;
+        }
+    }
+
+    fn clear(&mut self) {
+        while let Some((_, entry)) = self
+            .idle
+            .pop_front()
+            .or_else(|| self.pinned.pop_front())
+            .or_else(|| self.oversized.pop_front())
+        {
+            self.retire(&entry, 1);
+        }
+        self.pinned_bytes = 0;
+        self.spill_target = None;
+        for pin in self.pins.values_mut() {
+            pin.bytes = 0;
+        }
+    }
+
+    fn trim_idle(&mut self, target: usize) {
+        while self.total_bytes() > target {
+            let Some((_, entry)) = self.idle.pop_front() else {
+                break;
+            };
+            self.retire(&entry, 1);
+        }
+    }
+
+    fn request_spill(&mut self, session: SessionId, target: usize) {
+        if self.spill_target().is_none_or(|old| target <= old) {
+            self.spill_target = Some((session, target));
+        }
+    }
+
+    fn insert(&mut self, session: SessionId, entry: Entry) {
+        self.remove(session, 1);
+        self.set_pinned_bytes(session, entry.bytes);
+        if entry.bytes > self.budget {
+            return;
+        }
+        let key = Arc::as_ptr(&entry.projection) as usize;
+        let already_charged = self.retained.get(&key).map_or(0, |(_, bytes)| *bytes);
+        let target = self.budget - entry.bytes + already_charged;
+        self.reap_retained(if self.total_bytes() > target {
+            usize::MAX
+        } else {
+            1
+        });
+        self.trim_idle(target);
+        let pinned = self.pins.contains_key(&session);
+        if self.total_bytes() > target {
+            if pinned {
+                self.request_spill(session, target);
+            }
+            return;
+        }
+        if self.retained.remove(&key).is_some() {
+            self.retained_bytes -= already_charged;
+        }
+        self.bytes += entry.bytes;
+        if pinned {
+            self.pinned.insert(session, entry);
+        } else {
+            self.idle.insert(session, entry);
+        }
+    }
+}
+
+/// Keeps a session in the active tier until every owner drops its guard.
+#[must_use = "the projection is pinned only while the guard is held"]
+pub struct ProjectionPinGuard {
+    cache: Arc<ProjectionCache>,
+    session: SessionId,
+}
+
+impl Drop for ProjectionPinGuard {
+    fn drop(&mut self) {
+        let mut entries = self.cache.entries();
+        let Some(pin) = entries.pins.get_mut(&self.session) else {
+            return;
+        };
+        pin.count -= 1;
+        if pin.count == 0 {
+            entries.set_pinned_bytes(self.session, 0);
+            entries.pins.remove(&self.session);
+            if let Some(entry) = entries.pinned.remove(&self.session) {
+                entries.idle.insert(self.session, entry);
+            }
+            entries.reap_retained(usize::MAX);
+            entries.spill_target();
+        }
+    }
 }
 
 /// Starting point for one fold.
@@ -73,6 +329,7 @@ pub(crate) struct Base {
     pub(crate) projection: Arc<Projection>,
     pub(crate) persisted_seq: u64,
     pub(crate) unpersisted: u64,
+    pub(crate) bytes: Option<usize>,
 }
 
 /// Database read completed; applying the decoded tail requires no await.
@@ -82,9 +339,18 @@ pub(crate) struct PreparedFold {
     reducers: Arc<ProjectionReducerRegistry>,
     applied: u64,
     rebuilt: bool,
+    bytes: Option<usize>,
+    missing_anchor: Option<Arc<Projection>>,
 }
 
 impl PreparedFold {
+    pub(crate) fn with_base_bytes(mut self, bytes: Option<usize>) -> Self {
+        if !self.rebuilt {
+            self.bytes = bytes;
+        }
+        self
+    }
+
     pub(crate) fn final_seq(&self) -> u64 {
         self.tail
             .last()
@@ -118,12 +384,240 @@ pub(crate) struct Folded {
 impl ProjectionCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(Entries {
+                idle: LinkedHashMap::new(),
+                pinned: LinkedHashMap::new(),
+                pins: HashMap::new(),
+                bytes: 0,
+                pinned_bytes: 0,
+                budget: DEFAULT_PROJECTION_CACHE_BYTES,
+                spill_target: None,
+                oversized: LinkedHashMap::new(),
+                retained: LinkedHashMap::new(),
+                retained_bytes: 0,
+            }),
             reducers: RwLock::new(Arc::new(ProjectionReducerRegistry::new())),
             reducers_epoch: AtomicU64::new(0),
-            clock: AtomicU64::new(0),
             snapshot_interval: AtomicU64::new(DEFAULT_SNAPSHOT_INTERVAL),
+            spill: Arc::new(tokio::sync::Mutex::new(())),
+            spill_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            materialization_pause: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn pin(self: &Arc<Self>, session: SessionId) -> ProjectionPinGuard {
+        let mut entries = self.entries();
+        entries.pins.entry(session).or_default().count += 1;
+        if let Some(entry) = entries.idle.remove(&session) {
+            entries.set_pinned_bytes(session, entry.bytes);
+            entries.pinned.insert(session, entry);
+        }
+        ProjectionPinGuard {
+            cache: Arc::clone(self),
+            session,
+        }
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        let mut entries = self.entries();
+        let high_water = entries.budget - entries.budget / 10;
+        if entries.pinned_bytes + entries.retained_bytes < high_water {
+            return false;
+        }
+        entries.reap_retained(usize::MAX);
+        entries.pinned_bytes + entries.retained_bytes >= high_water
+    }
+
+    pub(crate) fn set_budget(&self, bytes: usize) {
+        let mut entries = self.entries();
+        // Runtime composition sets this before the first turn or service.
+        entries.trim_idle(bytes);
+        while entries.bytes > bytes {
+            let Some((_, entry)) = entries.pinned.pop_front() else {
+                break;
+            };
+            entries.retire(&entry, 1);
+        }
+        entries.budget = bytes;
+        entries.spill_target = None;
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let mut entries = self.entries();
+        entries.reap_retained(usize::MAX);
+        entries.total_bytes()
+    }
+
+    pub(crate) fn is_pinned_uncached(&self, session: SessionId) -> bool {
+        let entries = self.entries();
+        entries.pins.contains_key(&session) && !entries.pinned.contains_key(&session)
+    }
+
+    pub(crate) fn kick_spill(
+        self: &Arc<Self>,
+        writer: &sqlx::SqlitePool,
+        timeout: std::time::Duration,
+    ) {
+        if !self.needs_spill() {
+            return;
+        }
+        self.spill_requests.fetch_add(1, Ordering::AcqRel);
+        let Ok(guard) = Arc::clone(&self.spill).try_lock_owned() else {
+            return;
+        };
+        let cache = Arc::clone(self);
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            loop {
+                let observed = cache.spill_requests.load(Ordering::Acquire);
+                if !cache.spill_one(&writer, timeout).await {
+                    drop(guard);
+                    if observed != cache.spill_requests.load(Ordering::Acquire) {
+                        cache.kick_spill(&writer, timeout);
+                    }
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+
+    fn needs_spill(&self) -> bool {
+        let entries = self.entries();
+        entries.spill_target.is_some() || !entries.oversized.is_empty()
+    }
+
+    pub(crate) async fn spill_pinned(
+        self: &Arc<Self>,
+        writer: &sqlx::SqlitePool,
+        timeout: std::time::Duration,
+    ) {
+        if !self.needs_spill() {
+            return;
+        }
+        let observed = self.spill_requests.load(Ordering::Acquire);
+        let Ok(guard) = self.spill.try_lock() else {
+            return;
+        };
+        self.spill_one(writer, timeout).await;
+        drop(guard);
+        if observed != self.spill_requests.load(Ordering::Acquire) {
+            self.kick_spill(writer, timeout);
+        }
+    }
+
+    async fn spill_one(&self, writer: &sqlx::SqlitePool, timeout: std::time::Duration) -> bool {
+        let (session, view, epoch, reducers, oversized) = {
+            let mut entries = self.entries();
+            if let Some((&session, entry)) = entries.oversized.front() {
+                (
+                    session,
+                    self.materialized(entry),
+                    self.reducers_epoch(),
+                    self.reducers(),
+                    true,
+                )
+            } else {
+                entries.reap_retained(8);
+                let Some(target) = entries.spill_target() else {
+                    return false;
+                };
+                entries.trim_idle(target);
+                if entries.total_bytes() <= target {
+                    entries.spill_target = None;
+                    return false;
+                }
+                // Rotate held entries with a fixed probe budget. A held
+                // projection can become eligible on a subsequent notification.
+                let mut victim = None;
+                for _ in 0..entries.pinned.len().min(8) {
+                    let Some((&session, entry)) = entries.pinned.front() else {
+                        break;
+                    };
+                    if Arc::strong_count(&entry.projection) == 1 {
+                        victim = Some(session);
+                        break;
+                    }
+                    entries.pinned.to_back(&session);
+                }
+                let Some(session) = victim else { return false };
+                let Some(entry) = entries.pinned.get(&session) else {
+                    return false;
+                };
+                if entry.persisted_seq == entry.last_seq() {
+                    entries.remove(session, 1);
+                    return true;
+                }
+                (
+                    session,
+                    self.materialized(entry),
+                    self.reducers_epoch(),
+                    self.reducers(),
+                    false,
+                )
+            }
+        };
+        let projection = self
+            .finish_materialization(session, view, oversized)
+            .projection;
+        let last_seq = projection.last_seq;
+        let payload = match projection.encode_snapshot_with(&reducers.signature()) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::debug!(%session, %error, "projection spill snapshot not encoded");
+                return false;
+            }
+        };
+        let result = crate::write_queue::run_with_timeout("spill_projection", timeout, async {
+            let mut conn = writer.acquire().await?;
+            persist_snapshot(&mut conn, session, last_seq, &payload).await
+        })
+        .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) if oversized => {}
+            Ok(false) => return false,
+            Err(error) => {
+                tracing::debug!(%session, %error, "projection spill snapshot not persisted");
+                return false;
+            }
+        }
+        let mut entries = self.entries();
+        if self.reducers_epoch() != epoch {
+            return false;
+        }
+        if oversized {
+            if entries
+                .oversized
+                .get(&session)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &projection))
+            {
+                drop(projection);
+                if let Some(entry) = entries.oversized.remove(&session) {
+                    entries.retire(&entry, 1);
+                }
+            }
+        } else if let Some(entry) = entries.pinned.get_mut(&session)
+            && Arc::ptr_eq(&entry.projection, &projection)
+        {
+            entry.persisted_seq = last_seq;
+            entry.skipped_snapshot_seq = 0;
+            entry.unpersisted = 0;
+            drop(projection);
+            if let Some(target) = entries.spill_target() {
+                entries.trim_idle(target);
+                if entries.total_bytes() > target
+                    && entries
+                        .pinned
+                        .get(&session)
+                        .is_some_and(|entry| Arc::strong_count(&entry.projection) == 1)
+                {
+                    entries.remove(session, 1);
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn reducers(&self) -> Arc<ProjectionReducerRegistry> {
@@ -133,6 +627,14 @@ impl ProjectionCache {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn reducer_generation(&self) -> (Arc<ProjectionReducerRegistry>, u64) {
+        let reducers = self
+            .reducers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (Arc::clone(&reducers), self.reducers_epoch())
     }
 
     pub(crate) fn set_reducers(&self, next: ProjectionReducerRegistry) {
@@ -161,14 +663,14 @@ impl ProjectionCache {
         *guard = Arc::new(next);
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Entry>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn tick(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn reducers_epoch(&self) -> u64 {
+        self.reducers_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn snapshot_interval(&self) -> u64 {
@@ -181,213 +683,365 @@ impl ProjectionCache {
     }
 
     pub(crate) fn known_sessions(&self) -> Vec<SessionId> {
-        self.entries()
+        let entries = self.entries();
+        entries
+            .idle
             .iter()
+            .chain(entries.pinned.iter())
             .filter_map(|(&id, entry)| entry.projection.session.id.map(|_| id))
             .collect()
     }
 
-    /// The cached base for `session`, if any.
-    pub(crate) fn get(&self, session: SessionId) -> Option<Base> {
-        let now = self.tick();
-        let mut entries = self.entries();
-        let entry = entries.get_mut(&session)?;
-        entry.last_used = now;
-        Some(Base {
-            projection: Arc::clone(&entry.projection),
-            persisted_seq: entry.persisted_seq,
-            unpersisted: entry.unpersisted,
-        })
+    fn materialized(&self, entry: &Entry) -> (Base, Option<Arc<cow::Overlay>>) {
+        (entry.base(), entry.overlay.clone())
     }
 
-    /// Update snapshot durability counters only if `session` is still cached at `last_seq`.
-    /// Never re-inserts a fold that was evicted or invalidated during snapshot encoding.
-    pub(crate) fn mark_persisted(&self, session: SessionId, last_seq: u64) {
-        let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&session)
-            && entry.projection.last_seq == last_seq
+    fn finish_materialization(
+        &self,
+        session: SessionId,
+        (mut base, overlay): (Base, Option<Arc<cow::Overlay>>),
+        oversized: bool,
+    ) -> Base {
+        let Some(overlay) = overlay else { return base };
+        #[cfg(test)]
         {
-            entry.persisted_seq = last_seq;
+            let pause = self
+                .materialization_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        let projection = Arc::new((*overlay).clone().materialize(base.projection));
+        let bytes = projection_size::projection_bytes(&projection);
+        let mut entries = self.entries();
+        let current = if oversized {
+            entries.oversized.get(&session)
+        } else {
+            entries.get(session).map(|entry| &*entry)
+        };
+        if current
+            .and_then(|entry| entry.overlay.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, &overlay))
+        {
+            let mut entry = if oversized {
+                let entry = entries
+                    .oversized
+                    .remove(&session)
+                    .unwrap_or_else(|| unreachable!("checked entry exists"));
+                entries.retire(&entry, 1);
+                entry
+            } else {
+                entries
+                    .remove(session, 1)
+                    .unwrap_or_else(|| unreachable!("checked entry exists"))
+            };
+            entry.overlay = None;
+            entry.projection = Arc::clone(&projection);
+            entry.view_bytes = bytes;
+            entry.bytes = bytes;
+            base.persisted_seq = entry.persisted_seq;
+            base.unpersisted = entry.unpersisted;
+            if oversized {
+                entries.bytes += bytes;
+                entries.set_pinned_bytes(session, bytes);
+                entries.oversized.insert(session, entry);
+            } else {
+                entries.insert(session, entry);
+            }
+        }
+        base.projection = projection;
+        base.bytes = Some(bytes);
+        base
+    }
+
+    /// The cached base for `session`, if any.
+    pub(crate) fn get(&self, session: SessionId) -> Option<Base> {
+        let view = self.materialized(self.entries().get(session)?);
+        Some(self.finish_materialization(session, view, false))
+    }
+
+    pub(crate) fn verified_projection(
+        &self,
+        session: SessionId,
+        queued_seq: u64,
+    ) -> Option<Arc<Projection>> {
+        let mut entries = self.entries();
+        let entry = entries.get(session)?;
+        let visible_seq = entry.committed_seq?.max(queued_seq);
+        if entry.last_seq() != visible_seq {
+            return None;
+        }
+        let view = self.materialized(entry);
+        drop(entries);
+        Some(self.finish_materialization(session, view, false).projection)
+    }
+
+    pub(crate) fn is_checkpoint_candidate(
+        &self,
+        session: SessionId,
+        projection: &Arc<Projection>,
+        epoch: u64,
+    ) -> bool {
+        let mut entries = self.entries();
+        self.reducers_epoch() == epoch
+            && entries.get(session).is_some_and(|entry| {
+                entry.last_seq() == projection.last_seq
+                    && Arc::ptr_eq(&entry.projection, projection)
+                    && entry.snapshot_due(self.snapshot_interval())
+            })
+    }
+
+    // A periodic snapshot must describe committed rows only.
+    pub(crate) fn periodic_snapshot(&self, session: SessionId) -> Option<(Arc<Projection>, u64)> {
+        let mut entries = self.entries();
+        let entry = entries.get(session)?;
+        if entry.snapshot_due(self.snapshot_interval()) {
+            let epoch = self.reducers_epoch();
+            let view = self.materialized(entry);
+            drop(entries);
+            let base = self.finish_materialization(session, view, false);
+            let mut entries = self.entries();
+            if self.reducers_epoch() == epoch
+                && entries.get(session).is_some_and(|entry| {
+                    entry.last_seq() == base.projection.last_seq
+                        && Arc::ptr_eq(&entry.projection, &base.projection)
+                        && entry.snapshot_due(self.snapshot_interval())
+                })
+            {
+                return Some((base.projection, epoch));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn invalidate_watermarks(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        let mut entries = self.entries();
+        let Entries { idle, pinned, .. } = &mut *entries;
+        for session in sessions {
+            if let Some(entry) = idle.get_mut(&session).or_else(|| pinned.get_mut(&session)) {
+                entry.committed_seq = None;
+            }
+        }
+    }
+
+    /// Back off until another normal snapshot interval of events has arrived.
+    pub(crate) fn mark_oversized_snapshot(&self, session: SessionId, seq: u64, epoch: u64) {
+        let mut entries = self.entries();
+        if self.reducers_epoch() == epoch
+            && let Some(entry) = entries.get(session)
+            && entry.last_seq() >= seq
+            && seq > entry.persisted_seq.max(entry.skipped_snapshot_seq)
+        {
+            entry.skipped_snapshot_seq = seq;
             entry.unpersisted = 0;
         }
     }
 
-    fn insert(
-        &self,
-        entries: &mut HashMap<SessionId, Entry>,
-        session: SessionId,
-        projection: Arc<Projection>,
-        persisted_seq: u64,
-        unpersisted: u64,
-    ) {
-        let now = self.tick();
-        if let Some(existing) = entries.get(&session)
-            && existing.projection.last_seq > projection.last_seq
-        {
+    /// Update snapshot durability counters only if `session` is still cached at `last_seq`.
+    /// Never re-inserts a fold that was evicted or invalidated during snapshot encoding.
+    pub(crate) fn mark_persisted(&self, session: SessionId, last_seq: u64, epoch: u64) {
+        let mut entries = self.entries();
+        if self.reducers_epoch() != epoch {
             return;
         }
-        if !entries.contains_key(&session)
-            && entries.len() >= MAX_CACHED_PROJECTIONS
-            && let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| *key)
+        let Entries { idle, pinned, .. } = &mut *entries;
+        let entry = idle.get_mut(&session).or_else(|| pinned.get_mut(&session));
+        if let Some(entry) = entry
+            && entry.last_seq() == last_seq
         {
-            entries.remove(&oldest);
+            entry.persisted_seq = last_seq;
+            entry.skipped_snapshot_seq = 0;
+            entry.unpersisted = 0;
         }
-        entries.insert(
-            session,
-            Entry {
-                projection,
-                persisted_seq,
-                unpersisted,
-                last_used: now,
-            },
-        );
     }
 
-    /// Advance an active cached fold (or initialize one from `SessionCreated`)
-    /// without holding the global cache mutex while cloning or running reducers.
-    pub(crate) fn apply_envelope(&self, session: SessionId, env: &Envelope, init_on_create: bool) {
-        let epoch = self.reducers_epoch.load(Ordering::Acquire);
+    /// Advance an active cached fold without holding the cache mutex while running reducers.
+    /// RAM acknowledgements may also initialize a provisional fold from `SessionCreated`.
+    pub(crate) fn apply_envelope(
+        &self,
+        session: SessionId,
+        env: &Envelope,
+        committed: bool,
+    ) -> bool {
         let reducers = self.reducers();
         let base = {
             let mut entries = self.entries();
-            if let Some(entry) = entries.get_mut(&session) {
-                if env.seq.0 <= entry.projection.last_seq {
-                    return;
+            if let Some(entry) = entries.get(session) {
+                if committed && let Some(seq) = &mut entry.committed_seq {
+                    *seq = (*seq).max(env.seq.0);
+                }
+                if env.seq.0 <= entry.last_seq() {
+                    return committed && entry.snapshot_due(self.snapshot_interval());
                 }
                 // Temporarily take ownership so `Arc::make_mut` avoids cloning when
                 // no external reader holds an `Arc<Projection>`.
-                entries.remove(&session)
-            } else if init_on_create && matches!(env.event, hya_proto::Event::SessionCreated { .. })
-            {
+                entries.remove(session, 1)
+            } else if !committed && matches!(env.event, hya_proto::Event::SessionCreated { .. }) {
                 None
             } else {
-                return;
+                return false;
             }
         };
-        let (projection, persisted_seq, unpersisted, base_seq) = match base {
-            Some(mut entry) => {
-                let base_seq = entry.projection.last_seq;
-                Arc::make_mut(&mut entry.projection).apply_with(env, &reducers);
-                (
-                    entry.projection,
-                    entry.persisted_seq,
-                    entry.unpersisted.saturating_add(1),
-                    base_seq,
-                )
+        let (mut entry, base_seq) = match base {
+            Some(entry) => {
+                let base_seq = entry.last_seq();
+                (entry, base_seq)
             }
             None => {
-                let proj = Arc::new(Projection::from_events_with(
-                    std::slice::from_ref(env),
-                    &reducers,
-                ));
-                (proj, 0, 1, 0)
+                let projection = Arc::new(Projection::default());
+                let bytes = projection_size::projection_bytes(&projection);
+                (
+                    Entry {
+                        projection,
+                        overlay: None,
+                        view_bytes: bytes,
+                        bytes,
+                        persisted_seq: 0,
+                        skipped_snapshot_seq: 0,
+                        unpersisted: 0,
+                        committed_seq: None,
+                    },
+                    0,
+                )
             }
         };
+        entry.apply(env, &reducers);
+        entry.unpersisted += 1;
         let mut entries = self.entries();
-        if self.reducers_epoch.load(Ordering::Acquire) != epoch {
-            return;
+        if !Arc::ptr_eq(&reducers, &self.reducers()) {
+            return false;
         }
-        if let Some(existing) = entries.get(&session) {
-            if existing.projection.last_seq >= projection.last_seq {
-                return;
+        if let Some(existing) = entries.get(session) {
+            if existing.last_seq() >= entry.last_seq() {
+                return false;
             }
             // If another thread raced and advanced the cache past `base_seq`
             // (but below `env.seq`), drop the entry so the next read folds from SQLite.
-            if existing.projection.last_seq > base_seq {
-                entries.remove(&session);
-                return;
+            if existing.last_seq() > base_seq {
+                entries.remove(session, 1);
+                return false;
             }
         }
-        self.insert(
-            &mut entries,
-            session,
-            projection,
-            persisted_seq,
-            unpersisted,
-        );
+        let due = committed && entry.snapshot_due(self.snapshot_interval());
+        if committed && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
+            entries.set_pinned_bytes(session, entry.bytes);
+            entries.bytes += entry.bytes;
+            if let Some(old) = entries.oversized.insert(session, entry) {
+                entries.retire(&old, 1);
+            }
+            false
+        } else {
+            entries.insert(session, entry);
+            due
+        }
     }
 
-    /// Transfer cache ownership, apply the tail outside the global mutex, and
-    /// publish the updated projection.
-    pub(crate) fn advance(
+    /// Fold off-lock, then check the writer epoch while holding the cache mutex.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance<'a>(
         &self,
         session: SessionId,
         prepared: PreparedFold,
         mut persisted_seq: u64,
         mut unpersisted: u64,
-        tail: &[Envelope],
-    ) -> (Folded, u64, u64) {
-        let epoch = self.reducers_epoch.load(Ordering::Acquire);
-        let reducers = Arc::clone(&prepared.reducers);
-        {
-            let mut entries = self.entries();
-            if entries
-                .get(&session)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &prepared.projection))
-            {
-                entries.remove(&session);
+        tail: impl Iterator<Item = &'a Envelope>,
+        committed_seq: Option<u64>,
+        can_publish: impl Fn() -> bool,
+    ) -> (Folded, u64, u64, bool) {
+        let reducers = prepared.reducers;
+        let mut bytes = prepared
+            .bytes
+            .unwrap_or_else(|| projection_size::projection_bytes(&prepared.projection));
+        let mut projection = prepared.projection;
+        if prepared.rebuilt {
+            persisted_seq = 0;
+            unpersisted = prepared.applied;
+        }
+        let mut tail = tail.peekable();
+        if !prepared.tail.is_empty() || tail.peek().is_some() {
+            if Arc::strong_count(&projection) == 2 {
+                let mut entries = self.entries();
+                if can_publish()
+                    && Arc::ptr_eq(&reducers, &self.reducers())
+                    && entries.get(session).is_some_and(|entry| {
+                        entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
+                    })
+                    && Arc::strong_count(&projection) == 2
+                {
+                    // The cache and this fold own the two references. Move the
+                    // cache's reference out before mutating the unique view.
+                    entries.remove(session, 2);
+                }
+            }
+            let old = Arc::as_ptr(&projection);
+            let current = Arc::make_mut(&mut projection);
+            if !std::ptr::eq(old, current) {
+                bytes = projection_size::projection_bytes(current);
+            }
+            for env in &prepared.tail {
+                projection_size::apply(current, &mut bytes, env, &reducers);
+                unpersisted += 1;
+            }
+            for env in tail {
+                projection_size::apply(current, &mut bytes, env, &reducers);
+                unpersisted += 1;
             }
         }
-        // Clone `Projection` (if another reader holds an Arc) and run bundle
-        // reducers strictly outside the global cache mutex.
-        let mut folded = prepared.finish();
-        if folded.rebuilt {
-            persisted_seq = 0;
-            unpersisted = folded.applied;
-        } else {
-            unpersisted = unpersisted.saturating_add(folded.applied);
-        }
-        unpersisted =
-            unpersisted.saturating_add(apply_tail(&mut folded.projection, tail, &reducers));
+        let mut folded = Folded {
+            projection,
+            applied: prepared.applied,
+            rebuilt: prepared.rebuilt,
+        };
         let mut entries = self.entries();
-        if self.reducers_epoch.load(Ordering::Acquire) != epoch {
-            return (folded, persisted_seq, unpersisted);
+        if !can_publish() || !Arc::ptr_eq(&reducers, &self.reducers()) {
+            return (folded, persisted_seq, unpersisted, false);
         }
-        if let Some(existing) = entries.get_mut(&session)
-            && existing.projection.last_seq >= folded.projection.last_seq
+        if let Some(anchor) = prepared.missing_anchor
+            && entries
+                .get(session)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &anchor))
         {
-            existing.last_used = self.tick();
-            let last_seq = existing.projection.last_seq;
-            return (
-                Folded {
-                    projection: Arc::clone(&existing.projection),
-                    applied: 0,
-                    rebuilt: false,
-                },
-                last_seq,
-                0,
-            );
+            drop(anchor);
+            entries.remove(session, 1);
+            entries.set_pinned_bytes(session, 0);
         }
         if folded.projection.last_seq == 0 {
-            entries.remove(&session);
-        } else {
-            self.insert(
-                &mut entries,
-                session,
-                Arc::clone(&folded.projection),
-                persisted_seq,
-                unpersisted,
-            );
+            if entries.get(session).is_none() {
+                entries.set_pinned_bytes(session, 0);
+            }
+            return (folded, persisted_seq, unpersisted, true);
         }
-        (folded, persisted_seq, unpersisted)
-    }
-
-    /// Apply `tail` on top of `prepared` without inserting or updating the cache.
-    pub(crate) fn finish_without_caching(
-        &self,
-        prepared: PreparedFold,
-        tail: &[Envelope],
-    ) -> Folded {
-        let reducers = Arc::clone(&prepared.reducers);
-        let mut folded = prepared.finish();
-        folded.applied =
-            folded
-                .applied
-                .saturating_add(apply_tail(&mut folded.projection, tail, &reducers));
-        folded
+        if let Some(existing) = entries.get(session)
+            && existing.last_seq() >= folded.projection.last_seq
+        {
+            if existing.last_seq() == folded.projection.last_seq {
+                existing.committed_seq = committed_seq;
+            }
+            let view = self.materialized(existing);
+            drop(entries);
+            let base = self.finish_materialization(session, view, false);
+            folded.projection = base.projection;
+            folded.applied = 0;
+            folded.rebuilt = false;
+            return (folded, base.persisted_seq, base.unpersisted, true);
+        }
+        entries.insert(
+            session,
+            Entry {
+                projection: Arc::clone(&folded.projection),
+                overlay: None,
+                view_bytes: bytes,
+                persisted_seq,
+                skipped_snapshot_seq: 0,
+                unpersisted,
+                committed_seq,
+                bytes,
+            },
+        );
+        (folded, persisted_seq, unpersisted, true)
     }
 
     /// Drop every entry for `sessions` (e.g. a deleted session and its
@@ -395,29 +1049,13 @@ impl ProjectionCache {
     pub(crate) fn remove_all(&self, sessions: impl IntoIterator<Item = SessionId>) {
         let mut entries = self.entries();
         for session in sessions {
-            entries.remove(&session);
+            entries.remove(session, 1);
+            if let Some(entry) = entries.oversized.remove(&session) {
+                entries.retire(&entry, 1);
+            }
+            entries.set_pinned_bytes(session, 0);
         }
     }
-}
-
-fn apply_tail(
-    projection: &mut Arc<Projection>,
-    tail: &[Envelope],
-    reducers: &ProjectionReducerRegistry,
-) -> u64 {
-    let last_seq = projection.last_seq;
-    if !tail.iter().any(|env| env.seq.0 > last_seq) {
-        return 0;
-    }
-    let mut applied = 0_u64;
-    let proj = Arc::make_mut(projection);
-    for env in tail {
-        if env.seq.0 > proj.last_seq {
-            proj.apply_with(env, reducers);
-            applied = applied.saturating_add(1);
-        }
-    }
-    applied
 }
 
 fn seq_param(seq: u64) -> i64 {
@@ -487,7 +1125,8 @@ pub(crate) async fn fold(
     reducers: Arc<ProjectionReducerRegistry>,
 ) -> Result<PreparedFold, StoreError> {
     let key = session.storage_key();
-    if let Some(base) = base.filter(|base| base.last_seq > 0) {
+    let base = base.filter(|base| base.last_seq > 0);
+    if let Some(base) = &base {
         let from = base.last_seq;
         let mut anchored = false;
         let mut tail = Vec::new();
@@ -515,11 +1154,13 @@ pub(crate) async fn fold(
         }
         if anchored {
             return Ok(PreparedFold {
-                projection: base,
+                projection: Arc::clone(base),
                 tail,
                 reducers,
                 applied,
                 rebuilt: false,
+                bytes: None,
+                missing_anchor: None,
             });
         }
     }
@@ -535,12 +1176,15 @@ pub(crate) async fn fold(
             applied += 1;
         }
     }
+    crate::projection_size::compact_projection_extensions(&mut projection);
     Ok(PreparedFold {
         projection: Arc::new(projection),
         tail: Vec::new(),
         reducers,
         applied,
         rebuilt: true,
+        bytes: None,
+        missing_anchor: base,
     })
 }
 
@@ -597,6 +1241,247 @@ mod tests {
     use hya_proto::{Event, Projection, SessionId};
 
     use crate::{SessionStore, append_event_in_transaction, replay_projection};
+
+    async fn titled(store: &SessionStore, session: SessionId) {
+        store
+            .append_event(
+                session,
+                &Event::SessionTitled {
+                    session,
+                    title: "x".repeat(4096),
+                },
+            )
+            .await
+            .unwrap();
+        store.read_projection_shared(session).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_lru_evicts_before_reference_counted_pins() {
+        let entry_bytes = super::projection_size::projection_bytes(&Projection::default()) + 4096;
+        let budget = entry_bytes * 3;
+        let store = SessionStore::connect_memory()
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(budget).unwrap());
+        let [active, older, newer, incoming, last] = std::array::from_fn(|_| SessionId::new());
+        titled(&store, active).await;
+        let first = store.pin_projection(active);
+        let second = store.pin_projection(active);
+        drop(first);
+        titled(&store, older).await;
+        titled(&store, newer).await;
+        assert!(
+            store.projections.get(older).is_some(),
+            "touch older before eviction"
+        );
+        titled(&store, incoming).await;
+        assert!(store.projections.get(newer).is_none());
+        assert!(store.projections.get(older).is_some());
+        assert!(store.projections.get(active).is_some());
+        drop(second);
+        // Make active the least recently used idle entry.
+        assert!(store.projections.get(older).is_some());
+        assert!(store.projections.get(incoming).is_some());
+        titled(&store, last).await;
+        assert!(store.projections.get(active).is_none());
+        assert_eq!(store.projection_cache_bytes(), budget);
+    }
+
+    #[tokio::test]
+    async fn pinned_pressure_snapshots_unheld_lru_before_evicting() {
+        let store = SessionStore::connect_memory()
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(10_000).unwrap());
+        let [first, second, incoming] = std::array::from_fn(|_| SessionId::new());
+        let pins = [first, second, incoming].map(|id| store.pin_projection(id));
+        titled(&store, first).await;
+        let held = store.read_projection_shared(first).await.unwrap();
+        titled(&store, second).await;
+        assert!(store.projections.entries().pinned.contains_key(&second));
+        titled(&store, incoming).await;
+        assert!(store.projection_cache_under_pressure());
+        assert!(store.projection_cache_bytes() <= 10_000);
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        assert!(
+            super::load_snapshot(&mut conn, second, "")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.projections.get(second).is_none());
+        assert!(store.projections.get(first).is_some());
+        drop(conn);
+        drop(held);
+        assert_eq!(
+            store
+                .read_projection(incoming)
+                .await
+                .unwrap()
+                .session
+                .title
+                .unwrap()
+                .len(),
+            4096
+        );
+        drop(pins);
+        assert!(!store.projection_cache_under_pressure());
+    }
+
+    #[tokio::test]
+    async fn retired_projection_versions_charge_budget_until_readers_drop() {
+        let _file_store = crate::file_store_test_lock().await;
+        let bytes = super::projection_size::projection_bytes(&Projection::default()) + 4096;
+        let budget = 13 * bytes;
+        let db = std::env::temp_dir().join(format!("hya-cow-{}/state.db", SessionId::new()));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = SessionStore::connect(db.to_str().unwrap())
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(budget).unwrap());
+        let session = SessionId::new();
+        let _pin = store.pin_projection(session);
+        titled(&store, session).await;
+        let mut readers = Vec::new();
+        for _ in 0..12 {
+            readers.push(store.read_projection_shared(session).await.unwrap());
+            store
+                .append_event(
+                    session,
+                    &Event::SessionTitled {
+                        session,
+                        title: "y".repeat(4096),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(store.projection_cache_bytes(), bytes * (readers.len() + 1));
+        }
+        assert!(store.projection_cache_under_pressure());
+        drop(readers);
+        assert_eq!(store.projection_cache_bytes(), bytes);
+        assert!(!store.projection_cache_under_pressure());
+        drop(_pin);
+        store.writer_pool.close().await;
+        drop(store);
+        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sole_growing_pinned_projection_checkpoints_without_a_read() {
+        let _file_store = crate::file_store_test_lock().await;
+        let db = std::env::temp_dir().join(format!("hya-spill-{}/state.db", SessionId::new()));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = SessionStore::connect(db.to_str().unwrap())
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(6_000).unwrap());
+        let session = SessionId::new();
+        let _pin = store.pin_projection(session);
+        titled(&store, session).await;
+        store
+            .append_event(
+                session,
+                &Event::SessionTitled {
+                    session,
+                    title: "z".repeat(12_000),
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let mut conn = store.read_pool.acquire().await.unwrap();
+                if let Some(snapshot) = super::load_snapshot(&mut conn, session, "").await.unwrap()
+                {
+                    assert_eq!(snapshot.session.title.unwrap().len(), 12_000);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            while store.projection_cache_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(_pin);
+        store.writer_pool.close().await;
+        drop(store);
+        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn releasing_waiting_pin_clears_stale_spill_demand() {
+        let store = SessionStore::connect_memory()
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(6_000).unwrap());
+        let active = SessionId::new();
+        let waiting = SessionId::new();
+        let _active = store.pin_projection(active);
+        let pending = store.pin_projection(waiting);
+        titled(&store, active).await;
+        let held = store.read_projection_shared(active).await.unwrap();
+        titled(&store, waiting).await;
+        assert!(store.projections.needs_spill());
+        drop(pending);
+        drop(held);
+        store
+            .projections
+            .spill_pinned(&store.writer_pool, crate::WRITE_TIMEOUT)
+            .await;
+        assert!(!store.projections.needs_spill());
+        assert!(store.projections.get(active).is_some());
+        let mut conn = store.read_pool.acquire().await.unwrap();
+        assert!(
+            super::load_snapshot(&mut conn, active, "")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_fold_purges_a_deleted_cached_pin() {
+        let _file_store = crate::file_store_test_lock().await;
+        let db =
+            std::env::temp_dir().join(format!("hya-cache-delete-{}/state.db", SessionId::new()));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let writer = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+        let reader = SessionStore::connect_read_only(db.to_str().unwrap())
+            .await
+            .unwrap()
+            .with_projection_cache_budget(std::num::NonZeroUsize::new(5_000).unwrap());
+        let session = SessionId::new();
+        let _pin = reader.pin_projection(session);
+        titled(&writer, session).await;
+        assert_eq!(
+            reader
+                .read_projection_shared(session)
+                .await
+                .unwrap()
+                .last_seq,
+            1
+        );
+        assert!(reader.projection_cache_under_pressure());
+        assert!(writer.delete_session(session).await.unwrap());
+        assert_eq!(
+            reader
+                .read_projection_shared(session)
+                .await
+                .unwrap()
+                .last_seq,
+            0
+        );
+        assert_eq!(reader.projection_cache_bytes(), 0);
+        assert!(!reader.projection_cache_under_pressure());
+        drop(_pin);
+        writer.writer_pool.close().await;
+        drop((reader, writer));
+        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+    }
 
     /// A fold inside a writer transaction starts from the cache and sees the
     /// transaction's own events, but a rolled-back event never reaches the
@@ -663,10 +1548,11 @@ mod tests {
             .unwrap();
         let proj = store.read_projection(session).await.unwrap();
         let last_seq = proj.last_seq;
+        let epoch = store.projections.reducers_epoch();
 
         // Removing the entry (e.g. unconfirmed raw tx release) prevents mark_persisted from inserting.
         store.projections.remove_all([session]);
-        store.projections.mark_persisted(session, last_seq);
+        store.projections.mark_persisted(session, last_seq, epoch);
         assert!(
             store.projections.get(session).is_none(),
             "mark_persisted must never re-insert a removed cache entry"
@@ -674,11 +1560,80 @@ mod tests {
 
         // Warm at last_seq: mismatching sequence leaves counters untouched; matching resets unpersisted.
         let _ = store.read_projection(session).await.unwrap();
-        store.projections.mark_persisted(session, last_seq + 1);
+        store
+            .projections
+            .mark_persisted(session, last_seq + 1, epoch);
         assert_eq!(store.projections.get(session).unwrap().persisted_seq, 0);
-        store.projections.mark_persisted(session, last_seq);
+        store.projections.mark_persisted(session, last_seq, epoch);
         let updated = store.projections.get(session).unwrap();
         assert_eq!(updated.persisted_seq, last_seq);
         assert_eq!(updated.unpersisted, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dirty_materialization_leaves_unrelated_cache_reads_available() {
+        use super::{Entry, Envelope, EventSeq, ProjectionCache, projection_size};
+        use std::sync::Arc;
+
+        let cache = Arc::new(ProjectionCache::new());
+        let [dirty, other] = [SessionId::new(), SessionId::new()];
+        let base = Arc::new(Projection {
+            last_seq: 1,
+            extensions: std::collections::BTreeMap::from([(
+                "shared".into(),
+                serde_json::json!("old"),
+            )]),
+            ..Projection::default()
+        });
+        let bytes = projection_size::projection_bytes(&base);
+        for session in [dirty, other] {
+            cache.entries().insert(
+                session,
+                Entry {
+                    projection: Arc::clone(&base),
+                    overlay: None,
+                    view_bytes: bytes,
+                    persisted_seq: 0,
+                    skipped_snapshot_seq: 0,
+                    unpersisted: 0,
+                    committed_seq: Some(1),
+                    bytes,
+                },
+            );
+        }
+        let update = move |seq, title: &str| Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 1,
+            event: hya_proto::Event::SessionTitled {
+                session: dirty,
+                title: title.into(),
+            },
+        };
+        cache.apply_envelope(dirty, &update(2, "dirty"), true);
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *cache.materialization_pause.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        }));
+        let read = tokio::task::spawn_blocking({
+            let cache = Arc::clone(&cache);
+            move || cache.verified_projection(dirty, 0).unwrap()
+        });
+        running.await.unwrap();
+        let concurrent = tokio::task::spawn_blocking({
+            let cache = Arc::clone(&cache);
+            move || {
+                assert_eq!(cache.verified_projection(other, 0).unwrap().last_seq, 1);
+                cache.apply_envelope(dirty, &update(3, "newer"), true);
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), concurrent).await;
+        resume.send(()).unwrap();
+        result
+            .expect("unrelated read and write completed during materialization")
+            .unwrap();
+        assert_eq!(read.await.unwrap().last_seq, 2);
+        assert_eq!(cache.verified_projection(dirty, 0).unwrap().last_seq, 3);
     }
 }

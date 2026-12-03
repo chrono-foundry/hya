@@ -883,6 +883,67 @@ fn snapshot_hashes(paths: &[&Path]) -> BTreeMap<PathBuf, String> {
 }
 
 #[tokio::test]
+async fn imported_project_activity_uses_event_timestamps_and_excludes_empty_sessions() {
+    let ws = TempWorkspace::new("project-activity");
+    let db = ws.root.join("sessions.db");
+    let (root, child, _, _) = seed_v1_database(&db).await;
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap();
+    let empty = SessionId::new();
+    sqlx::query(
+        "INSERT INTO session (id, agent, model, workdir, created_at, updated_at, project_id, kind)
+         SELECT ?, agent, model, workdir, created_at, updated_at, project_id, kind
+         FROM session WHERE id = ?",
+    )
+    .bind(empty.storage_key())
+    .bind(root.storage_key())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (project, metadata_ts, event_ts): (String, i64, i64) = sqlx::query_as(
+        "SELECT project_id, updated_at,
+                (SELECT MAX(ts) FROM event_log WHERE session_id = session.id)
+         FROM session WHERE id = ?",
+    )
+    .bind(root.storage_key())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let project = project.parse::<hya_proto::ProjectId>().unwrap();
+    assert!(event_ts < metadata_ts);
+    conn.close().await.unwrap();
+
+    let report = hya_migration::db_v1_to_v2::migrate_db(&db, false)
+        .await
+        .unwrap();
+    assert!(report.migrated);
+
+    let store = SessionStore::connect_read_only(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let recent = store
+        .project_session_changes(project, event_ts + 1, 10, Some(child))
+        .await
+        .unwrap();
+    assert!(
+        recent.is_empty(),
+        "metadata timestamps cannot make sessions recent"
+    );
+    let recent = store
+        .project_session_changes(project, i64::MIN, 10, Some(child))
+        .await
+        .unwrap();
+    assert_eq!(
+        recent,
+        [hya_proto::ProjectSessionChange {
+            session: root,
+            updated_ms: event_ts
+        }]
+    );
+}
+
+#[tokio::test]
 async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
     let ws = TempWorkspace::new("full");
     let seeded = seed_all_v1_fixtures(&ws.root).await;

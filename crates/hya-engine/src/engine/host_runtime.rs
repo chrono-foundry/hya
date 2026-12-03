@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
-    ProjectChanges, ProjectId, ProjectSessionChange, Projection, SessionId, now_millis,
+    ProjectChanges, ProjectId, Projection, SessionId, now_millis,
 };
 use hya_runtime_abi::{
     AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
@@ -354,15 +354,9 @@ impl StoreHostAdapter {
     ) -> Result<ProjectChanges, HostError> {
         let sessions = self
             .store
-            .list_sessions_in_since(project, since_ms, limit, exclude)
+            .project_session_changes(project, since_ms, limit, exclude)
             .await
-            .map_err(map_store_err)?
-            .into_iter()
-            .map(|row| ProjectSessionChange {
-                session: row.session,
-                updated_ms: row.updated_millis,
-            })
-            .collect();
+            .map_err(map_store_err)?;
         let files = self
             .store
             .project_file_changes(project, since_ms, limit, exclude)

@@ -80,6 +80,8 @@ pub struct ProfileConfig {
     pub context: Option<toml::Table>,
     /// Provider retry settings.
     pub provider_retry: Option<toml::Table>,
+    /// Estimated in-process projection cache budget in bytes.
+    pub projection_cache_budget_bytes: Option<std::num::NonZeroUsize>,
     /// Catalog scope cache settings.
     pub catalog_scopes: Option<toml::Table>,
 }
