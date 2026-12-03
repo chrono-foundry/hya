@@ -186,16 +186,43 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         );
     }
 
-    assert_success(
-        "auth logout",
-        &hya(&s).args(["auth", "logout", "fake"]).output()?,
+    let auth_list = hya(&s).args(["auth", "list", "--json"]).output()?;
+    assert_success("auth list", &auth_list);
+    let rows: serde_json::Value = serde_json::from_slice(&auth_list.stdout)?;
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"provider": "fake", "provider_kind": "openai", "credential": "api",
+             "oauth_type": null, "account_id": null, "email": null,
+             "expires_at": null, "expired": false},
+            {"provider": "orphan", "provider_kind": null, "credential": "api",
+             "oauth_type": null, "account_id": null, "email": null,
+             "expires_at": null, "expired": false},
+        ])
     );
+
+    let logout = hya(&s).args(["auth", "logout", "fake"]).output()?;
+    assert_success("auth logout", &logout);
+    assert!(combined_text(&logout).contains("Logged out `fake` (api key)."));
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert!(
         auth.get("fake").is_none()
             && auth["orphan"]["token"] == "sk-orphan"
             && config(root).contains("[providers.fake]")
             && combined_text(&provider(&s, &["list"], "")?).contains("no key")
+    );
+    let listed = String::from_utf8(hya(&s).args(["auth", "list"]).output()?.stdout)?;
+    assert!(
+        listed.contains("fake  openai  not logged in")
+            && listed.contains("orphan  (not in models.toml)  api key"),
+        "{listed}"
+    );
+    let again = hya(&s).args(["auth", "logout", "fake"]).output()?;
+    assert!(
+        !again.status.success()
+            && combined_text(&again).contains("no saved credentials for `fake`; saved: orphan"),
+        "{}",
+        combined_text(&again)
     );
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);

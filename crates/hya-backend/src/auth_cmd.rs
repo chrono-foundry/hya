@@ -1,4 +1,4 @@
-//! `hya auth login|logout|status`: unified API-key and OAuth credential management.
+//! `hya auth login|logout|list`: unified API-key and OAuth credential management.
 
 use std::io::Read as _;
 
@@ -43,13 +43,15 @@ pub(crate) enum AuthCommand {
         #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")]
         api_key_stdin: bool,
     },
-    /// Delete a provider's saved credential (`auth.json`, API key or OAuth).
+    /// Delete the saved credential (API key or OAuth account) of one provider id.
     Logout {
-        /// Provider id whose saved credential to remove.
+        /// Provider id whose saved credential to remove (see `hya auth list`).
         provider: String,
     },
-    /// Show saved authentication credentials and OAuth expiry (no secrets).
-    Status {
+    /// List configured providers and saved credentials: credential type,
+    /// OAuth account and expiry (no secrets).
+    #[command(visible_alias = "status")]
+    List {
         /// Optional provider id filter.
         provider: Option<String>,
         /// Emit status as JSON.
@@ -162,12 +164,26 @@ pub(crate) async fn run(
             Ok(())
         }
         AuthCommand::Logout { provider } => {
-            if !auth::remove_token(&provider)
-                .with_context(|| format!("remove saved credentials for `{provider}`"))?
-            {
-                anyhow::bail!("no saved credentials for `{provider}`");
-            }
-            println!("Removed saved credentials for `{provider}`.");
+            let dir = auth::auth_dir().ok_or_else(|| {
+                anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
+            })?;
+            let Some(status) = oauth::oauth_status_in(&dir, Some(&provider))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .pop()
+            else {
+                let saved = auth::list_tokens().context("list saved credentials")?;
+                anyhow::bail!(
+                    "no saved credentials for `{provider}`; saved: {} (see `hya auth list`)",
+                    if saved.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        saved.join(", ")
+                    }
+                );
+            };
+            auth::remove_token(&provider)
+                .with_context(|| format!("remove saved credentials for `{provider}`"))?;
+            println!("Logged out `{provider}` ({}).", credential_label(&status));
             if config::provider_declarations()?
                 .iter()
                 .any(|decl| decl.id == provider)
@@ -176,59 +192,94 @@ pub(crate) async fn run(
             }
             Ok(())
         }
-        AuthCommand::Status { provider, json } => {
-            let dir = auth::auth_dir().ok_or_else(|| {
-                anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
-            })?;
-            let statuses = oauth::oauth_status_in(&dir, provider.as_deref())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if json {
-                let rows: Vec<serde_json::Value> = statuses
-                    .iter()
-                    .map(|status| {
-                        serde_json::json!({
-                            "provider": status.provider,
-                            "kind": status.kind,
-                            "oauth_type": status.oauth_type,
-                            "expires_at": status.expires_at,
-                            "expired": status.expired,
-                            "account_id": status.account_id,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                return Ok(());
-            }
-            if statuses.is_empty() {
-                println!("no auth credentials saved");
-                return Ok(());
-            }
-            for status in statuses {
-                match status.oauth_type.as_deref() {
-                    Some(oauth_type) => {
-                        let state = if status.expired { "EXPIRED" } else { "ok" };
-                        let exp = status.expires_at.as_deref().unwrap_or("?");
-                        print!(
-                            "{}  oauth={}  expires={}  status={state}",
-                            status.provider, oauth_type, exp
-                        );
-                        if let Some(account) = status.account_id.as_deref() {
-                            print!("  account={account}");
-                        }
-                        println!();
-                        if status.expired {
-                            println!(
-                                "  re-login: hya auth login {} --oauth {}",
-                                status.provider, oauth_type
-                            );
-                        }
-                    }
-                    None => {
-                        println!("{}  kind={}", status.provider, status.kind);
-                    }
-                }
-            }
-            Ok(())
+        AuthCommand::List { provider, json } => list(provider.as_deref(), json),
+    }
+}
+
+/// `oauth chatgpt-plan, me@example.com` or `api key`.
+fn credential_label(status: &oauth::OAuthStatus) -> String {
+    match &status.oauth_type {
+        Some(oauth_type) => match status.email.as_ref().or(status.account_id.as_ref()) {
+            Some(account) => format!("oauth {oauth_type}, {account}"),
+            None => format!("oauth {oauth_type}"),
+        },
+        None => "api key".to_owned(),
+    }
+}
+
+fn list(provider: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let dir = auth::auth_dir().ok_or_else(|| {
+        anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
+    })?;
+    let saved = oauth::oauth_status_in(&dir, provider).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let declared: Vec<_> = config::provider_declarations()?
+        .into_iter()
+        .filter(|decl| provider.is_none_or(|id| decl.id == id))
+        .collect();
+    // Configured providers in config order, then credentials for unconfigured ids.
+    let mut rows: Vec<_> = declared
+        .iter()
+        .map(|decl| {
+            let status = saved.iter().find(|status| status.provider == decl.id);
+            (decl.id.as_str(), Some(decl), status)
+        })
+        .collect();
+    rows.extend(
+        saved
+            .iter()
+            .filter(|status| !declared.iter().any(|decl| decl.id == status.provider))
+            .map(|status| (status.provider.as_str(), None, Some(status))),
+    );
+    if json {
+        let rows: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(id, decl, status)| {
+                serde_json::json!({
+                    "provider": id,
+                    "provider_kind": decl.map(|decl| &decl.kind),
+                    "credential": match (status, decl) {
+                        (Some(status), _) => status.kind.as_str(),
+                        (None, Some(decl)) if decl.inline_api_key => "config",
+                        (None, _) => "none",
+                    },
+                    "oauth_type": status.and_then(|s| s.oauth_type.as_ref()),
+                    "account_id": status.and_then(|s| s.account_id.as_ref()),
+                    "email": status.and_then(|s| s.email.as_ref()),
+                    "expires_at": status.and_then(|s| s.expires_at.as_ref()),
+                    "expired": status.is_some_and(|s| s.expired),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No providers configured and no credentials saved.");
+        println!("Log in with `hya auth login <provider> [--oauth <type>]`.");
+        return Ok(());
+    }
+    for (id, decl, status) in rows {
+        let kind = decl.map_or("(not in models.toml)", |decl| decl.kind.as_str());
+        let credential = match (status, decl) {
+            (Some(status), _) => credential_label(status),
+            (None, Some(decl)) if decl.inline_api_key => "config api_key".to_owned(),
+            (None, _) => "not logged in".to_owned(),
+        };
+        print!("{id}  {kind}  {credential}");
+        if let Some(status) = status.filter(|status| status.oauth_type.is_some()) {
+            let exp = status.expires_at.as_deref().unwrap_or("?");
+            print!(
+                "  expires={exp}  status={}",
+                if status.expired { "EXPIRED" } else { "ok" }
+            );
+        }
+        println!();
+        if let Some(status) = status.filter(|status| status.expired) {
+            println!(
+                "  re-login: hya auth login {id} --oauth {}",
+                status.oauth_type.as_deref().unwrap_or_default()
+            );
         }
     }
+    Ok(())
 }

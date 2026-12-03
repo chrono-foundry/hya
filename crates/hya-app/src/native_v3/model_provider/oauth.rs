@@ -23,6 +23,7 @@ use tokio::{
 };
 
 use super::super::{Peer, attach_json, decode_json, scope_token};
+use crate::oauth::decode_jwt_payload;
 
 #[derive(Default)]
 pub(super) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
@@ -610,16 +611,6 @@ async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthErr
                 .ok_or_else(|| protocol_error("OAuth callback did not grant authorization"));
         }
     }
-}
-
-fn decode_jwt_payload(token: &str) -> Option<Value> {
-    use base64::Engine as _;
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
 }
 
 fn extract_jwt_account_id(claims: &Value) -> Option<String> {

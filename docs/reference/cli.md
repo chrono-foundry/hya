@@ -81,7 +81,7 @@ Global configuration flags (`--config`, `--profile`) apply across commands that 
 | `auth login`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth logout`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
-| `config schema`, `profile list\|show`, `trust *`, `relay proxy\|bridge\|doctor`, `auth status`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
+| `config schema`, `profile list\|show`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
 
@@ -309,8 +309,8 @@ All relay infrastructure and daemon relay-control commands live under `hya relay
 | --- | --- |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save a static API key for `<PROVIDER>` in data-root `auth.json` (`$XDG_DATA_HOME/hya/auth.json`, mode `0600`). Prompts with hidden echo on a TTY, or reads stdin with `--api-key-stdin`. Never accepts raw secrets in argv. |
 | `hya auth login <PROVIDER> --oauth <TYPE> [--browser\|--no-browser] [--loopback] [--register-model <ID>] [--base-url <URL>]` | Sign in via subscription OAuth (`openai-codex`, `grok-build`, etc., from enabled provider bundles). Honors `--bare`, `--bundles`, and `--pure`. |
-| `hya auth logout <PROVIDER>` | Remove saved credentials for `<PROVIDER>` from `auth.json` and sync any running daemon. |
-| `hya auth status [<PROVIDER>] [--json]` | Show non-secret credential status (API key / OAuth expiry) across providers. |
+| `hya auth logout <PROVIDER>` | Remove the saved credential (API key or OAuth account) of `<PROVIDER>` from `auth.json`, print which account it was, and sync any running daemon. Each provider id holds one credential. |
+| `hya auth list [<PROVIDER>] [--json]` | List configured providers and saved credentials: credential type, OAuth type, account email (from the ID token) or account id, and expiry. No secrets. Alias: `status`. |
 
 ### `hya provider`
 
