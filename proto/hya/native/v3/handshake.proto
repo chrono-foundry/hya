@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package hya.native.v3.handshake;
+
+import "hya/native/v3/contract.proto";
+import "hya/native/v3/bundle.proto";
+import "hya/native/v3/stream.proto";
+import "hya/native/v3/provider.proto";
+
+// The first two calls use the encoding selected in the bundle table.
+
+message InterfaceRequirement {
+  string interface = 1;
+  uint32 min_revision = 2;
+}
+
+message Export {
+  string interface = 1;
+  uint32 revision = 2;
+  uint64 handle = 3;
+  string name = 4;
+  repeated bundle.HookPoint hook_points = 5;
+}
+
+message Registration {
+  uint64 handle = 1;
+  oneof descriptor {
+    bundle.HookRegistration hook = 2;
+    bundle.ApiRegistration api = 3;
+    bundle.UriRegistration uri = 4;
+    bundle.ReducerRegistration reducer = 5;
+    bundle.ToolRegistration tool = 6;
+    provider.ProtocolRegistration protocol = 7;
+    provider.OAuthRegistration oauth = 8;
+  }
+}
+
+message ConduitDeclaration {
+  string name = 1;
+  Direction direction = 2;
+  DeliveryClass class = 3;
+  stream.EventFilter filter = 4;
+  string message_type = 5;
+  uint64 session_byte_cap = 6;
+}
+
+message InterfaceGrant {
+  string interface = 1;
+  uint32 interface_id = 2;
+  uint32 revision = 3;
+}
+
+enum UnavailableReason {
+  UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  UNAVAILABLE_REASON_NOT_OFFERED = 1;
+  UNAVAILABLE_REASON_REVISION_TOO_LOW = 2;
+  UNAVAILABLE_REASON_POLICY = 3;
+}
+
+message UnavailableInterface {
+  string interface = 1;
+  UnavailableReason reason = 2;
+  uint32 host_revision = 3;
+}
+
+message Deprecation {
+  string interface = 1;
+  uint32 method_id = 2;
+  optional string field_path = 3;
+  string removed_after = 4;
+}
+
+message ConduitGrant {
+  string name = 1;
+  ConduitRef conduit = 2;
+}
+
+// Describe is side-effect free. A missing required interface fails load. The host starts services only after Negotiate succeeds.
+service Handshake {
+  option (hya.native.v3.interface_id) = 100;
+
+  rpc Describe(Empty) returns (DescribeResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Negotiate(NegotiateRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message DescribeResponse {
+  string bundle_id = 1;
+  string bundle_version = 2;
+  string sdk = 3;
+  repeated Encoding encodings = 4;
+  repeated InterfaceRequirement requires = 5;
+  repeated InterfaceRequirement optional = 6;
+  repeated Export exports = 7;
+  repeated ConduitDeclaration conduits = 8;
+  repeated Registration registrations = 9;
+  repeated string declared_points = 10;
+}
+
+message NegotiateRequest {
+  string host_version = 1;
+  Encoding encoding = 2;
+  repeated InterfaceGrant granted = 3;
+  repeated UnavailableInterface unavailable = 4;
+  repeated Deprecation deprecations = 5;
+  repeated ConduitGrant conduits = 6;
+  repeated Encoding encodings = 7;
+}

@@ -1,0 +1,299 @@
+syntax = "proto3";
+
+package hya.native.v3;
+
+import "google/protobuf/descriptor.proto";
+
+// Dispatch assignments are permanent and independent of declaration order.
+extend google.protobuf.ServiceOptions {
+  uint32 interface_id = 53000;
+}
+
+extend google.protobuf.MethodOptions {
+  uint32 method_id = 53000;
+}
+
+enum Encoding {
+  ENCODING_UNSPECIFIED = 0;
+  ENCODING_PROTOBUF = 1;
+  ENCODING_PROTOJSON = 2;
+}
+
+enum DeliveryClass {
+  DELIVERY_CLASS_UNSPECIFIED = 0;
+  DELIVERY_CLASS_LOSSLESS_ORDERED = 1;
+  DELIVERY_CLASS_CONFLATABLE = 2;
+  DELIVERY_CLASS_DROPPABLE = 3;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_HOST_TO_BUNDLE = 1;
+  DIRECTION_BUNDLE_TO_HOST = 2;
+}
+
+message Empty {}
+
+// Zero-based index into the accompanying attachment table. An absent reference and index zero are distinct.
+message AttachmentRef {
+  uint32 index = 1;
+}
+
+// Optional machine-readable detail accompanying a status.
+message ErrorDetail {
+  string domain = 1;
+  string reason = 2;
+  map<string, string> metadata = 3;
+  AttachmentRef data = 4;
+}
+
+// Code uses the C status numbering. An operation error has a nonzero code.
+message OperationError {
+  uint32 code = 1;
+  string message = 2;
+  ErrorDetail detail = 3;
+}
+
+message SessionRef {
+  string session = 1;
+}
+
+// Cursor is opaque and tied to the query and scope. Zero limit uses the host default.
+message Page {
+  bytes cursor = 1;
+  uint32 limit = 2;
+}
+
+// Dot-separated protobuf field names. An empty mask selects the bounded default view.
+message FieldMask {
+  repeated string paths = 1;
+}
+
+// Exclusive lower and inclusive upper durable sequence bounds.
+message SequenceRange {
+  optional uint64 after = 1;
+  optional uint64 through = 2;
+  uint32 limit = 3;
+}
+
+// Tail selects the last N messages. It is mutually exclusive with cursor bounds and limit.
+message MessageRange {
+  optional string before_message_id = 1;
+  optional string after_message_id = 2;
+  uint32 limit = 3;
+  uint32 tail = 4;
+}
+
+message ModelRef {
+  string provider = 1;
+  string model = 2;
+  optional string reasoning = 3;
+}
+
+message TokenUsage {
+  uint64 input = 1;
+  uint64 output = 2;
+  uint64 cache_read = 3;
+  uint64 cache_write = 4;
+  uint64 reasoning = 5;
+  bool reasoning_unknown = 6;
+}
+
+enum MessageRole {
+  MESSAGE_ROLE_UNSPECIFIED = 0;
+  MESSAGE_ROLE_SYSTEM = 1;
+  MESSAGE_ROLE_USER = 2;
+  MESSAGE_ROLE_ASSISTANT = 3;
+  MESSAGE_ROLE_TOOL = 4;
+  MESSAGE_ROLE_DEVELOPER = 5;
+}
+
+message ToolSchema {
+  string name = 1;
+  string description = 2;
+  AttachmentRef input_schema = 3;
+  AttachmentRef output_schema = 4;
+}
+
+message ToolInvocation {
+  string call_id = 1;
+  string tool = 2;
+  AttachmentRef arguments = 3;
+}
+
+enum NoticesPolicy {
+  NOTICES_POLICY_UNSPECIFIED = 0;
+  NOTICES_POLICY_ALLOWED = 1;
+  NOTICES_POLICY_NOT_IN_RESULT = 2;
+  NOTICES_POLICY_NOT_IN_ROUND = 3;
+}
+
+message ToolResult {
+  oneof outcome {
+    AttachmentRef output = 1;
+    OperationError error = 2;
+  }
+  // A tool may further restrict the notices allowed by its registration.
+  NoticesPolicy notices = 3;
+  optional uint64 time_millis = 4;
+}
+
+message MediaPart {
+  string media_type = 1;
+  AttachmentRef data = 2;
+  optional string blob_id = 3;
+  optional string filename = 4;
+  optional string uri = 5;
+}
+
+message ReasoningPart {
+  string text = 1;
+  optional string reason = 2;
+  AttachmentRef provider_data = 3;
+}
+
+message MessagePart {
+  string part_id = 1;
+  oneof content {
+    string text = 2;
+    ReasoningPart reasoning = 3;
+    ToolPart tool = 4;
+    MediaPart media = 5;
+  }
+}
+
+message Message {
+  string message_id = 1;
+  MessageRole role = 2;
+  repeated MessagePart parts = 3;
+  optional string agent = 4;
+  ModelRef model = 5;
+  optional uint64 last_step_start = 6;
+  TokenUsage last_round = 7;
+  FinishReason finish = 8;
+  TokenUsage tokens = 9;
+  optional string system_content = 10;
+}
+
+enum ReasoningReplay {
+  REASONING_REPLAY_UNSPECIFIED = 0;
+  REASONING_REPLAY_NONE = 1;
+  REASONING_REPLAY_PROVIDER_DATA = 2;
+  REASONING_REPLAY_SIGNED_CURRENT_TURN = 3;
+  REASONING_REPLAY_REASONING_CONTENT = 4;
+  REASONING_REPLAY_GOOGLE_THOUGHT = 5;
+}
+
+enum ToolPartPhase {
+  TOOL_PART_PHASE_UNSPECIFIED = 0;
+  TOOL_PART_PHASE_PENDING = 1;
+  TOOL_PART_PHASE_RUNNING = 2;
+  TOOL_PART_PHASE_COMPLETED = 3;
+  TOOL_PART_PHASE_ERROR = 4;
+}
+
+message ToolPartState {
+  ToolPartPhase phase = 1;
+  AttachmentRef input = 2;
+  AttachmentRef output = 3;
+  optional uint64 time_millis = 4;
+  optional string error_message = 5;
+  AttachmentRef error_value = 6;
+}
+
+message ToolPart {
+  string call_id = 1;
+  string name = 2;
+  ToolPartState state = 3;
+  AttachmentRef provider_data = 4;
+  optional string eviction_notice = 5;
+}
+
+enum FinishReason {
+  FINISH_REASON_UNSPECIFIED = 0;
+  FINISH_REASON_STOP = 1;
+  FINISH_REASON_LENGTH = 2;
+  FINISH_REASON_TOOL_CALLS = 3;
+  FINISH_REASON_CANCELLED = 4;
+  FINISH_REASON_ERROR = 5;
+}
+
+enum FinishCause {
+  FINISH_CAUSE_UNSPECIFIED = 0;
+  FINISH_CAUSE_USER_CANCEL = 1;
+  FINISH_CAUSE_SHUTDOWN = 2;
+  FINISH_CAUSE_LEADER_FAILED = 3;
+  FINISH_CAUSE_INTERRUPTED = 4;
+  FINISH_CAUSE_PROVIDER_ERROR = 5;
+  FINISH_CAUSE_ARCHIVED = 6;
+  FINISH_CAUSE_OTHER = 7;
+}
+
+// The host verifies the live holder and owner. Describing a fence grants no authority.
+message SessionFence {
+  string session = 1;
+  string holder_bundle = 2;
+  string actor = 3;
+  uint64 epoch = 4;
+  optional int64 expires_at_millis = 5;
+  string owner_run_id = 6;
+}
+
+// Host-minted single-use authorization for the exact prepared foreign event.
+message PreparedEventCapability {
+  uint64 token = 1;
+}
+
+message PermissionAction {
+  string name = 1;
+}
+
+message PermissionResource {
+  string kind = 1;
+  optional string identifier = 2;
+  optional bytes path = 3;
+}
+
+enum PermissionDecision {
+  PERMISSION_DECISION_UNSPECIFIED = 0;
+  PERMISSION_DECISION_ALLOW_ONCE = 1;
+  PERMISSION_DECISION_ALLOW_ALWAYS = 2;
+  PERMISSION_DECISION_REJECT = 3;
+}
+
+message PermissionOutcome {
+  PermissionDecision decision = 1;
+  optional string feedback = 2;
+}
+
+enum HttpMethod {
+  HTTP_METHOD_UNSPECIFIED = 0;
+  HTTP_METHOD_GET = 1;
+  HTTP_METHOD_POST = 2;
+  HTTP_METHOD_PUT = 3;
+  HTTP_METHOD_PATCH = 4;
+  HTTP_METHOD_DELETE = 5;
+  HTTP_METHOD_HEAD = 6;
+  HTTP_METHOD_OPTIONS = 7;
+}
+
+message BundleApiCall {
+  string bundle = 1;
+  HttpMethod method = 2;
+  optional string session = 3;
+  string path = 4;
+  map<string, string> query = 5;
+  AttachmentRef body = 6;
+}
+
+message BundleApiResult {
+  uint32 status = 1;
+  AttachmentRef body = 2;
+}
+
+// A granted host conduit, with max_record_bytes at most conduit_cap.
+message ConduitRef {
+  uint64 id = 1;
+  uint64 conduit_cap = 2;
+  uint64 max_record_bytes = 3;
+}

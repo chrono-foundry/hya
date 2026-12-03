@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package hya.native.v3.stream;
+
+import "hya/native/v3/contract.proto";
+import "hya/native/v3/event.proto";
+import "hya/native/v3/bundle.proto";
+
+// The C conduit record supplies its sequence, encoded payload and attachment table.
+
+// An empty selector matches all values in scope. Kind names are Event.payload field names.
+message EventFilter {
+  repeated string sessions = 1;
+  repeated string event_kinds = 2;
+  repeated string owner_bundles = 3;
+}
+
+// Transient and droppable. Delivery order is preserved until a lag marker.
+message LiveDelta {
+  string session = 1;
+  string message_id = 2;
+  string part_id = 3;
+  oneof delta {
+    string text = 4;
+    string reasoning = 5;
+    ToolInputDelta tool_input = 6;
+  }
+}
+
+// Lossless part events, including starts, replacements, state changes and ends.
+message DurablePart {
+  Envelope envelope = 1;
+}
+
+message ObserverEvent {
+  Envelope envelope = 1;
+}
+
+message SessionLifecycle {
+  string session = 1;
+  bundle.HookPoint point = 2;
+  uint64 watermark = 3;
+}
+
+// An absent value signals removal. Keyed by bundle, session, and key.
+message TransientState {
+  string bundle = 1;
+  string session = 2;
+  string key = 3;
+  AttachmentRef value = 4;
+  uint64 revision = 5;
+}
+
+// Emitted only after the ordered result transaction commits.
+message CommitReceipt {
+  uint64 staging_token = 1;
+  uint64 receipt_id = 2;
+  repeated Envelope envelopes = 3;
+}
+
+message ModelChunk {
+  oneof update {
+    string text_delta = 1;
+    string reasoning_delta = 2;
+    ToolInvocation tool_call = 3;
+    TokenUsage usage = 4;
+    FinishReason finished = 5;
+    OperationError error = 6;
+  }
+}

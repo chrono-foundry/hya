@@ -1,0 +1,397 @@
+syntax = "proto3";
+
+package hya.native.v3.provider;
+
+import "hya/native/v3/contract.proto";
+
+// Provider wire translation runs under host-issued request authority. The transport, route credentials and SSE framing are host-owned.
+
+enum RequestPurpose {
+  REQUEST_PURPOSE_UNSPECIFIED = 0;
+  REQUEST_PURPOSE_COMPLETION = 1;
+  REQUEST_PURPOSE_COMPACTION = 2;
+  REQUEST_PURPOSE_CATALOG = 3;
+}
+
+message ProtocolRegistration {
+  string kind = 1;
+  repeated string aliases = 2;
+  string description = 3;
+  uint32 min_output_tokens = 4;
+  bool prompt_cache = 5;
+  bool tool_images = 6;
+  ReasoningReplay reasoning_replay = 7;
+  repeated string reasoning_variant_labels = 8;
+  bool compact = 9;
+}
+
+// Non-secret header value supplied by the codec. Host validates header names and values.
+message Header {
+  string name = 1;
+  bytes value = 2;
+}
+
+// Host resolves the per-request secret token into this header and applies the supplied prefix.
+message HeaderBinding {
+  string name = 1;
+  uint64 auth_token = 2;
+  string prefix = 3;
+}
+
+// Tokens expire with the upstream request and are restricted to its route and purpose.
+message RequestAuthority {
+  uint64 token = 1;
+  RequestPurpose purpose = 2;
+  optional uint64 bearer_token = 3;
+  optional string account_id = 4;
+  bool gateway_partition = 5;
+}
+
+message EncodeInput {
+  uint64 handle = 1;
+  string model = 2;
+  string base_url = 3;
+  RequestAuthority authority = 4;
+  AttachmentRef response_schema = 5;
+  optional uint32 output_limit = 6;
+  optional uint32 max_output_tokens = 7;
+  optional float temperature = 8;
+  optional string reasoning_effort = 9;
+  bool images = 10;
+  bool prompt_cache = 11;
+  AttachmentRef compatibility = 12;
+  repeated string stop_sequences = 13;
+  optional string session = 14;
+  optional string actor = 15;
+  optional uint32 attempt = 16;
+  optional string cache_key = 17;
+  repeated Header headers = 18;
+  repeated HeaderBinding header_bindings = 19;
+}
+
+enum SegmentKind {
+  SEGMENT_KIND_UNSPECIFIED = 0;
+  SEGMENT_KIND_SYSTEM = 1;
+  SEGMENT_KIND_TOOLS = 2;
+  SEGMENT_KIND_HISTORY = 3;
+  SEGMENT_KIND_TAIL = 4;
+}
+
+message SystemSegment {
+  optional string instructions = 1;
+}
+
+message ToolsSegment {
+  repeated ToolSchema tools = 1;
+}
+
+message MessageSegment {
+  repeated Message messages = 1;
+}
+
+message EncodeSegment {
+  SegmentKind kind = 1;
+  uint64 revision = 2;
+  oneof content {
+    SystemSegment system = 3;
+    ToolsSegment tools = 4;
+    MessageSegment messages = 5;
+  }
+}
+
+// Drop cached data at or after this revision before applying replacements.
+message SegmentInvalidation {
+  SegmentKind kind = 1;
+  uint64 from_revision = 2;
+}
+
+message EncodedRequest {
+  string url = 1;
+  repeated Header headers = 2;
+  repeated HeaderBinding auth_headers = 3;
+  AttachmentRef json_body = 4;
+}
+
+// Host-framed SSE. Data is the joined UTF-8 data payload, with line breaks preserved.
+message SseFrame {
+  optional string event = 1;
+  AttachmentRef data = 2;
+  optional string id = 3;
+}
+
+message ModelCost {
+  double input = 1;
+  double output = 2;
+  optional double cache_read = 3;
+  optional double cache_write = 4;
+}
+
+message ModelCapabilities {
+  bool streaming_tool_calls = 1;
+  bool usage_reporting = 2;
+  bool reasoning_request = 3;
+  uint32 max_context = 4;
+  uint32 max_output = 5;
+  optional bool image_input = 6;
+  bool prompt_caching = 7;
+  ModelCost cost = 8;
+  repeated string modalities_input = 9;
+  repeated string modalities_output = 10;
+}
+
+message ModelDescriptor {
+  string model = 1;
+  optional string display_name = 2;
+  ModelCapabilities capabilities = 3;
+  repeated string reasoning_variants = 4;
+  AttachmentRef metadata = 5;
+  optional string reasoning_default = 6;
+  optional bool tools = 7;
+}
+
+// One DecodeRead per upstream read, with explicit EOF flush. Decoded records flow through the granted conduits. Release discards operation state after cancellation or terminal use.
+service Protocol {
+  option (hya.native.v3.interface_id) = 201;
+
+  rpc Encode(EncodeRequest) returns (EncodeResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc OpenDecoder(OpenDecoderRequest) returns (OpenDecoderResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc DecodeRead(DecodeReadRequest) returns (DecodeReadResponse) {
+    option (hya.native.v3.method_id) = 3;
+  }
+
+  rpc ReleaseDecoder(ReleaseDecoderRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc ReleaseEncoder(ReleaseEncoderRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc CatalogRequest(CatalogPageRequest) returns (CatalogPageResponse) {
+    option (hya.native.v3.method_id) = 6;
+  }
+
+  rpc CatalogParse(CatalogParseRequest) returns (CatalogParseResponse) {
+    option (hya.native.v3.method_id) = 7;
+  }
+
+  rpc CompactRequest(CompactEncodeRequest) returns (CompactEncodeResponse) {
+    option (hya.native.v3.method_id) = 8;
+  }
+
+  rpc CompactReply(CompactReplyRequest) returns (CompactReplyResponse) {
+    option (hya.native.v3.method_id) = 9;
+  }
+}
+
+// Omit encoder to start an empty cache bound to this route. Apply invalidations
+// before segment updates. A segment replaces the cached slot for its
+// (kind, revision). Use one slot each for system, tools and tail, and render
+// history slots in revision order. Invalidate the affected suffix when the
+// underlying history changes. Retain data by copying or taking slab ownership.
+message EncodeRequest {
+  EncodeInput input = 1;
+  optional uint64 encoder = 2;
+  repeated EncodeSegment segments = 3;
+  repeated SegmentInvalidation invalidate = 4;
+}
+
+message EncodeResponse {
+  EncodedRequest request = 1;
+  uint64 encoder = 2;
+}
+
+message OpenDecoderRequest {
+  uint64 handle = 1;
+  string session = 2;
+  string message_id = 3;
+  optional string reasoning_effort = 4;
+}
+
+message OpenDecoderResponse {
+  uint64 decoder = 1;
+}
+
+// Submit reads in order for each decoder. EOF may accompany the final frames.
+// Complete only when the read's output is queued or a terminal error occurs.
+// On backpressure keep the unaccepted suffix and wait for a writable edge
+// without decoding the input again. The durable conduit carries ObserverEvent
+// records, while the optional live conduit carries LiveDelta records.
+message DecodeReadRequest {
+  uint64 decoder = 1;
+  repeated SseFrame frames = 2;
+  bool eof = 3;
+  uint64 durable_conduit = 4;
+  optional uint64 live_conduit = 5;
+}
+
+message DecodeReadResponse {
+  uint64 records_emitted = 1;
+}
+
+message ReleaseDecoderRequest {
+  uint64 decoder = 1;
+}
+
+message ReleaseEncoderRequest {
+  uint64 encoder = 1;
+}
+
+message CatalogPageRequest {
+  uint64 handle = 1;
+  string base_url = 2;
+  optional string endpoint = 3;
+  optional string cursor = 4;
+  RequestAuthority authority = 5;
+}
+
+message CatalogPageResponse {
+  EncodedRequest request = 1;
+}
+
+message CatalogParseRequest {
+  uint64 handle = 1;
+  AttachmentRef payload = 2;
+}
+
+message CatalogParseResponse {
+  repeated ModelDescriptor models = 1;
+  optional string next_cursor = 2;
+}
+
+message CompactEncodeRequest {
+  EncodeInput input = 1;
+  optional string system = 2;
+  repeated Message messages = 3;
+}
+
+message CompactEncodeResponse {
+  EncodedRequest request = 1;
+}
+
+message CompactReplyRequest {
+  uint64 handle = 1;
+  AttachmentRef payload = 2;
+}
+
+message CompactReplyResponse {
+  AttachmentRef marker = 1;
+}
+
+message OAuthRegistration {
+  string oauth_type = 1;
+  string default_base_url = 2;
+  string default_model = 3;
+  bool supports_loopback = 4;
+}
+
+enum OAuthOperation {
+  OAUTH_OPERATION_UNSPECIFIED = 0;
+  OAUTH_OPERATION_LOGIN = 1;
+  OAUTH_OPERATION_REFRESH = 2;
+}
+
+message OAuthPrompt {
+  string url = 1;
+  optional string verification_code = 2;
+  bool loopback = 3;
+}
+
+// A receipt for host-owned credential storage.
+message OAuthCredentialReceipt {
+  uint64 credential_handle = 1;
+  optional int64 expires_at_millis = 2;
+  optional string account_id = 3;
+}
+
+message OAuthStepResponse {
+  uint64 flow = 1;
+  oneof outcome {
+    OAuthPrompt prompt = 2;
+    uint64 poll_after_millis = 3;
+    OAuthCredentialReceipt credential = 4;
+  }
+}
+
+// The host restricts HTTP and credential authority to the auth flow. Polling and browser interaction remain host-owned.
+service OAuth {
+  option (hya.native.v3.interface_id) = 202;
+
+  rpc Start(StartRequest) returns (OAuthStepResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Advance(AdvanceRequest) returns (OAuthStepResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc Release(ReleaseRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 3;
+  }
+}
+
+message StartRequest {
+  uint64 handle = 1;
+  OAuthOperation operation = 2;
+  bool loopback = 3;
+  optional uint64 credential_token = 4;
+}
+
+message AdvanceRequest {
+  uint64 flow = 1;
+  optional uint64 redirect_token = 2;
+}
+
+message ReleaseRequest {
+  uint64 flow = 1;
+}
+
+message FormField {
+  string name = 1;
+  oneof value {
+    string text = 2;
+    uint64 secret_token = 3;
+  }
+}
+
+// HTTP transport stays on the host. Secret response fields are removed from the public body and supplied as scoped tokens. No credential-store file crosses the interface.
+service OAuthHost {
+  option (hya.native.v3.interface_id) = 203;
+
+  rpc Post(PostRequest) returns (PostResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc SaveCredential(SaveCredentialRequest) returns (OAuthCredentialReceipt) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message PostRequest {
+  uint64 flow = 1;
+  string url = 2;
+  repeated FormField form = 3;
+  AttachmentRef json = 4;
+  repeated string secret_response_fields = 5;
+}
+
+message PostResponse {
+  uint32 status = 1;
+  AttachmentRef public_body = 2;
+  map<string, uint64> secret_tokens = 3;
+}
+
+message SaveCredentialRequest {
+  uint64 flow = 1;
+  uint64 access_token = 2;
+  optional uint64 refresh_token = 3;
+  optional uint64 id_token = 4;
+  optional int64 expires_at_millis = 5;
+  optional string account_id = 6;
+}

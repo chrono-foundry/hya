@@ -1,0 +1,432 @@
+//! C-compatible types from the standalone `hya_bundle.h` header.
+use core::ffi::c_void;
+
+/// C type `hya_v3_status_code_t`.
+pub type StatusCode = u32;
+
+/// C type `hya_v3_handle_t`.
+pub type Handle = u64;
+
+/// C type `hya_v3_cancel_t`.
+pub type Cancel = Handle;
+
+/// C constant `HYA_V3_ABI_MAJOR`.
+pub const ABI_MAJOR: u32 = 3;
+
+/// C constant `HYA_V3_STATUS_OK`.
+pub const STATUS_OK: u32 = 0;
+
+/// C constant `HYA_V3_STATUS_CANCELLED`.
+pub const STATUS_CANCELLED: u32 = 1;
+
+/// C constant `HYA_V3_STATUS_UNKNOWN`.
+pub const STATUS_UNKNOWN: u32 = 2;
+
+/// C constant `HYA_V3_STATUS_INVALID_ARGUMENT`.
+pub const STATUS_INVALID_ARGUMENT: u32 = 3;
+
+/// C constant `HYA_V3_STATUS_DEADLINE_EXCEEDED`.
+pub const STATUS_DEADLINE_EXCEEDED: u32 = 4;
+
+/// C constant `HYA_V3_STATUS_NOT_FOUND`.
+pub const STATUS_NOT_FOUND: u32 = 5;
+
+/// C constant `HYA_V3_STATUS_ALREADY_EXISTS`.
+pub const STATUS_ALREADY_EXISTS: u32 = 6;
+
+/// C constant `HYA_V3_STATUS_PERMISSION_DENIED`.
+pub const STATUS_PERMISSION_DENIED: u32 = 7;
+
+/// C constant `HYA_V3_STATUS_RESOURCE_EXHAUSTED`.
+pub const STATUS_RESOURCE_EXHAUSTED: u32 = 8;
+
+/// C constant `HYA_V3_STATUS_FAILED_PRECONDITION`.
+pub const STATUS_FAILED_PRECONDITION: u32 = 9;
+
+/// C constant `HYA_V3_STATUS_ABORTED`.
+pub const STATUS_ABORTED: u32 = 10;
+
+/// C constant `HYA_V3_STATUS_OUT_OF_RANGE`.
+pub const STATUS_OUT_OF_RANGE: u32 = 11;
+
+/// C constant `HYA_V3_STATUS_UNIMPLEMENTED`.
+pub const STATUS_UNIMPLEMENTED: u32 = 12;
+
+/// C constant `HYA_V3_STATUS_INTERNAL`.
+pub const STATUS_INTERNAL: u32 = 13;
+
+/// C constant `HYA_V3_STATUS_UNAVAILABLE`.
+pub const STATUS_UNAVAILABLE: u32 = 14;
+
+/// C constant `HYA_V3_STATUS_DATA_LOSS`.
+pub const STATUS_DATA_LOSS: u32 = 15;
+
+/// C constant `HYA_V3_STATUS_UNAUTHENTICATED`.
+pub const STATUS_UNAUTHENTICATED: u32 = 16;
+
+/// C constant `HYA_V3_ENCODING_PROTOBUF`.
+pub const ENCODING_PROTOBUF: u32 = 1;
+
+/// C constant `HYA_V3_ENCODING_PROTOJSON`.
+pub const ENCODING_PROTOJSON: u32 = 2;
+
+/// C constant `HYA_V3_ATTACHMENT_BORROWED`.
+pub const ATTACHMENT_BORROWED: u32 = 1;
+
+/// C constant `HYA_V3_ATTACHMENT_SLAB`.
+pub const ATTACHMENT_SLAB: u32 = 2;
+
+/// C constant `HYA_V3_MEDIA_JSON`.
+pub const MEDIA_JSON: u32 = 1;
+
+/// C constant `HYA_V3_MEDIA_TEXT`.
+pub const MEDIA_TEXT: u32 = 2;
+
+/// C constant `HYA_V3_MEDIA_OPAQUE`.
+pub const MEDIA_OPAQUE: u32 = 3;
+
+/// C constant `HYA_V3_HOST_TO_BUNDLE`.
+pub const HOST_TO_BUNDLE: u32 = 1;
+
+/// C constant `HYA_V3_BUNDLE_TO_HOST`.
+pub const BUNDLE_TO_HOST: u32 = 2;
+
+/// C constant `HYA_V3_DELIVERY_LOSSLESS_ORDERED`.
+pub const DELIVERY_LOSSLESS_ORDERED: u32 = 1;
+
+/// C constant `HYA_V3_DELIVERY_CONFLATABLE`.
+pub const DELIVERY_CONFLATABLE: u32 = 2;
+
+/// C constant `HYA_V3_DELIVERY_DROPPABLE`.
+pub const DELIVERY_DROPPABLE: u32 = 3;
+
+/// C constant `HYA_V3_CONDUIT_READABLE`.
+pub const CONDUIT_READABLE: u32 = 1;
+
+/// C constant `HYA_V3_CONDUIT_WRITABLE`.
+pub const CONDUIT_WRITABLE: u32 = 2;
+
+/// C constant `HYA_V3_CONDUIT_RECORD_DATA`.
+pub const CONDUIT_RECORD_DATA: u32 = 1;
+
+/// C constant `HYA_V3_CONDUIT_RECORD_LAG`.
+pub const CONDUIT_RECORD_LAG: u32 = 2;
+
+/// C constant `HYA_V3_LOG_TRACE`.
+pub const LOG_TRACE: u32 = 1;
+
+/// C constant `HYA_V3_LOG_DEBUG`.
+pub const LOG_DEBUG: u32 = 2;
+
+/// C constant `HYA_V3_LOG_INFO`.
+pub const LOG_INFO: u32 = 3;
+
+/// C constant `HYA_V3_LOG_WARN`.
+pub const LOG_WARN: u32 = 4;
+
+/// C constant `HYA_V3_LOG_ERROR`.
+pub const LOG_ERROR: u32 = 5;
+
+/// C layout `hya_v3_bytes_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Bytes {
+    /// C field `ptr`.
+    pub ptr: *const u8,
+    /// C field `len`.
+    pub len: usize,
+}
+
+/// C layout `hya_v3_attachment_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Attachment {
+    /// C field `kind`.
+    pub kind: u32,
+    /// C field `bytes`.
+    pub bytes: Bytes,
+    /// C field `slab_id`.
+    pub slab_id: Handle,
+    /// C field `media`.
+    pub media: u32,
+}
+
+/// C layout `hya_v3_attachments_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Attachments {
+    /// C field `ptr`.
+    pub ptr: *const Attachment,
+    /// C field `len`.
+    pub len: usize,
+}
+
+/// C layout `hya_v3_status_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Status {
+    /// C field `code`.
+    pub code: StatusCode,
+    /// C field `message`.
+    pub message: Bytes,
+    /// C field `detail`.
+    pub detail: Bytes,
+}
+
+/// C layout `hya_v3_call_header_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CallHeader {
+    /// C field `struct_size`.
+    pub struct_size: u32,
+    /// C field `call_id`.
+    pub call_id: u64,
+    /// C field `interface_id`.
+    pub interface_id: u32,
+    /// C field `method_id`.
+    pub method_id: u32,
+    /// C field `encoding`.
+    pub encoding: u32,
+    /// C field `deadline_mono_ns`.
+    pub deadline_mono_ns: u64,
+    /// C field `budget_ns`.
+    pub budget_ns: u64,
+    /// C field `context_token`.
+    pub context_token: Handle,
+    /// C field `request`.
+    pub request: Bytes,
+    /// C field `attachments`.
+    pub attachments: Attachments,
+}
+
+/// C layout `hya_v3_conduit_desc_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitDesc {
+    /// C field `struct_size`.
+    pub struct_size: u32,
+    /// C field `direction`.
+    pub direction: u32,
+    /// C field `delivery_class`.
+    pub delivery_class: u32,
+    /// C field `encoding`.
+    pub encoding: u32,
+    /// C field `session_byte_cap`.
+    pub session_byte_cap: u64,
+    /// C field `message_type`.
+    pub message_type: Bytes,
+    /// C field `filter`.
+    pub filter: Bytes,
+}
+
+/// C layout `hya_v3_conduit_grant_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitGrant {
+    /// C field `id`.
+    pub id: Handle,
+    /// C field `conduit_cap`.
+    pub conduit_cap: u64,
+    /// C field `max_record_bytes`.
+    pub max_record_bytes: u64,
+}
+
+/// C layout `hya_v3_conduit_record_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitRecord {
+    /// C field `kind`.
+    pub kind: u32,
+    /// C field `seq`.
+    pub seq: u64,
+    /// C field `conflation_key`.
+    pub conflation_key: Bytes,
+    /// C field `payload`.
+    pub payload: Attachment,
+    /// C field `dropped`.
+    pub dropped: u64,
+    /// Record-local attachment index space.
+    pub attachments: Attachments,
+}
+
+/// C layout `hya_v3_conduit_batch_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitBatch {
+    /// C field `ptr`.
+    pub ptr: *const ConduitRecord,
+    /// C field `len`.
+    pub len: usize,
+}
+
+/// C layout `hya_v3_conduit_push_result_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitPushResult {
+    /// C field `accepted`.
+    pub accepted: usize,
+    /// C field `dropped`.
+    pub dropped: usize,
+    /// C field `conflated`.
+    pub conflated: usize,
+    /// C field `credit_bytes`.
+    pub credit_bytes: u64,
+}
+
+/// C layout `hya_v3_conduit_close_result_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConduitCloseResult {
+    /// C field `undelivered_lossless`.
+    pub undelivered_lossless: u64,
+}
+
+/// C layout `hya_v3_host_table_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HostTable {
+    /// C field `abi_major`.
+    pub abi_major: u32,
+    /// C field `struct_size`.
+    pub struct_size: u32,
+    /// C field `ctx`.
+    pub ctx: *mut c_void,
+    /// C field `call`.
+    pub call: Option<CallFn>,
+    /// C field `cancel`.
+    pub cancel: Option<CancelFn>,
+    /// C field `alloc_batch_buf`.
+    pub alloc_batch_buf: Option<AllocBatchBufFn>,
+    /// C field `release_batch_buf`.
+    pub release_batch_buf: Option<ReleaseBatchBufFn>,
+    /// C field `conduit_open`.
+    pub conduit_open: Option<ConduitOpenFn>,
+    /// C field `conduit_push`.
+    pub conduit_push: Option<ConduitPushFn>,
+    /// C field `conduit_drain`.
+    pub conduit_drain: Option<ConduitDrainFn>,
+    /// C field `conduit_close`.
+    pub conduit_close: Option<ConduitCloseFn>,
+    /// C field `log`.
+    pub log: Option<LogFn>,
+}
+
+/// C layout `hya_v3_bundle_table_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BundleTable {
+    /// C field `abi_major`.
+    pub abi_major: u32,
+    /// C field `struct_size`.
+    pub struct_size: u32,
+    /// C field `ctx`.
+    pub ctx: *mut c_void,
+    /// C field `bootstrap_encoding`.
+    pub bootstrap_encoding: u32,
+    /// C field `call`.
+    pub call: Option<CallFn>,
+    /// C field `cancel`.
+    pub cancel: Option<CancelFn>,
+    /// C field `conduit_notify`.
+    pub conduit_notify: Option<ConduitNotifyFn>,
+}
+
+/// C function pointer `hya_v3_frame_fn`.
+pub type FrameFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    call_id: u64,
+    frame: Bytes,
+    attachments: *const Attachments,
+);
+
+/// C function pointer `hya_v3_complete_fn`.
+pub type CompleteFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    call_id: u64,
+    status: *const Status,
+    response: Bytes,
+    attachments: *const Attachments,
+);
+
+/// C function pointer `hya_v3_call_fn`.
+pub type CallFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    header: *const CallHeader,
+    complete: CompleteFn,
+    user: *mut c_void,
+    frame: Option<FrameFn>,
+    out_cancel: *mut Cancel,
+);
+
+/// C function pointer `hya_v3_cancel_fn`.
+pub type CancelFn = unsafe extern "C" fn(ctx: *mut c_void, cancel: Cancel);
+
+/// C function pointer `hya_v3_alloc_batch_buf_fn`.
+pub type AllocBatchBufFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    size: usize,
+    out_slab_id: *mut Handle,
+    out_ptr: *mut *mut u8,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_release_batch_buf_fn`.
+pub type ReleaseBatchBufFn = unsafe extern "C" fn(ctx: *mut c_void, slab_id: Handle);
+
+/// C function pointer `hya_v3_conduit_open_fn`.
+pub type ConduitOpenFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    token: Handle,
+    desc: *const ConduitDesc,
+    out_grant: *mut ConduitGrant,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_push_fn`.
+pub type ConduitPushFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: Handle,
+    batch: *const ConduitBatch,
+    out_result: *mut ConduitPushResult,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_drain_fn`.
+pub type ConduitDrainFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: Handle,
+    max_bytes: u64,
+    out_batch: *mut ConduitBatch,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_close_fn`.
+pub type ConduitCloseFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    id: Handle,
+    out_result: *mut ConduitCloseResult,
+) -> StatusCode;
+
+/// C function pointer `hya_v3_conduit_notify_fn`.
+pub type ConduitNotifyFn = unsafe extern "C" fn(ctx: *mut c_void, id: Handle, edge: u32);
+
+/// C function pointer `hya_v3_log_fn`.
+pub type LogFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    level: u32,
+    target: Bytes,
+    message: Bytes,
+    fields_json: Bytes,
+);
+
+/// C function pointer `hya_v3_entry_fn`.
+pub type EntryFn =
+    unsafe extern "C" fn(host: *const HostTable, bundle: *mut BundleTable) -> StatusCode;
+
+/// Minimum byte length of the v3.0 HostTable prefix.
+pub const HOST_TABLE_V3_0_SIZE: usize =
+    core::mem::offset_of!(HostTable, log) + core::mem::size_of::<Option<LogFn>>();
+
+/// Minimum byte length of the v3.0 BundleTable prefix.
+pub const BUNDLE_TABLE_V3_0_SIZE: usize = core::mem::offset_of!(BundleTable, conduit_notify)
+    + core::mem::size_of::<Option<ConduitNotifyFn>>();
+
+/// Minimum byte length of the v3.0 CallHeader prefix.
+pub const CALL_HEADER_V3_0_SIZE: usize =
+    core::mem::offset_of!(CallHeader, attachments) + core::mem::size_of::<Attachments>();
