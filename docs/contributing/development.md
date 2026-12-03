@@ -82,7 +82,7 @@ See [Developing, Installing & Publishing Bundles](../extend/bundles.md) and
 
 ## 4. Multi-step task plans
 
-For multi-step work, run `python3 scripts/new-plan.py` from the repository root to scaffold the shared **[Plan Template](../templates/plan.md)** into the next git-ignored `.plan/pN/task_plan.md` Kanban board, and consult `.agents/spec/` before editing backend layers.
+For multi-step work, run `python3 scripts/new-plan.py` from the repository root to scaffold the shared **[Plan Template](../templates/plan.md)** into the next git-ignored `.plan/pN/task_plan.md` Kanban board.
 
 ---
 
