@@ -1838,6 +1838,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "hya-api",
  "hya-bundle",
  "hya-bundle-prepare",
  "hya-core",
@@ -1846,6 +1847,7 @@ dependencies = [
  "hya-provider",
  "hya-provider-test-support",
  "hya-runtime-abi",
+ "hya-sdk",
  "hya-store",
  "hya-tool",
  "libc",
@@ -2192,9 +2194,9 @@ version = "0.0.0"
 
 [[package]]
 name = "hyper"
-version = "1.11.1"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
+checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -5675,9 +5677,9 @@ dependencies = [
 
 [[package]]
 name = "want"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
 dependencies = [
  "try-lock",
 ]
@@ -6089,6 +6091,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum 0.7.9",
+ "clap",
+ "eventsource-stream",
  "flate2",
  "futures",
  "hya-app",
@@ -6099,17 +6104,21 @@ dependencies = [
  "hya-provider",
  "hya-provider-test-support",
  "hya-runtime-abi",
+ "hya-server",
  "hya-store",
  "hya-tool",
  "hya-version",
+ "libc",
  "pbjson-build",
  "proc-macro2",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_norway",
+ "sqlx",
  "syn 2.0.119",
  "tar",
  "tempfile",

@@ -410,6 +410,8 @@ impl SessionEngine {
                 .last_bound
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            let bench_hold = scope_read_in_code_tests::measure_hold();
             let mut candidates = Vec::new();
             let mut victims = Vec::new();
             for (key, bound) in last_bound.iter() {
@@ -435,6 +437,8 @@ impl SessionEngine {
             for key in &victims {
                 last_bound.remove(key);
             }
+            #[cfg(test)]
+            scope_read_in_code_tests::record_hold(bench_hold);
             victims
         };
         for key in victims {
@@ -810,5 +814,64 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     async fn diagnostics(&self, scope: &crate::catalog_scope::CatalogScope) -> Vec<String> {
         let _ = scope;
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod scope_read_in_code_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static HOLD: Cell<Option<f64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn measure_hold() -> Option<Instant> {
+        HOLD.get().map(|_| Instant::now())
+    }
+
+    pub(super) fn record_hold(start: Option<Instant>) {
+        if let Some(start) = start {
+            HOLD.set(Some(HOLD.get().unwrap() + start.elapsed().as_secs_f64()));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_scope_eviction() {
+        let engine = super::super::read_in_code_tests::engine().await;
+        for sample in 0..5 {
+            for (count, cap) in [(32, 32), (1000, 32), (1000, 1000)] {
+                engine.set_catalog_scope_cache_config(CatalogScopeCacheConfig {
+                    max_scopes: cap,
+                    idle_ttl: Duration::from_secs(1800),
+                });
+                let now = Instant::now();
+                let scopes: HashMap<_, _> = (0..count)
+                    .map(|i| {
+                        (
+                            ScopeKey::Project(ProjectId::new()),
+                            now - Duration::from_millis(i),
+                        )
+                    })
+                    .collect();
+                HOLD.set(Some(0.));
+                let mut total = 0.;
+                for _ in 0..100 {
+                    *engine.scope_cache.last_bound.lock().unwrap() = scopes.clone();
+                    let start = Instant::now();
+                    engine.evict_catalog_scopes(None);
+                    total += start.elapsed().as_secs_f64();
+                    assert_eq!(engine.scope_cache.last_bound.lock().unwrap().len(), cap);
+                }
+                println!(
+                    "eviction sample={sample} scopes={count} cap={cap} hold_us={:.3} total_us={:.3}",
+                    HOLD.take().unwrap() * 1e4,
+                    total * 1e4
+                );
+            }
+        }
     }
 }

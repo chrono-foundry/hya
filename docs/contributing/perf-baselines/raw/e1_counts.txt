@@ -1,0 +1,11 @@
+
+running 1 test
+test perf_fanout::perf_fanout ... E1 mode=counts n=16 rep=0 wall_ms=6 dispatch_to_last_ms=2 q25=1 q50=1 q75=2 events=59 log_events=65 transactions=56 statements=219 bytes=13106 proj_clones=1 proj_clone_bytes=4041 permission=0/0.0ms execute=0/0.0ms file_capture=0/0.0ms emit_result=0/0.0ms submit=0/0.0ms sqlite_tx=0/0.0ms cache_apply=0/0.0ms fold_locked=0/0.0ms read_projection=0/0.0ms
+E1 mode=counts n=64 rep=0 wall_ms=18 dispatch_to_last_ms=7 q25=2 q50=4 q75=6 events=203 log_events=209 transactions=200 statements=747 bytes=46563 proj_clones=1 proj_clone_bytes=13642 permission=0/0.0ms execute=0/0.0ms file_capture=0/0.0ms emit_result=0/0.0ms submit=0/0.0ms sqlite_tx=0/0.0ms cache_apply=0/0.0ms fold_locked=0/0.0ms read_projection=0/0.0ms
+E1 mode=counts n=256 rep=0 wall_ms=124 dispatch_to_last_ms=57 q25=8 q50=43 q75=51 events=779 log_events=785 transactions=776 statements=2859 bytes=180543 proj_clones=1 proj_clone_bytes=52200 permission=0/0.0ms execute=0/0.0ms file_capture=0/0.0ms emit_result=0/0.0ms submit=0/0.0ms sqlite_tx=0/0.0ms cache_apply=0/0.0ms fold_locked=0/0.0ms read_projection=0/0.0ms
+E1 mode=counts n=1024 rep=0 wall_ms=536 dispatch_to_last_ms=225 q25=57 q50=116 q75=170 events=3083 log_events=3089 transactions=3080 statements=11309 bytes=716632 proj_clones=1 proj_clone_bytes=206595 permission=0/0.0ms execute=0/0.0ms file_capture=0/0.0ms emit_result=0/0.0ms submit=0/0.0ms sqlite_tx=0/0.0ms cache_apply=0/0.0ms fold_locked=0/0.0ms read_projection=0/0.0ms
+E1 mode=counts n=2560 rep=0 wall_ms=1344 dispatch_to_last_ms=563 q25=133 q50=270 q75=398 events=7691 log_events=7697 transactions=7688 statements=28206 bytes=1790296 proj_clones=1 proj_clone_bytes=516867 permission=0/0.0ms execute=0/0.0ms file_capture=0/0.0ms emit_result=0/0.0ms submit=0/0.0ms sqlite_tx=0/0.0ms cache_apply=0/0.0ms fold_locked=0/0.0ms read_projection=0/0.0ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 2.29s
+

@@ -556,3 +556,33 @@ pub fn system_message_events(session: SessionId, message: MessageId, text: Strin
         },
     ]
 }
+
+#[cfg(test)]
+mod read_in_code_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "serial release baseline"]
+    fn read_in_code_text_accumulation() {
+        const COUNT: usize = 16384;
+        for sample in 0..5 {
+            for parts in [1, 4] {
+                let part = PartId::new();
+                let mut open = Open((1..parts).map(|_| (PartId::new(), String::new())).collect());
+                open.0.push((part, String::new()));
+                let text = "x".repeat(32);
+                let t = Instant::now();
+                for _ in 0..COUNT {
+                    open.append(black_box(part), black_box(&text));
+                }
+                let ns = t.elapsed().as_secs_f64() * 1e9 / COUNT as f64;
+                assert_eq!(
+                    open.take(part).map(|body| body.len()),
+                    Some(COUNT * text.len())
+                );
+                println!("accumulation sample={sample} open_parts={parts} ns={ns:.3}");
+            }
+        }
+    }
+}

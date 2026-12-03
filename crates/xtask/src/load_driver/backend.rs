@@ -1,0 +1,229 @@
+use std::fs::{self, File};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use hya_app::bundle_registry::{BundleRegistry, NamespaceInstallPolicy};
+use hya_bundle_tooling::admin::{self, InstallTarget};
+use serde_json::{Value, json};
+use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+use tempfile::TempDir;
+
+use super::{Args, Mode};
+
+const LISTEN_PREFIX: &str = "hya server listening on ";
+
+pub(super) struct Backend {
+    child: Child,
+    _root: TempDir,
+    pub(super) project: PathBuf,
+    pub(super) db: PathBuf,
+}
+
+impl Backend {
+    pub(super) async fn start(args: &Args, provider: &str) -> anyhow::Result<(Self, String)> {
+        let binary = fs::canonicalize(&args.hya_bin).with_context(|| {
+            format!(
+                "resolve {} (build hya-backend --release first)",
+                args.hya_bin.display()
+            )
+        })?;
+        let root = tempfile::Builder::new()
+            .prefix("hya-load-driver-")
+            .tempdir()?;
+        let config = root.path().join("config");
+        let data = root.path().join("data");
+        let project = root.path().join("project");
+        for dir in [&config, &data, &project] {
+            fs::create_dir(dir)?;
+        }
+        if matches!(args.mode, Mode::Default) {
+            stage_default(args, &data, root.path()).await?;
+            let profiles = config.join("profiles");
+            fs::create_dir(&profiles)?;
+            fs::write(
+                profiles.join("default.toml"),
+                "description = \"Offline performance harness\"\n",
+            )?;
+        }
+        fs::write(
+            config.join("config.toml"),
+            "schema_version = 3\ndefault_model = \"synthetic/model\"\n",
+        )?;
+        fs::write(
+            config.join("models.toml"),
+            format!(
+                "schema_version = 1\n[providers.synthetic]\nkind = \"openai-compatible\"\nbase_url = {provider:?}\napi_key = \"offline\"\n[[providers.synthetic.models]]\nid = \"model\"\n"
+            ),
+        )?;
+        fs::write(
+            data.join("auth.json"),
+            json!({"synthetic":{"type":"api","token":"offline"}}).to_string(),
+        )?;
+        fs::write(project.join("fixture.txt"), "synthetic tool result\n")?;
+        let stdout = root.path().join("stdout.log");
+        let stderr = root.path().join("stderr.log");
+        let db = root.path().join("sessions.db");
+        let mut command = Command::new(binary);
+        match args.mode {
+            Mode::Bare => {
+                command.arg("--bare");
+            }
+            Mode::Default => {
+                command.args(["--profile", "default"]);
+            }
+        }
+        let child = command
+            .args(["--yolo", "server", "run", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", root.path())
+            .env(
+                "PATH",
+                std::env::var_os("PATH").context("PATH is unavailable")?,
+            )
+            .env("HYA_HOME", root.path())
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
+            .env("HYA_REGISTRY_URL", "http://127.0.0.1:0")
+            .env("RUST_LOG", "warn")
+            .stdin(Stdio::null())
+            .stdout(File::create(&stdout)?)
+            .stderr(File::create(&stderr)?)
+            .process_group(0)
+            .spawn()
+            .context("spawn hya server run")?;
+        let mut backend = Self {
+            child,
+            _root: root,
+            project,
+            db,
+        };
+        eprintln!("load-driver backend pid={}", backend.pid());
+        loop {
+            if let Some(status) = backend.child.try_wait()? {
+                bail!(
+                    "hya startup exited {status}: {}",
+                    fs::read_to_string(&stderr)?
+                );
+            }
+            if let Some(url) = fs::read_to_string(&stdout)?
+                .lines()
+                .find_map(|line| line.strip_prefix(LISTEN_PREFIX))
+            {
+                return Ok((backend, url.to_owned()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let group = -(self.child.id() as i32);
+        // SAFETY: signals target the dedicated group established by process_group(0).
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: any remaining descendants are still in the dedicated group.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<()> {
+    let registry_dir = data.join("bundles");
+    fs::create_dir(&registry_dir)?;
+    let db = registry_dir.join("registry.sqlite3");
+    if let Some(data) = &args.data_dir {
+        let source = data.join("bundles/registry.sqlite3");
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&source)
+                .read_only(true),
+        )
+        .await
+        .with_context(|| format!("open installed bundle registry {}", source.display()))?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(db.to_str().context("registry path is not UTF-8")?)
+            .execute(&mut conn)
+            .await?;
+        return Ok(());
+    }
+    let fallback =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Projects/hya-bundles"));
+    let checkout = args
+        .bundles_dir
+        .as_ref()
+        .or(fallback.as_ref())
+        .context("supply --bundles-dir or --data-dir when HOME is unset")?;
+    let source = checkout.join("bundles/builtin");
+    let mut dirs = fs::read_dir(&source)
+        .with_context(|| {
+            format!(
+                "read {}; supply --bundles-dir or --data-dir",
+                source.display()
+            )
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    dirs.sort_by_key(std::fs::DirEntry::file_name);
+    let registry =
+        BundleRegistry::connect(db.to_str().context("registry path is not UTF-8")?).await?;
+    for dir in dirs {
+        let path = dir.path();
+        let manifest = path.join("bundle.yaml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let bundle: Value = serde_norway::from_slice(&fs::read(manifest)?)?;
+        let archive = temp.join("bundle.hyabundle");
+        let runtime = &bundle["runtime"];
+        if runtime["kind"] == "native" {
+            let crate_dir = runtime["crate_dir"]
+                .as_str()
+                .context("native bundle has no crate_dir")?;
+            let cargo: toml::Value = toml::from_str(&fs::read_to_string(
+                path.join(crate_dir).join("Cargo.toml"),
+            )?)?;
+            let name = cargo
+                .get("lib")
+                .and_then(|lib| lib.get("name"))
+                .or_else(|| cargo.get("package").and_then(|package| package.get("name")))
+                .and_then(toml::Value::as_str)
+                .context("native bundle library name is missing")?;
+            let library = checkout
+                .join("target/release")
+                .join(format!("lib{}.so", name.replace('-', "_")));
+            crate::package_bundle::package_native_library(&path, &library, &archive)
+                .with_context(|| format!("package {}", path.display()))?;
+        } else {
+            crate::package_bundle::run(vec![
+                path.to_string_lossy().into_owned(),
+                archive.to_string_lossy().into_owned(),
+            ])?;
+        }
+        let package = hya_bundle_tooling::stage_package(&archive, &registry_dir.join("staging"))?
+            .inspect()?;
+        admin::install(
+            package,
+            NamespaceInstallPolicy::DenyConflicts,
+            InstallTarget::User(&registry),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("install {}: {error:?}", path.display()))?;
+        fs::remove_file(archive)?;
+    }
+    Ok(())
+}

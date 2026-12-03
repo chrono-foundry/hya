@@ -1,0 +1,14 @@
+ 22:58:39 up 65 days, 10:46, 45 users,  load average: 31.02, 33.17, 31.96
+
+running 1 test
+test perf_store::perf_writer_closed ... E2a c=1 rep=0 slow_over_1ms=205 slow_time_share=0.67 events=30707 events_per_s=6112 lat_us_p50=48 p99=124 max=59986 degraded=false rss_mb=42 submit=30707/162.3us_each sqlite_tx=30707/154.3us_each cache_apply=30707/2.0us_each
+E2a c=1 rep=1 slow_over_1ms=142 slow_time_share=0.77 events=21082 events_per_s=4190 lat_us_p50=52 p99=123 max=49816 degraded=false rss_mb=42 submit=21082/237.3us_each sqlite_tx=21082/229.6us_each cache_apply=21082/1.9us_each
+E2a c=1 rep=2 slow_over_1ms=150 slow_time_share=0.80 events=22350 events_per_s=4470 lat_us_p50=42 p99=86 max=39463 degraded=false rss_mb=44 submit=22350/222.5us_each sqlite_tx=22350/216.6us_each cache_apply=22350/1.4us_each
+E2a c=1 rep=3 slow_over_1ms=147 slow_time_share=0.77 events=21985 events_per_s=4387 lat_us_p50=50 p99=86 max=40721 degraded=false rss_mb=49 submit=21985/226.7us_each sqlite_tx=21985/218.7us_each cache_apply=21985/1.7us_each
+E2a c=1 rep=4 slow_over_1ms=157 slow_time_share=0.76 events=23183 events_per_s=4636 lat_us_p50=48 p99=92 max=96733 degraded=false rss_mb=54 submit=23183/214.5us_each sqlite_tx=23183/207.2us_each cache_apply=23183/1.6us_each
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 25.48s
+
+exit=0
+ 22:59:04 up 65 days, 10:46, 45 users,  load average: 31.63, 33.14, 31.98

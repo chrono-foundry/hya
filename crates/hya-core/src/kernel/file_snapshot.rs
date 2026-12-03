@@ -798,6 +798,103 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    #[ignore = "serial release baseline; requires git and bash"]
+    async fn read_in_code_git_capture() {
+        use std::time::Instant;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("tracked.rs"), "fn main() {}").unwrap();
+        git(&["add", "tracked.rs"]);
+        git(&[
+            "-c",
+            "user.name=Baseline",
+            "-c",
+            "user.email=baseline@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        for sample in 0..5 {
+            let (mut before, mut body, mut after) = (0., 0., 0.);
+            for _ in 0..32 {
+                let t = Instant::now();
+                let capture = GitCapture::before(&root, &root).await.unwrap();
+                before += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let output = tokio::process::Command::new("bash")
+                    .args(["-c", "true"])
+                    .current_dir(&root)
+                    .output()
+                    .await
+                    .unwrap();
+                body += t.elapsed().as_secs_f64();
+                assert!(output.status.success());
+                let t = Instant::now();
+                let changed = capture.after().await;
+                after += t.elapsed().as_secs_f64();
+                assert!(changed.is_empty());
+            }
+            let us = 1e6 / 32.;
+            println!(
+                "git_capture sample={sample} before_us={:.3} bash_us={:.3} after_us={:.3} capture_us={:.3}",
+                before * us,
+                body * us,
+                after * us,
+                (before + after) * us
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_file_snapshot_hashing() {
+        use std::{hint::black_box, time::Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rs");
+        let store = SessionStore::connect_memory().await.unwrap();
+        for sample in 0..5 {
+            for size in [4096, 262144] {
+                let session = SessionId::new();
+                let bytes = vec![b'x'; size];
+                tokio::fs::write(&source, &bytes).await.unwrap();
+                let mut budget = BlobBudget::load(&store, session).await.unwrap();
+                let t = Instant::now();
+                for _ in 0..100 {
+                    black_box(content_hash(black_box(&bytes)));
+                }
+                let hash_us = t.elapsed().as_secs_f64() * 1e4;
+                let t = Instant::now();
+                for _ in 0..100 {
+                    let result = budget
+                        .snapshot_path(&store, session, &source)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(result, FileState::Stored { size: n, .. } if n == size as u64)
+                    );
+                }
+                println!(
+                    "file sample={sample} bytes={size} hash_us={hash_us:.3} snapshot_us={:.3}",
+                    t.elapsed().as_secs_f64() * 1e4
+                );
+            }
+        }
+    }
+
     #[test]
     fn patch_headers_name_every_target() {
         let workdir = Path::new("/w");

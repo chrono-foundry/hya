@@ -1,0 +1,24 @@
+ 22:36:41 up 65 days, 10:24, 45 users,  load average: 28.09, 28.00, 27.44
+
+running 1 test
+test perf_store::perf_writer_closed ... E2a c=1 rep=0 events=33716 events_per_s=6728 lat_us_p50=53 p99=110 max=21454 degraded=false rss_mb=45 submit=33716/147.3us_each sqlite_tx=33716/139.5us_each cache_apply=33716/1.9us_each
+E2a c=1 rep=1 events=32513 events_per_s=6477 lat_us_p50=60 p99=102 max=21019 degraded=false rss_mb=49 submit=32513/153.0us_each sqlite_tx=32513/145.0us_each cache_apply=32513/1.9us_each
+E2a c=1 rep=2 events=33933 events_per_s=6786 lat_us_p50=50 p99=97 max=53571 degraded=false rss_mb=57 submit=33933/146.1us_each sqlite_tx=33933/139.1us_each cache_apply=33933/1.5us_each
+E2a c=1 rep=3 events=33416 events_per_s=6677 lat_us_p50=50 p99=105 max=20958 degraded=false rss_mb=61 submit=33416/148.5us_each sqlite_tx=33416/140.8us_each cache_apply=33416/1.6us_each
+E2a c=1 rep=4 events=33665 events_per_s=6733 lat_us_p50=48 p99=98 max=21911 degraded=false rss_mb=70 submit=33665/147.3us_each sqlite_tx=33665/139.4us_each cache_apply=33665/1.8us_each
+E2a c=32 rep=0 events=33328 events_per_s=6632 lat_us_p50=1618 p99=30274 max=33582 degraded=false rss_mb=71 submit=33328/4822.3us_each sqlite_tx=33328/146.7us_each cache_apply=33328/1.5us_each
+E2a c=32 rep=1 events=31658 events_per_s=6305 lat_us_p50=1824 p99=32270 max=41348 degraded=false rss_mb=71 submit=31658/5072.4us_each sqlite_tx=31658/153.8us_each cache_apply=31658/1.8us_each
+E2a c=32 rep=2 events=32284 events_per_s=6452 lat_us_p50=1624 p99=31618 max=79663 degraded=false rss_mb=72 submit=32284/4957.4us_each sqlite_tx=32284/150.5us_each cache_apply=32284/1.8us_each
+E2a c=32 rep=3 events=24509 events_per_s=4883 lat_us_p50=1746 p99=57202 max=63570 degraded=false rss_mb=72 submit=24509/6549.9us_each sqlite_tx=24509/200.1us_each cache_apply=24509/1.8us_each
+E2a c=32 rep=4 events=24434 events_per_s=4885 lat_us_p50=1760 p99=61559 max=65540 degraded=false rss_mb=72 submit=24434/6547.8us_each sqlite_tx=24434/200.1us_each cache_apply=24434/1.7us_each
+E2a c=1000 rep=0 events=32748 events_per_s=6343 lat_us_p50=155979 p99=195656 max=204451 degraded=false rss_mb=74 submit=32748/155266.9us_each sqlite_tx=32748/153.7us_each cache_apply=32748/0.7us_each
+E2a c=1000 rep=1 events=33681 events_per_s=6545 lat_us_p50=149963 p99=183621 max=184653 degraded=false rss_mb=74 submit=33681/150538.1us_each sqlite_tx=33681/148.7us_each cache_apply=33681/0.8us_each
+E2a c=1000 rep=2 events=30734 events_per_s=5934 lat_us_p50=164411 p99=269008 max=270691 degraded=false rss_mb=74 submit=30734/165725.1us_each sqlite_tx=30734/164.6us_each cache_apply=30734/0.8us_each
+E2a c=1000 rep=3 events=33170 events_per_s=6453 lat_us_p50=146782 p99=194937 max=200030 degraded=false rss_mb=74 submit=33170/152751.9us_each sqlite_tx=33170/151.2us_each cache_apply=33170/0.8us_each
+E2a c=1000 rep=4 events=33831 events_per_s=6587 lat_us_p50=148903 p99=217476 max=221356 degraded=false rss_mb=76 submit=33831/149972.5us_each sqlite_tx=33831/147.9us_each cache_apply=33831/0.8us_each
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 78.27s
+
+exit=0
+ 22:37:59 up 65 days, 10:25, 45 users,  load average: 28.41, 28.10, 27.52

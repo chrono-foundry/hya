@@ -4610,40 +4610,34 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
         );
     }
 
-    // Part D: transport loss on event dispatch stops before model poll and StepStarted.
+    // Part D: the asynchronous event observer reports transport loss.
     let ec = Arc::new(AtomicUsize::new(0));
+    let hook = HookProbe {
+        fail_event: Some(ec.clone()),
+        ..HookProbe::healthy()
+    };
+    let healthy = hook.healthy.clone();
     let spy_ev = Arc::new(SidecarSpy {
-        hooks: Some(Arc::new(HookProbe {
-            fail_event: Some(ec.clone()),
-            ..HookProbe::healthy()
-        })),
+        hooks: Some(Arc::new(hook)),
         ..SidecarSpy::default()
     });
     let prov_ev = RecordingProvider::new();
-    let eng_ev = sidecar_engine(prov_ev.clone(), spy_ev.clone()).await;
+    let eng_ev = sidecar_engine(prov_ev.clone(), spy_ev).await;
     let s_ev = create_root_session(&eng_ev, "hya-main", "session-model", dir.path()).await;
+    let result = prompt_turn(&eng_ev, s_ev, "ev loss", &spec).await;
+    eng_ev.flush_event_observers().await;
+    assert!(
+        matches!(result, Ok(FinishReason::Stop) | Err(CoreError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(ec.load(Ordering::SeqCst) >= 1);
+    assert!(!healthy.load(Ordering::SeqCst));
+    let requests = prov_ev.requests().len();
     assert!(matches!(
-        prompt_turn(&eng_ev, s_ev, "ev loss", &spec).await,
+        prompt_turn(&eng_ev, s_ev, "after observed loss", &spec).await,
         Err(CoreError::Cancelled)
     ));
-    assert!(ec.load(Ordering::SeqCst) >= 1 && prov_ev.requests().is_empty());
-    assert_eq!(
-        (
-            spy_ev.terminates.load(Ordering::SeqCst),
-            spy_ev.shutdowns.load(Ordering::SeqCst)
-        ),
-        (1, 0)
-    );
-    let evs = eng_ev.replay(s_ev).await.unwrap();
-    assert!(!evs.iter().any(|e| matches!(
-        e.event,
-        Event::StepStarted { .. }
-            | Event::MessageFinished {
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                ..
-            }
-    )));
+    assert_eq!(prov_ev.requests().len(), requests);
 }
 
 // ===========================================================================

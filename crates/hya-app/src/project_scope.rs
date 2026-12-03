@@ -277,7 +277,11 @@ impl ProjectScopeRefresh {
         explicit: bool,
     ) -> Result<bool, CoreError> {
         let state = self.scope_state(&key);
+        #[cfg(test)]
+        let bench_wait = crate::read_in_code_tests::begin_wait();
         let mut guard = state.lock().await;
+        #[cfg(test)]
+        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 2);
         // Split field borrows: the composed catalogs borrow `state.bundles`.
         let state = &mut *guard;
         let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
@@ -996,6 +1000,41 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_project_refresh() {
+        use crate::config::permissions_file::{ProjectTrust, set_project_trust};
+        use crate::read_in_code_tests::{refresh_batch, runtime};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let config = path.join("config.toml");
+        set_project_trust(&config, &path, ProjectTrust::All).unwrap();
+        let installed = Arc::new(
+            InstalledBundleRefresh::new(path.join("registry.sqlite3")).with_config_file(config),
+        );
+        let refresh = ProjectScopeRefresh::new(installed);
+        let runtime = runtime();
+        let key = ScopeKey::Project(hya_proto::ProjectId::new());
+        let roots = [path];
+        refresh
+            .refresh_project(&runtime, key.clone(), &roots, false)
+            .await
+            .unwrap();
+        for sample in 0..5 {
+            for concurrency in [1, 8, 32] {
+                refresh_batch("project", sample, concurrency, async || {
+                    assert!(
+                        !refresh
+                            .refresh_project(&runtime, key.clone(), &roots, false)
+                            .await
+                            .unwrap()
+                    );
+                })
+                .await;
+            }
+        }
+    }
 
     fn catalog(id: &str, body: &str) -> PreparedCatalog {
         let manifest = format!(

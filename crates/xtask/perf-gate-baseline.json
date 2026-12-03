@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "structural": {
+    "ht-0": {
+      "statements": 410,
+      "transactions": 90,
+      "projection_clones": 2,
+      "live_text_deltas": 33,
+      "decoder_allocations_per_frame": 40,
+      "live_part_appended_frames": 49,
+      "stalled_queue_events": 32
+    }
+  },
+  "release": {
+    "ht-0": {
+      "text-8": {
+        "reps": 5,
+        "metrics": {
+          "delivered_fraction": {
+            "min": 1.0,
+            "median": 1.0,
+            "max": 1.0
+          },
+          "delta_p95_ms": {
+            "min": 19.455,
+            "median": 19.455,
+            "max": 19.455
+          },
+          "delta_p99_ms": {
+            "min": 21.503,
+            "median": 22.527,
+            "max": 23.551
+          },
+          "peak_rss_mib": {
+            "min": 55.69921875,
+            "median": 56.984375,
+            "max": 57.78125
+          },
+          "resyncs": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0
+          },
+          "step_p95_ms": {
+            "min": 1044.569,
+            "median": 1071.398,
+            "max": 1072.67
+          },
+          "step_p99_ms": {
+            "min": 1044.569,
+            "median": 1071.398,
+            "max": 1072.67
+          }
+        }
+      },
+      "tool-fanout": {
+        "reps": 5,
+        "metrics": {
+          "delivered_fraction": {
+            "min": 1.0,
+            "median": 1.0,
+            "max": 1.0
+          },
+          "delta_p95_ms": {
+            "min": 38.911,
+            "median": 38.911,
+            "max": 38.911
+          },
+          "delta_p99_ms": {
+            "min": 40.298,
+            "median": 40.797,
+            "max": 40.959
+          },
+          "peak_rss_mib": {
+            "min": 100.18359375,
+            "median": 103.84375,
+            "max": 111.484375
+          },
+          "resyncs": {
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0
+          },
+          "step_p95_ms": {
+            "min": 2993.424,
+            "median": 3217.427,
+            "max": 3287.615
+          },
+          "step_p99_ms": {
+            "min": 2993.424,
+            "median": 3217.427,
+            "max": 3287.615
+          }
+        }
+      }
+    }
+  }
+}

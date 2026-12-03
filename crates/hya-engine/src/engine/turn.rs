@@ -28,6 +28,7 @@ mod harness;
 mod hooks;
 pub(super) mod messages;
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod provider_snapshot_test;
 pub(super) mod rewrite_host;
 pub mod route;
@@ -365,12 +366,16 @@ impl SessionEngine {
         let accounting = self
             .token_accounting
             .with_tool_images(router.sends_tool_images(&request.model));
-        let tokens = accounting.estimate_request(
-            &request.messages,
-            request.system.as_deref(),
-            &request.tools,
-            router.reasoning_replay_policy(&request.model),
-        );
+        let tokens = {
+            let _timer =
+                hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
+            accounting.estimate_request(
+                &request.messages,
+                request.system.as_deref(),
+                &request.tools,
+                router.reasoning_replay_policy(&request.model),
+            )
+        };
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
             return Err(ProviderError::Incompatible(format!(
@@ -394,6 +399,7 @@ impl SessionEngine {
         session: SessionId,
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
+        let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
         let mut attempt = request.clone();
         attempt.model = model.clone();
         attempt.reasoning = messages::reasoning_for_model(&attempt.model, request.reasoning);

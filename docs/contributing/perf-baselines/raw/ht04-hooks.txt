@@ -1,0 +1,111 @@
+HT-0.4 hooks base=002fa687 sample indices 0–4
+plugin_stdio sample=0 concurrency=1 p50_us=4.261 p99_us=8.800
+plugin_stdio sample=0 concurrency=8 p50_us=27.010 p99_us=40.011
+plugin_stdio sample=0 concurrency=32 p50_us=121.293 p99_us=128.433
+plugin_stdio sample=1 concurrency=1 p50_us=3.470 p99_us=5.730
+plugin_stdio sample=1 concurrency=8 p50_us=26.950 p99_us=31.311
+plugin_stdio sample=1 concurrency=32 p50_us=122.822 p99_us=125.643
+plugin_stdio sample=2 concurrency=1 p50_us=3.500 p99_us=5.750
+plugin_stdio sample=2 concurrency=8 p50_us=27.460 p99_us=30.661
+plugin_stdio sample=2 concurrency=32 p50_us=121.472 p99_us=123.972
+plugin_stdio sample=3 concurrency=1 p50_us=3.440 p99_us=4.330
+plugin_stdio sample=3 concurrency=8 p50_us=27.400 p99_us=32.040
+plugin_stdio sample=3 concurrency=32 p50_us=121.072 p99_us=124.352
+plugin_stdio sample=4 concurrency=1 p50_us=3.550 p99_us=4.500
+plugin_stdio sample=4 concurrency=8 p50_us=27.681 p99_us=30.730
+plugin_stdio sample=4 concurrency=32 p50_us=118.723 p99_us=122.103
+mcp_stdio sample=0 concurrency=1 p50_us=3.450 p99_us=6.401
+mcp_stdio sample=0 concurrency=8 p50_us=27.851 p99_us=42.391
+mcp_stdio sample=0 concurrency=32 p50_us=124.352 p99_us=130.202
+mcp_stdio sample=1 concurrency=1 p50_us=3.620 p99_us=4.780
+mcp_stdio sample=1 concurrency=8 p50_us=28.641 p99_us=33.511
+mcp_stdio sample=1 concurrency=32 p50_us=127.383 p99_us=130.492
+mcp_stdio sample=2 concurrency=1 p50_us=3.621 p99_us=4.550
+mcp_stdio sample=2 concurrency=8 p50_us=28.491 p99_us=34.490
+mcp_stdio sample=2 concurrency=32 p50_us=127.863 p99_us=131.692
+mcp_stdio sample=3 concurrency=1 p50_us=3.560 p99_us=5.600
+mcp_stdio sample=3 concurrency=8 p50_us=28.091 p99_us=45.060
+mcp_stdio sample=3 concurrency=32 p50_us=127.593 p99_us=137.232
+mcp_stdio sample=4 concurrency=1 p50_us=3.660 p99_us=6.221
+mcp_stdio sample=4 concurrency=8 p50_us=28.480 p99_us=33.220
+mcp_stdio sample=4 concurrency=32 p50_us=125.912 p99_us=133.283
+plugin_context sample=0 kind=bun text_bytes=1200000 rpc_bytes=1333917 build_us=503.587 encode_us=979.776 compact_reply_us=4920.934 oversized_reply_us=8077.979
+plugin_context sample=1 kind=bun text_bytes=1200000 rpc_bytes=1333917 build_us=445.315 encode_us=950.471 compact_reply_us=5325.084 oversized_reply_us=8173.981
+plugin_context sample=2 kind=bun text_bytes=1200000 rpc_bytes=1333917 build_us=462.117 encode_us=993.498 compact_reply_us=5456.065 oversized_reply_us=8051.579
+plugin_context sample=3 kind=bun text_bytes=1200000 rpc_bytes=1333917 build_us=447.432 encode_us=947.675 compact_reply_us=5369.381 oversized_reply_us=8149.341
+plugin_context sample=4 kind=bun text_bytes=1200000 rpc_bytes=1333917 build_us=442.938 encode_us=954.508 compact_reply_us=5337.783 oversized_reply_us=8325.464
+plugin_context sample=0 kind=bun text_bytes=2400000 rpc_bytes=2635717 build_us=597.772 encode_us=1925.119 compact_reply_us=9928.445 oversized_reply_us=15142.820
+plugin_context sample=1 kind=bun text_bytes=2400000 rpc_bytes=2635717 build_us=588.442 encode_us=1857.979 compact_reply_us=8999.111 oversized_reply_us=14381.126
+plugin_context sample=2 kind=bun text_bytes=2400000 rpc_bytes=2635717 build_us=569.092 encode_us=1828.811 compact_reply_us=8803.263 oversized_reply_us=14285.454
+plugin_context sample=3 kind=bun text_bytes=2400000 rpc_bytes=2635717 build_us=571.870 encode_us=1833.445 compact_reply_us=8691.910 oversized_reply_us=14488.438
+plugin_context sample=4 kind=bun text_bytes=2400000 rpc_bytes=2635717 build_us=572.014 encode_us=1826.681 compact_reply_us=8783.697 oversized_reply_us=14508.788
+plugin_context sample=0 kind=claude text_bytes=1200000 rpc_bytes=1333917 build_us=460.653 encode_us=1060.400 compact_reply_us=4898.652 oversized_reply_us=8016.998
+plugin_context sample=1 kind=claude text_bytes=1200000 rpc_bytes=1333917 build_us=450.770 encode_us=998.919 compact_reply_us=5455.588 oversized_reply_us=8079.249
+plugin_context sample=2 kind=claude text_bytes=1200000 rpc_bytes=1333917 build_us=606.553 encode_us=1565.013 compact_reply_us=8054.379 oversized_reply_us=8517.287
+plugin_context sample=3 kind=claude text_bytes=1200000 rpc_bytes=1333917 build_us=602.668 encode_us=1554.381 compact_reply_us=7860.520 oversized_reply_us=8193.452
+plugin_context sample=4 kind=claude text_bytes=1200000 rpc_bytes=1333917 build_us=634.256 encode_us=1627.392 compact_reply_us=7238.720 oversized_reply_us=8104.950
+plugin_context sample=0 kind=claude text_bytes=2400000 rpc_bytes=2635717 build_us=570.518 encode_us=1842.862 compact_reply_us=8648.915 oversized_reply_us=15389.805
+plugin_context sample=1 kind=claude text_bytes=2400000 rpc_bytes=2635717 build_us=580.936 encode_us=1829.774 compact_reply_us=8748.371 oversized_reply_us=15129.550
+plugin_context sample=2 kind=claude text_bytes=2400000 rpc_bytes=2635717 build_us=575.945 encode_us=1836.022 compact_reply_us=8565.091 oversized_reply_us=15343.534
+plugin_context sample=3 kind=claude text_bytes=2400000 rpc_bytes=2635717 build_us=581.769 encode_us=1822.781 compact_reply_us=8609.219 oversized_reply_us=14973.577
+plugin_context sample=4 kind=claude text_bytes=2400000 rpc_bytes=2635717 build_us=581.012 encode_us=1834.344 compact_reply_us=8861.613 oversized_reply_us=15140.191
+adapter sample=0 kind=bun offered=128 peak=128 admission_us_per_call=12.955 total_us_per_call=15.670
+adapter sample=1 kind=bun offered=128 peak=128 admission_us_per_call=3.193 total_us_per_call=4.228
+adapter sample=2 kind=bun offered=128 peak=128 admission_us_per_call=4.558 total_us_per_call=5.556
+adapter sample=3 kind=bun offered=128 peak=128 admission_us_per_call=2.302 total_us_per_call=2.997
+adapter sample=4 kind=bun offered=128 peak=128 admission_us_per_call=2.301 total_us_per_call=4.010
+adapter sample=0 kind=bun offered=1024 peak=1024 admission_us_per_call=1.927 total_us_per_call=2.703
+adapter sample=1 kind=bun offered=1024 peak=1024 admission_us_per_call=2.084 total_us_per_call=2.680
+adapter sample=2 kind=bun offered=1024 peak=1024 admission_us_per_call=2.458 total_us_per_call=3.097
+adapter sample=3 kind=bun offered=1024 peak=1024 admission_us_per_call=2.920 total_us_per_call=3.567
+adapter sample=4 kind=bun offered=1024 peak=1024 admission_us_per_call=2.669 total_us_per_call=3.283
+adapter sample=0 kind=bun offered=4096 peak=4096 admission_us_per_call=1.587 total_us_per_call=2.221
+adapter sample=1 kind=bun offered=4096 peak=4096 admission_us_per_call=2.087 total_us_per_call=2.680
+adapter sample=2 kind=bun offered=4096 peak=4096 admission_us_per_call=1.640 total_us_per_call=2.258
+adapter sample=3 kind=bun offered=4096 peak=4096 admission_us_per_call=1.458 total_us_per_call=3.159
+adapter sample=4 kind=bun offered=4096 peak=4096 admission_us_per_call=2.188 total_us_per_call=2.923
+adapter sample=0 kind=claude offered=128 peak=128 admission_us_per_call=3.658 total_us_per_call=4.831
+adapter sample=1 kind=claude offered=128 peak=128 admission_us_per_call=2.203 total_us_per_call=3.203
+adapter sample=2 kind=claude offered=128 peak=128 admission_us_per_call=2.374 total_us_per_call=3.230
+adapter sample=3 kind=claude offered=128 peak=128 admission_us_per_call=1.982 total_us_per_call=2.716
+adapter sample=4 kind=claude offered=128 peak=128 admission_us_per_call=2.094 total_us_per_call=2.839
+adapter sample=0 kind=claude offered=1024 peak=1024 admission_us_per_call=1.529 total_us_per_call=2.132
+adapter sample=1 kind=claude offered=1024 peak=1024 admission_us_per_call=1.289 total_us_per_call=3.071
+adapter sample=2 kind=claude offered=1024 peak=1024 admission_us_per_call=1.362 total_us_per_call=1.975
+adapter sample=3 kind=claude offered=1024 peak=1024 admission_us_per_call=1.344 total_us_per_call=1.930
+adapter sample=4 kind=claude offered=1024 peak=1024 admission_us_per_call=1.212 total_us_per_call=1.765
+adapter sample=0 kind=claude offered=4096 peak=4096 admission_us_per_call=1.659 total_us_per_call=2.657
+adapter sample=1 kind=claude offered=4096 peak=4096 admission_us_per_call=1.481 total_us_per_call=2.116
+adapter sample=2 kind=claude offered=4096 peak=4096 admission_us_per_call=1.431 total_us_per_call=2.017
+adapter sample=3 kind=claude offered=4096 peak=4096 admission_us_per_call=1.355 total_us_per_call=1.929
+adapter sample=4 kind=claude offered=4096 peak=4096 admission_us_per_call=1.382 total_us_per_call=1.954
+native sample=0 text_bytes=1200000 json_bytes=1333927 prepare_us=221.112 diagnostic_encode_us=787.044
+native sample=1 text_bytes=1200000 json_bytes=1333927 prepare_us=222.120 diagnostic_encode_us=798.251
+native sample=2 text_bytes=1200000 json_bytes=1333927 prepare_us=247.957 diagnostic_encode_us=921.803
+native sample=3 text_bytes=1200000 json_bytes=1333927 prepare_us=225.294 diagnostic_encode_us=801.439
+native sample=4 text_bytes=1200000 json_bytes=1333927 prepare_us=256.366 diagnostic_encode_us=932.508
+native sample=0 text_bytes=2400000 json_bytes=2635727 prepare_us=296.537 diagnostic_encode_us=1670.428
+native sample=1 text_bytes=2400000 json_bytes=2635727 prepare_us=316.170 diagnostic_encode_us=1704.430
+native sample=2 text_bytes=2400000 json_bytes=2635727 prepare_us=297.062 diagnostic_encode_us=1542.166
+native sample=3 text_bytes=2400000 json_bytes=2635727 prepare_us=317.650 diagnostic_encode_us=1640.625
+native sample=4 text_bytes=2400000 json_bytes=2635727 prepare_us=308.739 diagnostic_encode_us=1679.481
+native_concurrency sample=0 text_bytes=1200000 concurrency=1 p50_us=333.066 p99_us=1391.613 calls_per_s=1220.732
+native_concurrency sample=0 text_bytes=1200000 concurrency=32 p50_us=28492.875 p99_us=46142.119 calls_per_s=1031.694
+native_concurrency sample=1 text_bytes=1200000 concurrency=1 p50_us=375.757 p99_us=461.708 calls_per_s=1762.739
+native_concurrency sample=1 text_bytes=1200000 concurrency=32 p50_us=26197.557 p99_us=32978.400 calls_per_s=1196.302
+native_concurrency sample=2 text_bytes=1200000 concurrency=1 p50_us=305.865 p99_us=472.638 calls_per_s=1857.929
+native_concurrency sample=2 text_bytes=1200000 concurrency=32 p50_us=25959.473 p99_us=34249.612 calls_per_s=1211.315
+native_concurrency sample=3 text_bytes=1200000 concurrency=1 p50_us=304.125 p99_us=576.779 calls_per_s=1700.588
+native_concurrency sample=3 text_bytes=1200000 concurrency=32 p50_us=25453.074 p99_us=33587.130 calls_per_s=1239.597
+native_concurrency sample=4 text_bytes=1200000 concurrency=1 p50_us=380.416 p99_us=570.650 calls_per_s=1652.051
+native_concurrency sample=4 text_bytes=1200000 concurrency=32 p50_us=25878.612 p99_us=38122.256 calls_per_s=1204.102
+native_concurrency sample=0 text_bytes=2400000 concurrency=1 p50_us=409.747 p99_us=712.202 calls_per_s=1449.198
+native_concurrency sample=0 text_bytes=2400000 concurrency=32 p50_us=31431.295 p99_us=51171.375 calls_per_s=948.820
+native_concurrency sample=1 text_bytes=2400000 concurrency=1 p50_us=352.016 p99_us=680.591 calls_per_s=1606.829
+native_concurrency sample=1 text_bytes=2400000 concurrency=32 p50_us=31029.268 p99_us=40784.861 calls_per_s=988.566
+native_concurrency sample=2 text_bytes=2400000 concurrency=1 p50_us=377.836 p99_us=694.912 calls_per_s=1444.968
+native_concurrency sample=2 text_bytes=2400000 concurrency=32 p50_us=30853.985 p99_us=41914.640 calls_per_s=1002.235
+native_concurrency sample=3 text_bytes=2400000 concurrency=1 p50_us=394.487 p99_us=676.061 calls_per_s=1460.258
+native_concurrency sample=3 text_bytes=2400000 concurrency=32 p50_us=30647.452 p99_us=32539.994 calls_per_s=1036.526
+native_concurrency sample=4 text_bytes=2400000 concurrency=1 p50_us=364.846 p99_us=808.093 calls_per_s=1442.245
+native_concurrency sample=4 text_bytes=2400000 concurrency=32 p50_us=30996.818 p99_us=35403.111 calls_per_s=1022.934

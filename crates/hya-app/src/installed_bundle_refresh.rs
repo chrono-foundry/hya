@@ -562,7 +562,11 @@ impl InstalledBundleRefresh {
         inspect_configs: bool,
     ) -> Result<bool, CoreError> {
         let config_resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
+        #[cfg(test)]
+        let bench_wait = crate::read_in_code_tests::begin_wait();
         let mut watched_configs = self.watched_configs.lock().await;
+        #[cfg(test)]
+        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 0);
         let registry_generation = if self.builtin_selection.is_bare()
             || self.registry.get().is_none()
                 && !self.registry_path.try_exists().map_err(|error| {
@@ -580,7 +584,11 @@ impl InstalledBundleRefresh {
                 .map_err(CoreError::bundle)?;
             Some(registry.generation().await.map_err(CoreError::bundle)?)
         };
+        #[cfg(test)]
+        let bench_wait = crate::read_in_code_tests::begin_wait();
         let mut applied_generation = self.applied_generation.lock().await;
+        #[cfg(test)]
+        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 1);
         let registry_changed = !self.initialized.load(Ordering::Acquire)
             || registry_generation.unwrap_or(0) != *applied_generation;
         let config_changed = inspect_configs
@@ -771,6 +779,29 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_installed_refresh() {
+        use crate::read_in_code_tests::{refresh_batch, runtime};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite3");
+        BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let refresh =
+            InstalledBundleRefresh::new(path).with_config_file(dir.path().join("config.toml"));
+        let runtime = runtime();
+        refresh.refresh_scoped(&runtime, true).await.unwrap();
+        for sample in 0..5 {
+            for concurrency in [1, 8, 32] {
+                refresh_batch("installed", sample, concurrency, async || {
+                    assert!(!refresh.refresh_scoped(&runtime, true).await.unwrap());
+                })
+                .await;
+            }
+        }
+    }
 
     fn catalog(id: &str, body: &str) -> PreparedCatalog {
         let manifest = format!(

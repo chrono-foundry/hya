@@ -1613,3 +1613,79 @@ fn bracket_class_matches(pattern: &[u8], start: usize, value: u8) -> Option<(boo
     }
     None
 }
+
+#[cfg(test)]
+mod read_in_code_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn request(dir: &Path) -> SearchRequest {
+        SearchRequest {
+            permission: PermissionPlane::new(hya_tool::PermissionRules::new(vec![
+                hya_tool::Rule::new(Action::Grep, "*", hya_tool::Mode::Allow),
+            ]))
+            .0,
+            search_root: dir.to_path_buf(),
+            explicit_file: None,
+            ignore_base: dir.to_path_buf(),
+            glob: None,
+            matcher: Regex::new("needle").unwrap(),
+            block_matcher: None,
+            ascii_literal: true,
+            limit: 500,
+            context: 0,
+            cancel: CancellationToken::new(),
+            runtime: Handle::current(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "serial release baseline"]
+    async fn read_in_code_grep_workers() {
+        let empty = tempfile::tempdir().unwrap();
+        let small = tempfile::tempdir().unwrap();
+        for i in 0..32 {
+            std::fs::write(small.path().join(format!("{i}.txt")), "haystack\nneedle\n").unwrap();
+        }
+        let workers = thread::available_parallelism()
+            .unwrap()
+            .get()
+            .min(MAX_SCAN_WORKERS);
+        for sample in 0..5 {
+            let mut queue = 0.;
+            let mut dispatch = 0.;
+            let mut empty_walk = 0.;
+            let mut small_walk = 0.;
+            for _ in 0..100 {
+                let input = request(empty.path());
+                let t = Instant::now();
+                thread::scope(|scope| drop(black_box(ScanQueue::new(scope, &input))));
+                queue += t.elapsed().as_secs_f64();
+
+                let t = Instant::now();
+                tokio::task::spawn_blocking(|| black_box(())).await.unwrap();
+                dispatch += t.elapsed().as_secs_f64();
+
+                let input = request(empty.path());
+                let t = Instant::now();
+                let result = run_native_search(input).await.unwrap();
+                empty_walk += t.elapsed().as_secs_f64();
+                assert!(result.matches.is_empty());
+
+                let input = request(small.path());
+                let t = Instant::now();
+                let result = run_native_search(input).await.unwrap();
+                small_walk += t.elapsed().as_secs_f64();
+                assert_eq!(result.matches.len(), 32);
+            }
+            println!(
+                "grep sample={sample} workers={workers} queue_us={:.3} dispatch_us={:.3} empty_us={:.3} small_us={:.3}",
+                queue * 1e4,
+                dispatch * 1e4,
+                empty_walk * 1e4,
+                small_walk * 1e4
+            );
+        }
+    }
+}

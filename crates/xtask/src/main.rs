@@ -8,9 +8,11 @@ mod gen_plugin;
 mod gen_relay;
 mod gen_schemas;
 mod lifecycle_bench;
+mod load_driver;
 mod matrix_check;
 mod package_abi_sdk;
 mod package_bundle;
+mod perf_gate;
 mod profiles;
 mod release_rehearsal;
 mod release_staging;
@@ -24,6 +26,8 @@ const TASKS: &[(&str, Task)] = &[
     ("ring-report", boundary::ring_report),
     ("startup-bench", startup_bench::run),
     ("lifecycle-bench", lifecycle_bench::run),
+    ("load-driver", load_driver::run),
+    ("perf-gate", perf_gate::run),
     ("matrix-check", matrix_check::run),
     ("check-abi", abi_lock::run_check),
     ("update-abi-lock", abi_lock::run_update),

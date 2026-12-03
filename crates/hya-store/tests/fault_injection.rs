@@ -2432,13 +2432,42 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
         (cold2, "during-first-fold-stall", FaultMode::Stall),
         (cold3, "during-first-fold-perm", FaultMode::Perm),
     ] {
+        let is_perm = matches!(mode, FaultMode::Perm);
+        let perm_case;
+        let perm_store;
+        let (case, store) = if is_perm {
+            // The timed-out stall reader can still be inside SQLite.
+            perm_case = FaultCase::new("followup-fold-perm");
+            let db = perm_case.db_path("hya.db");
+            {
+                let prior = SessionStore::connect_runtime(db.to_str().unwrap())
+                    .await
+                    .unwrap();
+                prior
+                    .append_event(warmup, &session_created_event(warmup, &perm_case.dir))
+                    .await
+                    .unwrap();
+                let mut events = vec![session_created_event(target, &perm_case.dir)];
+                events.extend(message_events(target, &"c".repeat(16_384)));
+                prior.append_events(target, events).await.unwrap();
+            }
+            perm_store = SessionStore::connect_with_write_timeout(
+                db.to_str().unwrap(),
+                Duration::from_millis(40),
+            )
+            .await
+            .unwrap();
+            let _ = perm_store.read_projection(warmup).await.unwrap();
+            (&perm_case, &perm_store)
+        } else {
+            (&case, &store)
+        };
         let (trig_tx, trig_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let st = store.clone();
         let pol = Arc::clone(&case.policy);
         let is_shm = matches!(mode, FaultMode::ShmError);
         let is_stall = matches!(mode, FaultMode::Stall);
-        let is_perm = matches!(mode, FaultMode::Perm);
         let racer = tokio::spawn(async move {
             if trig_rx.await.is_err() {
                 return;
@@ -2481,8 +2510,8 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
                 "follow-up stall exceeded read_timeout bound: {elapsed:?}"
             );
         }
-        if is_shm {
-            // Confirm fallback prefix was NOT cached.
+        if is_shm || is_perm {
+            // Confirm the fallback prefix was not cached.
             case.policy.hold_wal_writes(true);
             store
                 .append_event(
@@ -2498,15 +2527,15 @@ async fn followup_fold_preserves_first_prefix_on_read_fault_stall_and_sqlite_per
             case.policy
                 .fail_reader_shm_locks
                 .store(false, Ordering::Relaxed);
+            case.policy
+                .fail_reads_with_perm
+                .store(false, Ordering::Relaxed);
             case.policy.hold_wal_writes(false);
-            wait_until_healthy(&store, Duration::from_secs(5)).await;
+            wait_until_healthy(store, Duration::from_secs(5)).await;
         }
         case.policy
             .stall_reader_shm_lock_ms
             .store(0, Ordering::Relaxed);
-        case.policy
-            .fail_reads_with_perm
-            .store(false, Ordering::Relaxed);
         assert_eq!(
             store
                 .read_projection(target)

@@ -225,6 +225,8 @@ impl SessionEngine {
     }
 
     pub(crate) fn publish_envelope(&self, envelope: Envelope) {
+        #[cfg(test)]
+        let check_start = read_in_code_tests::start(read_in_code_tests::Phase::Check);
         let mut observer_chains: Vec<Arc<HookChain>> = Vec::new();
         if self.hooks.handles(HookPoint::EventObserve) {
             observer_chains.push(Arc::clone(&self.hooks));
@@ -245,11 +247,29 @@ impl SessionEngine {
         {
             observer_chains.push(hooks);
         }
+        #[cfg(test)]
+        read_in_code_tests::end(check_start);
         if observer_chains.is_empty() {
+            #[cfg(test)]
+            let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
             self.bus.publish(envelope);
+            #[cfg(test)]
+            read_in_code_tests::end(bus);
         } else {
+            #[cfg(test)]
+            let bus = read_in_code_tests::start(read_in_code_tests::Phase::Bus);
             self.bus.publish(envelope.clone());
+            #[cfg(test)]
+            read_in_code_tests::end(bus);
+            #[cfg(test)]
+            let dispatch = read_in_code_tests::start(read_in_code_tests::Phase::Dispatch);
             self.event_observers.dispatch(observer_chains, envelope);
+            #[cfg(test)]
+            read_in_code_tests::end(dispatch);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "event_read_in_code_tests.rs"]
+mod read_in_code_tests;

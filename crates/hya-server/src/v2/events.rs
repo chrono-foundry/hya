@@ -722,6 +722,11 @@ fn counted_stream_event(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "events_perf_tests.rs"]
+mod events_perf;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fanout_tests {
     use super::*;
     use hya_engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};

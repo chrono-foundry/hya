@@ -657,13 +657,16 @@ impl SessionStore {
             Some(base) => Some(base),
             None => match self.projections.get(session) {
                 Some(base) => Some(base),
-                None => projection_cache::load_snapshot(&mut conn, session, &signature)
-                    .await?
-                    .map(|projection| projection_cache::Base {
-                        persisted_seq: projection.last_seq,
-                        unpersisted: 0,
-                        projection: Arc::new(projection),
-                    }),
+                None => {
+                    hya_proto::bench::phase::count(hya_proto::bench::phase::CACHE_MISS, 1);
+                    projection_cache::load_snapshot(&mut conn, session, &signature)
+                        .await?
+                        .map(|projection| projection_cache::Base {
+                            persisted_seq: projection.last_seq,
+                            unpersisted: 0,
+                            projection: Arc::new(projection),
+                        })
+                }
             },
         };
         let (persisted_seq, unpersisted) = base
@@ -739,6 +742,16 @@ impl SessionStore {
     /// snapshot) plus the events after it; persist a durable snapshot once
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        let read_t = hya_proto::bench::phase::start();
+        let projection = self.cached_projection_inner(session).await;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::READ_PROJECTION, read_t);
+        projection
+    }
+
+    async fn cached_projection_inner(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, StoreError> {
         let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self.load_prepared_projection(session, None).await?;

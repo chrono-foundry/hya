@@ -81,3 +81,6 @@ pub use runtime::{
     open_runtime_store_or_memory, open_store, open_store_or_memory, resolve_headless_agent_name,
     resolve_runtime, today, with_built_session_engine,
 };
+
+#[cfg(test)]
+mod read_in_code_tests;

@@ -1,0 +1,153 @@
+HT-0.4 verification at base 002fa6870508c1cbc13f1808dff9c416addb9e07
+CARGO_TARGET_DIR=/home/yanweiye/Projects/hya/target
+HYA_BENCH_WORKSPACE_LIB=/home/yanweiye/Projects/hya-bundles/target/release/libhya_workspace_files.so
+
+$ cargo test --locked --release -p hya-store -p hya-sdk -p hya-engine -p hya-core -p hya-app -p hya-mcp -p hya-plugin --lib read_in_code_ -- --ignored --nocapture --test-threads=1
+exit 101 (the core grep fixture initially had no allow rule)
+Retained sample groups: eight hya-app benchmark tests passed, five samples per scenario.
+
+$ bun packages/hya-tui/bench/read-in-code.ts
+exit 0 (five samples at each of five widths)
+
+$ cargo test --locked --release -p hya-core -p hya-engine -p hya-mcp -p hya-plugin -p hya-sdk -p hya-store --lib --no-fail-fast read_in_code_ -- --ignored --nocapture --test-threads=1
+exit 0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 1.32s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.46s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.58s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 31.89s
+
+$ bun scripts/bench-adapter-stdio.ts
+exit 0 (five samples for each combination of two adapter kinds and three request counts)
+
+$ cargo test --locked -p hya-store -p hya-sdk -p hya-engine -p hya-core -p hya-app -p hya-mcp -p hya-plugin --no-run
+exit 0
+Finished `test` profile [unoptimized + debuginfo] target(s) in 56.27s
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/651d256170a6b66a/out/hya_app-651d256170a6b66a)
+Executable tests/bundle_registry_fault_injection.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/6ce34b68b4e698c2/out/bundle_registry_fault_injection-6ce34b68b4e698c2)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/afa985de677066f8/out/it-afa985de677066f8)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-core/440ad8f89b2e0b14/out/hya_core-440ad8f89b2e0b14)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-core/b12325d6dbb7b7e4/out/it-b12325d6dbb7b7e4)
+Executable tests/perf_request.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-core/b3f4159a872dc50f/out/perf_request-b3f4159a872dc50f)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-engine/8c6078d646bae2ca/out/hya_engine-8c6078d646bae2ca)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-engine/548f89de078841f4/out/it-548f89de078841f4)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-mcp/7be9ca07ca7298aa/out/hya_mcp-7be9ca07ca7298aa)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-mcp/0d06b6a3909ea2f3/out/it-0d06b6a3909ea2f3)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-plugin/9928d59c2dff1e53/out/hya_plugin-9928d59c2dff1e53)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-plugin/b0f9b8d39330b864/out/it-b0f9b8d39330b864)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-sdk/2d73c704cc0dcfe6/out/hya_sdk-2d73c704cc0dcfe6)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-sdk/1aabdc1dea7bea6b/out/it-1aabdc1dea7bea6b)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/7c860929f985c0f5/out/hya_store-7c860929f985c0f5)
+Executable tests/fault_injection.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/8305772ce3214d88/out/fault_injection-8305772ce3214d88)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/f6856d9062171ad1/out/it-f6856d9062171ad1)
+
+$ (cd packages/hya-tui && bun test)
+first exit 1 (908 passed, 1 skipped, 4 failed to load the extension host with SDK dependencies missing)
+$ (cd packages/hya-tui-sdk && bun install --frozen-lockfile)
+exit 0
+$ (cd packages/hya-tui && bun test)
+exit 0
+1 tests skipped:
+(skip) OpenTUI gRPC transport drives a real hya backend
+
+ 912 pass
+ 1 skip
+ 0 fail
+ 5572 expect() calls
+Ran 913 tests across 93 files. [20.79s]
+
+$ cargo run --locked -p xtask -- perf-gate --structural
+exit 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 48.26s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask perf-gate --structural`
+| Counter | Observed | Ceiling | Result |
+|---|---:|---:|---|
+| statements | 410 | 410 | PASS |
+| transactions | 90 | 90 | PASS |
+| projection_clones | 2 | 2 | PASS |
+| live_text_deltas | 33 | 33 | PASS |
+| live_part_appended_frames | 49 | 49 | PASS |
+| stalled_queue_events | 32 | 32 | PASS |
+| decoder_allocations_per_frame | 40 | 40 | PASS |
+Pending probes: stream conversions, wire encodes
+
+$ cargo run --locked -p xtask -- check-abi
+exit 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask check-abi`
+check-abi: ok — abi_semver 2.0.0, contract 2e4340ea4bd9e7fd
+
+$ cargo run --locked -p xtask -- boundary-check
+exit 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask boundary-check`
+
+$ git diff --check
+exit 0
+
+Review 45b71b10 rerun
+$ cargo test --locked --release -p hya-store -p hya-engine -p hya-app --lib --no-run
+exit 0
+
+$ cargo test --locked --release -p hya-store -p hya-engine -p hya-app --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1
+exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 6.53s
+
+$ cargo test --locked --release -p hya-store -p hya-engine -p hya-app --lib read_in_code_project_changes -- --ignored --nocapture --test-threads=1
+exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 9.36s
+
+$ cargo test --locked --release -p hya-store -p hya-engine -p hya-app --lib read_in_code_event_publish -- --ignored --nocapture --test-threads=1
+exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 1.91s
+
+$ cargo test --locked --release -p hya-store -p hya-engine -p hya-app --lib read_in_code_workspace_chat_params -- --ignored --nocapture --test-threads=1
+exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out; finished in 10.27s
+
+$ cargo test --locked -p hya-store -p hya-engine -p hya-app --no-run
+Finished `test` profile [unoptimized + debuginfo] target(s) in 22.93s
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/651d256170a6b66a/out/hya_app-651d256170a6b66a)
+Executable tests/bundle_registry_fault_injection.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/6ce34b68b4e698c2/out/bundle_registry_fault_injection-6ce34b68b4e698c2)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-app/afa985de677066f8/out/it-afa985de677066f8)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-engine/ee4f0d81150f0d37/out/hya_engine-ee4f0d81150f0d37)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-engine/a5a9f69821dac3a8/out/it-a5a9f69821dac3a8)
+Executable unittests src/lib.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/7c860929f985c0f5/out/hya_store-7c860929f985c0f5)
+Executable tests/fault_injection.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/8305772ce3214d88/out/fault_injection-8305772ce3214d88)
+Executable tests/it/main.rs (/home/yanweiye/Projects/hya/target/debug/build/hya-store/f6856d9062171ad1/out/it-f6856d9062171ad1)
+exit 0
+
+$ cargo run --locked -p xtask -- perf-gate --structural
+   Compiling hya-engine v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-0-4-read-in-code-baselines/crates/hya-engine)
+   Compiling hya-server v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-0-4-read-in-code-baselines/crates/hya-server)
+   Compiling hya-app v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-0-4-read-in-code-baselines/crates/hya-app)
+   Compiling hya-bundle-tooling v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-0-4-read-in-code-baselines/crates/hya-bundle-tooling)
+   Compiling xtask v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-0-4-read-in-code-baselines/crates/xtask)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.15s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask perf-gate --structural`
+| Counter | Observed | Ceiling | Result |
+|---|---:|---:|---|
+| statements | 410 | 410 | PASS |
+| transactions | 90 | 90 | PASS |
+| projection_clones | 2 | 2 | PASS |
+| live_text_deltas | 33 | 33 | PASS |
+| live_part_appended_frames | 49 | 49 | PASS |
+| stalled_queue_events | 32 | 32 | PASS |
+| decoder_allocations_per_frame | 40 | 40 | PASS |
+Pending probes: stream conversions, wire encodes
+exit 0
+
+$ cargo run --locked -p xtask -- check-abi
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask check-abi`
+check-abi: ok — abi_semver 2.0.0, contract 2e4340ea4bd9e7fd
+exit 0
+
+$ cargo run --locked -p xtask -- boundary-check
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running `/home/yanweiye/Projects/hya/target/debug/xtask boundary-check`
+exit 0
+
+$ git diff --check
+exit 0

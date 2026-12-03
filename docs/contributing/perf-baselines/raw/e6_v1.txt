@@ -1,0 +1,29 @@
+ 22:44:00 up 65 days, 10:31, 45 users,  load average: 31.51, 30.71, 28.93
+
+running 1 test
+test v2::events::events_perf::hub_cost_per_event ... E6 subscribers=1 rep=0 events=50000 us_per_event=3.15 events_per_s=317372 scan_ns_per_event=12 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=1 events=50000 us_per_event=3.34 events_per_s=299257 scan_ns_per_event=11 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=2 events=50000 us_per_event=3.99 events_per_s=250539 scan_ns_per_event=11 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=3 events=50000 us_per_event=3.14 events_per_s=318535 scan_ns_per_event=11 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=4 events=50000 us_per_event=2.20 events_per_s=455198 scan_ns_per_event=9 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=0 events=50000 us_per_event=2420.00 events_per_s=413 scan_ns_per_event=42 delivered=49601 resyncs=113 conversions=50000
+E6 subscribers=10 rep=1 events=50000 us_per_event=7.97 events_per_s=125464 scan_ns_per_event=49 delivered=48914 resyncs=1086 conversions=50000
+E6 subscribers=10 rep=2 events=50000 us_per_event=9.26 events_per_s=108038 scan_ns_per_event=45 delivered=49592 resyncs=408 conversions=50000
+E6 subscribers=10 rep=3 events=50000 us_per_event=10.21 events_per_s=97977 scan_ns_per_event=43 delivered=49688 resyncs=312 conversions=50000
+E6 subscribers=10 rep=4 events=50000 us_per_event=2420.00 events_per_s=413 scan_ns_per_event=51 delivered=49045 resyncs=166 conversions=50000
+E6 subscribers=100 rep=0 events=50000 us_per_event=99.74 events_per_s=10026 scan_ns_per_event=467 delivered=49978 resyncs=22 conversions=50000
+E6 subscribers=100 rep=1 events=50000 us_per_event=93.08 events_per_s=10743 scan_ns_per_event=433 delivered=49999 resyncs=1 conversions=50000
+E6 subscribers=100 rep=2 events=50000 us_per_event=93.24 events_per_s=10725 scan_ns_per_event=410 delivered=49986 resyncs=14 conversions=50000
+E6 subscribers=100 rep=3 events=50000 us_per_event=104.36 events_per_s=9582 scan_ns_per_event=425 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=100 rep=4 events=50000 us_per_event=95.90 events_per_s=10427 scan_ns_per_event=422 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1000 rep=0 events=50000 us_per_event=972.63 events_per_s=1028 scan_ns_per_event=6751 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1000 rep=1 events=50000 us_per_event=1052.53 events_per_s=950 scan_ns_per_event=6750 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1000 rep=2 events=50000 us_per_event=1059.62 events_per_s=944 scan_ns_per_event=6671 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1000 rep=3 events=50000 us_per_event=1052.50 events_per_s=950 scan_ns_per_event=6708 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1000 rep=4 events=50000 us_per_event=953.05 events_per_s=1049 scan_ns_per_event=6740 delivered=50000 resyncs=0 conversions=50000
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 523.80s
+
+exit=0
+ 22:52:44 up 65 days, 10:40, 45 users,  load average: 37.11, 34.66, 31.56

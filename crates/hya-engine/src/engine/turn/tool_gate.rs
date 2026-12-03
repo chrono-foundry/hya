@@ -170,6 +170,7 @@ impl TurnToolGate<'_> {
                 ),
                 (_, Some(resolved)) => {
                     let result_policy = resolved.tool.result_policy();
+                    let perm_t = hya_proto::bench::phase::start();
                     let permission = engine
                         .tool_call_permission(
                             binding,
@@ -189,6 +190,7 @@ impl TurnToolGate<'_> {
                         authorize_tool_call(&resolved, &tc.input, permission, message, tc.call)
                             .await
                     };
+                    hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
                     let result = match authorized {
                         Ok(permission) => {
                             let mut extensions =
@@ -250,17 +252,24 @@ impl TurnToolGate<'_> {
                             // actual dispatch boundary so takeover cannot turn a
                             // previously valid resident into an unfenced launch.
                             engine.validate_actor_claim(actor_claim).await?;
+                            let cap_t = hya_proto::bench::phase::start();
                             file_capture = Box::pin(FileCapture::full(
                                 resolved.tool.name(),
                                 &tc.input,
                                 binding.workdir(),
                             ))
                             .await;
+                            hya_proto::bench::phase::end(
+                                hya_proto::bench::phase::FILE_CAPTURE,
+                                cap_t,
+                            );
                             engine.validate_actor_claim(actor_claim).await?;
+                            let exec_t = hya_proto::bench::phase::start();
                             let result = resolved
                                 .tool
                                 .execute(&ctx, std::mem::take(&mut tc.input))
                                 .await;
+                            hya_proto::bench::phase::end(hya_proto::bench::phase::EXECUTE, exec_t);
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
                             if let Ok(output) = &result {
                                 notices = resolved.tool.notices(output);
@@ -331,6 +340,7 @@ impl TurnToolGate<'_> {
         // Stamp after the after-hooks so a file they rewrote (a formatter) is
         // the tool's own change, not an external one; the capture still sees
         // the tool's own result.
+        let cap_t = hya_proto::bench::phase::start();
         let (changed, stamps) = Box::pin(file_capture.finish(
             &engine.store,
             session,
@@ -340,6 +350,7 @@ impl TurnToolGate<'_> {
             (&engine.workspace_watches, binding.workdir()),
         ))
         .await?;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
         if let Some(changed) = changed {
             engine.emit_for_actor(actor_claim, session, changed).await?;
         }
@@ -424,9 +435,11 @@ impl TurnToolGate<'_> {
             false,
             stamps_by_path.into_values().collect(),
         ));
+        let emit_t = hya_proto::bench::phase::start();
         engine
             .emit_tool_result_with_staged(actor_claim, session, events, extra)
             .await?;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::EMIT_RESULT, emit_t);
         callbacks
             .into_iter()
             .flatten()
