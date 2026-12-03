@@ -149,6 +149,11 @@ impl PermissionRequests {
     }
 
     #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, event: PendingEvent) {
+        assert!(self.events.send(event).is_ok());
+    }
+
+    #[cfg(test)]
     pub(crate) fn receiver_count(&self) -> usize {
         self.events.receiver_count()
     }

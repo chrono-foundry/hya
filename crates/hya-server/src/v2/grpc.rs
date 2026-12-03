@@ -8,17 +8,21 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::HeaderValue;
 use futures::StreamExt;
 use hya_api::v2 as pb;
+use prost::{Message, bytes::BufMut as _};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_stream::Stream;
+use tonic::codec::{Codec, EncodeBuf, Encoder, ProstCodec};
 use tonic::{Request as GrpcRequest, Response as GrpcResponse, Status};
 
+use super::events::{self, SharedFrame, StreamScope};
 use crate::{AppState, Origin};
 
 /// Shared state + router used by every generated service impl.
@@ -88,9 +92,9 @@ impl V2Grpc {
         use pb::{
             agent_models_server::AgentModelsServer, auth_server::AuthServer,
             bundle_api_server::BundleApiServer, catalog_server::CatalogServer,
-            events_server::EventsServer, interactions_server::InteractionsServer,
-            logs_server::LogsServer, mcp_server::McpServer, messages_server::MessagesServer,
-            process_server::ProcessServer, project_server::ProjectServer, pty_server::PtyServer,
+            interactions_server::InteractionsServer, logs_server::LogsServer,
+            mcp_server::McpServer, messages_server::MessagesServer, process_server::ProcessServer,
+            project_server::ProjectServer, pty_server::PtyServer,
             relay_control_server::RelayControlServer, session_server::SessionServer,
             turn_server::TurnServer,
         };
@@ -104,7 +108,7 @@ impl V2Grpc {
                     .max_decoding_message_size(crate::MAX_TURN_GRPC_MESSAGE_BYTES),
             )
             .add_service(MessagesServer::new(self.clone()))
-            .add_service(EventsServer::new(self.clone()))
+            .add_service(events_server::EventsServer::new(self.clone()))
             .add_service(InteractionsServer::new(self.clone()))
             .add_service(ProjectServer::new(self.clone()))
             .add_service(McpServer::new(self.clone()))
@@ -518,14 +522,15 @@ impl V2Grpc {
             .map_err(|error| Status::new(error.code.grpc_code(), error.message))?;
         Ok(GrpcResponse::new(Box::pin(stream.map(Ok))))
     }
+}
 
+type LiveFrames = Pin<Box<dyn Stream<Item = Result<Arc<SharedFrame>, Status>> + Send>>;
+
+impl V2Grpc {
     async fn special_stream_session_events(
         &self,
         request: GrpcRequest<pb::StreamSessionEventsRequest>,
-    ) -> Result<
-        GrpcResponse<Pin<Box<dyn Stream<Item = Result<pb::StreamFrame, Status>> + Send>>>,
-        Status,
-    > {
+    ) -> Result<GrpcResponse<LiveFrames>, Status> {
         let inner = request.into_inner();
         let session = inner
             .session
@@ -544,35 +549,69 @@ impl V2Grpc {
             Err(error) => return Err(Status::internal(error.to_string())),
         }
         Ok(GrpcResponse::new(Box::pin(
-            super::events::frame_stream(
+            events::frame_stream(
                 self.state.clone(),
-                super::events::StreamScope::session(session, inner.include_descendants),
+                StreamScope::session(session, inner.include_descendants),
                 inner.since_seq,
-                false,
                 Some(watching),
             )
-            .map(|frame| Ok(frame.frame.clone())),
+            .map(Ok),
         )))
     }
 
     async fn special_stream_global_events(
         &self,
         request: GrpcRequest<pb::StreamGlobalEventsRequest>,
-    ) -> Result<
-        GrpcResponse<Pin<Box<dyn Stream<Item = Result<pb::StreamFrame, Status>> + Send>>>,
-        Status,
-    > {
+    ) -> Result<GrpcResponse<LiveFrames>, Status> {
         let inner = request.into_inner();
         Ok(GrpcResponse::new(Box::pin(
-            super::events::frame_stream(
+            events::frame_stream(
                 self.state.clone(),
-                super::events::StreamScope::Global,
+                StreamScope::Global {
+                    interactions_only: inner.interactions_only,
+                },
                 inner.since_seq,
-                inner.interactions_only,
                 None,
             )
-            .map(|frame| Ok(frame.frame.clone())),
+            .map(Ok),
         )))
+    }
+}
+
+// Request decoding and gRPC framing stay with Tonic. Only the response
+// encoder is replaced so each subscriber copies the shared protobuf payload.
+struct SharedFrameCodec<Req>(ProstCodec<(), Req>);
+
+impl<Req> Default for SharedFrameCodec<Req> {
+    fn default() -> Self {
+        Self(ProstCodec::default())
+    }
+}
+
+impl<Req: Message + Default + Send + 'static> Codec for SharedFrameCodec<Req> {
+    type Encode = Arc<SharedFrame>;
+    type Decode = Req;
+    type Encoder = SharedFrameEncoder;
+    type Decoder = <ProstCodec<(), Req> as Codec>::Decoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        SharedFrameEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        self.0.decoder()
+    }
+}
+
+struct SharedFrameEncoder;
+
+impl Encoder for SharedFrameEncoder {
+    type Item = Arc<SharedFrame>;
+    type Error = Status;
+
+    fn encode(&mut self, frame: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        buf.put_slice(frame.protobuf_bytes());
+        Ok(())
     }
 }
 
@@ -762,3 +801,9 @@ impl V2Grpc {
 }
 
 include!("grpc_generated.rs");
+
+#[cfg(test)]
+const _: fn() = || {
+    fn assert_public_events_trait<T: pb::events_server::Events>() {}
+    assert_public_events_trait::<V2Grpc>();
+};

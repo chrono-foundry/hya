@@ -1,5 +1,5 @@
 // Run from the repository root with bun packages/hya-tui/bench/read-in-code.ts.
-import { TranscriptOverlay, mergeTranscript } from "../src/state/overlay"
+import { TranscriptOverlay } from "../src/state/overlay"
 import type { MessageInfo, StreamEvent } from "../src/client"
 
 for (const parts of [16, 64, 256, 1024, 2560]) {
@@ -22,7 +22,7 @@ for (const parts of [16, 64, 256, 1024, 2560]) {
       const beforeFold = performance.now()
       for (let i = 0; i < 16; i++) overlay.apply(update)
       const beforeFlush = performance.now()
-      const view = mergeTranscript(projected, overlay.messages())
+      const view = overlay.messages(projected)
       const end = performance.now()
       if (view[0]?.parts?.at(-1)?.text?.text?.length !== (batch + 1) * 16 * 8) {
         throw new Error("overlay lost an update")

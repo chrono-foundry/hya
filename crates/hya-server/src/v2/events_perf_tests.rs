@@ -47,24 +47,20 @@ async fn hub_cost_per_event() {
                 .map(|_| SessionId::new())
                 .collect::<Vec<_>>();
             let delivered = Arc::new(AtomicU64::new(0));
-            let per_sub = Arc::new(
-                (0..subscribers)
-                    .map(|_| AtomicU64::new(0))
-                    .collect::<Vec<_>>(),
-            );
+            let mut sidebar = Box::pin(frame_stream(
+                st.clone(),
+                StreamScope::Global {
+                    interactions_only: true,
+                },
+                0,
+                None,
+            ));
             let resyncs = Arc::new(AtomicU64::new(0));
             let tasks = sessions
                 .iter()
-                .enumerate()
-                .map(|(j, session)| {
-                    let per_sub = per_sub.clone();
-                    let stream = frame_stream(
-                        st.clone(),
-                        StreamScope::session(*session, false),
-                        0,
-                        false,
-                        None,
-                    );
+                .map(|session| {
+                    let stream =
+                        frame_stream(st.clone(), StreamScope::session(*session, false), 0, None);
                     let (delivered, resyncs) = (delivered.clone(), resyncs.clone());
                     tokio::spawn(async move {
                         let mut stream = Box::pin(stream);
@@ -74,42 +70,21 @@ async fn hub_cost_per_event() {
                                 resyncs.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 delivered.fetch_add(1, Ordering::Relaxed);
-                                per_sub[j].fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     })
                 })
                 .collect::<Vec<_>>();
-            // Isolated subscriber scan: the per-event mutex section.
-            let scan_n = 20_000_u64;
-            let scan_started = Instant::now();
-            for i in 0..scan_n {
-                std::hint::black_box(st.frames.wants_engine(
-                    u64::MAX,
-                    Some(sessions[(i as usize) % subscribers]),
-                    0,
-                    ListEvent::Never,
-                ));
-            }
-            let scan_ns = scan_started.elapsed().as_nanos() as f64 / scan_n as f64;
             let (message, part) = (MessageId::new(), PartId::new());
             let conv0 = st.stream_conversions.load(Ordering::Relaxed);
             let started = Instant::now();
             for i in 0..events {
-                // Every subscriber filters every frame: bound the slowest one's backlog
-                // (round-robin, so S * min(delivered) events are behind all of them)
-                // well inside the 8,192-frame broadcast so the measure is cost, not lag.
+                // Bound total outstanding events below the engine ring's
+                // capacity, without scanning subscribers in the timed loop.
                 if i % 64 == 0 {
-                    loop {
-                        let min = per_sub
-                            .iter()
-                            .map(|d| d.load(Ordering::Relaxed))
-                            .min()
-                            .unwrap();
-                        if i <= subscribers as u64 * min + 4096 || started.elapsed().as_secs() > 120
-                        {
-                            break;
-                        }
+                    while i > delivered.load(Ordering::Relaxed) + 4096 {
+                        assert_eq!(resyncs.load(Ordering::Relaxed), 0, "a subscriber lagged");
+                        assert!(started.elapsed().as_secs() < 120, "delivery stalled");
                         tokio::task::yield_now().await;
                     }
                 }
@@ -134,7 +109,7 @@ async fn hub_cost_per_event() {
             }
             let secs = started.elapsed().as_secs_f64();
             println!(
-                "E6 subscribers={subscribers} rep={rep} events={events} us_per_event={:.2} events_per_s={:.0} scan_ns_per_event={scan_ns:.0} delivered={} resyncs={} conversions={}",
+                "E6 subscribers={subscribers} rep={rep} events={events} us_per_event={:.2} events_per_s={:.0} delivered={} resyncs={} conversions={}",
                 secs / events as f64 * 1e6,
                 events as f64 / secs,
                 delivered.load(Ordering::Relaxed),
@@ -143,6 +118,11 @@ async fn hub_cost_per_event() {
             );
             let received = delivered.load(Ordering::Relaxed);
             let lost = resyncs.load(Ordering::Relaxed);
+            assert_eq!(
+                st.stream_conversions.load(Ordering::Relaxed) - conv0,
+                usize::try_from(events).unwrap()
+            );
+            assert!(futures::poll!(sidebar.next()).is_pending());
             app.shutdown().await;
             for task in tasks {
                 task.abort();

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { HyaClient, SseDecoder, bridgeTokenHeader, parseApiCommand, serverTokenEnv, type FetchLike } from "../src/client"
-import { mergeTranscript, TranscriptOverlay } from "../src/state/overlay"
+import { TranscriptOverlay } from "../src/state/overlay"
 
 test("creates a session and admits a prompt through BundleApi", async () => {
   const calls: Array<{ url: string; method: string; header: string | null; body: unknown }> = []
@@ -90,7 +90,7 @@ test("an SSE deletion hides streamed and stale projected text before message fin
     new Response(sse, { headers: { "content-type": "text/event-stream" } }))
   const overlay = new TranscriptOverlay()
   const projected = [{ id: message, role, parts: [{ id: part, text: { text: "stale reply" } }] }]
-  const displayed = () => mergeTranscript(projected, overlay.messages())[0]?.parts
+  const displayed = () => overlay.messages(projected)[0]?.parts
   const snapshots: ReturnType<typeof displayed>[] = []
   await client.streamSession(session, "0", ({ event }) => {
     if (event) {
@@ -103,7 +103,7 @@ test("an SSE deletion hides streamed and stale projected text before message fin
   expect(snapshots.at(-1)).toEqual([])
   expect(overlay.messages()[0]?.finish).toBeUndefined()
   const finished = [{ ...projected[0]!, finish: "FINISH_REASON_STOP", parts: [{ id: "part_2", text: { text: "stored reply" } }] }]
-  expect(mergeTranscript(finished, overlay.messages())[0]).toBe(finished[0])
+  expect(overlay.messages(finished)[0]).toBe(finished[0])
 })
 
 test("parses only scoped JSON API commands", () => {

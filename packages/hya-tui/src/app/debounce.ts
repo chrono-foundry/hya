@@ -1,5 +1,5 @@
 /**
- * A trailing debounce with a maximum wait: `schedule()` calls coalesce into
+ * A trailing debounce with an optional maximum wait: `schedule()` calls coalesce into
  * one run `wait` ms after the last call, but a steady stream of calls still
  * runs at least every `maxWait` ms. The controller uses it for projection
  * re-reads, which a busy event stream must not postpone indefinitely.
@@ -17,7 +17,7 @@ const realTimers: Timers = {
   now: () => Date.now(),
 }
 
-export function createDebounce(fn: () => void, options: { wait: number; maxWait: number; timers?: Timers }) {
+export function createDebounce(fn: () => void, options: { wait: number; maxWait?: number; timers?: Timers }) {
   const timers = options.timers ?? realTimers
   let timer: unknown
   let firstAt: number | undefined
@@ -33,7 +33,7 @@ export function createDebounce(fn: () => void, options: { wait: number; maxWait:
       const now = timers.now()
       firstAt ??= now
       if (timer !== undefined) timers.clearTimeout(timer)
-      timer = timers.setTimeout(run, Math.max(0, Math.min(options.wait, firstAt + options.maxWait - now)))
+      timer = timers.setTimeout(run, Math.max(0, Math.min(options.wait, firstAt + (options.maxWait ?? Infinity) - now)))
     },
     cancel(): void {
       if (timer !== undefined) timers.clearTimeout(timer)

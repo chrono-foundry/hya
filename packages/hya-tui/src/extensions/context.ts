@@ -8,7 +8,6 @@ import { contextUsage, modelEffortLabel, modelReference, sessionTokens, todoStat
 import { effectiveMode, modeDisplay } from "../state/modes"
 import { waitingKind } from "../state/prompts"
 import { sessionsInScope } from "../state/projects"
-import { mergeTranscript } from "../state/overlay"
 import { forkSourceText } from "../state/revert"
 import type { AppState } from "../state/store"
 import { isJson, type ExtensionContext, type JsonValue } from "./wire"
@@ -59,7 +58,7 @@ function statusSection(state: AppState, feed: ExtensionStatusFeed): NonNullable<
         ...(forked ? { forked } : {}),
         model: modelEffortLabel(session),
         modelShort: modelEffortLabel(session, true),
-        messages: mergeTranscript(state.messages, state.overlay).length,
+        messages: state.mergedTranscript.length,
         ...(session.workdir ? { workdir: session.workdir } : {}),
         ...(usage ? { context: usage } : {}),
         ...(tokens === undefined ? {} : { tokens }),
@@ -105,7 +104,7 @@ export function extensionContext(state: AppState, terminal: { width: number; hei
         ...(session.permissionMode ? { mode: session.permissionMode } : {}),
         ...(session.workdir ? { workdir: session.workdir } : {}),
       },
-      transcript: mergeTranscript(state.messages, state.overlay).slice(-50).map((message) => ({
+      transcript: state.mergedTranscript.slice(-50).map((message) => ({
         role: message.role.replace(/^ROLE_/, "").toLowerCase(),
         text: (message.parts ?? []).map((part) => part.text?.text ?? "").join("").slice(0, 4_000),
       })),

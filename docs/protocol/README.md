@@ -93,6 +93,13 @@ For example, `"Hel"` followed by `"lo"` and a single `"Hello"` produce the same
 text. Tool-call fragments carry raw argument JSON, and `ToolStateChanged`
 supplies the complete tool input.
 
+Rust SDK clients can seed a `SessionMirror` with
+`SessionMirror::from_messages(Vec<MessageInfo>, last_seq: u64)` and call
+`mirror.apply(&frame)` for each `StreamFrame`. A `true` return signals the need
+to reconcile with the projection. The mirror indexes each message's parts by
+ID, and `mirror.message(id)` returns the parts in display order. A
+`PartDeleted` removes the named part and keeps the remaining parts in order.
+
 ### Step 3: Start a Turn (`prompt`, `command`, or `shell`)
 
 ```sh

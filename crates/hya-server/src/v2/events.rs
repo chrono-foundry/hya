@@ -5,8 +5,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -16,9 +17,8 @@ use axum::routing::get;
 
 use super::Json;
 use futures::StreamExt;
-use serde_json::Value;
+use prost::{Message as _, bytes::Bytes};
 use tokio_stream::Stream;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::ServerState;
 use crate::ephemeral::WatchGuard;
@@ -29,6 +29,9 @@ use hya_proto::SessionId;
 use super::V2Error;
 use super::convert::stream_event;
 use super::session::parse_session;
+
+mod hub;
+pub(crate) use hub::{FrameHub, spawn_frame_hub};
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
@@ -90,7 +93,7 @@ async fn stream_session(
         return Err(V2Error::session_not_found(&request.session));
     }
     let scope = StreamScope::session(session, request.include_descendants);
-    Ok(session_stream(st, scope, request.since_seq, false, Some(watching)).into_response())
+    Ok(session_stream(st, scope, request.since_seq, Some(watching)).into_response())
 }
 
 async fn stream_global(
@@ -100,9 +103,10 @@ async fn stream_global(
     let request: pb::StreamGlobalEventsRequest = super::query_request(&[], &query)?;
     Ok(session_stream(
         st,
-        StreamScope::Global,
+        StreamScope::Global {
+            interactions_only: request.interactions_only,
+        },
         request.since_seq,
-        request.interactions_only,
         None,
     )
     .into_response())
@@ -112,7 +116,10 @@ async fn stream_global(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StreamScope {
     /// Every session.
-    Global,
+    Global {
+        /// Limit engine events to durable root-session list changes.
+        interactions_only: bool,
+    },
     /// One session's frames; with `descendants`, also the live interaction
     /// frames of every session below it in its tree.
     Session {
@@ -130,303 +137,56 @@ impl StreamScope {
             descendants,
         }
     }
-
-    fn session_id(self) -> Option<SessionId> {
-        match self {
-            Self::Global => None,
-            Self::Session { session, .. } => Some(session),
-        }
-    }
 }
 
-/// A converted frame and its SSE encoding, shared by every subscriber.
-pub(crate) struct SharedFrame {
-    pub(crate) frame: pb::StreamFrame,
-    sse: SseEvent,
+/// A converted frame with one lazy encoding per wire format.
+pub struct SharedFrame {
+    pub(super) frame: pb::StreamFrame,
+    sse: OnceLock<SseEvent>,
+    protobuf: OnceLock<Bytes>,
+    #[cfg(test)]
+    protojson_encodes: AtomicU8,
+    #[cfg(test)]
+    protobuf_encodes: AtomicU8,
 }
 
 impl SharedFrame {
     fn new(frame: pb::StreamFrame) -> Arc<Self> {
-        let sse = SseEvent::default()
-            .json_data(&frame)
-            .unwrap_or_else(|error| SseEvent::default().event("error").data(error.to_string()));
-        Arc::new(Self { frame, sse })
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct FrameHub {
-    frames: tokio::sync::broadcast::Sender<Arc<PublishedFrame>>,
-    notices: tokio::sync::broadcast::Sender<Arc<PublishedFrame>>,
-    sources: Arc<OnceLock<Weak<Sources>>>,
-    subscribers: Arc<Mutex<Vec<Weak<Subscriber>>>>,
-    gap_fill_requests: Arc<AtomicU64>,
-}
-
-impl FrameHub {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            frames: tokio::sync::broadcast::channel(capacity).0,
-            notices: tokio::sync::broadcast::channel(256).0,
-            sources: Default::default(),
-            subscribers: Default::default(),
-            gap_fill_requests: Arc::default(),
-        }
+        Arc::new(Self {
+            frame,
+            sse: OnceLock::new(),
+            protobuf: OnceLock::new(),
+            #[cfg(test)]
+            protojson_encodes: AtomicU8::new(0),
+            #[cfg(test)]
+            protobuf_encodes: AtomicU8::new(0),
+        })
     }
 
-    pub(crate) fn gap_fill_requests(&self) -> u64 {
-        self.gap_fill_requests.load(Ordering::Relaxed)
+    fn sse_event(&self) -> &SseEvent {
+        self.sse.get_or_init(|| {
+            #[cfg(test)]
+            self.protojson_encodes.fetch_add(1, Ordering::Relaxed);
+            SseEvent::default()
+                .json_data(&self.frame)
+                .unwrap_or_else(|error| SseEvent::default().event("error").data(error.to_string()))
+        })
     }
 
-    fn request_gap_fill(&self, since_seq: u64) -> Arc<SharedFrame> {
-        self.gap_fill_requests.fetch_add(1, Ordering::Relaxed);
-        SharedFrame::new(resync_frame(since_seq))
+    pub(crate) fn protobuf_bytes(&self) -> &Bytes {
+        self.protobuf.get_or_init(|| {
+            #[cfg(test)]
+            self.protobuf_encodes.fetch_add(1, Ordering::Relaxed);
+            self.frame.encode_to_vec().into()
+        })
     }
 
-    fn wants_engine(
-        &self,
-        index: u64,
-        session: Option<SessionId>,
-        seq: u64,
-        list: ListEvent,
-    ) -> bool {
-        let mut wanted = false;
-        self.subscribers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|weak| {
-                let Some(subscriber) = weak.upgrade() else {
-                    return false;
-                };
-                wanted |= index > subscriber.tails[0]
-                    && (seq == 0 || seq > subscriber.since_seq)
-                    && subscriber
-                        .scope
-                        .session_id()
-                        .is_none_or(|wanted| Some(wanted) == session)
-                    && (!subscriber.interactions_only
-                        || (seq > 0 && !matches!(list, ListEvent::Never)));
-                true
-            });
-        wanted
-    }
-}
-
-struct Subscriber {
-    tails: [u64; 6],
-    scope: StreamScope,
-    since_seq: u64,
-    interactions_only: bool,
-}
-
-/// The source cursor and receive are advanced under the same lock as a
-/// subscriber's tail snapshot. Wake receivers carry no event data into fan-out.
-struct Source<T: Clone> {
-    cursor: Mutex<SourceCursor<T>>,
-}
-
-struct SourceCursor<T> {
-    receiver: tokio::sync::broadcast::Receiver<T>,
-    consumed: u64,
-}
-
-impl<T: Clone> Source<T> {
-    fn new(
-        receiver: tokio::sync::broadcast::Receiver<T>,
-    ) -> (Self, tokio::sync::broadcast::Receiver<T>) {
-        let wake = receiver.resubscribe();
+    #[cfg(test)]
+    fn encode_counts(&self) -> (u8, u8) {
         (
-            Self {
-                cursor: Mutex::new(SourceCursor {
-                    receiver,
-                    consumed: 0,
-                }),
-            },
-            wake,
+            self.protojson_encodes.load(Ordering::Relaxed),
+            self.protobuf_encodes.load(Ordering::Relaxed),
         )
-    }
-
-    fn tail(&self) -> u64 {
-        let cursor = self
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cursor.consumed + cursor.receiver.len() as u64
-    }
-
-    fn try_recv(&self) -> Option<(u64, Result<T, tokio::sync::broadcast::error::RecvError>)> {
-        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-        let mut cursor = self
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = cursor.receiver.try_recv();
-        let value = match result {
-            Ok(value) => {
-                cursor.consumed += 1;
-                Ok(value)
-            }
-            Err(TryRecvError::Lagged(skipped)) => {
-                cursor.consumed += skipped;
-                Err(RecvError::Lagged(skipped))
-            }
-            Err(TryRecvError::Closed) => Err(RecvError::Closed),
-            Err(TryRecvError::Empty) => return None,
-        };
-        Some((cursor.consumed, value))
-    }
-
-    async fn recv(
-        &self,
-        wake: &mut tokio::sync::broadcast::Receiver<T>,
-    ) -> (u64, Result<T, tokio::sync::broadcast::error::RecvError>) {
-        loop {
-            if let Some(value) = self.try_recv() {
-                return value;
-            }
-            let _ = wake.recv().await;
-        }
-    }
-}
-
-struct Sources {
-    bus: Source<hya_proto::Envelope>,
-    permissions: Source<PendingEvent>,
-    questions: Source<PendingEvent>,
-    catalogs: Source<Value>,
-    projects: Source<()>,
-    sessions: Source<crate::session_list::SessionListNotice>,
-}
-
-impl Sources {
-    fn tails(&self) -> [u64; 6] {
-        [
-            self.bus.tail(),
-            self.permissions.tail(),
-            self.questions.tail(),
-            self.catalogs.tail(),
-            self.projects.tail(),
-            self.sessions.tail(),
-        ]
-    }
-}
-
-struct PublishedFrame {
-    source: usize,
-    index: u64,
-    audience: Audience,
-    encoded: Arc<SharedFrame>,
-}
-
-#[derive(Clone, Copy)]
-enum ListEvent {
-    Always,
-    Never,
-    Root(SessionId),
-}
-
-enum Audience {
-    Engine {
-        session: Option<SessionId>,
-        seq: u64,
-        list: ListEvent,
-    },
-    Interaction,
-    All,
-    Global,
-    Resync {
-        global_only: bool,
-    },
-}
-
-/// Subscribe to the source channels synchronously, before returning the router.
-/// Conversion and JSON encoding happen here, before the shared broadcasts.
-pub(crate) fn spawn_frame_hub(st: &ServerState) {
-    use tokio::sync::broadcast::error::RecvError;
-    let (bus, mut bus_wake) = Source::new(st.engine.bus().subscribe_stream());
-    let (permissions, mut permission_wake) = Source::new(st.permission_requests.subscribe());
-    let (questions, mut question_wake) = Source::new(st.question_requests.subscribe());
-    let (catalogs, mut catalog_wake) = Source::new(st.catalog_updates.subscribe());
-    let (projects, mut project_wake) = Source::new(st.projects_updates.subscribe());
-    let (sessions, mut session_wake) = Source::new(st.session_list.subscribe());
-    let sources = Arc::new(Sources {
-        bus,
-        permissions,
-        questions,
-        catalogs,
-        projects,
-        sessions,
-    });
-    assert!(
-        st.frames.sources.set(Arc::downgrade(&sources)).is_ok(),
-        "frame hub started twice"
-    );
-    let st = st.clone();
-    let spawning = st.clone();
-    spawning.spawn_background(async move {
-        loop {
-            let (source, index, audience, frame) = tokio::select! {
-                _ = st.streams.closed() => break,
-                (index, received) = sources.bus.recv(&mut bus_wake) => match received {
-                    Ok(envelope) => {
-                        let list = session_list_event(&envelope.event);
-                        if !st.frames.wants_engine(index, envelope.event.session(), envelope.seq.0, list) { continue; }
-                        let Some(event) = counted_stream_event(&st, &envelope) else { continue };
-                        (0, index, Audience::Engine { session: envelope.event.session(), seq: envelope.seq.0, list },
-                            pb::StreamFrame { frame: Some(pb::stream_frame::Frame::Event(event)) })
-                    }
-                    Err(RecvError::Lagged(_)) => (0, index, Audience::Resync { global_only: false }, resync_frame(0)),
-                    Err(RecvError::Closed) => break,
-                },
-                (index, received) = sources.permissions.recv(&mut permission_wake) => {
-                    let Ok(event) = received else { continue };
-                    (1, index, Audience::Interaction, interaction_frame(event))
-                },
-                (index, received) = sources.questions.recv(&mut question_wake) => {
-                    let Ok(event) = received else { continue };
-                    (2, index, Audience::Interaction, interaction_frame(event))
-                },
-                (index, received) = sources.catalogs.recv(&mut catalog_wake) => {
-                    let Ok(notice) = received else { continue };
-                    (3, index, Audience::All, catalog_updated_frame(&notice))
-                },
-                (index, received) = sources.projects.recv(&mut project_wake) => {
-                    let Ok(()) = received else { continue };
-                    (4, index, Audience::Global, projects_updated_frame())
-                },
-                (index, received) = sources.sessions.recv(&mut session_wake) => match received {
-                    Ok(notice) => (5, index, Audience::Global, session_list_frame(notice)),
-                    Err(RecvError::Lagged(_)) => (5, index, Audience::Resync { global_only: true }, resync_frame(0)),
-                    Err(RecvError::Closed) => break,
-                },
-            };
-            let sender = if source == 0 { &st.frames.frames } else { &st.frames.notices };
-            let _ = sender.send(Arc::new(PublishedFrame {
-                source, index, audience, encoded: SharedFrame::new(frame),
-            }));
-        }
-    });
-}
-
-fn session_list_event(event: &hya_proto::Event) -> ListEvent {
-    match event {
-        hya_proto::Event::SessionCreated { parent, .. } => {
-            if parent.is_none() {
-                ListEvent::Always
-            } else {
-                ListEvent::Never
-            }
-        }
-        // A bundle's facts on a root session (a team's member archived or
-        // revived) change what clients show for that session tree.
-        hya_proto::Event::Extension { session, .. }
-        | hya_proto::Event::SessionTitled { session, .. }
-        | hya_proto::Event::AgentSwitched { session, .. }
-        | hya_proto::Event::ModelSwitched { session, .. }
-        | hya_proto::Event::SessionPermissionModeSet { session, .. }
-        | hya_proto::Event::SessionArchived { session, .. }
-        | hya_proto::Event::SessionUnarchived { session, .. } => ListEvent::Root(*session),
-        _ => ListEvent::Never,
     }
 }
 
@@ -434,91 +194,23 @@ fn session_stream(
     st: ServerState,
     scope: StreamScope,
     since_seq: u64,
-    interactions_only: bool,
     watching: Option<WatchGuard>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let events = frame_stream(st, scope, since_seq, interactions_only, watching)
-        .map(|frame| Ok(frame.sse.clone()));
+    let events =
+        frame_stream(st, scope, since_seq, watching).map(|frame| Ok(frame.sse_event().clone()));
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-/// SSE and gRPC share conversion, scope filtering, lag and shutdown handling.
-/// Durable frames respect the watermark; live frames (`seq == 0`) always pass.
-/// Descendant scopes include only descendants' interactions. Global list-only
-/// streams include durable root-session list events and all live notices.
+/// SSE and gRPC read the same routed frames and share lag and shutdown handling.
 pub(crate) fn frame_stream(
     st: ServerState,
     scope: StreamScope,
     since_seq: u64,
-    interactions_only: bool,
     watching: Option<WatchGuard>,
 ) -> impl Stream<Item = Arc<SharedFrame>> {
     let closed = st.streams.closed();
     let shutdown = st.streams.clone();
-    // Register under the same lock used to decide whether conversion has a
-    // recipient, so an event after the snapshot cannot miss this subscriber.
-    let subscriber = {
-        let mut subscribers = st
-            .frames
-            .subscribers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let engine = BroadcastStream::new(st.frames.frames.subscribe());
-        let notices = BroadcastStream::new(st.frames.notices.subscribe());
-        let sources = st.frames.sources.get().and_then(Weak::upgrade);
-        // A finished hub has no further source events; only serverStopping remains.
-        let tails = sources.map_or([u64::MAX; 6], |sources| sources.tails());
-        let subscriber = Arc::new(Subscriber {
-            tails,
-            scope,
-            since_seq,
-            interactions_only,
-        });
-        subscribers.retain(|weak| weak.strong_count() > 0);
-        subscribers.push(Arc::downgrade(&subscriber));
-        (subscriber, engine, notices)
-    };
-    let (subscriber, engine, notices) = subscriber;
-    let tails = subscriber.tails;
-    let frames = futures::stream::select(engine, notices).filter_map(move |result| {
-        let st = st.clone();
-        async move {
-            let published = match result {
-                Ok(frame) => frame,
-                Err(_) => return Some(st.frames.request_gap_fill(since_seq)),
-            };
-            if published.index <= tails[published.source] {
-                return None;
-            }
-            let visible = match published.audience {
-                Audience::Engine { session, seq, list } => {
-                    (seq == 0 || seq > since_seq)
-                        && scope
-                            .session_id()
-                            .is_none_or(|wanted| Some(wanted) == session)
-                        && (!interactions_only
-                            || (seq > 0
-                                && match list {
-                                    ListEvent::Always => true,
-                                    ListEvent::Never => false,
-                                    ListEvent::Root(session) => {
-                                        crate::session_list::is_root(&st, session).await
-                                    }
-                                }))
-                }
-                Audience::Interaction => {
-                    interaction_in_scope(&st.engine, &published.encoded.frame, scope).await
-                }
-                Audience::All => true,
-                Audience::Global => matches!(scope, StreamScope::Global),
-                Audience::Resync { global_only } => {
-                    return (!global_only || matches!(scope, StreamScope::Global))
-                        .then(|| st.frames.request_gap_fill(since_seq));
-                }
-            };
-            visible.then(|| published.encoded.clone())
-        }
-    });
+    let frames = st.frames.subscribe(scope, since_seq);
     let stopping = futures::stream::once(async move {
         shutdown
             .reason()
@@ -527,7 +219,6 @@ pub(crate) fn frame_stream(
     .filter_map(futures::future::ready);
     frames.take_until(closed).chain(stopping).map(move |frame| {
         let _watching = &watching;
-        let _subscriber = &subscriber;
         frame
     })
 }
@@ -626,58 +317,6 @@ fn process_notice_frame(payload: pb::stream_event::Payload) -> pb::StreamFrame {
     }
 }
 
-/// Longest parent chain walked when matching a descendant's frame; subagent
-/// trees are far shallower (two layers below the lead).
-const MAX_LINEAGE_HOPS: usize = 32;
-
-/// Match interaction sessions after conversion, without rebuilding the frame.
-async fn interaction_in_scope(
-    engine: &hya_engine::SessionEngine,
-    frame: &pb::StreamFrame,
-    scope: StreamScope,
-) -> bool {
-    let StreamScope::Session {
-        session,
-        descendants,
-    } = scope
-    else {
-        return true;
-    };
-    let Some(pb::stream_frame::Frame::Event(event)) = &frame.frame else {
-        return true;
-    };
-    if event.session.is_empty() || event.session == session.to_string() {
-        return true;
-    }
-    if !descendants {
-        return false;
-    }
-    let Ok(asking) = event.session.parse::<SessionId>() else {
-        return false;
-    };
-    is_descendant(engine, asking, session).await
-}
-
-/// Whether `ancestor` is on `session`'s parent chain.
-async fn is_descendant(
-    engine: &hya_engine::SessionEngine,
-    session: SessionId,
-    ancestor: SessionId,
-) -> bool {
-    let mut current = session;
-    for _ in 0..MAX_LINEAGE_HOPS {
-        let Ok(projection) = engine.read_projection_shared(current).await else {
-            return false;
-        };
-        match projection.session.parent {
-            Some(parent) if parent == ancestor => return true,
-            Some(parent) => current = parent,
-            None => return false,
-        }
-    }
-    false
-}
-
 /// Pending requests and resolutions are live-only and have no log sequence.
 fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
     use pb::stream_event::Payload;
@@ -741,13 +380,19 @@ mod events_perf;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fanout_tests {
     use super::*;
-    use hya_engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt as _;
+    use hya_engine::{
+        AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
+    };
     use hya_proto::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Barrier;
+    use std::time::Duration;
+    use tower::ServiceExt as _;
 
-    async fn state() -> crate::AppState {
+    pub(super) async fn state() -> crate::AppState {
         state_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
     }
 
@@ -777,6 +422,176 @@ mod fanout_tests {
         )
     }
 
+    #[test]
+    fn shared_frame_initializes_each_encoding_once_under_contention() {
+        let frame = SharedFrame::new(resync_frame(42));
+        assert_eq!(frame.encode_counts(), (0, 0));
+
+        let barrier = Barrier::new(8);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    barrier.wait();
+                    frame.sse_event();
+                    frame.protobuf_bytes();
+                });
+            }
+        });
+        assert_eq!(frame.encode_counts(), (1, 1));
+    }
+
+    // Tonic's uncompressed message framing is one flag byte, a four-byte
+    // big-endian length, and the protobuf message bytes.
+    fn grpc_data(message: &impl prost::Message) -> Vec<u8> {
+        let payload = message.encode_to_vec();
+        let mut data = vec![0];
+        data.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        data.extend_from_slice(&payload);
+        data
+    }
+
+    async fn grpc_body(
+        routes: &tonic::service::Routes,
+        method: &str,
+        request: &impl prost::Message,
+    ) -> Body {
+        let response = routes
+            .clone()
+            .oneshot(
+                Request::post(format!("/hya.v2.Events/{method}"))
+                    .header("content-type", "application/grpc")
+                    .body(Body::from(grpc_data(request)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(!response.headers().contains_key("grpc-status"));
+        Body::new(response.into_body())
+    }
+
+    async fn first_data(mut body: Body) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_wire_encodes_match_the_formats_subscribed() {
+        for sse in [0, 1, 8] {
+            for grpc in [0, 1, 8] {
+                let app = state().await;
+                let st = app.server_state();
+                let session = st
+                    .engine
+                    .create(CreateSession {
+                        parent: None,
+                        agent: app.agent.name.clone(),
+                        model: app.agent.model.clone(),
+                        workdir: app.agent.workdir.display().to_string(),
+                        project: None,
+                        kind: hya_proto::SessionKind::Project,
+                    })
+                    .await
+                    .unwrap();
+                let router = crate::router(app.clone());
+                let routes = crate::V2Grpc::new(app.clone()).routes();
+                // Observe the very same frame without requesting either encoding.
+                let mut probe = Box::pin(frame_stream(
+                    st.clone(),
+                    StreamScope::session(session, false),
+                    0,
+                    None,
+                ));
+
+                let mut sse_bodies = Vec::new();
+                for i in 0..sse {
+                    let path = if i % 2 == 0 {
+                        format!("/v2/sessions/{session}/events/stream")
+                    } else {
+                        "/v2/events/stream".into()
+                    };
+                    let response = router
+                        .clone()
+                        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), axum::http::StatusCode::OK);
+                    sse_bodies.push(response.into_body());
+                }
+                let mut grpc_bodies = Vec::new();
+                for i in 0..grpc {
+                    let body = if i % 2 == 0 {
+                        grpc_body(
+                            &routes,
+                            "StreamSessionEvents",
+                            &pb::StreamSessionEventsRequest {
+                                session: session.to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    } else {
+                        grpc_body(
+                            &routes,
+                            "StreamGlobalEvents",
+                            &pb::StreamGlobalEventsRequest::default(),
+                        )
+                        .await
+                    };
+                    grpc_bodies.push(body);
+                }
+
+                let envelope = hya_proto::Envelope {
+                    seq: hya_proto::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::TextDelta {
+                        session,
+                        message: hya_proto::MessageId::new(),
+                        part: hya_proto::PartId::new(),
+                        delta: "line 1\nline 2".into(),
+                    },
+                };
+                let expected = pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Event(
+                        stream_event(&envelope).unwrap(),
+                    )),
+                };
+                st.engine.bus().publish(envelope);
+                let frame = tokio::time::timeout(Duration::from_secs(5), probe.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.frame, expected);
+                assert_eq!(frame.encode_counts(), (0, 0));
+
+                let expected_sse =
+                    format!("data: {}\n\n", serde_json::to_string(&expected).unwrap());
+                for body in sse_bodies {
+                    assert_eq!(first_data(body).await.as_ref(), expected_sse.as_bytes());
+                }
+                let expected_grpc = grpc_data(&expected);
+                for body in grpc_bodies {
+                    assert_eq!(first_data(body).await.as_ref(), expected_grpc.as_slice());
+                }
+
+                let (protojson, protobuf) = frame.encode_counts();
+                println!(
+                    "wire encodes: SSE subscribers={sse} gRPC subscribers={grpc} protojson={protojson} protobuf={protobuf}"
+                );
+                assert_eq!(
+                    (protojson, protobuf),
+                    (u8::from(sse > 0), u8::from(grpc > 0))
+                );
+                app.shutdown().await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn one_conversion_per_event_independent_of_subscriber_count() {
         for subscribers in [1, 8] {
@@ -786,9 +601,10 @@ mod fanout_tests {
                 .map(|_| {
                     Box::pin(frame_stream(
                         st.clone(),
-                        StreamScope::Global,
+                        StreamScope::Global {
+                            interactions_only: false,
+                        },
                         0,
-                        false,
                         None,
                     ))
                 })
@@ -810,7 +626,7 @@ mod fanout_tests {
                 if let Some(first) = &shared {
                     assert!(
                         Arc::ptr_eq(first, &frame),
-                        "subscriber rebuilt the frame or SSE encoding"
+                        "subscriber rebuilt the shared frame"
                     );
                 } else {
                     shared = Some(frame);
@@ -838,9 +654,10 @@ mod fanout_tests {
             let st = app.server_state();
             let _existing = Box::pin(frame_stream(
                 st.clone(),
-                StreamScope::Global,
+                StreamScope::Global {
+                    interactions_only: false,
+                },
                 0,
-                false,
                 None,
             ));
             let publish = |title: &str| {
@@ -885,26 +702,23 @@ mod fanout_tests {
 
     #[tokio::test]
     async fn subscriber_excludes_notices_queued_before_grpc_subscription() {
-        use hya_api::v2::events_server::Events;
         let app = state().await;
-        let grpc = crate::V2Grpc::new(app.clone());
+        let grpc = crate::V2Grpc::new(app.clone()).routes();
         let st = app.server_state();
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"before-subscribe"}}))
             .unwrap();
-        let mut stream = grpc
-            .stream_global_events(tonic::Request::new(pb::StreamGlobalEventsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner();
+        let body = grpc_body(
+            &grpc,
+            "StreamGlobalEvents",
+            &pb::StreamGlobalEventsRequest::default(),
+        )
+        .await;
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"after-subscribe"}}))
             .unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let data = first_data(body).await;
+        let first = pb::StreamFrame::decode(&data[5..]).unwrap();
         let Some(pb::stream_frame::Frame::Event(event)) = first.frame else {
             panic!("missing event")
         };
@@ -921,16 +735,18 @@ mod fanout_tests {
         let st = app.server_state();
         let mut slow = Box::pin(frame_stream(
             st.clone(),
-            StreamScope::Global,
+            StreamScope::Global {
+                interactions_only: false,
+            },
             0,
-            false,
             None,
         ));
         let mut fast = Box::pin(frame_stream(
             st.clone(),
-            StreamScope::Global,
+            StreamScope::Global {
+                interactions_only: false,
+            },
             0,
-            false,
             None,
         ));
         st.catalog_updates
@@ -1329,29 +1145,57 @@ mod fanout_tests {
     async fn interaction_only_subscribers_do_not_convert_text_deltas() {
         let app = state().await;
         let st = app.server_state();
-        let _stream = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, true, None));
-        st.engine.bus().publish(hya_proto::Envelope {
-            seq: hya_proto::EventSeq(0),
-            ts_millis: 0,
-            event: Event::TextDelta {
-                session: SessionId::new(),
-                message: hya_proto::MessageId::new(),
-                part: hya_proto::PartId::new(),
-                delta: "unobserved".into(),
+        let mut stream = Box::pin(frame_stream(
+            st.clone(),
+            StreamScope::Global {
+                interactions_only: true,
             },
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let sources = st.frames.sources.get().unwrap().upgrade().unwrap();
-            loop {
-                if sources.bus.cursor.lock().unwrap().consumed >= 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(st.stream_conversions.load(Ordering::Relaxed), 0);
+            0,
+            None,
+        ));
+        let session = SessionId::new();
+        for (seq, event) in [
+            (
+                0,
+                Event::TextDelta {
+                    session,
+                    message: hya_proto::MessageId::new(),
+                    part: hya_proto::PartId::new(),
+                    delta: "unobserved".into(),
+                },
+            ),
+            (
+                1,
+                Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: app.agent.name.clone(),
+                    model: app.agent.model.clone(),
+                    workdir: app.agent.workdir.display().to_string(),
+                    project: None,
+                    kind: hya_proto::SessionKind::Project,
+                },
+            ),
+        ] {
+            st.engine.bus().publish(hya_proto::Envelope {
+                seq: hya_proto::EventSeq(seq),
+                ts_millis: 0,
+                event,
+            });
+        }
+        // The root list event fences the preceding delta for this session.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &frame.frame.frame,
+            Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
+                seq: 1,
+                ..
+            }))
+        ));
+        assert_eq!(st.stream_conversions.load(Ordering::Relaxed), 1);
         app.shutdown().await;
     }
 
@@ -1366,20 +1210,22 @@ mod fanout_tests {
             .with_question_requests(receiver);
         let router = crate::router(app.clone());
         let st = app.server_state();
-        // Let the startup sweep finish: seven resident services must remain.
+        let service_tasks = 9 + hub::ENGINE_WORKERS;
+        let reaper_children = 3;
+        // Let the startup sweep finish before checking the reaper children.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while st.tasks.len() != 7 {
+            while st.tasks.len() != service_tasks {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        for _ in 0..3 {
+        for _ in 0..reaper_children {
             st.watchers
                 .schedule(SessionId::new(), crate::ephemeral::Wait::Startup);
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while st.tasks.len() != 10 {
+            while st.tasks.len() != service_tasks + reaper_children {
                 tokio::task::yield_now().await;
             }
         })
@@ -1387,8 +1233,8 @@ mod fanout_tests {
         .unwrap();
         assert_eq!(
             st.tasks.len(),
-            10,
-            "seven services and three reaper children"
+            service_tasks + reaper_children,
+            "server services and reaper children"
         );
         app.shutdown().await;
         assert!(st.stop.is_cancelled());

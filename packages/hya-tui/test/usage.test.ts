@@ -113,7 +113,7 @@ test("descendant ask frames on the open session's stream are routed to the promp
   store.applyAsk({ session: "hysec_child", questionRequested: { interaction: ask } })
   expect(store.state.interactions).toEqual([ask])
   // The overlay (transcript) is untouched by a descendant's frame.
-  expect(store.state.overlay).toEqual([])
+  expect(store.state.mergedTranscript).toEqual([])
   store.applyAsk({ session: "hysec_child", interactionResolved: { request: "q1" } })
   expect(store.state.interactions).toEqual([])
 })

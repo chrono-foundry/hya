@@ -34,9 +34,8 @@ export function KeyedFor<T extends { id: string }>(props: { each: T[]; children:
   return (
     <For each={ids()}>
       {(id, index) => {
-        let last: T | undefined
-        const item = () => (last = byId().get(id) ?? last)!
-        return props.children(item, index)
+        const item = createMemo((last: T | undefined) => byId().get(id) ?? last, undefined)
+        return props.children(() => item()!, index)
       }}
     </For>
   )
@@ -141,11 +140,14 @@ function AssistantMessage(props: { view: MessageView }) {
         <span style={{ fg: colors.muted }}>{model() ? ` · ${model()}` : ""}</span>
       </text>
       <KeyedFor each={props.view.blocks}>
-        {(block, index) => (
-          <box width="100%" flexDirection="column" marginTop={cardGap(props.view.blocks[index() - 1], block()) ? 1 : 0}>
-            <BlockView block={block()} streaming={props.view.streaming} />
-          </box>
-        )}
+        {(block, index) => {
+          const gap = createMemo(() => cardGap(props.view.blocks[index() - 1], block()) ? 1 : 0)
+          return (
+            <box width="100%" flexDirection="column" marginTop={gap()}>
+              <BlockView block={block()} streaming={props.view.streaming} />
+            </box>
+          )
+        }}
       </KeyedFor>
       <Show when={props.view.notice}>
         {(notice) => (

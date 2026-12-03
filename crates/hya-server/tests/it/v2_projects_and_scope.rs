@@ -11,7 +11,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
@@ -1193,8 +1192,6 @@ async fn catalog_listings_and_command_turns_follow_project_directory_and_global_
 
 #[tokio::test]
 async fn project_mutations_and_provider_updates_emit_catalog_updated() {
-    use pb::events_server::Events as _;
-
     let state = catalog_state().await;
     let app = router(state.clone());
     let f = catalog_fixture("notices");
@@ -1202,20 +1199,18 @@ async fn project_mutations_and_provider_updates_emit_catalog_updated() {
     let uri = format!("/v2/skills?directory={}", enc(&f.a.to_string_lossy()));
     assert!(field_of(&ok_get(&app, &uri).await, "skills", "gamma", "name").is_none());
 
-    let mut stream = V2Grpc::new(state.clone())
-        .stream_global_events(tonic::Request::new(pb::StreamGlobalEventsRequest::default()))
+    let mut stream = pb::events_client::EventsClient::new(grpc_channel(state.clone()).await)
+        .stream_global_events(pb::StreamGlobalEventsRequest::default())
         .await
         .unwrap()
         .into_inner();
-    async fn next_notice(
-        stream: &mut <V2Grpc as pb::events_server::Events>::StreamGlobalEventsStream,
-    ) -> String {
+    async fn next_notice(stream: &mut tonic::Streaming<pb::StreamFrame>) -> String {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(frame) = stream.next().await {
+            while let Some(frame) = stream.message().await.unwrap() {
                 if let Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
                     payload: Some(pb::stream_event::Payload::CatalogUpdated(n)),
                     ..
-                })) = frame.unwrap().frame
+                })) = frame.frame
                 {
                     return n.project_id;
                 }

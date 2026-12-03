@@ -13,7 +13,7 @@
  *   no `seq` and are always applied.
  * - `partStarted` for a known part id is not a new part (live + durable start).
  * - `partAppended` appends `textDelta`; `partReplaced` sets the whole text.
- * - After a `resync` (`markLiveLost`), live deltas of parts that were already
+ * - After reconnect or `resync` (`markLiveLost`), live deltas of parts that were already
  *   streaming are dropped until the durable `partReplaced` sets their text,
  *   so a gap never garbles the text.
  * - Tool calls (docs/protocol/README.md "Tool calls"):
@@ -43,9 +43,17 @@ interface OverlayPart {
   durable: boolean
   /** Live deltas were lost (resync) before the durable text arrived. */
   liveLost: boolean
+  view?: MessagePart
 }
 
-type OverlayView = MessageInfo & { deletedParts?: ReadonlySet<string> }
+interface PublishedParts {
+  projection: MessageInfo | undefined
+  parts: MessagePart[]
+  projected: Map<string, MessagePart>
+  indices: Map<string, number>
+}
+
+const emptyProjection: MessageInfo[] = []
 
 interface OverlayMessage {
   id: string
@@ -53,10 +61,11 @@ interface OverlayMessage {
   finish?: string
   cause?: string
   error?: MessageError
-  parts: OverlayPart[]
-  /** Cached snapshot; cleared whenever the message changes. */
+  parts: Map<string, OverlayPart>
+  dirtyParts: Set<string>
   deletedParts?: Set<string>
-  view?: OverlayView
+  published?: PublishedParts
+  view?: MessageInfo
 }
 
 /** A message's terminal frame, as reported by `apply`. */
@@ -72,6 +81,8 @@ export interface OverlayEffect {
   changed: boolean
   /** A durable frame newer than the last applied seq was applied. */
   durable: boolean
+  /** Message addressed by a part start or tool update folded into the overlay. */
+  foldedPartMessage?: string
   /** Set for `messageFinished`. */
   finished?: FinishedInfo
 }
@@ -114,7 +125,10 @@ export class TranscriptOverlay {
     const base: OverlayEffect = { changed: false, durable }
     if (event.messageStarted) {
       const message = this.message(event.messageStarted.message, event.messageStarted.role)
-      if (event.messageStarted.role) message.role = event.messageStarted.role
+      if (event.messageStarted.role && message.role !== event.messageStarted.role) {
+        message.role = event.messageStarted.role
+        message.view = undefined
+      }
       return { ...base, changed: true }
     }
     if (event.messageFinished) {
@@ -135,13 +149,14 @@ export class TranscriptOverlay {
       const { message: id, part: partId, kind, tool, callId } = event.partStarted
       if (kind !== "text" && kind !== "reasoning" && kind !== "tool_call") return base
       const message = this.message(id, durable ? undefined : assistantRole)
-      if (message.parts.some((part) => part.id === partId)) return base
-      message.parts.push({
+      if (message.parts.has(partId)) return { ...base, foldedPartMessage: id }
+      message.parts.set(partId, {
         id: partId, kind, text: "", durable: false, liveLost: false,
         ...(kind === "tool_call" ? { tool: { tool: tool ?? "", ...(callId ? { callId } : {}), state: "TOOL_EXECUTION_STATE_PENDING" } } : {}),
       })
+      message.dirtyParts.add(partId)
       message.view = undefined
-      return { ...base, changed: true }
+      return { ...base, changed: true, foldedPartMessage: id }
     }
     if (event.partAppended) {
       const { message: id, part: partId, textDelta } = event.partAppended
@@ -149,6 +164,8 @@ export class TranscriptOverlay {
       if (!found || !textDelta) return base
       if (!durable && (found.part.durable || found.part.liveLost)) return base
       found.part.text += textDelta
+      found.part.view = undefined
+      found.message.dirtyParts.add(partId)
       found.message.view = undefined
       return { ...base, changed: true }
     }
@@ -159,19 +176,24 @@ export class TranscriptOverlay {
         // An overwrite of a part this overlay never saw starts it.
         const message = this.message(id, assistantRole)
         const part: OverlayPart = { id: partId, kind: "tool_call", text: "", durable: true, liveLost: false, tool: { tool: "" } }
-        message.parts.push(part)
+        message.parts.set(partId, part)
         found = { message, part }
       }
       const known = Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== ""))
       found.part.tool = { ...(found.part.tool ?? { tool: "" }), ...known }
+      found.part.view = undefined
+      found.message.dirtyParts.add(partId)
       found.message.view = undefined
-      return { ...base, changed: true }
+      return { ...base, changed: true, foldedPartMessage: id }
     }
     if (event.partDeleted) {
       const { message: id, part } = event.partDeleted
       const message = this.message(id, undefined)
-      ;(message.deletedParts ??= new Set()).add(part)
-      message.parts = message.parts.filter((item) => item.id !== part)
+      const deleted = message.deletedParts ??= new Set()
+      deleted.add(part)
+      message.parts.delete(part)
+      // Ordered removal changes the positions of the following parts.
+      message.published = undefined
       message.view = undefined
       return { ...base, changed: true }
     }
@@ -180,6 +202,8 @@ export class TranscriptOverlay {
       const found = this.part(id, partId)
       if (!found) return base
       found.part.text = text ?? ""
+      found.part.view = undefined
+      found.message.dirtyParts.add(partId)
       if (durable) {
         found.part.durable = true
         found.part.liveLost = false
@@ -190,12 +214,11 @@ export class TranscriptOverlay {
     if (event.partsAdded) {
       const { message: id, parts } = event.partsAdded
       const message = this.message(id, durable ? undefined : assistantRole)
-      const existing = new Set(message.parts.map((part) => part.id))
       let changed = false
       for (const part of parts ?? []) {
-        if (!part.attachment || existing.has(part.id)) continue
-        existing.add(part.id)
-        message.parts.push({ id: part.id, kind: "attachment", text: "", attachment: part.attachment, durable: true, liveLost: false })
+        if (!part.attachment || message.parts.has(part.id)) continue
+        message.parts.set(part.id, { id: part.id, kind: "attachment", text: "", attachment: part.attachment, durable: true, liveLost: false })
+        message.dirtyParts.add(part.id)
         changed = true
       }
       if (changed) message.view = undefined
@@ -214,7 +237,7 @@ export class TranscriptOverlay {
   /** A `resync` lost frames: stop live deltas of parts that were mid-stream. */
   markLiveLost(): void {
     for (const message of this.byId.values()) {
-      for (const part of message.parts) if (!part.durable) part.liveLost = true
+      for (const part of message.parts.values()) if (!part.durable) part.liveLost = true
     }
   }
 
@@ -244,15 +267,36 @@ export class TranscriptOverlay {
     for (const message of projection) if (message.finish) this.byId.delete(message.id)
   }
 
-  /** Snapshot in arrival order. Unchanged messages keep their object identity. */
-  messages(): OverlayView[] {
-    return [...this.byId.values()].map((message) => (message.view ??= toMessageInfo(message)))
+  /**
+   * Publish the transcript in display order. A changed message gets a new
+   * view, backed by its shared, store-owned parts array until the next
+   * projection or ordered deletion rebuilds it. Individual parts are immutable.
+   */
+  messages(projection = emptyProjection): MessageInfo[] {
+    if (this.byId.size === 0) return projection
+    const messages = projection.map((row) => {
+      const live = this.byId.get(row.id)
+      return live && !row.finish ? publishMessage(live, row) : row
+    })
+    const projectedIds = new Set(projection.map((row) => row.id))
+    for (const [id, live] of this.byId) {
+      if (!projectedIds.has(id)) messages.push(publishMessage(live, undefined))
+    }
+    return messages
+  }
+
+  /** The last merged id, including messages received since the last flush. */
+  lastMessageId(projection: MessageInfo[]): string {
+    const projected = new Set(projection.map((message) => message.id))
+    let last = projection.at(-1)?.id ?? ""
+    for (const id of this.byId.keys()) if (!projected.has(id)) last = id
+    return last
   }
 
   private message(id: string, role: string | undefined): OverlayMessage {
     let message = this.byId.get(id)
     if (!message) {
-      message = { id, role, parts: [] }
+      message = { id, role, parts: new Map(), dirtyParts: new Set() }
       this.byId.set(id, message)
     }
     return message
@@ -260,7 +304,7 @@ export class TranscriptOverlay {
 
   private part(messageId: string, partId: string): { message: OverlayMessage; part: OverlayPart } | undefined {
     const message = this.byId.get(messageId)
-    const part = message?.parts.find((candidate) => candidate.id === partId)
+    const part = message?.parts.get(partId)
     return message && part ? { message, part } : undefined
   }
 }
@@ -289,17 +333,6 @@ function mergeTool(projected: ToolCallPart, live: ToolCallPart): ToolCallPart {
   return { ...projected, ...known }
 }
 
-function toMessageInfo(message: OverlayMessage): OverlayView {
-  return {
-    id: message.id,
-    role: message.role ?? assistantRole,
-    parts: message.parts.map(toPart),
-    ...(message.deletedParts ? { deletedParts: new Set(message.deletedParts) } : {}),
-    ...(message.finish ? { finish: message.finish } : {}),
-    ...(message.error ? { error: message.error } : {}),
-  }
-}
-
 function partText(part: MessagePart): string | undefined {
   return part.text?.text ?? part.reasoning?.text
 }
@@ -311,38 +344,52 @@ function withText(part: MessagePart, text: string): MessagePart {
   return part
 }
 
-function mergeMessage(projected: MessageInfo, overlay: OverlayView): MessageInfo {
-  const overlayParts = new Map((overlay.parts ?? []).map((part) => [part.id, part]))
-  const projectedIds = new Set<string>()
-  const parts = (projected.parts ?? []).filter((part) => !overlay.deletedParts?.has(part.id)).map((part) => {
-    projectedIds.add(part.id)
-    const live = overlayParts.get(part.id)
-    if (part.toolCall && live?.toolCall) {
-      const tool = mergeTool(part.toolCall, live.toolCall)
-      return tool === part.toolCall ? part : { ...part, toolCall: tool }
-    }
-    const text = live && partText(live)
-    return text !== undefined && text !== partText(part) ? withText(part, text) : part
-  })
-  for (const part of overlay.parts ?? []) if (!projectedIds.has(part.id)) parts.push(part)
-  const finish = overlay.finish ?? projected.finish
-  const error = overlay.error ?? projected.error
-  return { ...projected, parts, ...(finish ? { finish } : {}), ...(error ? { error } : {}) }
+function mergePart(projected: MessagePart, live: MessagePart): MessagePart {
+  if (projected.toolCall && live.toolCall) {
+    const tool = mergeTool(projected.toolCall, live.toolCall)
+    return tool === projected.toolCall ? projected : { ...projected, toolCall: tool }
+  }
+  const text = partText(live)
+  return text !== undefined && text !== partText(projected) ? withText(projected, text) : projected
 }
 
-/**
- * The transcript to display: the projection, with the overlay folded into
- * messages the projection has not finished yet, followed by overlay-only
- * messages. A projected message with a `finish` is shown exactly as projected.
- */
-export function mergeTranscript(projection: MessageInfo[], overlay: OverlayView[]): MessageInfo[] {
-  if (overlay.length === 0) return projection
-  const byId = new Map(overlay.map((message) => [message.id, message]))
-  const merged = projection.map((message) => {
-    const live = byId.get(message.id)
-    if (!live) return message
-    byId.delete(message.id)
-    return message.finish ? message : mergeMessage(message, live)
-  })
-  return [...merged, ...byId.values()]
+function publishMessage(message: OverlayMessage, projection: MessageInfo | undefined): MessageInfo {
+  let published = message.published
+  if (!published || published.projection !== projection) {
+    published = { projection, parts: [], projected: new Map(), indices: new Map() }
+    for (const part of projection?.parts ?? []) {
+      if (message.deletedParts?.has(part.id)) continue
+      published.projected.set(part.id, part)
+      published.indices.set(part.id, published.parts.length)
+      published.parts.push(part)
+    }
+    message.published = published
+    message.view = undefined
+    message.dirtyParts = new Set(message.parts.keys())
+  }
+
+  for (const id of message.dirtyParts) {
+    const part = message.parts.get(id)
+    if (!part) continue
+    const live = part.view ??= toPart(part)
+    const projected = published.projected.get(id)
+    let index = published.indices.get(id)
+    if (index === undefined) {
+      index = published.parts.length
+      published.indices.set(id, index)
+    }
+    published.parts[index] = projected ? mergePart(projected, live) : live
+  }
+  message.dirtyParts.clear()
+
+  const finish = message.finish ?? projection?.finish
+  const error = message.error ?? projection?.error
+  return message.view ??= {
+    id: message.id,
+    role: message.role ?? assistantRole,
+    ...projection,
+    parts: published.parts,
+    ...(finish ? { finish } : {}),
+    ...(error ? { error } : {}),
+  }
 }

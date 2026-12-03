@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hya_api::v2 as pb;
 use serde_json::Value;
@@ -33,17 +33,45 @@ use serde_json::Value;
 ///   state map from `SessionInfo.extensions`.
 #[derive(Default)]
 pub struct SessionMirror {
-    messages: BTreeMap<String, pb::MessageInfo>,
+    messages: BTreeMap<String, MirrorMessage>,
     /// Part ids whose text is durable (seeded or confirmed by the log).
-    durable_parts: std::collections::BTreeSet<String>,
+    durable_parts: HashSet<String>,
     /// Parts whose live prefix was lost before their durable content arrived.
-    live_lost_parts: std::collections::BTreeSet<String>,
+    live_lost_parts: HashSet<String>,
     /// Seeded bundle extension projections keyed by bundle id.
     extensions: BTreeMap<String, Value>,
     /// Streamed bundle extension events in arrival order.
     extension_events: Vec<pb::ExtensionEvent>,
     /// Highest applied sequence number.
     pub last_seq: u64,
+}
+
+#[derive(Default)]
+struct MirrorMessage {
+    info: pb::MessageInfo,
+    part_indices: HashMap<String, usize>,
+}
+
+impl MirrorMessage {
+    fn push_part(&mut self, part: pb::PartInfo) {
+        self.part_indices
+            .insert(part.id.clone(), self.info.parts.len());
+        self.info.parts.push(part);
+    }
+
+    fn delete_part(&mut self, id: &str) {
+        if let Some(index) = self.part_indices.remove(id) {
+            self.info.parts.remove(index);
+            // Keep display order and reindex only the shifted suffix.
+            for (part, new_index) in self.info.parts[index..].iter().zip(index..) {
+                self.part_indices.insert(part.id.clone(), new_index);
+            }
+        }
+    }
+
+    fn part_kind_mut(&mut self, id: &str) -> Option<&mut pb::part_info::Kind> {
+        self.info.parts[*self.part_indices.get(id)?].kind.as_mut()
+    }
 }
 
 impl SessionMirror {
@@ -57,7 +85,9 @@ impl SessionMirror {
             ..Self::default()
         };
         for message in messages {
-            for part in &message.parts {
+            let mut part_indices = HashMap::with_capacity(message.parts.len());
+            for (index, part) in message.parts.iter().enumerate() {
+                part_indices.insert(part.id.clone(), index);
                 if matches!(&part.kind, Some(pb::part_info::Kind::ToolCall(tool))
                     if tool.state == pb::ToolExecutionState::Pending as i32
                         && tool.input_json.is_empty())
@@ -67,7 +97,13 @@ impl SessionMirror {
                     mirror.durable_parts.insert(part.id.clone());
                 }
             }
-            mirror.messages.insert(message.id.clone(), message);
+            mirror.messages.insert(
+                message.id.clone(),
+                MirrorMessage {
+                    info: message,
+                    part_indices,
+                },
+            );
         }
         mirror
     }
@@ -98,7 +134,7 @@ impl SessionMirror {
         match &frame.frame {
             Some(pb::stream_frame::Frame::Resync(resync)) => {
                 for message in self.messages.values_mut() {
-                    for part in &mut message.parts {
+                    for part in &mut message.info.parts {
                         if !self.durable_parts.contains(&part.id) {
                             self.live_lost_parts.insert(part.id.clone());
                             if let Some(pb::part_info::Kind::ToolCall(tool)) = &mut part.kind {
@@ -137,7 +173,11 @@ impl SessionMirror {
         let durable = event.seq != 0;
         match &event.payload {
             Some(P::MessageStarted(started)) => {
-                let message = self.messages.entry(started.message.clone()).or_default();
+                let message = &mut self
+                    .messages
+                    .entry(started.message.clone())
+                    .or_default()
+                    .info;
                 message.id.clone_from(&started.message);
                 message.role = started.role;
                 if message.session.is_empty() {
@@ -156,6 +196,7 @@ impl SessionMirror {
             }
             Some(P::MessageFinished(finished)) => {
                 if let Some(message) = self.messages.get_mut(&finished.message) {
+                    let message = &mut message.info;
                     message.finish = finished.finish;
                     message.finish_cause = finished.cause;
                     message.time_updated.clone_from(&event.time_recorded);
@@ -166,7 +207,7 @@ impl SessionMirror {
                     self.durable_parts.insert(started.part.clone());
                 }
                 if let Some(message) = self.messages.get_mut(&started.message)
-                    && !message.parts.iter().any(|part| part.id == started.part)
+                    && !message.part_indices.contains_key(&started.part)
                 {
                     let mut kind = empty_part_kind(&started.kind);
                     if let Some(pb::part_info::Kind::ToolCall(tool)) = kind.as_mut() {
@@ -174,7 +215,7 @@ impl SessionMirror {
                         tool.call_id.clone_from(&started.call_id);
                         tool.state = pb::ToolExecutionState::Pending as i32;
                     }
-                    message.parts.push(pb::PartInfo {
+                    message.push_part(pb::PartInfo {
                         id: started.part.clone(),
                         kind,
                     });
@@ -203,15 +244,15 @@ impl SessionMirror {
             Some(P::PartsAdded(added)) => {
                 if let Some(message) = self.messages.get_mut(&added.message) {
                     for part in &added.parts {
-                        if !message.parts.iter().any(|known| known.id == part.id) {
-                            message.parts.push(part.clone());
+                        if !message.part_indices.contains_key(&part.id) {
+                            message.push_part(part.clone());
                         }
                     }
                 }
             }
             Some(P::PartDeleted(deleted)) => {
                 if let Some(message) = self.messages.get_mut(&deleted.message) {
-                    message.parts.retain(|part| part.id != deleted.part);
+                    message.delete_part(&deleted.part);
                 }
                 self.durable_parts.remove(&deleted.part);
                 self.live_lost_parts.remove(&deleted.part);
@@ -230,7 +271,7 @@ impl SessionMirror {
             }
             Some(P::ErrorReported(reported)) => {
                 if let Some(message) = self.messages.get_mut(&reported.message) {
-                    message.error = Some(pb::MessageError {
+                    message.info.error = Some(pb::MessageError {
                         code: reported.code.clone(),
                         message: reported.error_message.clone(),
                     });
@@ -242,13 +283,7 @@ impl SessionMirror {
 
     /// The text buffer of a text/reasoning part or streaming tool input.
     fn part_text_mut(&mut self, message: &str, part: &str) -> Option<&mut String> {
-        let part = self
-            .messages
-            .get_mut(message)?
-            .parts
-            .iter_mut()
-            .find(|candidate| candidate.id == part)?;
-        match part.kind.as_mut()? {
+        match self.messages.get_mut(message)?.part_kind_mut(part)? {
             pb::part_info::Kind::Text(text) => Some(&mut text.text),
             pb::part_info::Kind::Reasoning(reasoning) => Some(&mut reasoning.text),
             // Argument JSON fragments accumulate until the parsed input
@@ -260,13 +295,7 @@ impl SessionMirror {
 
     /// The tool body of a tool-call part.
     fn tool_part_mut(&mut self, message: &str, part: &str) -> Option<&mut pb::ToolCallPart> {
-        let part = self
-            .messages
-            .get_mut(message)?
-            .parts
-            .iter_mut()
-            .find(|candidate| candidate.id == part)?;
-        match part.kind.as_mut()? {
+        match self.messages.get_mut(message)?.part_kind_mut(part)? {
             pb::part_info::Kind::ToolCall(tool) => Some(tool),
             _ => None,
         }
@@ -293,13 +322,16 @@ impl SessionMirror {
     /// Look up the current projection of a message touched by a stream update.
     #[must_use]
     pub fn message(&self, id: &str) -> Option<&pb::MessageInfo> {
-        self.messages.get(id)
+        self.messages.get(id).map(|message| &message.info)
     }
 
     /// The mirrored transcript in append order.
     #[must_use]
     pub fn messages(&self) -> Vec<&pb::MessageInfo> {
-        self.messages.values().collect()
+        self.messages
+            .values()
+            .map(|message| &message.info)
+            .collect()
     }
 }
 
@@ -491,6 +523,100 @@ mod tests {
         assert!(matches!(
             parts[0].kind.as_ref(),
             Some(pb::part_info::Kind::Attachment(attachment)) if attachment.name == "pixel.png"
+        ));
+    }
+
+    #[test]
+    fn seeded_part_indices_follow_ordered_deletions_and_mixed_updates() {
+        let mut mirror = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "m".into(),
+                parts: ["head", "remove", "tail"]
+                    .into_iter()
+                    .map(|id| pb::PartInfo {
+                        id: id.into(),
+                        kind: empty_part_kind("text"),
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            10,
+        );
+        mirror.apply(&frame(11, started("tail")));
+        mirror.apply(&frame(
+            12,
+            P::PartStarted(pb::PartStarted {
+                message: "m".into(),
+                part: "tool".into(),
+                kind: "tool_call".into(),
+                tool: "read".into(),
+                ..Default::default()
+            }),
+        ));
+        let attachment = pb::PartInfo {
+            id: "image".into(),
+            kind: Some(pb::part_info::Kind::Attachment(
+                pb::AttachmentPart::default(),
+            )),
+        };
+        mirror.apply(&frame(
+            13,
+            P::PartsAdded(pb::PartsAdded {
+                message: "m".into(),
+                parts: vec![attachment.clone(), attachment],
+            }),
+        ));
+        mirror.apply(&frame(
+            14,
+            P::PartDeleted(pb::PartDeleted {
+                message: "m".into(),
+                part: "remove".into(),
+            }),
+        ));
+        mirror.apply(&frame(0, started("remove")));
+        // HT-1.1 delivers several provider chunks in a single live append.
+        mirror.apply(&frame(0, appended("remove", "first second third")));
+        mirror.apply(&frame(
+            15,
+            P::PartReplaced(pb::PartReplaced {
+                message: "m".into(),
+                part: "tail".into(),
+                text: "tail replaced".into(),
+            }),
+        ));
+        mirror.apply(&frame(
+            16,
+            P::ToolStateChanged(pb::ToolStateChanged {
+                message: "m".into(),
+                part: "tool".into(),
+                state: pb::ToolExecutionState::Ok as i32,
+                output_json: "{}".into(),
+                ..Default::default()
+            }),
+        ));
+
+        let parts = &mirror.message("m").unwrap().parts;
+        assert_eq!(
+            parts
+                .iter()
+                .map(|part| part.id.as_str())
+                .collect::<Vec<_>>(),
+            ["head", "tail", "tool", "image", "remove"],
+        );
+        assert_eq!(
+            text_of(&mirror),
+            vec![
+                ("head".into(), String::new()),
+                ("tail".into(), "tail replaced".into()),
+                ("tool".into(), String::new()),
+                ("image".into(), String::new()),
+                ("remove".into(), "first second third".into()),
+            ],
+        );
+        assert!(matches!(
+            &parts[2].kind,
+            Some(pb::part_info::Kind::ToolCall(tool))
+                if tool.tool == "read" && tool.output_json == "{}"
         ));
     }
 

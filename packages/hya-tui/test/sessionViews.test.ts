@@ -29,7 +29,7 @@ test("two viewers share replay and streaming, with cleanup only at the final rel
   await emit({ event: { session: "child", partStarted: { message: "live", part: "p", kind: "text" } } })
   await emit({ event: { session: "child", partAppended: { message: "live", part: "p", textDelta: "Thinking live" } } })
   await Bun.sleep(25)
-  expect(a.store.state.overlay.find((row) => row.id === "live")?.parts?.[0]?.text?.text).toBe("Thinking live")
+  expect(a.store.state.mergedTranscript.find((row) => row.id === "live")?.parts?.[0]?.text?.text).toBe("Thinking live")
   a.release(); a.release()
   expect(streams[0]!.signal.aborted).toBe(false)
   b.release()

@@ -337,8 +337,279 @@ impl pb::catalog_server::Catalog for V2Grpc {
         )
     }
 }
+/// Generated server implementations.
+pub mod events_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with EventsServer.
+    #[async_trait]
+    pub trait Events: std::marker::Send + std::marker::Sync + 'static {
+        async fn list_events(
+            &self,
+            request: tonic::Request<::hya_api::v2::ListEventsRequest>,
+        ) -> std::result::Result<tonic::Response<::hya_api::v2::ListEventsResponse>, tonic::Status>;
+        /// Server streaming response type for the StreamSessionEvents method.
+        type StreamSessionEventsStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<::std::sync::Arc<super::SharedFrame>, tonic::Status>,
+            > + std::marker::Send
+            + 'static;
+        async fn stream_session_events(
+            &self,
+            request: tonic::Request<::hya_api::v2::StreamSessionEventsRequest>,
+        ) -> std::result::Result<tonic::Response<Self::StreamSessionEventsStream>, tonic::Status>;
+        /// Server streaming response type for the StreamGlobalEvents method.
+        type StreamGlobalEventsStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<::std::sync::Arc<super::SharedFrame>, tonic::Status>,
+            > + std::marker::Send
+            + 'static;
+        async fn stream_global_events(
+            &self,
+            request: tonic::Request<::hya_api::v2::StreamGlobalEventsRequest>,
+        ) -> std::result::Result<tonic::Response<Self::StreamGlobalEventsStream>, tonic::Status>;
+    }
+    #[derive(Debug)]
+    pub struct EventsServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> EventsServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(inner: T, interceptor: F) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for EventsServer<T>
+    where
+        T: Events,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/hya.v2.Events/ListEvents" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListEventsSvc<T: Events>(pub Arc<T>);
+                    impl<T: Events> tonic::server::UnaryService<::hya_api::v2::ListEventsRequest> for ListEventsSvc<T> {
+                        type Response = ::hya_api::v2::ListEventsResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<::hya_api::v2::ListEventsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut =
+                                async move { <T as Events>::list_events(&inner, request).await };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListEventsSvc(inner);
+                        let codec = ::tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Events/StreamSessionEvents" => {
+                    #[allow(non_camel_case_types)]
+                    struct StreamSessionEventsSvc<T: Events>(pub Arc<T>);
+                    impl<T: Events>
+                        tonic::server::ServerStreamingService<
+                            ::hya_api::v2::StreamSessionEventsRequest,
+                        > for StreamSessionEventsSvc<T>
+                    {
+                        type Response = ::std::sync::Arc<super::SharedFrame>;
+                        type ResponseStream = T::StreamSessionEventsStream;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<::hya_api::v2::StreamSessionEventsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Events>::stream_session_events(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StreamSessionEventsSvc(inner);
+                        let codec = super::SharedFrameCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Events/StreamGlobalEvents" => {
+                    #[allow(non_camel_case_types)]
+                    struct StreamGlobalEventsSvc<T: Events>(pub Arc<T>);
+                    impl<T: Events>
+                        tonic::server::ServerStreamingService<
+                            ::hya_api::v2::StreamGlobalEventsRequest,
+                        > for StreamGlobalEventsSvc<T>
+                    {
+                        type Response = ::std::sync::Arc<super::SharedFrame>;
+                        type ResponseStream = T::StreamGlobalEventsStream;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<::hya_api::v2::StreamGlobalEventsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Events>::stream_global_events(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StreamGlobalEventsSvc(inner);
+                        let codec = super::SharedFrameCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => Box::pin(async move {
+                    let mut response = http::Response::new(tonic::body::Body::default());
+                    let headers = response.headers_mut();
+                    headers.insert(
+                        tonic::Status::GRPC_STATUS,
+                        (tonic::Code::Unimplemented as i32).into(),
+                    );
+                    headers.insert(
+                        http::header::CONTENT_TYPE,
+                        tonic::metadata::GRPC_CONTENT_TYPE,
+                    );
+                    Ok(response)
+                }),
+            }
+        }
+    }
+    impl<T> Clone for EventsServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "hya.v2.Events";
+    impl<T> tonic::server::NamedService for EventsServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
 #[tonic::async_trait]
-impl pb::events_server::Events for V2Grpc {
+impl events_server::Events for V2Grpc {
     async fn list_events(
         &self,
         request: GrpcRequest<pb::ListEventsRequest>,
@@ -349,13 +620,41 @@ impl pb::events_server::Events for V2Grpc {
         query.retain(|(key, _)| !matches!(key.as_str(), "session"));
         into_response(self.dispatch(&ctx, "GET", path, query, &inner).await?)
     }
+    type StreamSessionEventsStream = LiveFrames;
+    async fn stream_session_events(
+        &self,
+        request: GrpcRequest<pb::StreamSessionEventsRequest>,
+    ) -> Result<GrpcResponse<Self::StreamSessionEventsStream>, Status> {
+        self.special_stream_session_events(request).await
+    }
+    type StreamGlobalEventsStream = LiveFrames;
+    async fn stream_global_events(
+        &self,
+        request: GrpcRequest<pb::StreamGlobalEventsRequest>,
+    ) -> Result<GrpcResponse<Self::StreamGlobalEventsStream>, Status> {
+        self.special_stream_global_events(request).await
+    }
+}
+#[tonic::async_trait]
+impl pb::events_server::Events for V2Grpc {
+    async fn list_events(
+        &self,
+        request: GrpcRequest<pb::ListEventsRequest>,
+    ) -> Result<GrpcResponse<pb::ListEventsResponse>, Status> {
+        <Self as events_server::Events>::list_events(self, request).await
+    }
     type StreamSessionEventsStream =
         Pin<Box<dyn Stream<Item = Result<pb::StreamFrame, Status>> + Send>>;
     async fn stream_session_events(
         &self,
         request: GrpcRequest<pb::StreamSessionEventsRequest>,
     ) -> Result<GrpcResponse<Self::StreamSessionEventsStream>, Status> {
-        self.special_stream_session_events(request).await
+        let stream = <Self as events_server::Events>::stream_session_events(self, request)
+            .await?
+            .into_inner();
+        Ok(GrpcResponse::new(Box::pin(
+            stream.map(|item| item.map(|frame| frame.frame.clone())),
+        )))
     }
     type StreamGlobalEventsStream =
         Pin<Box<dyn Stream<Item = Result<pb::StreamFrame, Status>> + Send>>;
@@ -363,7 +662,12 @@ impl pb::events_server::Events for V2Grpc {
         &self,
         request: GrpcRequest<pb::StreamGlobalEventsRequest>,
     ) -> Result<GrpcResponse<Self::StreamGlobalEventsStream>, Status> {
-        self.special_stream_global_events(request).await
+        let stream = <Self as events_server::Events>::stream_global_events(self, request)
+            .await?
+            .into_inner();
+        Ok(GrpcResponse::new(Box::pin(
+            stream.map(|item| item.map(|frame| frame.frame.clone())),
+        )))
     }
 }
 #[tonic::async_trait]
