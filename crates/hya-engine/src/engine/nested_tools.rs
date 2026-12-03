@@ -292,10 +292,11 @@ impl NestedTools for TurnNestedTools {
     /// the log yet; they count as known so they are not reported as external.
     async fn workspace_state(&self) -> Result<Option<String>, ToolError> {
         let pending = self.stamps.lock().await.clone();
-        let emit = super::stream_round::TurnEmit {
-            engine: &self.engine,
-            actor_claim: self.actor_claim.as_ref(),
-        };
+        let emit = super::stream_round::TurnEmit::new(
+            &self.engine,
+            self.actor_claim.as_ref(),
+            self.session,
+        );
         let revision = self
             .engine
             .workspace_watches

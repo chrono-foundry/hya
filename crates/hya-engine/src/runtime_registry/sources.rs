@@ -149,6 +149,7 @@ impl RuntimeCandidate {
             tools: tools.snapshot(),
             skills,
             sources,
+            global_plugin_hooks: None,
             masks: Arc::new(masks),
             schemes: Arc::new(schemes),
             native_bundle_apis,

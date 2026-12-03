@@ -4,8 +4,154 @@ pub use crate::media::image_url;
 /// Which stored tool-result images a request may carry.
 pub use hya_proto::context::ToolImageReplay as ToolImages;
 use hya_proto::context::{tool_attachment_limit_notice, tool_result_text};
-use hya_proto::{PartId, ToolCallId, ToolPartState};
+use hya_proto::{Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolPartState};
 use serde_json::Value;
+
+#[cfg(feature = "http-client")]
+use crate::Decoder;
+use crate::ProviderError;
+
+/// Host-only decoder interface for writing directly into the current batch.
+pub(crate) trait ChunkDecoder: Send {
+    fn push_chunk(&mut self, data: &str, out: &mut BatchCoalescer<'_>)
+    -> Result<(), ProviderError>;
+    fn finish_chunk(&mut self, out: &mut BatchCoalescer<'_>) -> Result<(), ProviderError>;
+}
+
+#[cfg(feature = "http-client")]
+impl ChunkDecoder for Box<dyn Decoder> {
+    fn push_chunk(
+        &mut self,
+        data: &str,
+        out: &mut BatchCoalescer<'_>,
+    ) -> Result<(), ProviderError> {
+        out.extend(self.push(data)?);
+        Ok(())
+    }
+
+    fn finish_chunk(&mut self, out: &mut BatchCoalescer<'_>) -> Result<(), ProviderError> {
+        *out.events = self.finish()?;
+        Ok(())
+    }
+}
+
+pub(crate) enum DeltaKind<'a> {
+    Text,
+    Reasoning,
+    Tool { call: ToolCallId, name: &'a str },
+}
+
+pub(crate) struct BatchCoalescer<'a> {
+    pub(crate) events: &'a mut Vec<Event>,
+    pub(crate) merge: bool,
+}
+
+impl BatchCoalescer<'_> {
+    pub(crate) fn delta(
+        &mut self,
+        kind: DeltaKind<'_>,
+        session: SessionId,
+        message: MessageId,
+        part: PartId,
+        suffix: &str,
+    ) {
+        if self.merge
+            && let Some(delta) = Self::open_delta(self.events.last_mut(), &kind, part)
+        {
+            // A second fragment confirms this is a coalesced run. Grow past
+            // the early doublings for short tokens without padding singletons.
+            if delta.capacity() < 64 && suffix.len() > delta.capacity() - delta.len() {
+                delta.reserve((64 - delta.len()).max(suffix.len()));
+            }
+            delta.push_str(suffix);
+            return;
+        }
+        let delta = suffix.to_owned();
+        self.events.push(match kind {
+            DeltaKind::Text => Event::TextDelta {
+                session,
+                message,
+                part,
+                delta,
+            },
+            DeltaKind::Reasoning => Event::ReasoningDelta {
+                session,
+                message,
+                part,
+                delta,
+            },
+            DeltaKind::Tool { call, name } => Event::ToolInputDelta {
+                session,
+                message,
+                part,
+                call,
+                name: ToolName::new(name),
+                delta,
+            },
+        });
+    }
+
+    fn open_delta<'a>(
+        last: Option<&'a mut Event>,
+        kind: &DeltaKind<'_>,
+        part: PartId,
+    ) -> Option<&'a mut String> {
+        let (id, delta) = match (kind, last?) {
+            (DeltaKind::Text, Event::TextDelta { part, delta, .. })
+            | (DeltaKind::Reasoning, Event::ReasoningDelta { part, delta, .. })
+            | (DeltaKind::Tool { .. }, Event::ToolInputDelta { part, delta, .. }) => (part, delta),
+            _ => return None,
+        };
+        (*id == part).then_some(delta)
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) fn extend(&mut self, events: Vec<Event>) {
+        let merge = |previous: &mut Event, next: &Event| {
+            let (kind, part, suffix) = match next {
+                Event::TextDelta { part, delta, .. } => (DeltaKind::Text, part, delta),
+                Event::ReasoningDelta { part, delta, .. } => (DeltaKind::Reasoning, part, delta),
+                Event::ToolInputDelta {
+                    part,
+                    delta,
+                    call,
+                    name,
+                    ..
+                } => (
+                    DeltaKind::Tool {
+                        call: *call,
+                        name: name.as_str(),
+                    },
+                    part,
+                    delta,
+                ),
+                _ => return false,
+            };
+            if let Some(delta) = Self::open_delta(Some(previous), &kind, *part) {
+                delta.push_str(suffix);
+                true
+            } else {
+                false
+            }
+        };
+        // Preserve the ABI decoder's allocation when it supplies the first events.
+        if self.events.is_empty() {
+            let mut events = events;
+            events.dedup_by(|next, previous| merge(previous, next));
+            *self.events = events;
+        } else {
+            for next in events {
+                if !self
+                    .events
+                    .last_mut()
+                    .is_some_and(|previous| merge(previous, &next))
+                {
+                    self.events.push(next);
+                }
+            }
+        }
+    }
+}
 
 /// The recorded input of a tool part in any state.
 pub fn tool_input(state: &ToolPartState) -> &Value {
@@ -159,6 +305,26 @@ impl ToolAsm {
                 INVALID_ARGUMENTS: {"text": self.args, "error": error.to_string()}
             })),
         }
+    }
+
+    pub(crate) fn delta_into(
+        &mut self,
+        session: SessionId,
+        message: MessageId,
+        delta: &str,
+        out: &mut BatchCoalescer<'_>,
+    ) {
+        self.args.push_str(delta);
+        out.delta(
+            DeltaKind::Tool {
+                call: self.call,
+                name: &self.name,
+            },
+            session,
+            message,
+            self.part,
+            delta,
+        );
     }
 
     /// Append argument text and return its `ToolInputDelta` event.

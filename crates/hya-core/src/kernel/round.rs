@@ -134,9 +134,9 @@ impl Open {
     }
 }
 
-/// What a stream produced so far.
+/// Build the complete round from canonical provider events.
 #[derive(Default)]
-struct Drained {
+struct CompleteBuilder {
     tool_calls: Vec<ToolCall>,
     // Parts still streaming, in stream order.
     text: Open,
@@ -182,7 +182,10 @@ pub async fn collect(
     .await
 }
 
-/// Collect canonical events directly from the provider's read batches.
+/// Collect canonical events in provider read order, polling once per read batch.
+/// Flush live deltas for a part before replacing or completing it, and
+/// flush all remaining deltas before persisting open parts. The emitter
+/// timestamps the resulting live frames.
 #[allow(clippy::too_many_arguments)]
 pub async fn collect_batches(
     emit: &dyn Emit,
@@ -194,7 +197,7 @@ pub async fn collect_batches(
     stream: BatchEventStream,
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
-    let mut drained = Drained::default();
+    let mut drained = CompleteBuilder::default();
     let mut result = drain(
         emit,
         complete,
@@ -345,7 +348,7 @@ async fn drain(
     session: SessionId,
     message: MessageId,
     mut stream: BatchEventStream,
-    drained: &mut Drained,
+    drained: &mut CompleteBuilder,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
     // Armed once, by the round's first reasoning: waiting for the first
@@ -353,9 +356,8 @@ async fn drain(
     let mut checkpoint: Option<ReasoningTimer> = None;
     let mut expired = None;
     let mut live = LiveDeltas::default();
-    let mut incoming = Vec::new().into_iter();
     let mut batch = Vec::new();
-    loop {
+    'reads: loop {
         if drained.saw_text_part || drained.saw_tool_start || drained.finish.is_some() {
             checkpoint = None;
             expired = None;
@@ -366,7 +368,7 @@ async fn drain(
                 drained.finish = Some(FinishReason::Cancelled);
                 break;
             }
-            // Give already-ready frames a bounded chance to disarm an expired
+            // Give already-ready reads a bounded chance to disarm an expired
             // checkpoint, even when the stream keeps producing reasoning.
             Some(stage) = async {
                 let ReasoningTimer { deadline, stage: next, sleep } = checkpoint.as_mut()?;
@@ -385,25 +387,14 @@ async fn drain(
                 continue;
             }
             ready = async {
-                let next = async {
-                    loop {
-                        if let Some(event) = incoming.next() {
-                            return Some(Ok(event));
-                        }
-                        match stream.next().await? {
-                            Ok(events) => incoming = events.into_iter(),
-                            Err(error) => return Some(Err(error)),
-                        }
-                    }
-                };
                 if let Some((_, polls_left)) = &mut expired {
                     if *polls_left == 0 {
                         return None;
                     }
                     *polls_left -= 1;
-                    next.now_or_never()
+                    stream.next().now_or_never()
                 } else {
-                    Some(next.await)
+                    Some(stream.next().await)
                 }
             } => match ready {
                 Some(Some(item)) => item,
@@ -425,8 +416,8 @@ async fn drain(
                 }
             },
         };
-        let event = match item {
-            Ok(event) => event,
+        let events = match item {
+            Ok(events) => events,
             // Every decoder's final frame is its last meaningful one: a body
             // that breaks after it loses nothing, and the round is complete.
             Err(ProviderError::StreamInterrupted(error)) if drained.finish.is_some() => {
@@ -443,140 +434,157 @@ async fn drain(
                 return Err(error.into());
             }
         };
-        match event {
-            Event::MessageFinished {
-                finish: reported,
-                tokens: reported_tokens,
-                ..
-            } => {
-                drained.finish = Some(reported);
-                if let Some(update) = reported_tokens {
-                    drained
-                        .tokens
-                        .get_or_insert_with(TokenUsage::default)
-                        .merge(update);
+        for event in events {
+            if cancel.is_cancelled() {
+                drained.finish = Some(FinishReason::Cancelled);
+                break 'reads;
+            }
+            match event {
+                Event::MessageFinished {
+                    finish: reported,
+                    tokens: reported_tokens,
+                    ..
+                } => {
+                    drained.finish = Some(reported);
+                    if let Some(update) = reported_tokens {
+                        drained
+                            .tokens
+                            .get_or_insert_with(TokenUsage::default)
+                            .merge(update);
+                    }
                 }
-            }
-            Event::TextStart { part, .. } => {
-                drained.saw_text_part = true;
-                drained.text.0.push((part, String::new()));
-                emit.live(event.clone());
-                batch.push(event);
-            }
-            Event::TextDelta {
-                part, ref delta, ..
-            } => {
-                drained.saw_text_part = true;
-                drained.saw_text |= !delta.is_empty();
-                drained.text.append(part, delta);
-                live.push(emit, event);
-            }
-            Event::TextEnd { part, .. } => {
-                // The completion hook can publish a replacement for this part.
-                live.flush_part(emit, part);
-                let Some(mut body) = drained.text.take(part) else {
+                Event::TextStart { part, .. } => {
+                    drained.saw_text_part = true;
+                    drained.text.0.push((part, String::new()));
+                    emit.live(event.clone());
+                    batch.push(event);
+                }
+                Event::TextDelta {
+                    part, ref delta, ..
+                } => {
+                    drained.saw_text_part = true;
+                    drained.saw_text |= !delta.is_empty();
+                    drained.text.append(part, delta);
+                    live.push(emit, event);
+                }
+                Event::TextEnd { part, .. } => {
+                    // The completion hook can publish a replacement for this part.
+                    live.flush_part(emit, part);
+                    let Some(mut body) = drained.text.take(part) else {
+                        emit.live(event);
+                        continue;
+                    };
+                    if let Some(complete) = complete
+                        && let Some(replacement) = complete
+                            .complete(session, message, part, body.clone())
+                            .await
+                    {
+                        drained.saw_text |= !replacement.is_empty();
+                        emit.live(Event::TextReplace {
+                            session,
+                            message,
+                            part,
+                            text: replacement.clone(),
+                        });
+                        body = replacement;
+                    }
                     emit.live(event);
-                    continue;
-                };
-                if let Some(complete) = complete
-                    && let Some(replacement) = complete
-                        .complete(session, message, part, body.clone())
-                        .await
-                {
-                    drained.saw_text |= !replacement.is_empty();
-                    emit.live(Event::TextReplace {
-                        session,
-                        message,
-                        part,
-                        text: replacement.clone(),
-                    });
-                    body = replacement;
+                    batch.extend(text_tail(session, message, part, body));
+                    // A completion hook can yield past the pacing deadline.
+                    // Give a due frame the same priority as between reads.
+                    if complete.is_some()
+                        && !cancel.is_cancelled()
+                        && live
+                            .sleep
+                            .as_mut()
+                            .is_some_and(|sleep| sleep.as_mut().now_or_never().is_some())
+                    {
+                        live.emit_next(emit);
+                    }
                 }
-                emit.live(event);
-                batch.extend(text_tail(session, message, part, body));
-            }
-            Event::ToolInputStart { .. } => {
-                live.flush_all(emit);
-                drained.saw_tool_start = true;
-                emit.live(event.clone());
-                batch.push(event);
-            }
-            Event::ToolInputDelta { .. } => live.push(emit, event),
-            Event::ReasoningStart { part, .. } => {
-                live.flush_all(emit);
-                drained.reasoning.0.push((part, String::new()));
-                emit.live(event.clone());
-                batch.push(event);
-            }
-            Event::ReasoningDelta { part, delta, .. } => {
-                if !(delta.is_empty()
-                    || drained.finish.is_some()
-                    || drained.saw_reasoning
-                    || drained.saw_text_part
-                    || drained.saw_tool_start)
-                {
-                    drained.saw_reasoning = true;
-                    // A step that starts near or past the checkpoint gets the
-                    // grace to finish thinking (docs/kernel.md).
-                    checkpoint = hya_tool::deadline::current().and_then(|deadline| {
-                        let (wait, stage) = reasoning_cut_wait(deadline, session)?;
-                        Some(ReasoningTimer {
-                            deadline,
-                            stage,
-                            sleep: Box::pin(tokio::time::sleep(wait)),
-                        })
-                    });
+                Event::ToolInputStart { .. } => {
+                    live.flush_all(emit);
+                    drained.saw_tool_start = true;
+                    emit.live(event.clone());
+                    batch.push(event);
                 }
-                drained.reasoning.append(part, &delta);
-                live.push(
-                    emit,
-                    Event::ReasoningDelta {
-                        session,
-                        message,
-                        part,
-                        delta,
-                    },
-                );
-            }
-            Event::ReasoningEnd {
-                part,
-                provider_data,
-                ..
-            } => {
-                live.flush_part(emit, part);
-                let body = drained.reasoning.take(part).unwrap_or_default();
-                drained.reasoned.push(body.clone());
-                if provider_data.is_some() {
-                    drained.replayable.push(part);
+                Event::ToolInputDelta { .. } => live.push(emit, event),
+                Event::ReasoningStart { part, .. } => {
+                    live.flush_all(emit);
+                    drained.reasoning.0.push((part, String::new()));
+                    emit.live(event.clone());
+                    batch.push(event);
                 }
-                batch.extend(reasoning_events(
-                    session,
-                    message,
+                Event::ReasoningDelta { part, delta, .. } => {
+                    if !(delta.is_empty()
+                        || drained.finish.is_some()
+                        || drained.saw_reasoning
+                        || drained.saw_text_part
+                        || drained.saw_tool_start)
+                    {
+                        drained.saw_reasoning = true;
+                        // A step that starts near or past the checkpoint gets the
+                        // grace to finish thinking (docs/kernel.md).
+                        checkpoint = hya_tool::deadline::current().and_then(|deadline| {
+                            let (wait, stage) = reasoning_cut_wait(deadline, session)?;
+                            Some(ReasoningTimer {
+                                deadline,
+                                stage,
+                                sleep: Box::pin(tokio::time::sleep(wait)),
+                            })
+                        });
+                    }
+                    drained.reasoning.append(part, &delta);
+                    live.push(
+                        emit,
+                        Event::ReasoningDelta {
+                            session,
+                            message,
+                            part,
+                            delta,
+                        },
+                    );
+                }
+                Event::ReasoningEnd {
                     part,
-                    body,
                     provider_data,
-                ));
-            }
-            Event::ToolCallRequested {
-                part,
-                call,
-                ref name,
-                ref input,
-                ..
-            } => {
-                drained.saw_tool_start = true;
-                live.flush_part(emit, part);
-                drained.tool_calls.push(ToolCall {
+                    ..
+                } => {
+                    live.flush_part(emit, part);
+                    let body = drained.reasoning.take(part).unwrap_or_default();
+                    drained.reasoned.push(body.clone());
+                    if provider_data.is_some() {
+                        drained.replayable.push(part);
+                    }
+                    batch.extend(reasoning_events(
+                        session,
+                        message,
+                        part,
+                        body,
+                        provider_data,
+                    ));
+                }
+                Event::ToolCallRequested {
                     part,
                     call,
-                    name: name.to_string(),
-                    input: input.clone(),
-                });
-                batch.push(event);
-            }
-            event => {
-                live.flush_all(emit);
-                batch.push(event);
+                    ref name,
+                    ref input,
+                    ..
+                } => {
+                    drained.saw_tool_start = true;
+                    live.flush_part(emit, part);
+                    drained.tool_calls.push(ToolCall {
+                        part,
+                        call,
+                        name: name.to_string(),
+                        input: input.clone(),
+                    });
+                    batch.push(event);
+                }
+                event => {
+                    live.flush_all(emit);
+                    batch.push(event);
+                }
             }
         }
     }
@@ -605,7 +613,7 @@ async fn drain(
 fn persist_open(
     session: SessionId,
     message: MessageId,
-    drained: &mut Drained,
+    drained: &mut CompleteBuilder,
     batch: &mut Vec<Event>,
 ) {
     for (part, body) in std::mem::take(&mut drained.text.0) {

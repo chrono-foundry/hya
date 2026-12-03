@@ -92,7 +92,7 @@ impl TextPart {
         events: EventStream,
         cancel: &CancellationToken,
     ) -> (Result<(), CoreError>, Option<FinishReason>) {
-        let mut drained = Drained::default();
+        let mut drained = CompleteBuilder::default();
         let result = drain(
             trace,
             complete,
@@ -209,6 +209,74 @@ impl CompleteText for Replace<'_> {
             ));
         Some("clean 🌿".into())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_hook_yield_preserves_pacing_priority_inside_a_read() {
+    struct SlowCompletion;
+
+    #[async_trait]
+    impl CompleteText for SlowCompletion {
+        async fn complete(
+            &self,
+            _: SessionId,
+            _: MessageId,
+            _: PartId,
+            _: String,
+        ) -> Option<String> {
+            tokio::time::sleep(2 * LIVE_DELTA_INTERVAL).await;
+            None
+        }
+    }
+
+    let a = TextPart::new();
+    let b = TextPart {
+        part: PartId::new(),
+        ..a
+    };
+    let c = TextPart {
+        part: PartId::new(),
+        ..a
+    };
+    let events = vec![
+        a.start(),
+        b.start(),
+        a.delta("first"),
+        b.delta("due"),
+        a.end(),
+        c.start(),
+    ];
+    let trace = Trace::default();
+    drain(
+        &trace,
+        Some(&SlowCompletion),
+        a.session,
+        a.message,
+        stream::iter([Ok(events)]).boxed(),
+        &mut CompleteBuilder::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let live: Vec<_> = trace
+        .0
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, durable, event)| (!durable).then_some(event))
+        .collect();
+    assert_eq!(
+        live,
+        [
+            a.start(),
+            b.start(),
+            a.delta("first"),
+            a.end(),
+            b.delta("due"),
+            c.start()
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -634,7 +702,7 @@ async fn cancellation_inside_request_commit_skips_inline_tools() {
         input: serde_json::json!({"ops": [{"op": "add", "text": "must not run"}]}),
         provider_data: None,
     };
-    let mut drained = Drained::default();
+    let mut drained = CompleteBuilder::default();
     drain(
         &emit,
         None,

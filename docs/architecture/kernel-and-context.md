@@ -50,6 +50,36 @@ Each round updates Context through three primitives:
 
 The runtime loads installed bundles according to `bundles.builtin` in `config.toml` and applies each trusted Project’s bundle scope. Install the [official `default` profile](../extend/registry-protocol.md) for the complete bundle catalog. The global `--bare` flag (`hya --bare`, `hya server run --bare`, or `hya exec --bare`) selects the empty bundle set while keeping the compiled-in `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), optional native Code Mode, disk `AGENTS.md` guidance, skills, MCP, and plugins. Combining `--bare` with `--pure` (`hya exec --bare --pure`) also skips external `AGENTS.md`, disk skills, MCP servers, user/project plugins, and Code Mode for pure kernel benchmarks. Disk skill discovery stays disabled throughout the turn, including runtime rebinds. `--pure` is a separate axis that never reads the bundle selection.
 
+### Streaming a round
+
+The kernel folds the provider's canonical events into complete parts for
+durable replay while emitting paced live deltas for interactive clients.
+HTTP providers coalesce adjacent same-part deltas within a read. The kernel
+calls `round::collect_batches` with a
+`BoxStream<'static, Result<Vec<Event>, ProviderError>>`. Consumers with an
+`EventStream` can call `round::collect` with individual events.
+
+Within each read, the collector folds events in order and buffers pending
+deltas by part. For example, a read containing `TextStart`, several
+`TextDelta` events, and `TextEnd` produces live deltas with identical
+concatenated text and persists the full text in a `TextReplace` snapshot.
+The live timer starts only when a delta has to wait for the 17 ms pacing
+interval. A part's pending deltas flush synchronously before replacement,
+text or reasoning completion, or a tool request for that part. Any remaining
+deltas flush before partial-part persistence on round exit. If a text
+completion hook yields past the pacing deadline, the due delta publishes
+before the next event in the same read. The store timestamps durable events.
+
+`TurnEmit` stamps each published live envelope with `seq = 0` and a single
+wall-clock read. Its live observer selection follows the registry's plugin
+publication, the task's active hooks, and the session's captured hooks.
+Dispatch order is process hooks, global plugins, then active session hooks
+(or captured session hooks when there is no active chain). The first frame
+after a publication refreshes that selection. An unchanged publication
+requires zero hook lookups under locks and zero new hook chains per live
+frame. The turn's cache holds weak references. Accepted observer deliveries
+retain the chains they use through dispatch.
+
 ### Composing the installed bundle set
 
 | Surface / Capability | Official `default` profile installed (`profile = "full"`) | Empty set (`--bare`, `profile = "bare"`) | `--bare --pure` |
@@ -164,8 +194,8 @@ Because both bare mode and full mode share `hya-core::kernel`, every agent gets 
 2. **Dropped-reasoning detection:** Some OpenAI-compatible gateways silently strip replayed private reasoning tokens between tool rounds, causing reasoning models to suffer sudden amnesia. The kernel compares round-over-round prompt token counts (`curr.prompt < prev.prompt + prev.reasoning / 2`) and injects a one-time notice telling the model to write key findings in visible text or `todo` items instead of relying on private thinking.
 3. **Reasoning-only deadline guard (`--time-budget`):** The first nonempty reasoning delta arms a timer for the next deadline stage the session has yet to receive (WrapUp or Final). The wait extends at least through the reasoning grace (3% of the run budget, clamped to 15–30 seconds and limited to half the time remaining before the end-of-run reserve). When WrapUp is the selected checkpoint, the wait is also at least the lesser of 90 seconds and half the time remaining before Final. For example, in a 900-second run, a step starting 600 seconds in gets a 90-second WrapUp wait. A step starting at Final gets 27 seconds of grace if the session has yet to receive the Final notice.
 
-   At expiry, the collector processes up to 16 immediately ready frames in
-   order. `TextStart`, `TextDelta`, `ToolInputStart`,
+   At expiry, the collector processes up to 16 immediately ready read batches
+   in order (individual events for `round::collect`). `TextStart`, `TextDelta`, `ToolInputStart`,
    `ToolCallRequested`, and `MessageFinished` disarm the guard. EOF and
    provider errors take the usual stream completion and error paths. If the
    stream is still open and has emitted only reasoning, the collector records

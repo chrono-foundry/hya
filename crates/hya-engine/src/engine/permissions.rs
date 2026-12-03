@@ -1536,10 +1536,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let emit = super::super::stream_round::TurnEmit {
-            engine: &engine,
-            actor_claim: None,
-        };
+        let emit = super::super::stream_round::TurnEmit::new(&engine, None, session);
         let watches = &engine.workspace_watches;
         assert!(
             watches

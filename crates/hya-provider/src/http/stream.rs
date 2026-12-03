@@ -14,7 +14,12 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::{Decoder, ProviderError, router::BatchEventStream, stream_error::classify_error_frame};
+use crate::{
+    ProviderError,
+    router::BatchEventStream,
+    stream_error::classify_error_frame,
+    wire::{BatchCoalescer, ChunkDecoder},
+};
 
 const MAX_STREAM_BYTES: u32 = 1024 * 1024;
 
@@ -25,7 +30,7 @@ struct Queued {
 
 pub(super) fn start(
     resp: reqwest::Response,
-    decoder: Box<dyn Decoder>,
+    decoder: Box<dyn ChunkDecoder>,
     idle_timeout: Duration,
 ) -> BatchEventStream {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -101,7 +106,7 @@ impl Framing {
     fn decode_read(
         &mut self,
         read: &[u8],
-        decoder: &mut dyn Decoder,
+        decoder: &mut dyn ChunkDecoder,
         batch: &mut Vec<Event>,
     ) -> Result<(), ProviderError> {
         const BOM: &[u8] = b"\xef\xbb\xbf";
@@ -199,7 +204,7 @@ impl Framing {
 
 fn decode_frame(
     frame: &[u8],
-    decoder: &mut dyn Decoder,
+    decoder: &mut dyn ChunkDecoder,
     batch: &mut Vec<Event>,
 ) -> Result<(), ProviderError> {
     let frame = std::str::from_utf8(frame)
@@ -223,7 +228,7 @@ fn decode_frame(
     } else {
         first
     };
-    if data.contains("\"error\"")
+    if crate::openai::may_have_error_field(data)
         && let Ok(value) = serde_json::from_str::<Value>(data)
         && let Some(err) = value
             .get("error")
@@ -235,58 +240,13 @@ fn decode_frame(
             "provider returned an error",
         ));
     }
-    let mut events = decoder.push(data)?;
-    if batch.is_empty() {
-        events.dedup_by(|next, previous| merge_delta(previous, next));
-        *batch = events;
-    } else {
-        for event in events {
-            push_delta(batch, event);
-        }
-    }
-    Ok(())
-}
-
-fn push_delta(batch: &mut Vec<Event>, event: Event) {
-    if !batch
-        .last_mut()
-        .is_some_and(|previous| merge_delta(previous, &event))
-    {
-        batch.push(event);
-    }
-}
-
-fn merge_delta(previous: &mut Event, event: &Event) -> bool {
-    match (previous, event) {
-        (
-            Event::TextDelta { part, delta, .. },
-            Event::TextDelta {
-                part: next,
-                delta: suffix,
-                ..
-            },
-        )
-        | (
-            Event::ReasoningDelta { part, delta, .. },
-            Event::ReasoningDelta {
-                part: next,
-                delta: suffix,
-                ..
-            },
-        )
-        | (
-            Event::ToolInputDelta { part, delta, .. },
-            Event::ToolInputDelta {
-                part: next,
-                delta: suffix,
-                ..
-            },
-        ) if part == next => {
-            delta.push_str(suffix);
-            true
-        }
-        _ => false,
-    }
+    decoder.push_chunk(
+        data,
+        &mut BatchCoalescer {
+            events: batch,
+            merge: true,
+        },
+    )
 }
 
 /// Drive one established SSE response. Its terminal error is queued once.
@@ -296,7 +256,7 @@ fn merge_delta(previous: &mut Event, event: &Event) -> bool {
 )]
 async fn pump(
     reads: impl Stream<Item = reqwest::Result<impl AsRef<[u8]>>> + Unpin,
-    mut decoder: Box<dyn Decoder>,
+    mut decoder: Box<dyn ChunkDecoder>,
     tx: &mpsc::UnboundedSender<Queued>,
     idle_timeout: Duration,
     budget: &Arc<Semaphore>,
@@ -353,7 +313,11 @@ async fn pump(
         }
         // SSE dispatch requires a blank line. At EOF only the decoder's
         // final events remain to be delivered.
-        let events = decoder.finish()?;
+        let mut events = Vec::new();
+        decoder.finish_chunk(&mut BatchCoalescer {
+            events: &mut events,
+            merge: true,
+        })?;
         if !events.is_empty() {
             enqueue(tx, budget, max_stream_bytes, Ok(events)).await?;
         }
@@ -374,7 +338,7 @@ mod tests {
     use hya_proto::{MessageId, PartId, SessionId, ToolCallId};
 
     use super::*;
-    use crate::OpenAiChatDecoder;
+    use crate::{Decoder, OpenAiChatDecoder};
 
     #[tokio::test(start_paused = true)]
     async fn batch_counts_and_receiver_wakes_follow_reads() {
@@ -591,7 +555,11 @@ mod tests {
             delta: "u".into(),
         };
         let mut batch = Vec::new();
-        for event in [
+        BatchCoalescer {
+            events: &mut batch,
+            merge: true,
+        }
+        .extend(vec![
             text(part),
             text(part),
             reasoning(),
@@ -607,9 +575,7 @@ mod tests {
                 part,
             },
             tool(other),
-        ] {
-            push_delta(&mut batch, event);
-        }
+        ]);
         let [
             Event::TextDelta { delta: t, .. },
             Event::ReasoningDelta { delta: r, .. },
@@ -735,14 +701,14 @@ mod tests {
 
         // Unsplit: frame bytes before blank line are (max - 1) + 2 = max + 1 -> rejected.
         let mut unsplit = Framing::default();
-        let mut dec = NoopDecoder;
+        let mut dec: Box<dyn Decoder> = Box::new(NoopDecoder);
         let mut batch = Vec::new();
         assert!(unsplit.decode_read(&raw, &mut dec, &mut batch).is_err());
 
         // Split immediately after the first '\r': must also reject identically.
         let split_at = max; // right after first '\r'
         let mut split = Framing::default();
-        let mut dec = NoopDecoder;
+        let mut dec: Box<dyn Decoder> = Box::new(NoopDecoder);
         let mut batch = Vec::new();
         assert!(
             split
@@ -762,12 +728,12 @@ mod tests {
         exact.extend_from_slice(b"\r\n\r\n");
 
         let mut unsplit_ok = Framing::default();
-        let mut dec = NoopDecoder;
+        let mut dec: Box<dyn Decoder> = Box::new(NoopDecoder);
         let mut batch = Vec::new();
         assert!(unsplit_ok.decode_read(&exact, &mut dec, &mut batch).is_ok());
 
         let mut split_ok = Framing::default();
-        let mut dec = NoopDecoder;
+        let mut dec: Box<dyn Decoder> = Box::new(NoopDecoder);
         let mut batch = Vec::new();
         assert!(
             split_ok

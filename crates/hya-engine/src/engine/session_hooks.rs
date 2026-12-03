@@ -35,6 +35,7 @@
 //!   separate and unaffected by all of this.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use hya_proto::{ConfigGeneration, SessionId};
@@ -86,6 +87,7 @@ pub(super) struct SessionHookMap {
     // event publishers continue reading the current map.
     edits: Mutex<()>,
     captures: RwLock<Captures>,
+    generation: AtomicU64,
 }
 
 impl SessionHookMap {
@@ -93,16 +95,25 @@ impl SessionHookMap {
         self.captures.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Captures> {
-        self.captures
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn publish<R>(&self, edit: impl FnOnce(&mut Captures) -> R) -> R {
+        let mut captures = self
+            .captures
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        let result = edit(&mut captures);
+        self.generation.fetch_add(1, Ordering::Release);
+        result
     }
 
     fn edit_scope<R>(&self, prepare: impl FnOnce(&Captures) -> (Option<Captures>, R)) -> R {
         let edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let (replacement, result) = prepare(&self.read());
-        let retired = replacement.map(|map| std::mem::replace(&mut *self.write(), map));
+        let retired =
+            replacement.map(|map| self.publish(|captures| std::mem::replace(captures, map)));
         drop(edit);
         drop(retired);
         result
@@ -120,6 +131,8 @@ fn same_members(members: &[CapturedIdentity], hooks: &[BoundAgentHook]) -> bool 
 impl SessionEngine {
     /// The session's current captured chain, if any.
     pub(crate) fn captured_session_hooks(&self, session: SessionId) -> Option<Arc<HookChain>> {
+        #[cfg(test)]
+        crate::hooks::publish_counts::CAPTURE_LOCKS.with(|n| n.set(n.get() + 1));
         self.session_bundle_hooks
             .read()
             .get(&session)
@@ -134,7 +147,7 @@ impl SessionEngine {
     ) -> Option<Arc<HookChain>> {
         let map = &self.session_bundle_hooks;
         let edit = map.edits.lock().unwrap_or_else(PoisonError::into_inner);
-        let removed = map.write().remove(&session);
+        let removed = map.publish(|captures| captures.remove(&session));
         drop(edit);
         removed.and_then(|captured| captured.chain)
     }
@@ -174,14 +187,16 @@ impl SessionEngine {
             && same_members(&previous.members, &hooks)
         {
             if previous.scope != scope || previous.generation != generation {
-                map.write().insert(
-                    session,
-                    CapturedSessionHooks {
-                        scope,
-                        generation,
-                        ..previous.clone()
-                    },
-                );
+                map.publish(|captures| {
+                    captures.insert(
+                        session,
+                        CapturedSessionHooks {
+                            scope,
+                            generation,
+                            ..previous.clone()
+                        },
+                    );
+                });
             }
             return HookChain::default();
         }
@@ -206,7 +221,7 @@ impl SessionEngine {
             scope,
             generation,
         };
-        let retired = map.write().insert(session, captured);
+        let retired = map.publish(|captures| captures.insert(session, captured));
         drop(edit);
         drop(retired);
         HookChain::new(fresh)
@@ -357,7 +372,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::engine::read_in_code_tests::engine;
+    use crate::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
+    use crate::hooks::publish_counts::CAPTURE_LOCKS;
+    use crate::kernel::Emit;
     use hya_proto::Event;
     use std::time::Duration;
 
@@ -366,16 +383,18 @@ mod tests {
         let engine = engine().await;
         let session = SessionId::new();
         let current = Arc::new(HookChain::default());
-        engine.session_bundle_hooks.write().insert(
-            session,
-            CapturedSessionHooks {
-                chain: Some(Arc::clone(&current)),
-                members: Arc::from([]),
-                agent: "test".into(),
-                scope: ScopeKey::Global,
-                generation: ConfigGeneration::INITIAL,
-            },
-        );
+        engine.session_bundle_hooks.publish(|captures| {
+            captures.insert(
+                session,
+                CapturedSessionHooks {
+                    chain: Some(Arc::clone(&current)),
+                    members: Arc::from([]),
+                    agent: "test".into(),
+                    scope: ScopeKey::Global,
+                    generation: ConfigGeneration::INITIAL,
+                },
+            );
+        });
         let (editing, ready) = tokio::sync::oneshot::channel();
         let (resume, waiting) = std::sync::mpsc::sync_channel(1);
         let captures = Arc::clone(&engine.session_bundle_hooks);
@@ -395,8 +414,12 @@ mod tests {
             session,
             title: "during refresh".into(),
         };
-        engine.publish_live(event.clone());
+        let emit = TurnEmit::new(&engine, None, session);
+        emit.live(event.clone());
         assert_eq!(bus.try_recv().unwrap().event, event);
+        let warmed = CAPTURE_LOCKS.get();
+        emit.live(event.clone());
+        assert_eq!(CAPTURE_LOCKS.get(), warmed);
         assert!(Arc::ptr_eq(
             &engine.captured_session_hooks(session).unwrap(),
             &current
@@ -404,6 +427,11 @@ mod tests {
         // The publisher read the old snapshot before the refresh could complete.
         resume.send(()).unwrap();
         refresh.await.unwrap();
+        let warmed = CAPTURE_LOCKS.get();
+        emit.live(event.clone());
+        assert_eq!(CAPTURE_LOCKS.get(), warmed + 1);
+        emit.live(event);
+        assert_eq!(CAPTURE_LOCKS.get(), warmed + 1);
         assert!(engine.captured_session_hooks(session).is_none());
     }
 }

@@ -941,3 +941,87 @@ async fn start_concurrent_unauthorized_server(
     });
     (format!("http://{addr}"), connections)
 }
+
+#[tokio::test]
+async fn custom_openai_kind_uses_its_own_decoder() {
+    struct CustomOpenAi;
+    impl Protocol for CustomOpenAi {
+        fn kind(&self) -> &str {
+            "openai"
+        }
+
+        fn description(&self) -> &str {
+            "custom OpenAI decoder"
+        }
+
+        fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
+            OpenAiChatProtocol.encode(req)
+        }
+
+        fn decoder(
+            &self,
+            session: SessionId,
+            message: MessageId,
+            _: Option<ReasoningEffort>,
+        ) -> Box<dyn hya_provider::Decoder> {
+            struct CustomDecoder(hya_provider::OpenAiChatDecoder);
+            impl hya_provider::Decoder for CustomDecoder {
+                fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
+                    assert_eq!(data, "custom frame");
+                    self.0
+                        .push(r#"{"choices":[{"delta":{"content":"custom decoded"}}]}"#)
+                }
+
+                fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
+                    self.0.finish()
+                }
+            }
+            Box::new(CustomDecoder(hya_provider::OpenAiChatDecoder::new(
+                session, message,
+            )))
+        }
+    }
+
+    let (url, _) = start_sse_server("data: custom frame\n\n".into()).await;
+    let provider = HttpProvider::new(
+        "custom",
+        Arc::new(CustomOpenAi),
+        &url,
+        None,
+        ["gpt-5".into()],
+    )
+    .unwrap();
+    let mut events = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.next().await.unwrap().unwrap(),
+        Event::TextStart { .. }
+    ));
+    assert!(
+        matches!(events.next().await.unwrap().unwrap(), Event::TextDelta { delta, .. } if delta == "custom decoded")
+    );
+}
+
+#[tokio::test]
+async fn escaped_error_key_does_not_trip_http_error_precheck() {
+    let body = "data: {\"\\u0065rror\":{\"code\":429},\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, _) = start_sse_server(body).await;
+    let provider = route("openai", "openai", &url, None, ["gpt-5".into()]).unwrap();
+    let evs: Vec<_> = provider
+        .stream(req("openai/gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Ok(Event::TextDelta { delta, .. }) if delta == "ok")),
+        "expected TextDelta(\"ok\"), got {evs:?}"
+    );
+    assert!(
+        evs.iter().all(|e| e.is_ok()),
+        "expected no terminal error, got {evs:?}"
+    );
+}

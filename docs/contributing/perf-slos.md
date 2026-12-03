@@ -78,6 +78,44 @@ The shared host exposed 32 logical CPUs with a soft descriptor limit of
 host's observed spread and should be calibrated before using another host
 for milestone acceptance.
 
+### Round consumer CPU (HT-9.3)
+
+Run the Linux release probe serially from the repository root:
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-engine --lib \
+  round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
+```
+
+The fixture feeds one round 500 canonical reads with 10 logical tokens each
+at 2 ms intervals. Eight subscribers drain the client event bus and a
+registered in-process global plugin observes live and durable frames. Each sample
+checks complete text delivery, plugin delivery, and zero observer drops.
+A sample is invalid if it exceeds 1.10 s. `cpu_ns_per_token` divides
+Linux process CPU time by 5,000, including the pacing fixture, round
+collector, `TurnEmit`, SQLite commit, bus readers, and plugin dispatch.
+`cpu_share_percent` divides that CPU time by the step's elapsed time. This
+probe measures the consumer path from canonical reads through publication
+and replay persistence. The whole-step SLO covers provider transport,
+request construction, and other engine work as well.
+
+On the shared Linux host, each version ran five samples
+sequentially. The before run used `7ffc3b2d` with the same fixture
+and already included live pacing. The
+[HT-0.4 baseline](perf-baselines/read-in-code-baseline.md#verdicts)
+measured unpaced publication and text accumulation separately.
+
+| Revision | CPU ns/token, median [min–max] | CPU share of step, median [min–max] | Live delta frames per sample |
+| --- | --- | --- | --- |
+| Before HT-9.3 | 1,399.2 [1,235.2–1,548.4] | 0.699% [0.617–0.773%] | 57 |
+| After HT-9.3 | 1,219.6 [1,069.6–1,481.1] | 0.609% [0.534–0.739%] | 57 |
+
+The updated consumer's median CPU per token was 12.8% lower. The
+observed ranges overlap. Its highest CPU share was 0.739% of step time,
+within the 10% harness budget for this consumer path. The engine unit
+tests assert the steady-state hook lock and chain-construction counts
+and verify one wall-clock read per live frame.
+
 ### Invalid runs
 
 Require a soft `RLIMIT_NOFILE` of at least 4,096. A fixed-work run is invalid

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Id};
@@ -19,8 +19,40 @@ const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
 const OBSERVER_BATCH_WAIT: Duration = Duration::from_millis(25);
 
+pub(super) struct ObserverChains {
+    chains: [Option<Arc<HookChain>>; 3],
+    filtered_live: bool,
+}
+
+pub(super) struct CachedObserverChains {
+    chains: [Option<Weak<HookChain>>; 3],
+    filtered_live: bool,
+}
+
+impl CachedObserverChains {
+    pub(super) fn upgrade(&self) -> ObserverChains {
+        ObserverChains {
+            chains: std::array::from_fn(|i| self.chains[i].as_ref().and_then(Weak::upgrade)),
+            filtered_live: self.filtered_live,
+        }
+    }
+}
+
+impl ObserverChains {
+    pub(super) fn downgrade(&self) -> CachedObserverChains {
+        CachedObserverChains {
+            chains: std::array::from_fn(|i| self.chains[i].as_ref().map(Arc::downgrade)),
+            filtered_live: self.filtered_live,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chains.iter().all(Option::is_none)
+    }
+}
+
 enum ObserverTask {
-    Deliver(Vec<Arc<HookChain>>, Box<Envelope>),
+    Deliver(ObserverChains, Box<Envelope>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -54,7 +86,7 @@ impl Default for EventObserverDispatcher {
                             ObserverTask::Deliver(chains, envelope) => {
                                 // Keep the runtime driving tasks spawned and awaited by callbacks.
                                 let callback = tokio::task::spawn_blocking(move || {
-                                    for chain in chains {
+                                    for chain in chains.chains.into_iter().flatten() {
                                         chain.dispatch_event(&envelope);
                                     }
                                 });
@@ -248,7 +280,7 @@ impl SessionEngine {
         self.deliver_committed(deliveries).await;
     }
 
-    fn publish_committed(&self, envelopes: Vec<Envelope>) -> Vec<(Vec<Arc<HookChain>>, Envelope)> {
+    fn publish_committed(&self, envelopes: Vec<Envelope>) -> Vec<(ObserverChains, Envelope)> {
         envelopes
             .into_iter()
             .filter_map(|envelope| {
@@ -259,7 +291,7 @@ impl SessionEngine {
                         Some(mode.as_str()),
                     );
                 }
-                let chains = self.observer_chains(&envelope, false);
+                let chains = self.observer_chains(envelope.event.session(), false);
                 if chains.is_empty() {
                     self.bus.publish(envelope);
                     None
@@ -271,7 +303,7 @@ impl SessionEngine {
             .collect()
     }
 
-    async fn deliver_committed(&self, deliveries: Vec<(Vec<Arc<HookChain>>, Envelope)>) {
+    async fn deliver_committed(&self, deliveries: Vec<(ObserverChains, Envelope)>) {
         if deliveries.is_empty() {
             return;
         }
@@ -371,12 +403,25 @@ impl SessionEngine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn publish_live(&self, event: Event) {
-        self.publish_envelope(Envelope {
-            seq: EventSeq(0),
-            ts_millis: now_millis(),
-            event,
-        });
+        let check = read_in_code_tests::start(read_in_code_tests::Phase::Check);
+        let chains = self.observer_chains(event.session(), true);
+        read_in_code_tests::end(check);
+        self.publish_turn_live(event, chains);
+    }
+
+    pub(super) fn publish_turn_live(&self, event: Event, chains: ObserverChains) {
+        #[cfg(test)]
+        crate::hooks::publish_counts::LIVE_CLOCKS.with(|n| n.set(n.get() + 1));
+        self.publish_to_observers(
+            Envelope {
+                seq: EventSeq(0),
+                ts_millis: now_millis(),
+                event,
+            },
+            chains,
+        );
     }
 
     pub(crate) fn publish_envelope(&self, envelope: Envelope) {
@@ -386,11 +431,17 @@ impl SessionEngine {
         }
         #[cfg(test)]
         let check = read_in_code_tests::start(read_in_code_tests::Phase::Check);
-        let live = envelope.seq == EventSeq(0);
-        let chains = self.observer_chains(&envelope, live);
+        let chains = self.observer_chains(envelope.event.session(), envelope.seq == EventSeq(0));
         #[cfg(test)]
         read_in_code_tests::end(check);
+        self.publish_to_observers(envelope, chains);
+    }
 
+    fn publish_to_observers(&self, envelope: Envelope, chains: ObserverChains) {
+        let live = envelope.seq == EventSeq(0);
+        if chains.filtered_live {
+            self.event_observers.dropped(true);
+        }
         if !chains.is_empty() {
             #[cfg(test)]
             let dispatch = read_in_code_tests::start(read_in_code_tests::Phase::Dispatch);
@@ -415,32 +466,28 @@ impl SessionEngine {
         read_in_code_tests::end(bus);
     }
 
-    fn observer_chains(&self, envelope: &Envelope, live: bool) -> Vec<Arc<HookChain>> {
-        let mut chains = Vec::new();
-        if self.hooks.observes(live) {
-            chains.push(Arc::clone(&self.hooks));
-        }
-        let global = HookChain::new(self.runtime.global_plugin_hooks());
-        let global_observes = global.observes(false);
-        if global.observes(live) {
-            chains.push(Arc::new(global));
-        }
-        let session = envelope.event.session();
+    pub(super) fn observer_chains(&self, session: Option<SessionId>, live: bool) -> ObserverChains {
         let scoped = session
             .and_then(activation_hook_for)
             .or_else(|| session.and_then(|s| self.captured_session_hooks(s)));
-        if let Some(hooks) = scoped.as_ref().filter(|hooks| hooks.observes(live)) {
-            chains.push(Arc::clone(hooks));
+        let candidates = [
+            Some(Arc::clone(&self.hooks)),
+            self.runtime.global_plugin_chain(),
+            scoped,
+        ];
+        let mut has_observers = false;
+        let chains = candidates.map(|chain| {
+            chain.filter(|hooks| {
+                if live {
+                    has_observers |= hooks.observes(false);
+                }
+                hooks.observes(live)
+            })
+        });
+        ObserverChains {
+            filtered_live: live && has_observers && chains.iter().all(Option::is_none),
+            chains,
         }
-        if live
-            && chains.is_empty()
-            && (self.hooks.observes(false)
-                || global_observes
-                || scoped.is_some_and(|hooks| hooks.observes(false)))
-        {
-            self.event_observers.dropped(true);
-        }
-        chains
     }
 }
 

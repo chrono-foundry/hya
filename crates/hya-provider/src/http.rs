@@ -20,9 +20,9 @@ mod output_limit_tests;
 mod stream;
 
 use crate::{
-    Capabilities, CompactedWindow, CompletionRequest, EventStream, ModelCatalogSource, Protocol,
-    Provider, ProviderError, ProviderModel, ReasoningEffort, RequestHeader, RequestPurpose,
-    RouteCredential,
+    Capabilities, CompactedWindow, CompletionRequest, EventStream, ModelCatalogSource,
+    OpenAiChatDecoder, OpenAiChatProtocol, Protocol, Provider, ProviderError, ProviderModel,
+    ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
 };
 
 pub use crate::router::BatchEventStream;
@@ -173,6 +173,7 @@ pub struct ModelMetadata {
 /// Owns SSE framing; the protocol decoder only sees data payloads. Redirects are
 /// disabled so auth headers are never followed cross-origin.
 pub struct HttpProvider {
+    openai_chat: bool,
     /// Whether prompt-cache breakpoints are enabled on this route.
     prompt_caching: bool,
     id: String,
@@ -218,8 +219,33 @@ impl HttpProvider {
                 self.core.retry.max_attempts,
             )
             .await?;
-        let decoder = self.protocol.decoder(session, message, req.reasoning);
+        let decoder: Box<dyn crate::wire::ChunkDecoder> = if self.openai_chat {
+            Box::new(OpenAiChatDecoder::new(session, message))
+        } else {
+            Box::new(self.protocol.decoder(session, message, req.reasoning))
+        };
         Ok(stream::start(resp, decoder, self.stream_idle_timeout))
+    }
+
+    /// Build a route using the built-in OpenAI Chat encoder and batched decoder.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [Self::new].
+    pub fn new_openai_chat(
+        id: impl Into<String>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        models: impl IntoIterator<Item = String>,
+    ) -> Result<Self, ProviderError> {
+        let mut route = Self::new(
+            id,
+            Arc::new(OpenAiChatProtocol),
+            base_url,
+            credential,
+            models,
+        )?;
+        route.openai_chat = true;
+        Ok(route)
     }
 
     /// Build a route speaking `protocol` at `base_url` with an optional Hya
@@ -235,6 +261,7 @@ impl HttpProvider {
         let base = base_url.trim_end_matches('/');
         let prompt_caching = protocol.supports_prompt_cache();
         Ok(Self {
+            openai_chat: false,
             id: id.into(),
             protocol: Arc::clone(&protocol),
             core: RouteCore {
