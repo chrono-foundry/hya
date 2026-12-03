@@ -28,6 +28,8 @@ pub mod effects;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
+/// Declarative matchers for host tool hooks.
+pub mod hook_matcher;
 /// Human interaction channel for structured questions and free-text asks.
 pub mod interaction;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.

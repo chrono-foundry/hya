@@ -334,6 +334,10 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
         std::fs::write(root.join(path), text).unwrap();
     }
     std::os::unix::fs::symlink(".env", root.join("alias.txt")).unwrap();
+    // A file that was opened would contribute a warning even without a match.
+    std::fs::write(root.join("certificate.pem"), "x".repeat(1024 * 1024 + 1)).unwrap();
+    std::fs::create_dir(root.join("private")).unwrap();
+    std::fs::write(root.join("private/sub.txt"), "needle secret-only").unwrap();
     // A denied ignore file cannot influence which allowed files are searched.
     std::fs::write(root.join(".ignore"), "visible.txt\n").unwrap();
 
@@ -344,6 +348,8 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
             PermissionPolicy::compile(PermissionRuleSpec {
                 deny: vec![
                     "Read(.env)".into(),
+                    "Read(*.pem)".into(),
+                    "Read(private/**)".into(),
                     "Read(secret.txt)".into(),
                     "Read(.ignore)".into(),
                 ],
@@ -353,19 +359,30 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
             .unwrap(),
         )
         .with_permission_workdir(root.to_path_buf());
+    let compiled = ctx
+        .permission
+        .for_session(ctx.session.unwrap())
+        .compile_batch_for_session(
+            &[root.to_path_buf()],
+            &[],
+            |model| (0, model, None),
+            hya_tool::project_scope::resolve_path,
+        );
+    let snapshot = compiled().0;
+    assert!(snapshot.denies_grep_subtree(&root.join("private"), root));
+    assert!(!snapshot.denies_grep_subtree(root, root));
     let grep = builtin("grep");
-    let empty = grep
-        .execute(&ctx, json!({"pattern": "secret-only"}))
-        .await
-        .unwrap();
+    let run_grep = |input| {
+        let compiled = compiled.clone();
+        kernel::tools::with_grep_policy(move || Some(compiled().0), grep.execute(&ctx, input))
+    };
+    let empty = run_grep(json!({"pattern": "secret-only"})).await.unwrap();
     assert_eq!(empty["total"], 0);
     assert_eq!(empty["metadata"]["files"], 0);
     assert_eq!(empty["matches"], json!([]));
 
-    let result = grep
-        .execute(&ctx, json!({"pattern": "needle"}))
-        .await
-        .unwrap();
+    let result = run_grep(json!({"pattern": "needle"})).await.unwrap();
+    assert!(result["metadata"].get("warnings").is_none());
     assert_eq!(result["total"], 1);
     assert_eq!(result["metadata"]["files"], 1);
     assert_eq!(result["matches"][0]["file"], "visible.txt");
@@ -375,9 +392,14 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
         "recursive grep must skip files without asking"
     );
 
-    for path in [".env", "alias.txt", "secret.txt"] {
-        let error = grep
-            .execute(&ctx, json!({"pattern": "needle", "path": path}))
+    for path in [
+        ".env",
+        "alias.txt",
+        "secret.txt",
+        "certificate.pem",
+        "private/sub.txt",
+    ] {
+        let error = run_grep(json!({"pattern": "needle", "path": path}))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -389,7 +411,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
         ));
     }
 
-    let search = grep.execute(&ctx, json!({"pattern": "needle", "path": "ask.txt"}));
+    let search = run_grep(json!({"pattern": "needle", "path": "ask.txt"}));
     let approve = async {
         let ask = asks.recv().await.unwrap();
         assert_eq!(ask.action, Action::Grep);
@@ -397,6 +419,91 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     };
     let (result, ()) = tokio::join!(search, approve);
     assert_eq!(result.unwrap()["total"], 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_skips_external_ignore_symlinks_and_nonregular_sources() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, mut asks) = ctx_with(root, vec![], allow_all_rules());
+    std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
+    let external_ignore = outside.path().join("rules");
+    std::fs::write(&external_ignore, "visible.txt\n").unwrap();
+    for source in [".gitignore", ".ignore"] {
+        std::os::unix::fs::symlink(&external_ignore, root.join(source)).unwrap();
+    }
+    let grep = builtin("grep");
+    let result = grep
+        .execute(&ctx, json!({"pattern": "needle"}))
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 1);
+    assert!(asks.try_recv().is_err());
+
+    std::fs::remove_file(root.join(".ignore")).unwrap();
+    let fifo = std::ffi::CString::new(root.join(".ignore").as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        grep.execute(&ctx, json!({"pattern": "needle"})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["total"], 1);
+}
+
+#[tokio::test]
+async fn grep_bounds_ignore_sources_even_when_they_contain_only_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    std::fs::write(root.join(".gitignore"), "# comment\n".repeat(50_000)).unwrap();
+    // Stay under the physical line limit while exceeding the byte budget.
+    let long_comment = format!("# {}\n", "x".repeat(1024));
+    std::fs::write(root.join(".ignore"), long_comment.repeat(1500)).unwrap();
+    std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
+    let result = builtin("grep")
+        .execute(&ctx, json!({"pattern": "needle"}))
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 1);
+    let warnings = result["metadata"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    for (warning, source) in warnings.iter().zip([".gitignore", ".ignore"]) {
+        let warning = warning.as_str().unwrap();
+        assert!(warning.contains("oversized ignore file") && warning.contains(source));
+    }
+}
+
+#[tokio::test]
+async fn grep_keeps_oversized_line_warning_after_match_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let text = format!("needle\nneedle\n{}\n", "x".repeat(1024 * 1024 + 1));
+    std::fs::write(root.join("large.txt"), text).unwrap();
+    let result = builtin("grep")
+        .execute(
+            &ctx,
+            json!({
+                "pattern": "needle", "path": "large.txt", "limit": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["metadata"]["truncated"], true);
+    assert!(
+        result["metadata"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("oversized logical line")
+    );
 }
 
 #[tokio::test]
@@ -821,6 +928,37 @@ async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
 }
 
 #[tokio::test]
+async fn read_preserves_valid_utf8_with_nul_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let text = "before\0after\nsecond";
+    std::fs::write(root.join("nul.txt"), text).unwrap();
+    let read = builtin("read");
+    let full = read
+        .execute(&ctx, json!({"path": "nul.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(full["output"], text);
+    let page = read
+        .execute(
+            &ctx,
+            json!({
+                "path": "nul.txt", "offset": 1, "limit": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        page["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("before\0after\n\n")
+    );
+    assert_eq!(page["metadata"]["totalLines"], 2);
+}
+
+#[tokio::test]
 async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -842,6 +980,17 @@ async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     assert_eq!(metadata["totalEntries"], 1000);
     assert_eq!(metadata["entries"], json!(["entry-0997", "entry-0998/"]));
     assert_eq!(metadata["nextOffset"], 1000);
+
+    let early = builtin("read")
+        .execute(&ctx, json!({"path": ".", "offset": 3, "limit": 2}))
+        .await
+        .unwrap();
+    assert_eq!(early["metadata"]["totalEntries"], 1000);
+    assert_eq!(
+        early["metadata"]["entries"],
+        json!(["entry-0002", "entry-0003"])
+    );
+    assert_eq!(early["metadata"]["nextOffset"], 5);
 }
 
 #[cfg(unix)]

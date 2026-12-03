@@ -46,8 +46,16 @@ describe("parseClaudeHooks", () => {
         PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "true" }] }],
       },
     })
-    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "tool.execute.before" }])
+    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "tool.execute.before", matcher: "Read|read" }])
     expect(hooks.groups["tool.execute.before"]?.[0]?.matcher).toBe("Read")
+  })
+
+  test("keeps wildcard tool guards registered for every tool", () => {
+    const hooks = parseClaudeHooks({ PreToolUse: [
+      { matcher: "Read", hooks: [{ type: "command", command: "true" }] },
+      { matcher: "*", hooks: [{ type: "command", command: "true" }] },
+    ] })
+    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "tool.execute.before" }])
   })
 
   test("maps manifest-declared hook_aliases to generic bundle hook points", () => {

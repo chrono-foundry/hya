@@ -44,14 +44,24 @@ pub struct ToolResultBatch {
 pub trait SessionStoreExt {
     /// Commit all results in one transaction, optionally fenced by the actor claim.
     /// Each result's events are followed by its staged events on their own sessions.
-    /// Fenced and staged results wait for SQLite commit. Others use the normal
-    /// append queue acknowledgment policy.
+    /// Fenced, staged, and audited results wait for SQLite commit. Others use
+    /// the normal append queue acknowledgment policy.
     async fn commit_tool_results(
         &self,
         claim: Option<&ActorClaim>,
         session: SessionId,
         results: Vec<ToolResultBatch>,
     ) -> Result<Vec<Envelope>, CoreError>;
+
+    /// Own the queue submission and its acknowledgment callback together.
+    /// The task continues through publication if its caller is dropped.
+    async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        results: Vec<ToolResultBatch>,
+        publish: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
+    ) -> Result<(), CoreError>;
 
     /// Append events and wait for SQLite commit under an optional actor claim.
     async fn commit_durable(
@@ -83,7 +93,24 @@ impl SessionStoreExt for SessionStore {
         session: SessionId,
         results: Vec<ToolResultBatch>,
     ) -> Result<Vec<Envelope>, CoreError> {
-        let durable = claim.is_some() || results.iter().any(|result| !result.staged.is_empty());
+        let durable = claim.is_some()
+            || results.iter().any(|result| {
+                !result.staged.is_empty()
+                    || result.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::PermissionBatchDecided { .. }
+                                | Event::ToolResult {
+                                    authorization: Some(_),
+                                    ..
+                                }
+                                | Event::ToolError {
+                                    authorization: Some(_),
+                                    ..
+                                }
+                        )
+                    })
+            });
         let (blobs, events) = tool_result_events(claim, session, results)?;
         if durable {
             append_durably(self, claim, session, blobs, events).await
@@ -92,6 +119,28 @@ impl SessionStoreExt for SessionStore {
                 .append_events_batch_with_blobs(session, blobs, events)
                 .await?)
         }
+    }
+
+    async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        results: Vec<ToolResultBatch>,
+        publish: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
+    ) -> Result<(), CoreError> {
+        let store = self.clone();
+        let claim = claim.copied();
+        tokio::spawn(async move {
+            let envelopes = store
+                .commit_tool_results(claim.as_ref(), session, results)
+                .await?;
+            publish(envelopes).await;
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            hya_tool::ToolError::Other(format!("tool result publication task failed: {error}"))
+        })?
     }
 
     async fn commit_durable(
@@ -181,15 +230,15 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
         .await?)
 }
 
-pub(crate) async fn commit_staged_tool_result<F: Future<Output = ()> + Send + 'static>(
+pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + 'static>(
     store: &SessionStore,
     claim: Option<&ActorClaim>,
     session: SessionId,
-    result: ToolResultBatch,
+    results: Vec<ToolResultBatch>,
     cancel: &CancellationToken,
     on_commit: impl FnOnce(Vec<Envelope>) -> F,
 ) -> Result<(), CoreError> {
-    let (blobs, events) = tool_result_events(claim, session, vec![result])?;
+    let (blobs, events) = tool_result_events(claim, session, results)?;
     let (tx, envelopes) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(CoreError::Cancelled),

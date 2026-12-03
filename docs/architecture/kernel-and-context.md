@@ -100,10 +100,12 @@ retain the chains they use through dispatch.
 
 ---
 
-A tool may override `hya_tool::Tool::ends_turn(&self) -> bool` to end the turn
-after the calls in its current round finish. For example, a tool that submits
-a deliverable returns `true` from `ends_turn` and `Ok(output)` on successful
-submission. When a deadline notice addresses an agent with an offered
+A tool may override `hya_tool::Tool::ends_turn(&self) -> bool` to make
+its call a barrier in the current step. The engine drains earlier calls
+before dispatching it. If the tool succeeds, the kernel stops the step and
+the engine closes the later, unstarted calls. For example, a deliverable
+submission tool returns `true` from `ends_turn` and `Ok(output)` on
+successful submission. When a deadline notice addresses an agent with an offered
 turn-ending tool, it names the tool the model can call to deliver its result.
 
 ## 2a. The Seven Standard Kernel Tools (`hya_core::kernel::tools`)
@@ -164,15 +166,18 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 `bash` captures stdout and stderr in one file per call. Normal completion
 follows the shell leader on all supported Unix platforms. As soon as it
 exits, the tool returns its numeric `exit_code`, including when a
-background job started with `&` is still running. For example,
-`{"command":"cd /app && nohup server >server.log 2>&1 &"}` leaves the job
-running after the shell and the run exit. Redirect both streams to keep
-the job's output in its own log.
+background job started with `&` is still running. Redirect both streams
+to keep the job's output in its own log. When the engine supplies a
+workspace reservation, the supervisor holds it until the process group
+exits, even if the shell leader has already returned its result. The
+reservation covers the Project roots and the command's working directory.
 
 A shell still running at the per-call wait limit can yield with
 `exit_code: null`, a `still_running` string, and
-`metadata.{pgid,outputPath,exitPath}`. Run shutdown stops yielded groups
-still under supervision and waits for the exit file, which contains the
+`metadata.{pgid,outputPath,exitPath}`. Yielding releases the workspace
+reservation when the foreground snapshot and receipt publish. Follow-up
+Bash calls can inspect the output or stop the group. Run shutdown stops groups
+still under supervision, and yielded jobs record an exit file containing the
 shell's JSON exit code or `137` after a forced stop. Cancellation and a hard
 budget stop also kill the original process group, including its child
 processes and worker threads. A descendant that moves to another process

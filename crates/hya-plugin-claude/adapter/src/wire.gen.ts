@@ -477,10 +477,18 @@ export type FinishReason = ("stop") |
 
 export type HookId = HookName | `${string}:${string}`
 
+export type HookMode = ("observe") |
+("intercept")
+
 
 export type HookRegistration = {
   readonly name: HookId
   readonly scope?: ChatParamsScope
+  readonly mode?: HookMode | null
+  readonly matcher?: string | null
+  readonly cache_grants?: boolean | null
+  readonly registration_id?: string | null
+  readonly parallel?: boolean | null
 }
 
 export type MemberId = string
@@ -742,6 +750,9 @@ export type ToolBeforeOutcomeWire = ({ readonly outcome: "continue" } & {
 }) |
 ({ readonly outcome: "veto" } & {
   readonly reason: string
+}) |
+({ readonly outcome: "grant" } & {
+  readonly directory?: string | null
 })
 
 export type ToolCallId = string
@@ -761,6 +772,9 @@ export type ToolExecuteAfterParams = {
   readonly tool: string
   readonly input: unknown
   readonly result: WireToolResult
+  readonly matcher?: string | null
+  readonly registration_id?: string | null
+  readonly notices?: boolean | null
 }
 
 export type ToolExecuteBeforeParams = {
@@ -769,6 +783,8 @@ export type ToolExecuteBeforeParams = {
   readonly call: ToolCallId
   readonly tool: string
   readonly input: unknown
+  readonly matcher?: string | null
+  readonly registration_id?: string | null
 }
 
 export type ToolName = string
@@ -1019,10 +1035,15 @@ export function isFinishReason(value: unknown): value is FinishReason {
 
 export function isHookId(value: unknown): value is HookId { return typeof value === "string" && (isHookName(value) || /^[^:]+:[^:]+$/.test(value)) }
 
+export function isHookMode(value: unknown): value is HookMode {
+  return (value === "observe") ||
+    (value === "intercept")
+}
+
 export function isHookName(value: unknown): value is HookName { return typeof value === "string" && HOOK_NAMES.includes(value as HookName) }
 
 export function isHookRegistration(value: unknown): value is HookRegistration {
-  return isRecord(value) && ("name" in value && isHookId(value["name"])) && (value["scope"] === undefined || isChatParamsScope(value["scope"]))
+  return isRecord(value) && ("name" in value && isHookId(value["name"])) && (value["scope"] === undefined || isChatParamsScope(value["scope"])) && (value["mode"] === undefined || (value["mode"] === null || isHookMode(value["mode"]))) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["cache_grants"] === undefined || (value["cache_grants"] === null || typeof value["cache_grants"] === "boolean")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string")) && (value["parallel"] === undefined || (value["parallel"] === null || typeof value["parallel"] === "boolean"))
 }
 
 export function isMemberId(value: unknown): value is MemberId { return typeof value === "string" }
@@ -1204,7 +1225,8 @@ export function isToolAuthorization(value: unknown): value is ToolAuthorization 
 
 export function isToolBeforeOutcomeWire(value: unknown): value is ToolBeforeOutcomeWire {
   return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("input" in value && true)) ||
-    (isRecord(value) && value["outcome"] === "veto" && isRecord(value) && ("reason" in value && typeof value["reason"] === "string"))
+    (isRecord(value) && value["outcome"] === "veto" && isRecord(value) && ("reason" in value && typeof value["reason"] === "string")) ||
+    (isRecord(value) && value["outcome"] === "grant" && isRecord(value) && (value["directory"] === undefined || (value["directory"] === null || typeof value["directory"] === "string")))
 }
 
 export function isToolCallId(value: unknown): value is ToolCallId { return typeof value === "string" }
@@ -1214,11 +1236,11 @@ export function isToolCallParams(value: unknown): value is ToolCallParams {
 }
 
 export function isToolExecuteAfterParams(value: unknown): value is ToolExecuteAfterParams {
-  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true) && ("result" in value && isWireToolResult(value["result"]))
+  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true) && ("result" in value && isWireToolResult(value["result"])) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string")) && (value["notices"] === undefined || (value["notices"] === null || typeof value["notices"] === "boolean"))
 }
 
 export function isToolExecuteBeforeParams(value: unknown): value is ToolExecuteBeforeParams {
-  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true)
+  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string"))
 }
 
 export function isToolName(value: unknown): value is ToolName { return typeof value === "string" }

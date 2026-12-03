@@ -323,6 +323,18 @@ impl StreamGovernor {
         }
     }
 
+    pub(super) fn step_tool_capacity(&self, depth: u32, hashline: bool) -> usize {
+        let state = self.state();
+        let mut capacity = state
+            .policy
+            .session_tools
+            .min(state.policy.depths[depth as usize].tools);
+        if hashline {
+            capacity = capacity.min(HASHLINE_SESSION_READERS);
+        }
+        capacity as usize
+    }
+
     pub(super) fn leaf(
         self: &Arc<Self>,
         tool: &ResolvedTool,
@@ -336,7 +348,7 @@ impl StreamGovernor {
             .map(Some)
     }
 
-    fn orchestrates(tool: &ResolvedTool) -> bool {
+    pub(super) fn orchestrates(tool: &ResolvedTool) -> bool {
         !tool.is_hashline_reader()
             && (tool.permission == ToolPermission::Task
                 || matches!(tool.tool.name(), "wait" | "workflow" | "code-mode__run"))

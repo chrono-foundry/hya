@@ -446,10 +446,10 @@ async fn a_partial_page_or_a_turn_ending_call_withholds_notices_until_the_round_
         .unwrap();
     // Round 1: a partial page, then the rest of its round; round 2: a
     // withholding final page, then an ordinary call; round 3: a turn-ending
-    // call, then the rest of its round.
+    // call, which stops the later call before its after-hook.
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![false, false, false, true, false, false]
+        vec![false, false, false, true, false]
     );
 }
 
@@ -694,8 +694,19 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
     let (session, agent) = root_session(&engine, "test-agent").await;
     let approvals = async {
         let edit = asks.recv().await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), [before, vetoed]);
-        assert_eq!(*effect_inputs.lock().unwrap(), [json!({"path": path})]);
+        assert_eq!(*seen.lock().unwrap(), [before.clone(), vetoed.clone()]);
+        {
+            let classified = effect_inputs.lock().unwrap();
+            // Before-hook waves classify proposed inputs. Only the rewritten,
+            // non-vetoed call is classified again for execution and approval.
+            assert_eq!(&classified[..2], [before, vetoed]);
+            assert!(!classified[2..].is_empty());
+            assert!(
+                classified[2..]
+                    .iter()
+                    .all(|input| *input == json!({"path": path}))
+            );
+        }
         assert_eq!(edit.action, Action::Edit);
         assert_eq!(edit.resource, Resource::Path(path.clone()));
         let id = edit.call_id;
@@ -791,10 +802,32 @@ async fn permission_fixture(
     AgentSpec,
     tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
 ) {
+    permission_fixture_on(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        workdir,
+        tools,
+        calls,
+        spec,
+    )
+    .await
+}
+
+async fn permission_fixture_on(
+    store: hya_store::SessionStore,
+    workdir: &std::path::Path,
+    tools: hya_tool::ToolRegistry,
+    calls: Vec<FakeStep>,
+    spec: hya_tool::PermissionRuleSpec,
+) -> (
+    SessionEngine,
+    hya_proto::SessionId,
+    AgentSpec,
+    tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
+) {
     let provider = FakeProvider::scripted_turns(vec![calls, vec![FakeStep::Text("done".into())]]);
     let (plane, asks) = PermissionPlane::new(PermissionRules::default());
     let engine = SessionEngine::new(
-        hya_store::SessionStore::connect_memory().await.unwrap(),
+        store,
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         crate::test_support::runtime(tools),
         plane.with_policy(hya_tool::PermissionPolicy::compile(spec).unwrap()),
@@ -1300,4 +1333,1328 @@ async fn direct_allow_always_reply_releases_the_call_without_reparking() {
             .iter()
             .any(|entry| matches!(entry.event, Event::ToolResult { .. }))
     );
+}
+
+#[derive(Default)]
+struct Concurrency {
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+struct ConcurrentTool {
+    inner: Arc<dyn Tool>,
+    counters: Arc<Concurrency>,
+    rendezvous: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl Tool for ConcurrentTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> ToolSchema {
+        self.inner.schema()
+    }
+
+    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let active = self.counters.active.fetch_add(1, Relaxed) + 1;
+        self.counters.peak.fetch_max(active, Relaxed);
+        self.rendezvous.wait().await;
+        let result = self.inner.execute(ctx, input).await;
+        self.counters.active.fetch_sub(1, Relaxed);
+        result
+    }
+}
+
+fn counted_tool(name: &str, capacity: usize) -> (hya_tool::ToolRegistry, Arc<Concurrency>) {
+    let resolved = hya_core::kernel::tools::standard_registry()
+        .resolve(name)
+        .unwrap();
+    let counters = Arc::new(Concurrency::default());
+    let inner = Arc::new(ConcurrentTool {
+        inner: resolved.tool.clone(),
+        counters: counters.clone(),
+        rendezvous: Arc::new(tokio::sync::Barrier::new(capacity)),
+    });
+    let effects = resolved.clone();
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register_resolved(
+            hya_tool::ResolvedTool::new(inner, resolved.permission).with_effects(Arc::new(
+                move |input, workdir| effects.call_effects(input, workdir),
+            )),
+            &[],
+            None,
+        )
+        .unwrap();
+    (tools, counters)
+}
+
+fn cap(engine: &SessionEngine, capacity: u32) {
+    engine
+        .configure_stream_governor(crate::engine::StreamGovernorPolicy {
+            session_tools: capacity,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+struct ToolHookPoints;
+
+#[async_trait]
+impl NativeHook for ToolHookPoints {
+    fn id(&self) -> &str {
+        "test-tool-hook-points"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteBefore, HookPoint::ToolExecuteAfter]
+    }
+}
+
+#[tokio::test]
+async fn parallel_wave_overlaps_before_and_after_interceptors() {
+    use crate::hooks::{
+        BeforeHookOutcome, HookChain, HookEntry, HookMatcher, HookMode, HostHook, HostToolHook,
+        NativeToolBeforeInput, NativeToolResult,
+    };
+    use tokio::sync::Barrier;
+
+    struct Rendezvous {
+        before: Barrier,
+        after: Barrier,
+    }
+
+    #[async_trait]
+    impl HostHook for Rendezvous {
+        fn id(&self) -> &str {
+            "rendezvous"
+        }
+
+        async fn before(
+            &self,
+            _: Arc<NativeToolBeforeInput>,
+        ) -> Result<BeforeHookOutcome, HostError> {
+            self.before.wait().await;
+            Ok(BeforeHookOutcome::Continue)
+        }
+
+        async fn after(
+            &self,
+            _: Arc<NativeToolAfterInput>,
+        ) -> Result<Option<NativeToolResult>, HostError> {
+            self.after.wait().await;
+            Ok(None)
+        }
+    }
+
+    let temp = TestDir::new();
+    for path in ["a", "b"] {
+        std::fs::write(temp.path().join(path), path).unwrap();
+    }
+    let (tools, _) = counted_tool("read", 2);
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        ["a", "b"]
+            .map(|path| model_call("read", json!({"path": path})))
+            .into(),
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let callback = Arc::new(Rendezvous {
+        before: Barrier::new(2),
+        after: Barrier::new(2),
+    });
+    let registrations = ToolHookPoints
+        .hook_points()
+        .iter()
+        .map(|&point| {
+            HostToolHook::new(
+                point,
+                HookMatcher::parse("r* && effect == read_only", false).unwrap(),
+                HookMode::Intercept,
+                callback.clone(),
+            )
+        })
+        .collect();
+    let engine = engine.with_hook_chain(HookChain::new(vec![
+        HookEntry::new(Arc::new(ToolHookPoints)).with_tool_hooks(registrations),
+    ]));
+    cap(&engine, 2);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(engine.stream_governor_metrics()[0].tools.admitted, 2);
+}
+
+#[derive(Default)]
+struct AllowReadScope(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl crate::hooks::HostHook for AllowReadScope {
+    fn id(&self) -> &str {
+        "allow-read-scope"
+    }
+
+    async fn before(
+        &self,
+        _: Arc<crate::hooks::NativeToolBeforeInput>,
+    ) -> Result<crate::hooks::BeforeHookOutcome, HostError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Ok(crate::hooks::BeforeHookOutcome::Grant {
+            directory: Some(".".into()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_order() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const CALLS: usize = 2560;
+    const CAPACITY: usize = 8;
+    let temp = TestDir::new();
+    let (tools, concurrency) = counted_tool("read", CAPACITY);
+    let calls = (0..CALLS)
+        .map(|index| {
+            let path = format!("file-{index}");
+            std::fs::write(temp.path().join(&path), index.to_string()).unwrap();
+            model_call("read", json!({"path": path}))
+        })
+        .collect();
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        calls,
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    use crate::hooks::{HookChain, HookEntry, HookMatcher, HookMode, HostToolHook};
+    let grant = Arc::new(AllowReadScope::default());
+    let registered = HostToolHook::new(
+        HookPoint::ToolExecuteBefore,
+        HookMatcher::parse("read", false).unwrap(),
+        HookMode::Intercept,
+        grant.clone(),
+    )
+    .caching_grants();
+    let engine = engine.with_hook_chain(HookChain::new(vec![
+        HookEntry::new(Arc::new(ToolHookPoints)).with_tool_hooks(Arc::from([registered])),
+    ]));
+    cap(&engine, CAPACITY as u32);
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let elapsed = started.elapsed();
+    let peak = concurrency.peak.load(Relaxed);
+    let replay = engine.replay(session).await.unwrap();
+    let requested: Vec<_> = replay
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolCallRequested { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    let projection = engine
+        .store()
+        .read_projection_shared(session)
+        .await
+        .unwrap();
+    let projected: Vec<_> = projection
+        .session
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            hya_proto::PartProjection::Tool {
+                call,
+                state: hya_proto::ToolPartState::Completed { .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested.len(), CALLS);
+    assert_eq!(projected, requested);
+    assert_eq!(peak, CAPACITY);
+    assert_eq!(
+        engine.stream_governor_metrics()[0].tools.admitted,
+        CALLS as u64
+    );
+    let invocations = grant.0.load(Relaxed);
+    assert_eq!(invocations, 1);
+    eprintln!("{CALLS} matching calls, {invocations} interceptor invocation");
+    eprintln!("{CALLS} filesystem reads in {elapsed:?}, peak in flight {peak}");
+}
+
+#[tokio::test]
+async fn parallel_step_overlaps_disjoint_writes() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let temp = TestDir::new();
+    let (tools, concurrency) = counted_tool("write", 2);
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![
+            model_call("write", json!({"path": "a", "content": "first"})),
+            model_call("write", json!({"path": "b", "content": "second"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let elapsed = started.elapsed();
+    let peak = concurrency.peak.load(Relaxed);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("a")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("b")).unwrap(),
+        "second"
+    );
+    assert_eq!(peak, 2);
+    eprintln!("2 disjoint filesystem writes in {elapsed:?}, peak in flight {peak}");
+}
+
+#[tokio::test]
+async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
+    use hya_proto::ToolPartState;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
+
+    for seed in [17u64, 249, 1091] {
+        let mut reference = None;
+        for capacity in [1, 8] {
+            let temp = TestDir::new();
+            let root = temp.path();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            std::fs::write(root.join("a"), "initial").unwrap();
+            std::fs::write(root.join("dir/b"), "initial").unwrap();
+            std::fs::hard_link(root.join("a"), root.join("hard-a")).unwrap();
+            symlink(root.join("dir/b"), root.join("alias-b")).unwrap();
+            let paths = ["a", "hard-a", "dir/b", "alias-b", "new/child"];
+            let mut random = seed;
+            let calls = (0..72)
+                .map(|index| {
+                    random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let path = paths[((random >> 32) as usize) % paths.len()];
+                    match index % 9 {
+                        0 => model_call("read", json!({"path": "dir"})),
+                        1 => model_call("grep", json!({"pattern": "value", "path": "."})),
+                        2..=4 => model_call("read", json!({"path": path})),
+                        _ => model_call(
+                            "write",
+                            json!({"path": path, "content": format!("value-{index}")}),
+                        ),
+                    }
+                })
+                .collect();
+            let (engine, session, agent, mut asks) = permission_fixture(
+                root,
+                hya_core::kernel::tools::standard_registry(),
+                calls,
+                hya_tool::PermissionRuleSpec {
+                    allow: vec!["Read(*)".into(), "Edit(*)".into(), "Write(*)".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+            cap(&engine, capacity);
+            engine
+                .admit_user_prompt(session, "go".into())
+                .await
+                .unwrap();
+            let mut turn =
+                std::pin::pin!(engine.run_turn(session, &agent, CancellationToken::new()));
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::select! {
+                    result = &mut turn => result.unwrap(),
+                    Some(ask) = asks.recv() => panic!("unexpected permission ask: {:?}", ask.action),
+                }
+            }).await.unwrap();
+            let projection = engine
+                .store()
+                .read_projection_shared(session)
+                .await
+                .unwrap();
+            let outputs: Vec<_> = projection
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .filter_map(|part| match part {
+                    hya_proto::PartProjection::Tool { state, .. } => Some(match state {
+                        ToolPartState::Completed { output, .. } => {
+                            output.to_string().replace(root.to_str().unwrap(), "<root>")
+                        }
+                        ToolPartState::Error { message, .. } => message.clone(),
+                        _ => panic!("tool did not reach a terminal state: {state:?}"),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            let mut history = BTreeMap::<_, Vec<_>>::new();
+            for record in projection
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.file_changes)
+            {
+                history
+                    .entry(
+                        std::path::Path::new(&record.path)
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_path_buf(),
+                    )
+                    .or_default()
+                    .push(record.before.clone());
+            }
+            let read_files = || paths.map(|path| std::fs::read(root.join(path)).ok());
+            let final_files = read_files();
+            engine
+                .revert_session(session, crate::engine::RevertTarget::LastUserMessage)
+                .await
+                .unwrap();
+            let reverted = read_files();
+            engine.unrevert_session(session).await.unwrap();
+            let unreverted = read_files();
+            let result = (outputs, history, final_files, reverted, unreverted);
+            if let Some(expected) = &reference {
+                assert_eq!(&result, expected, "seed {seed}");
+            } else {
+                reference = Some(result);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_step_failure_is_local_and_successful_end_tool_halts_later_calls() {
+    struct EndingTool;
+
+    #[async_trait]
+    impl Tool for EndingTool {
+        fn name(&self) -> &str {
+            "finish"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new(self.name()),
+                ..ProbeTool.schema()
+            }
+        }
+        fn ends_turn(&self) -> bool {
+            true
+        }
+        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            ProbeTool.execute(ctx, input).await
+        }
+    }
+    use hya_tool::ToolPermission;
+    let temp = TestDir::new();
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register_with_permission(Arc::new(ProbeTool), ToolPermission::ReadOnly)
+        .unwrap();
+    tools
+        .register_with_permission(Arc::new(EndingTool), ToolPermission::ReadOnly)
+        .unwrap();
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![
+            model_call("probe", json!({"fail": true})),
+            model_call("probe", json!({})),
+            model_call("finish", json!({})),
+            model_call("probe", json!({})),
+            model_call(
+                "todo",
+                json!({"op": "add", "items": [{"content": "unstarted"}]}),
+            ),
+        ],
+        Default::default(),
+    )
+    .await;
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = engine.replay(session).await.unwrap();
+    let requested: Vec<_> = events
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolCallRequested { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    let successful: Vec<_> = events
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolResult { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested.len(), 5);
+    assert_eq!(successful, requested[1..3]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| matches!(&entry.event, Event::ToolError { .. }))
+            .count(),
+        3
+    );
+    assert!(
+        events
+            .iter()
+            .all(|entry| !matches!(&entry.event, Event::TodosUpdated { .. }))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_calls() {
+    use std::time::Duration;
+
+    let temp = TestDir::new();
+    let db = temp.path().join("turn.db");
+    let store = hya_store::SessionStore::connect(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let (engine, session, agent, mut asks) = permission_fixture_on(
+        store,
+        temp.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![
+            model_call(
+                "bash",
+                json!({"command": "sleep 60 & child=$!; echo $$ $child > pid; wait $child"}),
+            ),
+            model_call("write", json!({"path": "unstarted", "content": "wrong"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Bash(*)".into(), "Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let turn = engine.run_turn(session, &agent, cancel.clone());
+    let pid = async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(temp.path().join("pid")).await {
+                let pids: Vec<_> = text
+                    .split_whitespace()
+                    .flat_map(str::parse::<u32>)
+                    .collect();
+                if let [shell, child] = pids.as_slice() {
+                    cancel.cancel();
+                    break (*shell, *child);
+                }
+            }
+            tokio::select! {
+                Some(ask) = asks.recv() => {
+                    ask.reply.send(hya_tool::Decision::AllowOnce).unwrap();
+                }
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    };
+    let (outcome, pid) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(turn, pid) })
+            .await
+            .unwrap();
+    assert_eq!(outcome.unwrap(), hya_proto::FinishReason::Cancelled);
+    let (shell, child) = pid;
+    assert!(!std::path::Path::new(&format!("/proc/{shell}")).exists());
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) {
+        assert!(stat.rsplit_once(") ").unwrap().1.starts_with('Z'), "{stat}");
+    }
+    assert!(!temp.path().join("unstarted").exists());
+    drop(engine);
+    let reopened = hya_store::SessionStore::connect_read_only(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let events = reopened.replay(session).await.unwrap();
+    let requests: Vec<_> = events
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolCallRequested { call, .. } => Some(call),
+            _ => None,
+        })
+        .collect();
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolError { call, .. } => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests, errors);
+}
+
+#[tokio::test]
+#[ignore = "file-backed timing probe; run separately in release mode"]
+async fn parallel_step_2560_noop_latency_and_commits() {
+    use super::super::super::roots::SessionWorkspace;
+    use super::{ToolState, TurnToolGate};
+    use crate::kernel::ToolCall;
+    use hya_proto::{MessageId, PartId, ToolCallId};
+
+    use hya_proto::bench::phase;
+    const CALLS: usize = 2560;
+    phase::set_enabled(true);
+    for run in 0..3 {
+        for capacity in [1, 8] {
+            let temp = TestDir::new();
+            let tools = hya_tool::ToolRegistry::default();
+            tools
+                .register_with_permission(Arc::new(ProbeTool), hya_tool::ToolPermission::ReadOnly)
+                .unwrap();
+            let store =
+                hya_store::SessionStore::connect(temp.path().join("turn.db").to_str().unwrap())
+                    .await
+                    .unwrap();
+            let engine = SessionEngine::new(
+                store,
+                Arc::new(ProviderRouter::new()),
+                crate::test_support::runtime(tools),
+                PermissionPlane::new(PermissionRules::default()).0,
+                EventBus::default(),
+            );
+            cap(&engine, capacity);
+            let (session, mut agent) = root_session(&engine, "hya-main").await;
+            agent.workdir = temp.path().to_path_buf();
+            let binding = engine.runtime.bind_turn(&agent.workdir).unwrap();
+            let policy = engine
+                .agent_resource_policy_for_binding(&binding, agent.name.as_str())
+                .unwrap();
+            let resources = binding.compile_agent_resources(&policy).unwrap();
+            let message = MessageId::new();
+            let calls: Vec<_> = (0..CALLS)
+                .map(|_| ToolCall {
+                    part: PartId::new(),
+                    call: ToolCallId::new(),
+                    name: "probe".into(),
+                    input: json!({}),
+                })
+                .collect();
+            let requests = calls
+                .iter()
+                .map(|call| Event::ToolCallRequested {
+                    session,
+                    message,
+                    part: call.part,
+                    call: call.call,
+                    name: ToolName::new("probe"),
+                    input: call.input.clone(),
+                    provider_data: None,
+                })
+                .collect();
+            engine
+                .emit_batch_for_actor(None, session, requests)
+                .await
+                .unwrap();
+            let groups = || engine.store().write_queue_metrics().unwrap().writer_groups;
+            let before = groups();
+            let emit_count = || phase::snapshot()[phase::EMIT_RESULT].0;
+            let emits_before = emit_count();
+            let started = std::time::Instant::now();
+            TurnToolGate {
+                engine: &engine,
+                session,
+                message,
+                binding: &binding,
+                resources: &resources,
+                agents: &Arc::from([]),
+                agent: &agent,
+                external_dirs: &[],
+                workspace: &SessionWorkspace {
+                    roots: vec![agent.workdir.clone()],
+                    grant_scope: hya_tool::GrantScope::Session(session),
+                },
+                actor_claim: None,
+                guidance: &None,
+                cancel: &CancellationToken::new(),
+                state: &mut ToolState::default(),
+                nested_engine: &mut None,
+                parent_session: None,
+                offered: &resources.tool_schemas(),
+                depth: 0,
+                own_call: false,
+            }
+            .execute_step(calls, Vec::new(), true)
+            .await
+            .unwrap();
+            let elapsed = started.elapsed();
+            let commits = groups() - before;
+            let batches = emit_count() - emits_before;
+            assert_eq!(
+                engine
+                    .replay(session)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+                    .count(),
+                CALLS
+            );
+            assert_eq!(batches, (CALLS as u64).div_ceil(u64::from(capacity)));
+            eprintln!(
+                "run {}: cap {capacity}, {elapsed:?}, {batches} result batches, {commits} total writer groups",
+                run + 1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn yielded_bash_allows_followup_tail_and_kill_in_its_workspace() {
+    use std::time::Duration;
+
+    let temp = TestDir::new();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        temp.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![
+            model_call(
+                "bash",
+                json!({
+                    "command": "echo $$ > pgid; echo ready > output; exec sleep 60",
+                    "timeout": 1
+                }),
+            ),
+            model_call(
+                "bash",
+                json!({
+                    "command": "tail -n 1 output; kill -- -$(cat pgid)"
+                }),
+            ),
+        ],
+        Default::default(),
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let _cleanup = cancel.clone().drop_guard();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let turn = engine.run_turn(session, &agent, cancel);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => { result.unwrap(); break; }
+                Some(ask) = asks.recv() => { ask.reply.send(hya_tool::Decision::AllowOnce).unwrap(); }
+            }
+        }
+    }).await.unwrap();
+
+    let log = engine.replay(session).await.unwrap();
+    let outputs: Vec<_> = log
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["metadata"]["stillRunning"], true);
+    assert_eq!(outputs[1]["exit_code"], 0);
+    assert!(outputs[1]["output"].as_str().unwrap().contains("ready"));
+    let exit = outputs[0]["metadata"]["exitPath"].as_str().unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(value) = tokio::fs::read_to_string(exit).await {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit.trim(), "143");
+}
+
+#[tokio::test]
+async fn parallel_step_runs_independent_read_before_approval_and_updates_parts_in_place() {
+    use hya_proto::PartProjection;
+
+    let temp = TestDir::new();
+    std::fs::write(temp.path().join("target"), "old").unwrap();
+    std::fs::write(temp.path().join("independent"), "independent").unwrap();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        temp.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![
+            model_call("write", json!({"path": "target", "content": "updated"})),
+            model_call("read", json!({"path": "target"})),
+            model_call("read", json!({"path": "independent"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut live = engine.bus().subscribe();
+    let client = async {
+        let ask = asks.recv().await.unwrap();
+        loop {
+            if let Event::ToolResult { output, .. } = &live.recv().await.unwrap().event {
+                assert_eq!(output["output"], "independent");
+                break;
+            }
+        }
+        ask.reply.send(hya_tool::Decision::AllowOnce).unwrap();
+    };
+    let (finish, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            client
+        )
+    })
+    .await
+    .unwrap();
+    finish.unwrap();
+
+    let replay = engine.replay(session).await.unwrap();
+    let requests: Vec<_> = replay
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolCallRequested { call, .. } => Some(call),
+            _ => None,
+        })
+        .collect();
+    let results: Vec<_> = replay
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ToolResult { call, output, .. } => Some((*call, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        results.iter().map(|(call, _)| *call).collect::<Vec<_>>(),
+        [requests[2], requests[0], requests[1]]
+    );
+    assert_eq!(results[2].1["output"], "updated");
+    let projection = engine
+        .store()
+        .read_projection_shared(session)
+        .await
+        .unwrap();
+    let parts: Vec<_> = projection
+        .session
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            PartProjection::Tool { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parts, requests);
+}
+
+#[tokio::test]
+async fn cancelled_blocking_write_finishes_before_conflicting_read() {
+    use hya_core::kernel::tools::blocking_mutation;
+    use hya_tool::{
+        ResolvedTool, ToolPermission,
+        effects::{EffectClass, Exclusivity, ToolCallEffects},
+    };
+
+    struct DelayedWrite {
+        entered: Arc<tokio::sync::Notify>,
+        resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl Tool for DelayedWrite {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name().into(),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            let path = ctx.workdir.join("a");
+            let entered = self.entered.clone();
+            let resume = self.resume.lock().unwrap().take().unwrap();
+            blocking_mutation::spawn(move || -> Result<Value, ToolError> {
+                entered.notify_one();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                std::fs::write(path, "updated")?;
+                Ok(json!({}))
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    let temp = TestDir::new();
+    std::fs::write(temp.path().join("a"), "original").unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, resume) = std::sync::mpsc::channel();
+    let tools = hya_tool::ToolRegistry::default();
+    tools
+        .register_resolved(
+            ResolvedTool::new(
+                Arc::new(DelayedWrite {
+                    entered: entered.clone(),
+                    resume: Mutex::new(Some(resume)),
+                }),
+                ToolPermission::ReadOnly,
+            )
+            .with_effects(Arc::new(|_, root| {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(root, Some("a"), false, true)
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+    let (writer, writer_session, writer_agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![model_call(
+            "write",
+            json!({"path": "a", "content": "updated"}),
+        )],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let (reader, reader_session, reader_agent, _) = permission_fixture(
+        temp.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![model_call("read", json!({"path": "a"}))],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let mut writing =
+        std::pin::pin!(writer.run_turn(writer_session, &writer_agent, cancel.clone()));
+    let mut reading =
+        std::pin::pin!(reader.run_turn(reader_session, &reader_agent, CancellationToken::new()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = entered.notified() => {}
+            result = &mut writing => panic!("writer finished before reaching blocking work: {result:?}"),
+        }
+        cancel.cancel();
+        assert!(futures::poll!(&mut writing).is_pending());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut reading).await.is_err());
+        release.send(()).unwrap();
+        let (written, read) = tokio::join!(writing, reading);
+        assert_eq!(written.unwrap(), hya_proto::FinishReason::Cancelled);
+        read.unwrap();
+    }).await.unwrap();
+    let replay = reader.replay(reader_session).await.unwrap();
+    assert!(replay.iter().any(|entry| matches!(&entry.event, Event::ToolResult { output, .. } if output["output"] == "updated")));
+}
+
+#[tokio::test]
+async fn bounded_writer_can_delegate_reads_and_writes_on_its_own_path() {
+    use hya_tool::{ResolvedTool, ToolPermission};
+    struct OuterWrite;
+    #[async_trait]
+    impl Tool for OuterWrite {
+        fn name(&self) -> &str {
+            "outer_write"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name().into(),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            let before = ctx
+                .nested
+                .call("read", json!({"path": input["path"]}))
+                .await?;
+            ctx.nested.call("write", input).await?;
+            Ok(before)
+        }
+    }
+    let temp = TestDir::new();
+    std::fs::write(temp.path().join("a"), "original").unwrap();
+    let tools = hya_core::kernel::tools::standard_registry();
+    let write = tools.resolve("write").unwrap();
+    tools
+        .register_resolved(
+            ResolvedTool::new(Arc::new(OuterWrite), ToolPermission::Tool)
+                .with_effects(Arc::new(move |input, root| write.call_effects(input, root))),
+            &[],
+            None,
+        )
+        .unwrap();
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![model_call(
+            "outer_write",
+            json!({"path": "a", "content": "updated"}),
+        )],
+        hya_tool::PermissionRuleSpec {
+            allow: vec![
+                "Tool(outer_write)".into(),
+                "Read(*)".into(),
+                "Edit(*)".into(),
+                "Write(*)".into(),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("a")).unwrap(),
+        "updated"
+    );
+    assert!(engine.replay(session).await.unwrap().iter().any(|entry| matches!(&entry.event, Event::ToolResult { output, .. } if output["output"] == "original")));
+}
+
+#[tokio::test]
+async fn cross_session_retarget_refreshes_parked_read_before_later_write() {
+    use hya_tool::{
+        ResolvedTool, ToolPermission,
+        effects::{EffectClass, Exclusivity, ToolCallEffects},
+    };
+    use std::os::unix::fs::symlink;
+    struct Retarget {
+        held: Arc<tokio::sync::Notify>,
+        prepared: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl Tool for Retarget {
+        fn name(&self) -> &str {
+            "retarget"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name().into(),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
+            self.held.notify_one();
+            self.prepared.notified().await;
+            std::fs::remove_file(ctx.workdir.join("link"))?;
+            symlink("b", ctx.workdir.join("link"))?;
+            Ok(json!({}))
+        }
+    }
+
+    let temp = TestDir::new();
+    std::fs::write(temp.path().join("a"), "first").unwrap();
+    std::fs::write(temp.path().join("b"), "second").unwrap();
+    symlink("a", temp.path().join("link")).unwrap();
+    let held = Arc::new(tokio::sync::Notify::new());
+    let prepared = Arc::new(tokio::sync::Notify::new());
+    let foreign_tools = hya_tool::ToolRegistry::default();
+    foreign_tools
+        .register_resolved(
+            ResolvedTool::new(
+                Arc::new(Retarget {
+                    held: held.clone(),
+                    prepared: prepared.clone(),
+                }),
+                ToolPermission::ReadOnly,
+            )
+            .with_effects(Arc::new(|_, _| {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Exclusive)
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+    let (foreign, fs, fa, _) = permission_fixture(
+        temp.path(),
+        foreign_tools,
+        vec![model_call("retarget", json!({}))],
+        Default::default(),
+    )
+    .await;
+    let writer_waiting = Arc::new(tokio::sync::Notify::new());
+    let tools = hya_core::kernel::tools::standard_registry();
+    let write = tools.resolve("write").unwrap();
+    tools.remove("write");
+    let classified = std::sync::atomic::AtomicUsize::new(0);
+    let ready = writer_waiting.clone();
+    tools
+        .register_resolved(
+            write.clone().with_effects(Arc::new(move |input, workdir| {
+                // The first classification prepares the step. The second occurs
+                // when the candidate tries to reserve behind the foreign tool.
+                if classified.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                    ready.notify_one();
+                }
+                write.call_effects(input, workdir)
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+    let (engine, session, agent, mut asks) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![
+            model_call("read", json!({"path": "link"})),
+            model_call("write", json!({"path": "b", "content": "updated"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            ask: vec!["Read(*)".into()],
+            allow: vec!["Edit(*)".into(), "Write(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut mutation = std::pin::pin!(foreign.run_turn(fs, &fa, CancellationToken::new()));
+    let mut turn = std::pin::pin!(engine.run_turn(session, &agent, CancellationToken::new()));
+    let mut live = engine.bus().subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = held.notified() => {}
+            result = &mut mutation => panic!("foreign tool ended early: {result:?}"),
+        }
+        let initial = tokio::select! {
+            ask = asks.recv() => ask.unwrap(),
+            result = &mut turn => panic!("read did not park: {result:?}"),
+        };
+        tokio::select! {
+            result = &mut turn => panic!("write did not wait for the foreign reservation: {result:?}"),
+            () = writer_waiting.notified() => {}
+        }
+        prepared.notify_one();
+        mutation.await.unwrap();
+        let completed = async {
+            loop {
+                if matches!(live.recv().await.unwrap().event, Event::ToolResult { .. }) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut turn => panic!("turn ran ahead of approval: {result:?}"),
+            outcome = tokio::time::timeout(std::time::Duration::from_millis(100), completed) => {
+                assert!(outcome.is_err(), "write ran ahead of the parked read");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(temp.path().join("b")).unwrap(), "second");
+        initial.reply.send(hya_tool::Decision::AllowOnce).unwrap();
+        loop {
+            tokio::select! {
+                result = &mut turn => { result.unwrap(); break; }
+                Some(ask) = asks.recv() => { ask.reply.send(hya_tool::Decision::AllowOnce).unwrap(); }
+            }
+        }
+    }).await.unwrap();
+    let outputs: Vec<_> = engine
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["output"], "second");
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("b")).unwrap(),
+        "updated"
+    );
+}
+
+#[tokio::test]
+async fn bash_reservation_does_not_block_an_unrelated_project() {
+    use std::time::Duration;
+
+    let a = TestDir::new();
+    let b = TestDir::new();
+    std::fs::write(b.path().join("target"), "from project b").unwrap();
+    let (first, sa, aa, mut asks_a) = permission_fixture(
+        a.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![model_call(
+            "bash",
+            json!({
+                "command": "touch started; while [ ! -e go ]; do sleep 0.01; done"
+            }),
+        )],
+        Default::default(),
+    )
+    .await;
+    let (second, sb, ab, mut asks_b) = permission_fixture(
+        b.path(),
+        hya_core::kernel::tools::standard_registry(),
+        vec![
+            model_call("read", json!({"path": "target"})),
+            model_call("grep", json!({"path": ".", "pattern": "project b"})),
+            model_call("bash", json!({"command": "echo second"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into(), "Bash(echo *)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let _cleanup = cancel.clone().drop_guard();
+    let other = async {
+        while !a.path().join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let turn = second.run_turn(sb, &ab, CancellationToken::new());
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => { result.unwrap(); break; }
+                Some(ask) = asks_b.recv() => { ask.reply.send(hya_tool::Decision::AllowOnce).unwrap(); }
+            }
+        }
+        let log = second.replay(sb).await.unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+                .count(),
+            3
+        );
+        std::fs::write(a.path().join("go"), "").unwrap();
+    };
+    let turn = first.run_turn(sa, &aa, cancel);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::pin!(turn, other);
+        let mut other_done = false;
+        loop {
+            tokio::select! {
+                result = &mut turn => { result.unwrap(); assert!(other_done); break; }
+                () = &mut other, if !other_done => other_done = true,
+                Some(ask) = asks_a.recv() => { ask.reply.send(hya_tool::Decision::AllowOnce).unwrap(); }
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_parent_nested_reservation_cycle_fails_one_call_and_releases_the_other() {
+    use hya_tool::{
+        ResolvedTool, ToolPermission,
+        effects::{EffectClass, Exclusivity, ToolCallEffects},
+    };
+
+    struct CrossRead(tokio::sync::Barrier);
+    #[async_trait]
+    impl Tool for CrossRead {
+        fn name(&self) -> &str {
+            "cross_read"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name().into(),
+                ..ProbeTool.schema()
+            }
+        }
+        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+            self.0.wait().await;
+            ctx.nested
+                .call("read", json!({"path": input["other"]}))
+                .await
+        }
+    }
+    let temp = TestDir::new();
+    std::fs::write(temp.path().join("a"), "a").unwrap();
+    std::fs::write(temp.path().join("b"), "b").unwrap();
+    let tools = hya_core::kernel::tools::standard_registry();
+    tools
+        .register_resolved(
+            ResolvedTool::new(
+                Arc::new(CrossRead(tokio::sync::Barrier::new(2))),
+                ToolPermission::ReadOnly,
+            )
+            .with_effects(Arc::new(|input, root| {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(root, input["path"].as_str(), false, true)
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+    let (engine, session, agent, _) = permission_fixture(
+        temp.path(),
+        tools,
+        vec![
+            model_call("cross_read", json!({"path": "a", "other": "b"})),
+            model_call("cross_read", json!({"path": "b", "other": "a"})),
+        ],
+        hya_tool::PermissionRuleSpec {
+            allow: vec!["Read(*)".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let log = engine.replay(session).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        1
+    );
+    assert!(log.iter().any(|entry| matches!(&entry.event, Event::ToolError { message_text, .. } if message_text.contains("nested tool would deadlock on workspace reservations"))));
 }

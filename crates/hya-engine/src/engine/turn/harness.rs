@@ -165,6 +165,10 @@ impl SessionEngine {
                     input: user_call.input,
                 })
                 .await;
+            if cancel.is_cancelled() {
+                tool_state.shell_jobs.close();
+                tool_state.shell_jobs.wait().await;
+            }
             let (succeeded, error_text) = match result {
                 Err(CoreError::Cancelled) if cancel.is_cancelled() => (false, None),
                 other => other?,
@@ -342,6 +346,10 @@ impl SessionEngine {
             effort_fallback,
         };
         let outcome = kernel::drive(&scope, &mut harness, cancel).await;
+        if cancel.is_cancelled() {
+            harness.tool_state.shell_jobs.close();
+            harness.tool_state.shell_jobs.wait().await;
+        }
         if harness.rebind.is_some() {
             self.touch_catalog_scope(harness.binding.scope().key());
         }
@@ -629,6 +637,10 @@ impl ToolGate for EngineHarness<'_> {
 
     async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
         self.tool_gate().prepare_step(calls).await
+    }
+
+    fn halt_step(&self) -> bool {
+        self.done()
     }
 
     async fn execute_step(

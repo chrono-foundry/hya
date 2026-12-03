@@ -135,6 +135,11 @@ fn initialize_result_roundtrip() {
             hooks: vec![HookRegistration {
                 scope: Default::default(),
                 name: HookName::Event.into(),
+                mode: None,
+                matcher: None,
+                cache_grants: None,
+                registration_id: None,
+                parallel: None,
             }],
             tools: vec![ToolInfo {
                 effects: None,
@@ -308,6 +313,11 @@ fn hook_registration_contains_only_a_name() {
     let hook = HookRegistration {
         scope: Default::default(),
         name: HookName::ToolExecuteBefore.into(),
+        mode: None,
+        matcher: None,
+        cache_grants: None,
+        registration_id: None,
+        parallel: None,
     };
     assert_eq!(
         serde_json::to_value(&hook).unwrap(),

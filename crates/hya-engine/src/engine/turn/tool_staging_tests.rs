@@ -528,7 +528,13 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
     .unwrap()
     .unwrap();
 
-    assert_eq!(*classified.lock().unwrap(), [json!({"path":"rewritten"})]);
+    let classified = classified.lock().unwrap().clone();
+    assert!(!classified.is_empty());
+    assert!(
+        classified
+            .iter()
+            .all(|input| *input == json!({"path":"rewritten"}))
+    );
     assert_eq!(*executed.lock().unwrap(), [json!({"path":"rewritten"})]);
     let log = engine.replay(session).await.unwrap();
     assert!(log.iter().any(
@@ -765,9 +771,11 @@ impl NativeHook for CommitObserver {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn abort_after_commit_submission_preserves_observer_delivery_and_callback() {
+async fn abort_after_commit_submission_preserves_reservation_and_callback() {
     use crate::engine::host_runtime::StagedEvent;
+    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
     use crate::store_bridge::ToolResultBatch;
+    use hya_tool::effects::{EffectClass, Exclusivity};
 
     let observer = Arc::new(CommitObserver::default());
     let engine = engine(FakeProvider::scripted(vec![]), PermissionRules::default())
@@ -778,6 +786,19 @@ async fn abort_after_commit_submission_preserves_observer_delivery_and_callback(
     let (resume, paused) = std::sync::mpsc::channel();
     let (finished, complete) = tokio::sync::oneshot::channel();
     let cancel = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = || {
+        ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+            .with_path(dir.path(), Some("file"), false, true)
+            .into()
+    };
+    let Reservation::Held(Some(reservation)) = WORKSPACE
+        .reserve(&cancel, footprint, None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("write must reserve its target");
+    };
     let running = tokio::spawn({
         let engine = engine.clone();
         let cancel = cancel.clone();
@@ -806,6 +827,7 @@ async fn abort_after_commit_submission_preserves_observer_delivery_and_callback(
                         })),
                     }],
                     None,
+                    Some(reservation),
                     completion,
                     &cancel,
                 )
@@ -819,11 +841,20 @@ async fn abort_after_commit_submission_preserves_observer_delivery_and_callback(
         .unwrap();
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
+    let mut competing = std::pin::pin!(WORKSPACE.reserve(&cancel, footprint, None, None));
+    assert!(futures::poll!(&mut competing).is_pending());
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), complete)
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), competing)
+            .await
+            .unwrap()
+            .unwrap(),
+        Reservation::Held(Some(_))
+    ));
     engine.flush_event_observers().await;
     assert!(observer.0.load(Ordering::Acquire));
     assert_eq!(
@@ -836,4 +867,150 @@ async fn abort_after_commit_submission_preserves_observer_delivery_and_callback(
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn after_hooks_in_one_parallel_step_see_staged_watermarks_in_result_order() {
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "parallel_probe".into(),
+                input: json!({"label": "first"}),
+            },
+            FakeStep::ToolCall {
+                name: "parallel_probe".into(),
+                input: json!({"label": "second"}),
+            },
+        ],
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let (engine, probe, host) = probe_engine("parallel_probe", provider, None).await;
+    let consumed = Arc::new(AtomicBool::new(false));
+    let engine = engine.with_hooks(Arc::new(WatermarkHook {
+        host,
+        consumed: consumed.clone(),
+    }));
+    let (session, agent) = root_session(&engine, "hya-main").await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(consumed.load(Ordering::Acquire));
+    assert_eq!(probe.callbacks.lock().unwrap().len(), 2);
+    let log = engine.replay(session).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(
+                &entry.event,
+                Event::ToolResult { output, .. } if output["steer"] == "[NEW MAIL] item 1"
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn abort_after_ordinary_queue_submission_preserves_reservation_and_completion() {
+    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
+    use crate::hooks::{HookChain, HookEntry, scope_activation_hooks};
+    use crate::store_bridge::ToolResultBatch;
+    use hya_tool::effects::{EffectClass, Exclusivity};
+    use sqlx::{Connection, Executor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("turn.sqlite");
+    let store = hya_store::SessionStore::connect(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let engine = SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new()),
+        crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+        PermissionPlane::new(PermissionRules::default()).0,
+        EventBus::default(),
+    );
+    let (session, _) = root_session(&engine, "hya-main").await;
+    let mut events = engine.bus().subscribe();
+    let mut other_writer = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(db),
+    )
+    .await
+    .unwrap();
+    other_writer.execute("BEGIN IMMEDIATE").await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let footprint = || {
+        ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+            .with_path(dir.path(), Some("file"), false, true)
+            .into()
+    };
+    let Reservation::Held(Some(reservation)) = WORKSPACE
+        .reserve(&cancel, footprint, None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("write must reserve its target");
+    };
+    let completion = engine.lock_tool_completion(session, &cancel).await.unwrap();
+    let event = Event::Extension {
+        session,
+        bundle: BUNDLE.into(),
+        kind: "ordinary receipt".into(),
+        payload: Value::Null,
+    };
+    let observer = Arc::new(CommitObserver::default());
+    let hooks = Arc::new(HookChain::new(vec![HookEntry::new(observer.clone())]));
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        let cancel = cancel.clone();
+        let event = event.clone();
+        scope_activation_hooks(session, hooks, async move {
+            engine
+                .publish_tool_results(
+                    None,
+                    session,
+                    vec![ToolResultBatch {
+                        blobs: vec![],
+                        events: vec![event],
+                        staged: vec![],
+                    }],
+                    vec![],
+                    vec![],
+                    vec![reservation],
+                    completion,
+                    &cancel,
+                )
+                .await
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.write_queue_metrics().unwrap().depth == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let mut competing = std::pin::pin!(WORKSPACE.reserve(&cancel, footprint, None, None));
+    let mut completing = std::pin::pin!(engine.lock_tool_completion(session, &cancel));
+    assert!(futures::poll!(&mut competing).is_pending());
+    assert!(futures::poll!(&mut completing).is_pending());
+    other_writer.execute("COMMIT").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await.unwrap().event, event);
+        assert!(matches!(
+            competing.await.unwrap(),
+            Reservation::Held(Some(_))
+        ));
+        drop(completing.await.unwrap());
+    })
+    .await
+    .unwrap();
+    engine.flush_event_observers().await;
+    assert!(observer.0.load(Ordering::Acquire));
 }

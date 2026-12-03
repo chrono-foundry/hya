@@ -2,10 +2,11 @@
 
 use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use hya_proto::{MessageId, SessionId, ToolCallId};
-use hya_tool::ToolError;
+use hya_tool::{ToolError, effects::EffectClass};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
@@ -14,7 +15,7 @@ use super::SessionEngine;
 use super::host_runtime::{ACTIVE_STAGED_CALL_KEY, StagedCallKey, StagedEvent, StagedEvents};
 use crate::hooks::{
     HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeToolResult,
+    NativeToolResult, TurnHookGrants,
 };
 
 impl SessionEngine {
@@ -104,6 +105,7 @@ pub(super) struct ToolHookContext<'a> {
     pub(super) message: MessageId,
     pub(super) call: ToolCallId,
     pub(super) tool: &'a str,
+    pub(super) effect: Option<EffectClass>,
 }
 
 impl ToolHookContext<'_> {
@@ -111,15 +113,22 @@ impl ToolHookContext<'_> {
         &self,
         hooks: &HookChain,
         input: Value,
+        grants: &TurnHookGrants,
+        workdir: &Path,
     ) -> Result<Value, String> {
         match hooks
-            .tool_execute_before(NativeToolBeforeInput {
-                session: self.session,
-                message: self.message,
-                call: self.call,
-                tool: self.tool.to_owned(),
-                input,
-            })
+            .dispatch_tool_before(
+                NativeToolBeforeInput {
+                    session: self.session,
+                    message: self.message,
+                    call: self.call,
+                    tool: self.tool.to_owned(),
+                    input,
+                },
+                self.effect,
+                grants,
+                workdir,
+            )
             .await
         {
             NativeToolBeforeOutcome::Continue { input } => Ok(input),
@@ -132,7 +141,7 @@ impl ToolHookContext<'_> {
     pub(super) async fn apply_tool_execute_after_hooks(
         &self,
         hooks: &HookChain,
-        staged: &StagedEventsGuard<'_>,
+        staged: Option<&StagedEventsGuard<'_>>,
         input: Value,
         result: &Result<Value, ToolError>,
         time_ms: u64,
@@ -151,25 +160,32 @@ impl ToolHookContext<'_> {
                 message: error.to_string(),
             },
         };
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return None,
-            next = staged.scope(hooks.tool_execute_after(NativeToolAfterInput {
+        let dispatch = hooks.dispatch_tool_after(
+            NativeToolAfterInput {
                 session: self.session,
                 message: self.message,
                 call: self.call,
                 tool: self.tool.to_owned(),
                 input,
-                result: original.clone(),
+                result: original,
                 notices,
-            })) => next,
+            },
+            self.effect,
+        );
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            next = async {
+                match staged {
+                    Some(staged) => staged.scope(dispatch).await,
+                    None => dispatch.await,
+                }
+            } => next?,
         };
-        if next == original
-            || matches!(
-                result,
-                Err(ToolError::Permission(_) | ToolError::Overloaded(_))
-            )
-        {
+        if matches!(
+            result,
+            Err(ToolError::Permission(_) | ToolError::Overloaded(_))
+        ) {
             return None;
         }
         Some(match next {

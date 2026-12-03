@@ -18,8 +18,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use hya_engine::hooks::{ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState};
+use hya_engine::hooks::{
+    BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScope, ChatParamsState,
+    HookChain, HookEntry, HookMode, HostHook, HostToolHook,
+};
 use hya_plugin::PreparedPlugin;
 use hya_plugin::messages::ChatParamsScope as WireScope;
 use hya_plugin::messages::{
@@ -28,8 +32,7 @@ use hya_plugin::messages::{
     MessageUserBeforeOutcomeWire, MessageUserBeforeParams, ModelFailureClassWire,
     ModelFallbackErrorWire, ModelFallbackOutcomeWire, ModelFallbackParams, PermissionApproveParams,
     SessionLifecycleParams, TextCompleteOutcomeWire, TextCompleteParams, ToolAfterOutcomeWire,
-    ToolBeforeOutcomeWire, ToolExecuteAfterParams, ToolExecuteBeforeParams, WireCompletionRequest,
-    WireToolResult,
+    ToolBeforeOutcomeWire, WireCompletionRequest, WireToolResult,
 };
 use hya_provider::ReasoningEffort;
 
@@ -59,6 +62,185 @@ impl PluginHostAdapter {
             }
         }
         (points, declared)
+    }
+
+    pub(super) fn registered_tool_hooks(plugins: &[PreparedPlugin]) -> Arc<[HostToolHook]> {
+        plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin
+                    .contributions()
+                    .hooks
+                    .iter()
+                    .filter_map(|registration| {
+                        // Registrations were validated at load; skip anything else.
+                        let matcher = registration.tool_matcher().ok()??;
+                        let point = HookPoint::from_name(registration.name.as_str())?;
+                        let report_notices = matcher.uses_notices();
+                        let hook = HostToolHook::new(
+                            point,
+                            matcher,
+                            registration.mode.unwrap_or_default(),
+                            Arc::new(PluginToolHook {
+                                conn: plugin.clone(),
+                                matcher: registration.matcher.clone(),
+                                registration_id: registration.registration_id.clone(),
+                                observe: registration.mode == Some(HookMode::Observe),
+                                report_notices,
+                            }),
+                        );
+                        let hook = if point == HookPoint::ToolExecuteAfter
+                            && registration.parallel != Some(true)
+                        {
+                            hook.ordered_completion()
+                        } else {
+                            hook
+                        };
+                        Some(if registration.cache_grants == Some(true) {
+                            hook.caching_grants()
+                        } else {
+                            hook
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    fn tool_hook_chain(&self) -> HookChain {
+        HookChain::new(vec![
+            HookEntry::new(Arc::new(self.clone())).with_tool_hooks(self.tool_hooks.clone()),
+        ])
+    }
+}
+
+struct PluginToolHook {
+    conn: PreparedPlugin,
+    matcher: Option<String>,
+    registration_id: Option<String>,
+    observe: bool,
+    report_notices: bool,
+}
+
+#[derive(Serialize)]
+struct MatchedParams<'a, T> {
+    #[serde(flatten)]
+    payload: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matcher: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ToolAfterParams<'a> {
+    session: SessionId,
+    message: hya_proto::MessageId,
+    call: hya_proto::ToolCallId,
+    tool: &'a str,
+    input: &'a Value,
+    result: ToolResultRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notices: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ToolResultRef<'a> {
+    Ok { output: &'a Value, time_ms: u64 },
+    Err { message: &'a str },
+}
+
+#[async_trait]
+impl HostHook for PluginToolHook {
+    fn id(&self) -> &str {
+        self.conn.id()
+    }
+
+    fn track_observation(
+        &self,
+    ) -> std::ops::ControlFlow<(), Option<tokio_util::task::task_tracker::TaskTrackerToken>> {
+        match self.conn.track_observation() {
+            Some(token) => std::ops::ControlFlow::Continue(Some(token)),
+            None => std::ops::ControlFlow::Break(()),
+        }
+    }
+
+    async fn before(
+        &self,
+        input: Arc<NativeToolBeforeInput>,
+    ) -> Result<BeforeHookOutcome, HostError> {
+        let params = MatchedParams {
+            payload: input.as_ref(),
+            matcher: self.matcher.as_deref(),
+            registration_id: self.registration_id.as_deref(),
+        };
+        if self.observe {
+            self.conn
+                .observe_hook(HookName::ToolExecuteBefore, params)
+                .await
+                .map_err(HostError::Unavailable)?;
+            return Ok(BeforeHookOutcome::Continue);
+        }
+        Ok(
+            match self
+                .conn
+                .call_hook::<_, ToolBeforeOutcomeWire>(HookName::ToolExecuteBefore, params)
+                .await
+            {
+                Ok(ToolBeforeOutcomeWire::Continue { input: next }) if next == input.input => {
+                    BeforeHookOutcome::Continue
+                }
+                Ok(ToolBeforeOutcomeWire::Continue { input }) => BeforeHookOutcome::Rewrite(input),
+                Ok(ToolBeforeOutcomeWire::Veto { reason }) => BeforeHookOutcome::Veto(reason),
+                Ok(ToolBeforeOutcomeWire::Grant { directory }) => BeforeHookOutcome::Grant {
+                    directory: directory.map(Into::into),
+                },
+                Err(failed) => BeforeHookOutcome::Veto(if self.conn.is_activation() {
+                    format!("{GUARD_FAILED_SAFE}: {failed}")
+                } else {
+                    format!("{GUARD_FAILED_SAFE}: {} ({failed})", self.conn.id())
+                }),
+            },
+        )
+    }
+
+    async fn after(
+        &self,
+        input: Arc<NativeToolAfterInput>,
+    ) -> Result<Option<NativeToolResult>, HostError> {
+        let payload = ToolAfterParams {
+            session: input.session,
+            message: input.message,
+            call: input.call,
+            tool: &input.tool,
+            input: &input.input,
+            notices: self.report_notices.then_some(input.notices),
+            result: match &input.result {
+                NativeToolResult::Ok { output, time_ms } => ToolResultRef::Ok {
+                    output,
+                    time_ms: *time_ms,
+                },
+                NativeToolResult::Err { message } => ToolResultRef::Err { message },
+            },
+        };
+        let params = MatchedParams {
+            payload: &payload,
+            matcher: self.matcher.as_deref(),
+            registration_id: self.registration_id.as_deref(),
+        };
+        if self.observe {
+            self.conn
+                .observe_hook(HookName::ToolExecuteAfter, params)
+                .await
+                .map_err(HostError::Unavailable)?;
+            return Ok(None);
+        }
+        Ok(enrich(&self.conn, HookName::ToolExecuteAfter, &params)
+            .await
+            .map(|ToolAfterOutcomeWire::Continue { result }| match result {
+                WireToolResult::Ok { output, time_ms } => NativeToolResult::Ok { output, time_ms },
+                WireToolResult::Err { message } => NativeToolResult::Err { message },
+            }))
     }
 }
 
@@ -176,65 +358,15 @@ impl NativeHook for PluginHostAdapter {
         &self,
         input: NativeToolBeforeInput,
     ) -> Result<NativeToolBeforeOutcome, HostError> {
-        let mut current = input.input;
-        for conn in self.with_hook(HookName::ToolExecuteBefore) {
-            let params = ToolExecuteBeforeParams {
-                session: input.session,
-                message: input.message,
-                call: input.call,
-                tool: input.tool.clone(),
-                input: current.clone(),
-            };
-            match conn
-                .call_hook::<_, ToolBeforeOutcomeWire>(HookName::ToolExecuteBefore, &params)
-                .await
-            {
-                Ok(ToolBeforeOutcomeWire::Continue { input: next }) => current = next,
-                Ok(ToolBeforeOutcomeWire::Veto { reason }) => {
-                    return Ok(NativeToolBeforeOutcome::Veto { reason });
-                }
-                Err(failed) => {
-                    return Ok(NativeToolBeforeOutcome::Veto {
-                        reason: if conn.is_activation() {
-                            format!("{GUARD_FAILED_SAFE}: {failed}")
-                        } else {
-                            format!("{GUARD_FAILED_SAFE}: {} ({failed})", conn.id())
-                        },
-                    });
-                }
-            }
-        }
-        Ok(NativeToolBeforeOutcome::Continue { input: current })
+        Ok(self.tool_hook_chain().tool_execute_before(input).await)
     }
 
     async fn tool_execute_after(
         &self,
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
-        let mut result = match input.result {
-            NativeToolResult::Ok { output, time_ms } => WireToolResult::Ok { output, time_ms },
-            NativeToolResult::Err { message } => WireToolResult::Err { message },
-        };
-        for conn in self.with_hook(HookName::ToolExecuteAfter) {
-            let params = ToolExecuteAfterParams {
-                session: input.session,
-                message: input.message,
-                call: input.call,
-                tool: input.tool.clone(),
-                input: input.input.clone(),
-                result: result.clone(),
-            };
-            if let Some(ToolAfterOutcomeWire::Continue { result: next }) =
-                enrich(conn, HookName::ToolExecuteAfter, &params).await
-            {
-                result = next;
-            }
-        }
         Ok(NativeToolAfterOutcome::Continue {
-            result: match result {
-                WireToolResult::Ok { output, time_ms } => NativeToolResult::Ok { output, time_ms },
-                WireToolResult::Err { message } => NativeToolResult::Err { message },
-            },
+            result: self.tool_hook_chain().tool_execute_after(input).await,
         })
     }
 

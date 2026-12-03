@@ -84,7 +84,7 @@ impl Tool for Edit {
         let edit_file = file.clone();
         let edit_path = path.clone();
         let cancel = ctx.cancel.clone();
-        let (mut bytes, start_line, old, new) = tokio::task::spawn_blocking(move || {
+        let (mut bytes, start_line, old, new) = super::blocking_mutation::spawn(move || {
             let mut text = std::fs::read_to_string(&edit_file)?;
             let span = find_unique_span(&text, &old).map_err(|error| {
                 let count = match error {

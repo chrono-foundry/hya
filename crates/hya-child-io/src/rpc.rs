@@ -34,6 +34,14 @@ impl Default for RequestAdmission {
 }
 
 impl RequestAdmission {
+    /// Wait for ordinary request capacity from a background worker.
+    pub async fn wait(&self) -> SemaphorePermit<'_> {
+        let Ok(permit) = self.0.acquire().await else {
+            unreachable!("request admission never closes its semaphore");
+        };
+        permit
+    }
+
     /// Hold the returned permit until the request finishes.
     ///
     /// # Errors

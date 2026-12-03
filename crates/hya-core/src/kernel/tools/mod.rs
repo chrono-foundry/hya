@@ -14,6 +14,8 @@
 mod bash;
 mod edit;
 mod grep;
+pub use grep::with_grep_policy;
+pub mod blocking_mutation;
 mod literal_span;
 mod media;
 #[cfg(unix)]
@@ -199,15 +201,6 @@ pub(super) async fn assert_external_directory(
         })
         .await?;
     Ok(())
-}
-
-/// Authorize an external search target using the kind-blind parent pattern so
-/// callers cannot probe path existence outside `ProjectScope` before approval.
-pub(super) async fn assert_external_search_target(
-    ctx: &ToolCtx,
-    target: &Path,
-) -> Result<(), ToolError> {
-    assert_external_directory(ctx, target, false).await
 }
 
 /// Build a closed JSON object schema (`additionalProperties: false`).

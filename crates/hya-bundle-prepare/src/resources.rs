@@ -715,6 +715,24 @@ fn prepare_hook_resources(
             {
                 return Err(invalid("`matcher` must not be blank".to_string()));
             }
+            let tool_point = matches!(
+                entry.event.as_str(),
+                "tool.execute.before" | "tool.execute.after"
+            );
+            if entry.mode.is_some()
+                && !(tool_point && matches!(entry.handler, SourceHookHandler::Native { .. }))
+            {
+                return Err(invalid(
+                    "`mode` requires a native tool execution hook".into(),
+                ));
+            }
+            if tool_point && matches!(entry.handler, SourceHookHandler::Native { .. }) {
+                hya_tool::hook_matcher::HookMatcher::parse(
+                    entry.matcher.as_deref().unwrap_or("*"),
+                    entry.event == "tool.execute.after",
+                )
+                .map_err(|error| invalid(error.into()))?;
+            }
             if entry.event == "tool.execute.before"
                 && entry.failure_mode == Some(SourceHookFailureMode::FailOpen)
             {

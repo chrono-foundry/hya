@@ -11,9 +11,10 @@ use hya_store::StoreHealth;
 
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
+use super::tool_reservation::ToolReservation;
 use crate::error::CoreError;
 use crate::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
-use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_result};
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -228,6 +229,7 @@ impl SessionEngine {
         mut result: ToolResultBatch,
         staged: Vec<StagedEvent>,
         on_committed: Option<Box<dyn FnOnce() + Send>>,
+        reservation: Option<Arc<ToolReservation>>,
         completion: OwnedMutexGuard<()>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
@@ -236,29 +238,56 @@ impl SessionEngine {
             result.staged.push(staged.event);
             callbacks.extend(staged.on_commit);
         }
-        if result.staged.is_empty() && on_committed.is_none() {
-            let envelopes = self
-                .store
-                .commit_tool_results(actor_claim, session, vec![result])
+        self.publish_tool_results(
+            actor_claim,
+            session,
+            vec![result],
+            on_committed.into_iter().collect(),
+            callbacks,
+            reservation.into_iter().collect(),
+            completion,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_tool_results(
+        &self,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        results: Vec<ToolResultBatch>,
+        artifacts: Vec<Box<dyn FnOnce() + Send>>,
+        callbacks: Vec<Box<dyn FnOnce() + Send>>,
+        reservations: Vec<Arc<ToolReservation>>,
+        completion: OwnedMutexGuard<()>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        if results.iter().all(|result| result.staged.is_empty()) && artifacts.is_empty() {
+            let engine = self.clone();
+            let activation = activation_hook_for(session);
+            self.store
+                .commit_tool_results_then(actor_claim, session, results, move |envelopes| {
+                    scope_optional_activation_hooks(session, activation, async move {
+                        let deliveries = engine.publish_committed(envelopes);
+                        drop(completion);
+                        drop(reservations);
+                        engine.deliver_committed(deliveries).await;
+                    })
+                })
                 .await?;
-            let deliveries = self.publish_committed(envelopes);
-            drop(completion);
-            self.deliver_committed(deliveries).await;
-            // A projection cache hit no longer suspends the turn, so yield here to let
-            // bus subscribers see the result before the next step reconciles the workspace.
-            tokio::task::yield_now().await;
         } else {
             let engine = self.clone();
             let activation = activation_hook_for(session);
-            commit_staged_tool_result(
+            commit_staged_tool_results(
                 &self.store,
                 actor_claim,
                 session,
-                result,
+                results,
                 cancel,
                 move |envelopes| async move {
-                    if let Some(on_committed) = on_committed {
-                        on_committed();
+                    for artifact in artifacts {
+                        artifact();
                     }
                     scope_optional_activation_hooks(
                         session,
@@ -270,6 +299,7 @@ impl SessionEngine {
                         on_commit();
                     }
                     drop(completion);
+                    drop(reservations);
                 },
             )
             .await?;

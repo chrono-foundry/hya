@@ -215,7 +215,7 @@ impl Tool for Write {
 
 /// Return the previous existence flag and the original content for normalization.
 async fn write_file(path: PathBuf, content: String) -> Result<(bool, String), ToolError> {
-    tokio::task::spawn_blocking(move || {
+    super::blocking_mutation::spawn(move || {
         match OpenOptions::new().write(true).truncate(true).open(&path) {
             Ok(mut file) => {
                 file.write_all(content.as_bytes())?;

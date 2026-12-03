@@ -18,81 +18,24 @@ use hya_proto::{
     SessionKind, ToolCallId, ToolSchema,
 };
 use hya_provider::ReasoningEffort;
-use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
 use hya_tool::{
     Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
     ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Mutex;
+use tokio_util::task::TaskTracker;
 
+use super::stream_governor::StreamGovernor;
 use super::tool_completion::ToolHookContext;
+use super::tool_reservation::{Footprint, Reservation, ToolReservation, WORKSPACE};
+use super::turn::tool_gate::{call_effects, execute_body};
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
 use crate::TurnBinding;
 use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
-use crate::hooks::HookChain;
+use crate::hooks::{HookChain, TurnHookGrants};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::ToolResultBatch;
-
-/// Reservations shared by the nested calls of one outer invocation.
-#[derive(Default)]
-pub(super) struct NestedEffects {
-    active: std::sync::Mutex<Vec<(ToolCallId, ToolCallEffects)>>,
-    changed: Notify,
-}
-
-impl NestedEffects {
-    async fn reserve(
-        &self,
-        call: ToolCallId,
-        cancel: &CancellationToken,
-        classify: impl Fn() -> ToolCallEffects,
-    ) -> Result<NestedReservation<'_>, ToolError> {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let changed = self.changed.notified();
-            {
-                let mut active = self
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // A previous call may have changed an inode or created a directory.
-                let effects = classify();
-                if !active.iter().any(|(_, held)| held.conflicts_with(&effects)) {
-                    active.push((call, effects));
-                    return Ok(NestedReservation {
-                        effects: self,
-                        call,
-                    });
-                }
-            }
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(ToolError::Cancelled),
-                () = changed => {}
-            }
-        }
-    }
-}
-
-struct NestedReservation<'a> {
-    effects: &'a NestedEffects,
-    call: ToolCallId,
-}
-
-impl Drop for NestedReservation<'_> {
-    fn drop(&mut self) {
-        self.effects
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(call, _)| *call != self.call);
-        self.effects.changed.notify_waiters();
-    }
-}
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -111,7 +54,9 @@ pub(super) struct TurnNestedTools {
     pub(super) activation_hooks: Option<Arc<HookChain>>,
     pub(super) before_hooks: Option<Arc<HookChain>>,
     pub(super) after_hooks: Option<Arc<HookChain>>,
-    pub(super) effects: NestedEffects,
+    pub(super) hook_grants: TurnHookGrants,
+    pub(super) shell_jobs: TaskTracker,
+    pub(super) parent_reservation: Arc<std::sync::Mutex<std::sync::Weak<ToolReservation>>>,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
     /// Nested observations to commit with the calling tool's result.
@@ -177,7 +122,12 @@ impl NestedTools for TurnNestedTools {
         }
         self.release_leaf();
         let call = ToolCallId::new();
-        let hook_context = ToolHookContext {
+        let mut hook_context = ToolHookContext {
+            effect: self
+                .before_hooks
+                .as_ref()
+                .filter(|hooks| hooks.needs_before_effects(name, false))
+                .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class),
             session: self.session,
             message: self.message,
             call,
@@ -191,7 +141,9 @@ impl NestedTools for TurnNestedTools {
             let rewritten = tokio::select! {
                 biased;
                 () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
-                result = hook_context.apply_tool_execute_before_hooks(hooks, input) => result,
+                result = hook_context.apply_tool_execute_before_hooks(
+                    hooks, input, &self.hook_grants, self.binding.workdir(),
+                ) => result,
             };
             if self
                 .activation_hooks
@@ -223,23 +175,44 @@ impl NestedTools for TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
-        let input_for_after = self.after_hooks.as_ref().map(|_| input.clone());
+        hook_context.effect = self
+            .after_hooks
+            .as_ref()
+            .map(|_| call_effects(&self.engine, &self.binding, &resolved, &input).effect_class);
+        let mut after_hooks = self
+            .after_hooks
+            .as_deref()
+            .filter(|hooks| hooks.has_tool_after(name, hook_context.effect));
+        let mut input_for_after = after_hooks.map(|_| input.clone());
         let mut input = input;
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
-        let (result, capture, _reservation) = loop {
-            let reservation = self
-                .effects
-                .reserve(call, &ctx.cancel, || {
-                    let mut effects = resolved.call_effects(&input, self.binding.workdir());
-                    if effects.effect_class == EffectClass::WorkspaceWrite
-                        && !self.engine.post_write.is_empty()
-                    {
-                        effects.exclusivity = Exclusivity::Exclusive;
-                    }
-                    effects
-                })
-                .await?;
+        let (result, capture, reservation) = loop {
+            let classify = || {
+                Footprint::new(
+                    call_effects(&self.engine, &self.binding, &resolved, &input),
+                    resolved.tool.name(),
+                    &input,
+                    self.binding.workdir(),
+                    &self.workspace.roots,
+                )
+            };
+            let parent = self
+                .parent_reservation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade();
+            let reservation = if StreamGovernor::orchestrates(&resolved) {
+                None
+            } else {
+                match WORKSPACE
+                    .reserve(&ctx.cancel, classify, parent, None)
+                    .await?
+                {
+                    Reservation::Held(reservation) => reservation,
+                    Reservation::Stale => unreachable!("nested calls have no cached footprint"),
+                }
+            };
             let capture = Box::pin(file_snapshot::FileCapture::full(
                 resolved.tool.name(),
                 &input,
@@ -250,14 +223,24 @@ impl NestedTools for TurnNestedTools {
                 .validate_actor_claim(self.actor_claim.as_ref())
                 .await
                 .map_err(core_error)?;
-            let result = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
-                result = permission.dispatch(generation, async {
-                    let _permit = self.engine.stream_governor.leaf(&resolved, self.session, self.depth)?;
-                    staged_guard.scope(resolved.tool.execute(&ctx, std::mem::take(&mut input))).await
-                }) => result,
-            };
+            let result = permission
+                .dispatch(generation, async {
+                    let _permit =
+                        self.engine
+                            .stream_governor
+                            .leaf(&resolved, self.session, self.depth)?;
+                    staged_guard
+                        .scope(execute_body(
+                            &permission,
+                            &resolved,
+                            &ctx,
+                            std::mem::take(&mut input),
+                            reservation.as_ref(),
+                            &self.shell_jobs,
+                        ))
+                        .await
+                })
+                .await;
             if let Some(result) = result {
                 break (result, capture, reservation);
             }
@@ -272,8 +255,29 @@ impl NestedTools for TurnNestedTools {
         }
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut capture = Some(capture);
+        let parallel_replacement = if after_hooks
+            .is_some_and(|hooks| !hooks.needs_ordered_tool_after(name, hook_context.effect))
+        {
+            hook_context
+                .apply_tool_execute_after_hooks(
+                    after_hooks
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after hooks")),
+                    None,
+                    input_for_after
+                        .take()
+                        .unwrap_or_else(|| unreachable!("matching after input")),
+                    &result,
+                    time_ms,
+                    false,
+                    &ctx.cancel,
+                )
+                .await
+        } else {
+            None
+        };
         // File history still belongs to the outer transcript part.
-        let mut pre_capture = if self.after_hooks.is_none() {
+        let mut pre_capture = if after_hooks.is_none() {
             Some(
                 Box::pin(
                     capture
@@ -302,12 +306,12 @@ impl NestedTools for TurnNestedTools {
         let notices = result
             .as_ref()
             .map_or(Notices::Allowed, |output| resolved.tool.notices(output));
-        let replacement = match (self.after_hooks.as_deref(), input_for_after) {
+        let replacement = match (after_hooks, input_for_after) {
             (Some(hooks), Some(input)) => {
                 hook_context
                     .apply_tool_execute_after_hooks(
                         hooks,
-                        &staged_guard,
+                        Some(&staged_guard),
                         input,
                         &result,
                         time_ms,
@@ -317,7 +321,7 @@ impl NestedTools for TurnNestedTools {
                     )
                     .await
             }
-            _ => None,
+            _ => parallel_replacement,
         };
         let (blobs, changed, stamps) = match pre_capture.take() {
             Some(captured) => captured,
@@ -367,6 +371,7 @@ impl NestedTools for TurnNestedTools {
                     },
                     staged,
                     None,
+                    reservation,
                     completion,
                     &ctx.cancel,
                 )
@@ -622,8 +627,10 @@ mod tests {
     use hya_provider::ProviderRouter;
     use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_store::SessionStore;
+    use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
     use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolRegistry};
     use serde_json::json;
+    use tokio::sync::Notify;
 
     struct DummyTaskTool;
 
@@ -698,7 +705,9 @@ mod tests {
             activation_hooks: None,
             before_hooks: None,
             after_hooks: None,
-            effects: NestedEffects::default(),
+            hook_grants: TurnHookGrants::default(),
+            shell_jobs: TaskTracker::new(),
+            parent_reservation: Default::default(),
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),
             base: ToolCtx::new(

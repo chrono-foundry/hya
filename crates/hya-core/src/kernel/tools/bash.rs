@@ -82,7 +82,7 @@ impl Tool for Bash {
     fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "bash",
-            "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The result combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes it shows the first 10,000 and last 20,000 and names the full output file. With a run budget each call waits at most one tenth of it. Bash returns when the shell exits. Jobs started with `&` can outlive the run. Redirect stdout and stderr to keep their logs, for example `cd /app && nohup cmd >out.log 2>&1 &`. At the wait limit a live command yields `still_running` with output and exit-file paths. Run shutdown stops yielded groups still under supervision. Cancellation or the end-of-budget cap stops the group during the call.",
+            "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The result combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes it shows the first 10,000 and last 20,000 and names the full output file. With a run budget each call waits at most one tenth of it. Bash returns when the shell exits. Jobs started with `&` can outlive the run. Redirect stdout and stderr to keep their logs, for example `cd /app && nohup cmd >out.log 2>&1 &`. At the wait limit a live command yields `still_running` with output and exit-file paths. Run shutdown stops groups still under supervision. Cancellation or the end-of-budget cap stops the group during the call.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds this call waits for the command. Default 300. With a run time budget, one call waits at most a tenth of the budget. A command still running then keeps running in the background, unless the end-of-budget cap ends the wait."},
@@ -111,9 +111,11 @@ impl Tool for Bash {
 
         // Per ADR-0026, Bash is exempt from ProjectScope path boundaries;
         // authorization passes the original command to the `Action::Bash` policy.
-        ctx.permission
-            .assert(Action::Bash, Resource::Command(command.clone()))
-            .await?;
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+            result = ctx.permission.assert(Action::Bash, Resource::Command(command.clone())) => result?,
+        }
         check_cancel(ctx)?;
 
         let cwd = match requested_cwd.as_deref() {
@@ -243,6 +245,7 @@ impl Tool for Bash {
                         "metadata": metadata,
                     })
                 };
+                abandoned.disarm();
                 return Ok(cap_tool_output_with_policy(
                     result,
                     ToolResultPolicy::Coding,

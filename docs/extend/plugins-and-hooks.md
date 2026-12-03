@@ -183,8 +183,8 @@ Register only the hooks you use in `initialize` (`hooks: [{ name: "..." }]`):
 
 | Hook name | Role & failure mode | What it can do |
 | --- | --- | --- |
-| `tool.execute.before` | **Guard (fail-closed!)** | Inspect `{ session, tool, input }`; return `{ outcome: "continue", input }` to rewrite args, or `{ outcome: "veto", reason }` to block execution. **If your plugin crashes or times out here, Hya blocks the tool call automatically for safety.** |
-| `tool.execute.after` | Enrichment (fail-open) | Inspect or transform `{ status: "ok" \| "err", output }` before the model sees it. |
+| `tool.execute.before` | Guard or observation | Interceptors can rewrite arguments, veto, or return a turn grant. A process interceptor failure vetoes the call. |
+| `tool.execute.after` | Enrichment or observation | Interceptors can rewrite the result before the model sees it. The host skips a failed after hook. |
 | `permission.ask` | Permission chain | Auto-answer prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
 | `permission.approve` | Mode approver | Answers prompts when the user selects your bundle's custom `permission_modes:` mode. |
 | `chat.params` | Enrichment (fail-open) | Patch scoped request fields before a provider round starts. |
@@ -194,6 +194,113 @@ Register only the hooks you use in `initialize` (`hooks: [{ name: "..." }]`):
 | `<bundle-id>:<point>` (for example `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, `hya/multi-agent:spawn`) | Bundle-declared point | Answer a hook point another bundle declares; the declaring bundle defines the JSON payloads. The first plugin that returns a non-`null` reply wins; a failing plugin is skipped, and an observer that replies `null` lets the next one run. |
 | `session.start`, `session.end`, `event` | Observation | Observe session lifecycle or receive best-effort event envelopes. |
 
+
+### Tool hook dispatch
+
+Tool execution hooks can **intercept** a call or **observe** it. Use an
+interceptor when the tool must wait for a decision or a rewrite. Use an
+observer for telemetry that can be delivered asynchronously. Hya evaluates
+the matcher before calling the extension, so unrelated tools avoid the hook
+and its process round trip.
+
+#### Register a tool hook
+
+In a Bun extension, place registration metadata next to the handler. This
+before hook observes calls to `read` and `grep` when their effect is read-only.
+
+```js
+export default () => ({
+  "tool.execute.before.registration": {
+    mode: "observe",
+    matcher: "read|grep && effect == read_only",
+  },
+  "tool.execute.before": async ({ tool, call }) => {
+    console.error(`tool ${tool} requested as ${call}`)
+  },
+})
+```
+
+A standalone process sends the same fields in its `initialize` reply. For
+example, a read interceptor that has checked a directory can reuse that
+decision for subsequent calls in the turn.
+
+```json
+{
+  "hooks": [
+    { "name": "tool.execute.before", "mode": "intercept", "matcher": "read", "cache_grants": true }
+  ]
+}
+```
+
+After verifying the first call, the interceptor can reply with
+`{ "outcome": "grant", "directory": "docs" }`. An eligible call must have a
+`path` inside `docs` under the bound working directory. Hya still runs the
+normal tool permission checks for every call.
+
+Native ABI v2 bundles can declare the matcher in the descriptor referenced by
+`bundle.yaml` under `resources.hooks`, for example
+`{ id: tool.execute.after, path: hooks/after.yaml }`. The descriptor can
+select the registered native hook by its `NativeHook::id()`.
+
+```yaml
+hooks:
+  - event: tool.execute.after
+    mode: intercept
+    matcher: "* && notices == true"
+    handler: { kind: native, target: review-notice }
+```
+
+#### Tool hook interface
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `name` | `"tool.execute.before" \| "tool.execute.after"` | Hook point. Native descriptors use `event` for this field. |
+| `mode` | Optional `"intercept" \| "observe"` | Defaults to `intercept`. |
+| `matcher` | Optional string | Omitted and null values default to `*`. One name set can contain case-sensitive names or `*` globs separated by `\|`. Join the set and predicates with `&&`. Predicates also work on their own. |
+| `cache_grants` | Optional boolean | Process and Bun before interceptors can set this to `true` to serialize cache misses and reuse a returned grant. Defaults to false. |
+| `registration_id` | Optional string | Uniquely identifies an individual handler within the point. The Bun adapter assigns one to each handler. |
+| `parallel` | Optional boolean | Defaults to false for process after interceptors. Set to true for an interceptor that can overlap other calls in the same session. |
+| `handler` | `{ kind: "native", target: string }` | Native descriptor field. `target` is the registered hook ID. |
+
+`effect == <class>` accepts `read_only`, `workspace_write`, `process_exec`,
+`network_external`, `session_control`, and `irreversible`. Before hooks
+match the proposed call's effect. Execution and permissions classify the
+rewritten arguments. After hooks match the execution effect.
+`notices == true` and `notices == false` match after hooks using the
+round's model-visible notice eligibility.
+
+The request method is `hook/<name>`. Both points receive
+`{ session: string, message: string, call: string, tool: string, input: unknown,
+matcher?: string, registration_id?: string }`. The host echoes the matcher
+and registration ID when provided.
+After hooks also receive
+`result: { status: "ok", output: unknown, time_ms: number } |
+{ status: "err", message: string }`. For an after registration with a
+notice predicate, the request includes `notices: boolean`.
+
+Within a call, interceptors run in registration order and each rewrite is
+visible to subsequent hooks. The first before veto stops dispatch. Independent
+calls can overlap. Native after interceptors, process after interceptors
+without a parallel opt-in, and after hooks using notice predicates run
+in the session's ordered completion phase. Observers receive the payload
+at their position in the chain. The dispatch worker drains each observer's
+backlog in batches of up to 32, outside tool execution. The backlog can
+grow while delivery lags. Graceful plugin shutdown closes observation
+admission and drains accepted observations before the shutdown handshake.
+The host ignores observer outcomes.
+
+A process may register the same point with distinct matchers or registration
+IDs. The host dispatches individual registrations in declaration order,
+including handlers that share a matcher. Before intercept
+replies are `{ outcome: "continue", input }`, `{ outcome: "veto", reason: string }`,
+or `{ outcome: "grant", directory?: string }`. After intercept replies are
+`{ outcome: "continue", result }`. A turn grant skips that interceptor for
+later calls matching its registration, tool name, effect and canonical
+directory scope. Omitting `directory` covers that tool and effect throughout
+the turn. The host accepts a directory scope only if it also covers the call
+that produced the grant. Other interceptors and permission checks still run.
+Native ABI v2 callbacks retain their existing return types and stream-permit
+compatibility shim.
 
 ### Chat parameters
 

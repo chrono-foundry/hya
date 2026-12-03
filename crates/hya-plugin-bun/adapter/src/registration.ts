@@ -7,7 +7,7 @@ export type { HookRegistration } from "./contributions"
  * The hya wire hook names the adapter dispatches. Extensions register
  * handlers under these exact names on their server result object.
  */
-import { isChatParamsScope, type ChatParamsScope, type HookName } from "./wire.gen"
+import { isHookRegistration, isChatParamsScope, type ChatParamsScope, type HookName } from "./wire.gen"
 export type { HookName } from "./wire.gen"
 
 export const HOOK_NAMES = [
@@ -33,23 +33,37 @@ export function chatParamsScope(hook: ExtensionHooks): ChatParamsScope {
   return scope
 }
 
+export function toolHookRegistration(
+  hook: ExtensionHooks,
+  name: "tool.execute.before" | "tool.execute.after",
+): HookRegistration {
+  const metadata = hook[`${name}.registration`]
+  if (metadata === undefined) return { name }
+  const registration: Record<string, unknown> = { ...metadata as object, name }
+  if (!isHookRegistration(registration)) throw new Error(`invalid ${name}.registration`)
+  const { matcher, ...fields } = registration
+  return matcher == null ? fields : { ...fields, matcher }
+}
+
 export function hookRegistrationsFrom(
   hooks: readonly ExtensionHooks[],
 ): readonly HookRegistration[] {
-  const seen = new Set<string>()
+  const seen = new Set<HookName>()
   const registrations: HookRegistration[] = []
   let scope: ChatParamsScope = "params_only"
-  for (const hook of hooks) {
+  for (const [index, hook] of hooks.entries()) {
     if (typeof hook["chat.params"] === "function") {
       const requested = chatParamsScope(hook)
       if (CHAT_SCOPES.indexOf(requested) > CHAT_SCOPES.indexOf(scope)) scope = requested
     }
     for (const name of HOOK_NAMES) {
-      if (seen.has(name) || hook[name] === undefined) {
-        continue
+      if (hook[name] === undefined) continue
+      if (name === "tool.execute.before" || name === "tool.execute.after") {
+        registrations.push({ ...toolHookRegistration(hook, name), registration_id: String(index) })
+      } else if (!seen.has(name)) {
+        seen.add(name)
+        registrations.push({ name })
       }
-      seen.add(name)
-      registrations.push({ name })
     }
   }
   return scope === "params_only" ? registrations : registrations.map(

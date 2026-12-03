@@ -36,7 +36,7 @@ pub(super) mod rewrite_host;
 pub mod route;
 #[cfg(test)]
 mod route_retry_test;
-mod tool_gate;
+pub(super) mod tool_gate;
 
 pub use driven::{DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, FencedSidecars};
 pub(super) use hooks::UserCall;

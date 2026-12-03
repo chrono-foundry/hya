@@ -20,6 +20,59 @@ The standard tools live in `hya-core`. Hya registers the native runtime in `crat
 | `skill` | Allow (`read_only`) | Load the full body of a discovered or bundled `SKILL.md` by name. |
 | `code-mode__run` | Ask *(opt-in via `tools.code.mode`)* | Run a traced JavaScript async program calling `tools.*`. The script can use `agent()` or `agents.run` when a tool with `ToolPermission::Task` is registered. |
 
+### Paged `read` and bounded `grep`
+
+The core file tools stream text and share search workers so large repositories
+can be inspected alongside other calls. In a bare session, call
+`read({"path":"src/main.rs","offset":101,"limit":20})` for lines 101–120.
+Pass the returned `metadata.nextOffset` as the next offset. For a directory,
+`read({"path":"src","offset":1,"limit":20})` returns its first 20 entries
+in alphabetical order, with `/` appended to directory names before sorting.
+
+- `read` requires a string `path`. Its optional positive integer `offset`
+  defaults to 1. The optional positive integer `limit` caps the page and
+  defaults to 200 for directories. Text output is subject to the 50 KiB
+  coding output budget. The result has string `title` and `output` fields.
+  Page metadata includes a string `path`. A text page reports integer `lineStart`, `lineEnd`,
+  and `totalLines`. A directory page reports string array `entries` and
+  integer `offset` and `totalEntries` with `type: "directory"`. Both report boolean `truncated` and
+  integer-or-null `nextOffset`. Totals cover the entire source. Lines split on
+  LF and a final unterminated line counts. Text must be valid UTF-8 throughout.
+  The first 8 KiB are checked for image signatures. Valid UTF-8 text may contain NUL bytes.
+- `grep({"pattern":"TODO","path":"src","literal":true,"limit":10})` searches
+  permitted files for up to 10 matching lines. The required `pattern` and
+  optional `path` and `glob` are strings. `path` defaults to the workdir.
+  The optional booleans `literal` and `ignoreCase` default to false.
+  Optional integer `context` defaults to 0 and is clamped to 0–5.
+  Optional integer `limit` defaults to 50 and ranges from 1 to 200.
+  Results include an integer `total`, an array of `{file, line, text}`
+  matches, and `metadata` with integer `matches` and `files`, boolean
+  `truncated`, and `display.groups` for grouped match and context rows.
+  Each group has a string `path` and rows with an integer `line`, string
+  `text`, and boolean `isMatch`. The result has string `title` and
+  `output` fields. Metadata may include string array `warnings` and boolean
+  `displayTruncated`.
+
+Core searches use one process-wide pool of up to eight workers, capped by
+available hardware parallelism. A scan yields between chunks of directory
+entries or file buffers. Directory searches check each candidate and ignore
+file against the session's compiled permission snapshot before opening it.
+Grep refreshes file and external-directory permissions between chunks and
+before rendering. Revoked hits free slots in the match limit during the scan.
+Ignore sources must be regular files in the authorized scope. Each source is
+limited to 1 MiB and 10,000 physical lines, including comments and blank lines.
+An explicit descendant deny such as `Read(private/**)` can prune a directory.
+Filename rules such as `Read(.env)` and `Read(*.pem)` are checked per file.
+
+For tool implementations, `hya_core::scan_pool::schedule` takes a
+`Send + 'static` step returning `Poll<T>` and returns a Tokio oneshot
+receiver. A pending step rejoins the queue and a dropped receiver stops the
+scan at the next step boundary. `hya_core::line_window::read_line_window`
+takes a buffered reader, a zero-based half-open line range, a byte cap, and
+a cancellation token. It returns the retained UTF-8 prefix and the exact
+line count. These host-side helpers are available for the `hya/hashline`
+port tracked by HT-17.1 (CHR-168).
+
 ---
 
 ## 2. Registry Tools (Full mode — 23 bundle tools + core `bash` & `skill`)

@@ -267,7 +267,8 @@ impl PluginContributionSet {
             }
         }
 
-        let mut hook_names = BTreeSet::new();
+        let mut hook_registrations = std::collections::HashSet::new();
+        let mut registration_ids = std::collections::HashSet::new();
         for hook in &self.hooks {
             if hook.scope != ChatParamsScope::ParamsOnly
                 && hook.name != HookId::Core(HookName::ChatParams)
@@ -277,7 +278,14 @@ impl PluginContributionSet {
                     hook.name.as_str()
                 )));
             }
-            if !hook_names.insert(hook.name.clone()) {
+            let matcher = hook.tool_matcher().map_err(|error| {
+                PluginError::Json(format!("hook {}: {error}", hook.name.as_str()))
+            })?;
+            let unique = match &hook.registration_id {
+                Some(id) => registration_ids.insert((&hook.name, id)),
+                None => hook_registrations.insert((&hook.name, matcher)),
+            };
+            if !unique {
                 return Err(PluginError::DuplicateContribution {
                     plugin: plugin.to_string(),
                     kind: "hook".to_string(),
@@ -506,6 +514,8 @@ impl ChatParamsScope {
 /// Maximum NDJSON frame length for a declared full-history chat-params call.
 pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+pub use hya_tool::hook_matcher::HookMode;
+
 /// One hook entry in the initialize declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -515,6 +525,52 @@ pub struct HookRegistration {
     /// Conversation history requested by `chat.params`.
     #[serde(default, skip_serializing_if = "ChatParamsScope::is_default")]
     pub scope: ChatParamsScope,
+    /// Dispatch mode for tool execution hooks (default intercept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<HookMode>,
+    /// Tool name, effect class and metadata expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Single-flight evaluation for an intercept that can return a turn grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_grants: Option<bool>,
+    /// Optional per-point identifier for an individual tool handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    /// Opt in to overlapping after intercepts within a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<bool>,
+}
+
+impl HookRegistration {
+    /// Compile a tool hook matcher, or validate a legacy non-tool registration.
+    pub fn tool_matcher(
+        &self,
+    ) -> Result<Option<hya_tool::hook_matcher::HookMatcher>, &'static str> {
+        use hya_tool::hook_matcher::HookMatcher;
+        let before = self.name == HookName::ToolExecuteBefore.into();
+        let after = self.name == HookName::ToolExecuteAfter.into();
+        if self
+            .registration_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty())
+        {
+            return Err("registration_id must not be empty");
+        }
+        if self.parallel.is_some() && (!after || self.mode == Some(HookMode::Observe)) {
+            return Err("parallel requires an after intercept");
+        }
+        if self.cache_grants.is_some() && (!before || self.mode == Some(HookMode::Observe)) {
+            return Err("cache_grants requires a before intercept");
+        }
+        if !(before || after) {
+            if self.mode.is_some() || self.matcher.is_some() || self.registration_id.is_some() {
+                return Err("mode, matcher and registration_id require a tool execution hook");
+            }
+            return Ok(None);
+        }
+        HookMatcher::parse(self.matcher.as_deref().unwrap_or("*"), after).map(Some)
+    }
 }
 
 /// A hook a plugin registers: a core [`HookName`], or a bundle-declared hook
@@ -935,6 +991,12 @@ pub struct ToolExecuteBeforeParams {
     pub tool: String,
     /// Proposed tool input (may be rewritten on continue).
     pub input: Value,
+    /// Echoes the declared matcher so one RPC method can dispatch distinct registrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Echoes the registration ID for an individually addressed handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
 }
 
 /// Params for `hook/tool.execute.after`.
@@ -952,6 +1014,15 @@ pub struct ToolExecuteAfterParams {
     pub input: Value,
     /// Tool body result (may be rewritten on continue).
     pub result: WireToolResult,
+    /// Echoes the declared matcher so one RPC method can dispatch distinct registrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Echoes the registration ID for an individually addressed handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    /// Whether the tool output may deliver a model-visible notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notices: Option<bool>,
 }
 
 /// Params for `hook/permission.ask`.
@@ -1093,6 +1164,12 @@ pub enum ToolBeforeOutcomeWire {
     Veto {
         /// Human-readable veto reason.
         reason: String,
+    },
+    /// Continue unchanged and skip this interceptor for matching calls during the turn.
+    Grant {
+        /// Optional directory containing the tool's `path` argument.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
     },
 }
 

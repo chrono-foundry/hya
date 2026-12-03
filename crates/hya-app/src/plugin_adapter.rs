@@ -19,11 +19,13 @@ mod hooks;
 pub(crate) mod source;
 
 /// Engine hook, bundle API, and source ownership adapters over an ordered plugin host.
+#[derive(Clone)]
 pub struct PluginHostAdapter {
     host: Arc<PluginHost>,
     plugins: Vec<PreparedPlugin>,
     points: Vec<hya_engine::HookPoint>,
     declared: Vec<String>,
+    pub(crate) tool_hooks: Arc<[hya_engine::hooks::HostToolHook]>,
 }
 
 impl PluginHostAdapter {
@@ -32,11 +34,13 @@ impl PluginHostAdapter {
     pub fn new(host: Arc<PluginHost>) -> Self {
         let plugins = host.prepared_plugins();
         let (points, declared) = Self::registered_points(&plugins);
+        let tool_hooks = Self::registered_tool_hooks(&plugins);
         Self {
             host,
             plugins,
             points,
             declared,
+            tool_hooks,
         }
     }
 
@@ -73,13 +77,17 @@ impl BundleApiProvider for PluginHostAdapter {
 }
 
 impl RuntimeSourceOwner for PluginHostAdapter {
+    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
+        Some(self.tool_hooks.clone())
+    }
+
     fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
         Some(self)
     }
 
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            if let Err(error) = self.host.terminate().await {
+            if let Err(error) = self.host.shutdown().await {
                 tracing::warn!(%error, "stop plugin connection");
             }
         })

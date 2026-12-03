@@ -339,13 +339,19 @@ fn declared_bundle_sidecar_hooks(
                 registration.name.as_str()
             )));
         };
-        if !seen.insert(name) {
-            return Err(CoreError::Invalid(format!(
-                "duplicate Bundle sidecar hook declaration `{}`",
-                registration.name.as_str()
-            )));
-        }
+        seen.insert(name);
     }
+    hya_plugin::messages::PluginContributionSet {
+        hooks: registrations.to_vec(),
+        ..Default::default()
+    }
+    .validate("bundle sidecar")
+    .map_err(|error| match error {
+        hya_plugin::PluginError::DuplicateContribution { id, .. } => {
+            CoreError::Invalid(format!("duplicate Bundle sidecar hook declaration `{id}`"))
+        }
+        error => CoreError::Invalid(error.to_string()),
+    })?;
     Ok(seen)
 }
 

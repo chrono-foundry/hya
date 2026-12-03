@@ -9,6 +9,7 @@ use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_proto::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
 use hya_tool::{
     PermissionModel, PermissionPolicy, PermissionRuleSpec, PermissionRules, Tool, ToolCtx,
     ToolError, ToolPermission, ToolRegistry,
@@ -120,20 +121,45 @@ fn approval_engine(
 ) -> Arc<SessionEngine> {
     let provider = FakeProvider::scripted_turns(rounds);
     let tools = Arc::new(ToolRegistry::default());
+    // This probe exercises command authorization and returns its input.
+    // The gated fixture uses an explicit barrier to order a policy change.
+    let command_effects = if block.is_some() {
+        ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Exclusive)
+    } else {
+        ToolCallEffects::read_only()
+    };
     tools
-        .register_with_permission(Arc::new(Probe(block)), ToolPermission::Command)
+        .register_resolved(
+            hya_tool::ResolvedTool::new(Arc::new(Probe(block)), ToolPermission::Command)
+                .with_effects(Arc::new(move |_, _| command_effects.clone())),
+            &[],
+            None,
+        )
         .unwrap();
     for name in ["edit", "read", "skill"] {
-        tools
-            .register_with_permission(
-                Arc::new(hya_tool::NamedTool::new(name, Arc::new(Probe(None)))),
-                if name == "read" {
-                    ToolPermission::ReadOnly
-                } else {
-                    ToolPermission::Tool
-                },
-            )
-            .unwrap();
+        let permission = if name == "read" {
+            ToolPermission::ReadOnly
+        } else {
+            ToolPermission::Tool
+        };
+        let resolved = hya_tool::ResolvedTool::new(
+            Arc::new(hya_tool::NamedTool::new(name, Arc::new(Probe(None)))),
+            permission,
+        )
+        .with_effects(Arc::new(move |input, workdir| {
+            let write = name == "edit";
+            let effects = if write {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+            } else {
+                ToolCallEffects::read_only()
+            };
+            if name == "skill" {
+                effects
+            } else {
+                effects.with_path(workdir, input["path"].as_str(), !write, write)
+            }
+        }));
+        tools.register_resolved(resolved, &[], None).unwrap();
     }
     Arc::new(SessionEngine::new(
         store,
@@ -354,7 +380,7 @@ async fn dont_ask_and_bypass_do_not_publish_interactions() {
 async fn live_deny_or_revocation_fences_a_parked_call_before_dispatch() {
     for revoke in [false, true] {
         let barrier = Arc::new(Notify::new());
-        let commands = vec!["park sample 1".into(), "ready barrier".into()];
+        let commands = vec!["ready barrier".into(), "park sample 1".into()];
         let (app, engine, agent, session) =
             fixture(commands, PermissionModel::Default, Some(barrier.clone())).await;
         let st = app.server_state();
@@ -458,7 +484,10 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
         assert!(respond(&app, &first.id, false, false).await);
         resolved(&mut prompts, &first.id).await;
         let second = next_ask(&mut prompts).await;
-        assert_eq!(second.resource, "park sample 2");
+        assert!(matches!(
+            second.resource.as_str(),
+            "park sample 1" | "park sample 2"
+        ));
         let mut successes = 0;
         while successes < 2 {
             if matches!(events.recv().await.unwrap().event, Event::ToolResult { .. }) {
@@ -555,7 +584,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
 }
 
 #[tokio::test]
-async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_same_path_writes() {
+async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_disjoint_writes() {
     for legacy in [false, true] {
         let (plane, asks) = if legacy {
             PermissionPlane::new_with_policy(
@@ -574,7 +603,7 @@ async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_same_path_writes() 
             let (plane, asks) = PermissionPlane::new(PermissionRules::default());
             let plane = plane.with_policy(
                 PermissionPolicy::compile(PermissionRuleSpec {
-                    allow: vec!["Read(shared)".into()],
+                    allow: vec!["Read(independent)".into()],
                     ..Default::default()
                 })
                 .unwrap(),
@@ -589,7 +618,7 @@ async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_same_path_writes() 
         } else {
             vec![
                 call("edit", json!({"path":"shared"})),
-                call("read", json!({"path":"shared"})),
+                call("read", json!({"path":"independent"})),
             ]
         };
         let (app, engine, agent, session) = approval_fixture(vec![calls], plane, asks, None).await;
