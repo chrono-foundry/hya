@@ -1843,6 +1843,9 @@ async fn run_writer_task(inner: &Inner) {
                     }
 
                     high_water = st.next_seq;
+                    // A WAL-limited split leaves a dynamic group's suffix
+                    // unnumbered at the head. It is numbered like new entries.
+                    let numbered = if st.dynamic_active { 0 } else { numbered };
                     dynamic = st
                         .queue
                         .iter()
@@ -2044,6 +2047,7 @@ fn halt_ambiguous_mixed_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, error
 }
 
 fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: BatchCompletion) {
+    let split = completion.results.len() < ops.len();
     let publication = inner
         .cache_publish
         .lock()
@@ -2143,7 +2147,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
         st.publishing_events = false;
         inner.fence_projections();
     }
-    st.dynamic_active = false;
+    st.dynamic_active &= split;
     if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
         halt_flusher_locked(inner, &mut st, &reason);
     } else if st.is_empty() && st.flush_halted.is_none() {

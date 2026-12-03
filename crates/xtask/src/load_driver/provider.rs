@@ -91,35 +91,53 @@ pub(super) async fn completion(
     if index >= shared.streams.len() {
         return (StatusCode::BAD_REQUEST, "unknown synthetic stream").into_response();
     }
-    let results = messages[prompt + 1..]
+    let result_messages = messages[prompt + 1..]
         .iter()
-        .filter(|msg| msg["role"] == "tool")
+        .filter(|msg| msg["role"] == "tool");
+    let verified_reads = result_messages
+        .clone()
+        .filter(|msg| msg["content"].to_string().contains("synthetic tool result"))
         .count();
+    let results = result_messages.count();
     let load = &shared.load;
+    let tool_stream = index < load.tool_streams && load.tool_calls_per_step > 0;
+    let calls = if tool_stream {
+        load.tool_calls_per_step
+    } else {
+        0
+    };
     let follow_up = results > 0;
-    if follow_up && results != load.tool_calls_per_step as usize {
+    if follow_up && results != calls as usize {
         return (StatusCode::BAD_REQUEST, "incomplete synthetic tool batch").into_response();
     }
     let active = shared.activity.active.enter();
+    let [roots, children, _] = load.depth_streams;
+    let depth = usize::from(index >= roots) + usize::from(index >= roots + children);
+    let active_depth = shared.activity.active_by_depth[depth].enter();
     shared.activity.requests.fetch_add(1, Relaxed);
     shared
         .activity
         .tool_results
         .fetch_add(results as u64, Relaxed);
+    shared
+        .activity
+        .verified_reads
+        .fetch_add(verified_reads as u64, Relaxed);
     let padding = " ".repeat(load.padding_bytes as usize);
-    let calls = if follow_up {
-        0
+    let tokens_per_step = if tool_stream {
+        load.tool_tokens_per_step
     } else {
-        load.tool_calls_per_step
+        load.tokens_per_step
     };
+    let calls = if follow_up { 0 } else { calls };
     let tokens = stream::unfold(
         (shared, padding, Instant::now(), 0),
         move |(shared, padding, start, sent)| async move {
             let load = &shared.load;
-            if follow_up || sent >= load.tokens_per_step {
+            if follow_up || sent >= tokens_per_step {
                 return None;
             }
-            let count = load.tokens_per_frame.min(load.tokens_per_step - sent);
+            let count = load.tokens_per_frame.min(tokens_per_step - sent);
             let sent = sent + count;
             tokio::time::sleep_until(start + frame_offset(sent, load.tokens_per_sec)).await;
             let timestamp = shared.elapsed_us();
@@ -145,7 +163,7 @@ pub(super) async fn completion(
             .chain(stream::iter((0..calls).map(tool_frame)))
             .chain(stream::iter(tail))
             .map(move |frame| {
-                let _active = &active;
+                let _active = (&active, &active_depth);
                 Ok::<_, Infallible>(frame)
             }),
     ))

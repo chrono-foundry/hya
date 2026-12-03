@@ -555,6 +555,17 @@ impl hya_tool::rewrite::ModelHost for StoreTranscript {
 
 #[tokio::test]
 async fn rewriter_spills_and_commits_summary_through_scoped_callbacks() {
+    rewrite_through_peer(1).await;
+}
+
+/// A 2,560-call step lists 2,560 parts in `Measure`, past the 64 KiB
+/// control-message cap that still bounds bundle requests.
+#[tokio::test]
+async fn rewriter_measures_a_2560_tool_step() {
+    rewrite_through_peer(2560).await;
+}
+
+async fn rewrite_through_peer(tools: usize) {
     let workdir = tempfile::tempdir().unwrap();
     let store = hya_store::SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
@@ -563,7 +574,10 @@ async fn rewriter_spills_and_commits_summary_through_scoped_callbacks() {
         store,
         messages: vec![
             user("prompt"),
-            assistant("fixture", vec![tool(json!("tool body"))]),
+            assistant(
+                "fixture",
+                (0..tools).map(|_| tool(json!("tool body"))).collect(),
+            ),
         ],
     };
     log.append(

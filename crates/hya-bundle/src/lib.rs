@@ -65,6 +65,92 @@ pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: hya_bundle_trust::
     bundle.tool_plane() == crate::BundleToolPlane::Full && tier.allows_full_tool_plane()
 }
 
+/// Copy of `bundle` whose resources omit their Base64 native payloads.
+///
+/// For catalog readers that need declarations and digests, not the embedded
+/// executables: one copy of a default-profile bundle would otherwise carry
+/// megabytes of library bytes per call.
+#[must_use]
+pub fn without_binary_payloads(bundle: &Bundle) -> Bundle {
+    let Bundle {
+        format_version,
+        identity,
+        check,
+        namespace,
+        overrides,
+        requires,
+        default_agent,
+        tool_plane,
+        digest,
+        agents,
+        tools,
+        skills,
+        commands,
+        mcp,
+        hooks,
+        extensions,
+        tui,
+        schemas,
+        process,
+        runtime,
+        apis,
+        permission_modes,
+        cli,
+    } = bundle;
+    let strip = |resources: &[PreparedResource]| {
+        resources
+            .iter()
+            .map(|resource| {
+                let PreparedResource {
+                    local_id,
+                    stable_id,
+                    source_path,
+                    digest,
+                    content,
+                    binary_base64: _,
+                    aliases,
+                    overrides,
+                } = resource;
+                PreparedResource {
+                    local_id: local_id.clone(),
+                    stable_id: stable_id.clone(),
+                    source_path: source_path.clone(),
+                    digest: digest.clone(),
+                    content: content.clone(),
+                    binary_base64: None,
+                    aliases: aliases.clone(),
+                    overrides: overrides.clone(),
+                }
+            })
+            .collect()
+    };
+    Bundle {
+        format_version: *format_version,
+        identity: identity.clone(),
+        check: check.clone(),
+        namespace: namespace.clone(),
+        overrides: overrides.clone(),
+        requires: requires.clone(),
+        default_agent: default_agent.clone(),
+        tool_plane: *tool_plane,
+        digest: digest.clone(),
+        agents: agents.clone(),
+        tools: strip(tools),
+        skills: strip(skills),
+        commands: strip(commands),
+        mcp: strip(mcp),
+        hooks: strip(hooks),
+        extensions: strip(extensions),
+        tui: tui.clone(),
+        schemas: schemas.clone(),
+        process: process.clone(),
+        runtime: runtime.clone(),
+        apis: apis.clone(),
+        permission_modes: permission_modes.clone(),
+        cli: cli.clone(),
+    }
+}
+
 /// Require an explicit, supported ABI major when preparing, installing or
 /// activating a native bundle. Registry inventory can still decode older rows.
 ///

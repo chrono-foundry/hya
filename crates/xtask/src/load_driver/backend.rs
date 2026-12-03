@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,10 +15,12 @@ use tempfile::TempDir;
 use super::{Args, Mode};
 
 const LISTEN_PREFIX: &str = "hya server listening on ";
+const STDERR_TAIL_BYTES: u64 = 64 * 1024;
 
 pub(super) struct Backend {
     child: Child,
-    _root: TempDir,
+    command: Command,
+    root: TempDir,
     pub(super) project: PathBuf,
     pub(super) db: PathBuf,
 }
@@ -48,14 +51,19 @@ impl Backend {
                 "description = \"Offline performance harness\"\n",
             )?;
         }
-        fs::write(
-            config.join("config.toml"),
-            "schema_version = 3\ndefault_model = \"synthetic/model\"\n",
-        )?;
+        let mut config_toml =
+            String::from("schema_version = 3\ndefault_model = \"synthetic/model\"\n");
+        if let Some(path) = &args.config_overlay {
+            config_toml.push_str(
+                &fs::read_to_string(path)
+                    .with_context(|| format!("read config overlay {}", path.display()))?,
+            );
+        }
+        fs::write(config.join("config.toml"), config_toml)?;
         fs::write(
             config.join("models.toml"),
             format!(
-                "schema_version = 1\n[providers.synthetic]\nkind = \"openai-compatible\"\nbase_url = {provider:?}\napi_key = \"offline\"\n[[providers.synthetic.models]]\nid = \"model\"\n"
+                "schema_version = 1\n[providers.synthetic]\nkind = \"openai-compatible\"\nbase_url = {provider:?}\napi_key = \"offline\"\n[[providers.synthetic.models]]\nid = \"model\"\nlimit = {{ context = 2000000 }}\n"
             ),
         )?;
         fs::write(
@@ -63,10 +71,9 @@ impl Backend {
             json!({"synthetic":{"type":"api","token":"offline"}}).to_string(),
         )?;
         fs::write(project.join("fixture.txt"), "synthetic tool result\n")?;
-        let stdout = root.path().join("stdout.log");
-        let stderr = root.path().join("stderr.log");
         let db = root.path().join("sessions.db");
         let mut command = Command::new(binary);
+        command.env_clear();
         match args.mode {
             Mode::Bare => {
                 command.arg("--bare");
@@ -75,11 +82,13 @@ impl Backend {
                 command.args(["--profile", "default"]);
             }
         }
-        let child = command
+        if let Some(path) = &args.sigstore_trusted_root {
+            command.env("HYA_SIGSTORE_TRUSTED_ROOT", path.canonicalize()?);
+        }
+        command
             .args(["--yolo", "server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(&db)
             .current_dir(&project)
-            .env_clear()
             .env("HOME", root.path())
             .env(
                 "PATH",
@@ -91,30 +100,35 @@ impl Backend {
             .env("HYA_REGISTRY_URL", "http://127.0.0.1:0")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::null())
-            .stdout(File::create(&stdout)?)
-            .stderr(File::create(&stderr)?)
-            .process_group(0)
-            .spawn()
-            .context("spawn hya server run")?;
+            .process_group(0);
+        let child = spawn(&mut command, root.path())?;
         let mut backend = Self {
             child,
-            _root: root,
+            command,
+            root,
             project,
             db,
         };
-        eprintln!("load-driver backend pid={}", backend.pid());
+        let url = backend.wait_ready().await?;
+        Ok((backend, url))
+    }
+
+    async fn wait_ready(&mut self) -> anyhow::Result<String> {
+        let stdout = self.root.path().join("stdout.log");
+        let stderr = self.root.path().join("stderr.log");
+        eprintln!("load-driver backend pid={}", self.pid());
         loop {
-            if let Some(status) = backend.child.try_wait()? {
+            if let Some(status) = self.child.try_wait()? {
                 bail!(
                     "hya startup exited {status}: {}",
-                    fs::read_to_string(&stderr)?
+                    stderr_tail(File::open(&stderr)?)?
                 );
             }
             if let Some(url) = fs::read_to_string(&stdout)?
                 .lines()
                 .find_map(|line| line.strip_prefix(LISTEN_PREFIX))
             {
-                return Ok((backend, url.to_owned()));
+                return Ok(url.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -123,6 +137,63 @@ impl Backend {
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    pub(super) fn finish(self) -> anyhow::Result<String> {
+        // Hold the log open across shutdown and removal of the scratch directory.
+        let stderr = File::open(self.root.path().join("stderr.log"))?;
+        drop(self);
+        stderr_tail(stderr).context("read backend stderr tail")
+    }
+
+    pub(super) async fn stop_for_snapshot(&self) -> anyhow::Result<()> {
+        self.signal_group(libc::SIGSTOP)?;
+        let pid = self.pid() as libc::pid_t;
+        tokio::task::spawn_blocking(move || {
+            let mut status = 0;
+            // SAFETY: this observes the stop of our direct child without reaping it.
+            let result = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error()).context("wait for backend stop");
+            }
+            anyhow::ensure!(
+                libc::WIFSTOPPED(status),
+                "backend exited before the snapshot"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    pub(super) async fn restart_after_kill(&mut self) -> anyhow::Result<String> {
+        self.signal_group(libc::SIGKILL)?;
+        self.child.wait().context("reap killed backend")?;
+        self.child = spawn(&mut self.command, self.root.path())?;
+        self.wait_ready().await
+    }
+
+    fn signal_group(&self, signal: libc::c_int) -> anyhow::Result<()> {
+        // SAFETY: the process group belongs to the child established by process_group(0).
+        if unsafe { libc::kill(-(self.pid() as i32), signal) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("signal backend group");
+        }
+        Ok(())
+    }
+}
+
+fn stderr_tail(mut stderr: File) -> std::io::Result<String> {
+    let start = stderr.metadata()?.len().saturating_sub(STDERR_TAIL_BYTES);
+    stderr.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    stderr.take(STDERR_TAIL_BYTES).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
+}
+
+fn spawn(command: &mut Command, root: &Path) -> anyhow::Result<Child> {
+    command
+        .stdout(File::create(root.join("stdout.log"))?)
+        .stderr(File::create(root.join("stderr.log"))?)
+        .spawn()
+        .context("spawn hya server run")
 }
 
 impl Drop for Backend {

@@ -973,6 +973,82 @@ async fn raw_wal_ceiling_recovers_after_reader_releases_snapshot() {
 }
 
 #[tokio::test]
+async fn wal_split_dynamic_group_keeps_sqlite_order_numbering() {
+    // `g` is a guarded op. A halved group commits its first half; the suffix
+    // must continue the SQLite sequence whether or not a guarded op remains.
+    for kinds in ["abgc", "gabc", "gabcg"] {
+        let seqs = split_group_seqs(kinds).await;
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{kinds}: {seqs:?}"
+        );
+    }
+}
+
+/// Queue large appends in `kinds` order behind a held head so they form one
+/// group too large for the WAL, and return each op's first sequence.
+async fn split_group_seqs(kinds: &str) -> Vec<u64> {
+    use crate::GuardedAppend;
+
+    let (_db, store, _reader) = open_with_small_wal().await;
+    let queue = store.write_queue.as_ref().unwrap();
+    let mut external =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&queue.0.0.db_path))
+            .await
+            .unwrap();
+    let session = SessionId::new();
+    const { assert!(crate::wal::TEST_CEILING < 4 * 150 * 1024) };
+
+    lock(&mut external).await;
+    let other = SessionId::new();
+    let mut head = Box::pin(store.append_events(other, title(other, "head".into())));
+    assert!(poll!(&mut head).is_pending());
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        while queue.0.0.state().queue.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut group = Box::pin(futures::future::join_all(kinds.chars().map(|kind| {
+        let events = title(session, format!("{kind}{}", "x".repeat(150 * 1024)));
+        let store = &store;
+        async move {
+            if kind == 'g' {
+                let events = events.into_iter().map(|event| (session, event)).collect();
+                store
+                    .append_guarded(GuardedAppend {
+                        events,
+                        ..GuardedAppend::default()
+                    })
+                    .await
+                    .map(|(envelopes, _)| envelopes)
+            } else {
+                store.append_events(session, events).await
+            }
+        }
+    })));
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        while queue.0.0.state().bulk.len() < kinds.len() {
+            assert!(poll!(&mut group).is_pending());
+        }
+    })
+    .await
+    .unwrap();
+    unlock(&mut external).await;
+    head.await.unwrap();
+
+    let results = tokio::time::timeout(Duration::from_secs(10), group)
+        .await
+        .unwrap_or_else(|_| panic!("{kinds}: split group stalled"));
+    assert_eq!(store.health(), StoreHealth::Healthy, "{kinds}");
+    results
+        .into_iter()
+        .map(|envelopes| envelopes.unwrap()[0].seq.0)
+        .collect()
+}
+
+#[tokio::test]
 async fn pinned_reader_does_not_allow_oversized_write_ram_ack() {
     let write_timeout = Duration::from_millis(80);
     let (_db, store, reader) = open_with_small_wal_and_timeout(write_timeout).await;

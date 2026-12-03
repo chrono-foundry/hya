@@ -249,6 +249,7 @@ const httpStatusByGrpcCode: Record<number, number> = {
   [grpc.status.PERMISSION_DENIED]: 403,
   [grpc.status.FAILED_PRECONDITION]: 409,
   [grpc.status.UNIMPLEMENTED]: 405,
+  [grpc.status.RESOURCE_EXHAUSTED]: 429,
   [grpc.status.UNAVAILABLE]: 503,
 }
 
@@ -263,6 +264,7 @@ const httpStatusByWireCode: Record<string, number> = {
   session_busy: 409,
   failed_precondition: 409,
   conflict: 409,
+  overloaded: 429,
   internal: 500,
   bundle_api_failed: 502,
   unavailable: 503,

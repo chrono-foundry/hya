@@ -150,6 +150,21 @@ async fn spawn_turn_run(
             )));
             return;
         }
+        // A client turn takes its step slot before admitting anything, so a
+        // full step pool and queue refuse it with `overloaded`.
+        let step = match &admission {
+            Admission::Restore => None,
+            Admission::Prompt { .. } | Admission::Command { .. } => {
+                match st.engine.reserve_turn_step(session).await {
+                    Ok(step) => Some(step),
+                    Err(error) => {
+                        drop(run);
+                        let _ = admitted.send(Err(error.into()));
+                        return;
+                    }
+                }
+            }
+        };
         // A busy session (a resident wake's turn included) refuses the run:
         // the server has no prompt queue.
         let claimed = st
@@ -161,9 +176,10 @@ async fn spawn_turn_run(
                 admit(&st, session, admission, &turn),
             )
             .await;
-        let admitted_turn = match claimed {
-            Ok(Some(admitted_turn)) => admitted_turn,
-            result => {
+        let admitted_turn = match (claimed, step) {
+            (Ok(Some(admitted_turn)), Some(step)) => admitted_turn.with_step(step),
+            (Ok(Some(admitted_turn)), None) => admitted_turn,
+            (result, _) => {
                 drop(run);
                 #[cfg(test)]
                 if let Some(hook) = &st.admission_reply_hook {
@@ -295,14 +311,6 @@ async fn ensure_session(st: &ServerState, session: SessionId) -> Result<(), V2Er
     } else {
         Err(V2Error::session_not_found(&session.to_string()))
     }
-}
-
-/// Terminal-state predicate for a wire turn state.
-#[cfg(test)]
-fn is_terminal(state: i32) -> bool {
-    state == pb::TurnState::Finished as i32
-        || state == pb::TurnState::Failed as i32
-        || state == pb::TurnState::Cancelled as i32
 }
 
 /// Current [`pb::TurnInfo`] derived from the run registry and projection.
@@ -919,30 +927,47 @@ mod admission_tests {
             .map_err(|err| err.text().to_owned())
             .unwrap();
         poll("queued", |metrics| metrics.steps.queue_depth == 1).await;
+        // The third turn finds the step and its queue full: both transports
+        // refuse it before anything is admitted.
         let excess = new_session().await.unwrap();
-        let rejected = start(excess)
-            .await
-            .map_err(|err| err.text().to_owned())
-            .unwrap()
-            .0
-            .turn
-            .unwrap()
-            .id;
-        poll("rejected", |metrics| metrics.steps.rejected == 1).await;
-        let mut failed = None;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while failed.is_none() {
-                let projection = engine.read_projection_shared(excess).await.unwrap();
-                let info = turn_info(&state, excess, &rejected, &projection);
-                if is_terminal(info.state) {
-                    failed = Some(info);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
+        let Err(refused) = start(excess).await else {
+            panic!("the excess turn was admitted");
+        };
+        assert_eq!(refused.code, hya_api::error::Code::Overloaded);
+        assert_eq!(refused.code.http_status(), 429);
+        let refused = hya_api::v2::turn_server::Turn::create_turn(
+            &grpc,
+            tonic::Request::new(pb::CreateTurnRequest {
+                session: excess.to_string(),
+                kind: Some(Kind::Prompt(pb::PromptTurn {
+                    text: "hold".into(),
+                    ..Default::default()
+                })),
+            }),
+        )
         .await
-        .unwrap();
-        assert_eq!(failed.unwrap().error_code, "overloaded");
+        .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            refused.metadata().get(V2Error::GRPC_ERROR_CODE_HEADER),
+            Some(&tonic::metadata::MetadataValue::from_static("overloaded"))
+        );
+        assert_eq!(engine.stream_governor_metrics()[0].steps.rejected, 2);
+        assert!(
+            !engine
+                .replay(excess)
+                .await
+                .unwrap()
+                .iter()
+                .any(|envelope| matches!(
+                    envelope.event,
+                    hya_proto::Event::MessageStarted {
+                        role: hya_proto::Role::User,
+                        ..
+                    }
+                )),
+            "a refused turn admits no prompt"
+        );
 
         let control = new_session().await.unwrap();
         let cancel_session = engine
@@ -1042,7 +1067,10 @@ mod admission_tests {
                 };
                 let (offered, reply, mode, cancel) =
                     tokio::join!(start(excess), reply, set_mode, cancel);
-                offered.map_err(|err| err.text().to_owned()).unwrap();
+                assert!(
+                    matches!(&offered, Err(error) if error.code == hya_api::error::Code::Overloaded),
+                    "the excess turn was admitted"
+                );
                 timings[0].push(reply);
                 timings[1].push(mode);
                 timings[2].push(cancel);
@@ -1052,7 +1080,7 @@ mod admission_tests {
                 }
                 let metrics = engine.stream_governor_metrics()[0];
                 assert_eq!((metrics.streams.active, metrics.steps.queue_depth), (1, 1));
-                assert_eq!(metrics.steps.rejected, sample + 2);
+                assert_eq!(metrics.steps.rejected, sample + 3);
             }
             stop_hook.0.notified().await;
         })

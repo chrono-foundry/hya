@@ -2640,6 +2640,44 @@ async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
     f.loaded.shutdown().await;
 }
 
+/// `CancelSession` and `WaitSessionIdle` are optional: the fixture service, like
+/// the 0.2.0 goal, loop and multi-agent services, answers both `UNIMPLEMENTED`.
+#[tokio::test]
+async fn v3_service_without_session_methods_has_no_session_work() {
+    use hya_engine::PushService as _;
+    let f = Fixture::new(vec![], None).await;
+    let (loaded, _, services) = super::load(&prepared().bundles()[0], &f.host).unwrap();
+    let [service] = services.as_slice() else {
+        panic!("the fixture exports one service");
+    };
+    service.wait_session_idle(f.root).await.unwrap();
+    assert!(!service.cancel_session(f.root).await.unwrap());
+    loaded.shutdown().await;
+    f.loaded.shutdown().await;
+}
+
+/// Only `UNIMPLEMENTED` marks an optional method as absent; other failures surface.
+#[tokio::test]
+async fn optional_calls_still_surface_other_failures() {
+    let f = Fixture::new(vec![], None).await;
+    let peer = Peer::new(&f.loaded);
+    let absent = peer
+        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(
+            STATUS_UNIMPLEMENTED,
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(absent.is_none());
+    let failed = peer
+        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(STATUS_INTERNAL, Vec::new()))
+        .unwrap_err();
+    assert!(
+        matches!(&failed, HostError::Internal(message) if message.contains("native status 13")),
+        "{failed:?}"
+    );
+    f.loaded.shutdown().await;
+}
+
 #[tokio::test]
 async fn v3_remaining_interceptors_round_trip_over_ffi() {
     use hya_engine::hooks::*;

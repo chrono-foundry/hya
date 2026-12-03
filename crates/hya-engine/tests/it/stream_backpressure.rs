@@ -231,9 +231,12 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
         call.input == expected,
         "the completed call preserved every input fragment"
     );
+    // The request supersedes a still-pending input fragment, so live input is
+    // a prefix; the durable request below carries the complete input.
+    let live_input = live.input.lock().unwrap().clone();
     assert!(
-        *live.input.lock().unwrap() == expected_input,
-        "the round published every input fragment"
+        !live_input.is_empty() && expected_input.starts_with(&live_input),
+        "live input fragments form a prefix of the complete input"
     );
     let events = store.replay(session).await.unwrap();
     assert_eq!(

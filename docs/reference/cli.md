@@ -453,7 +453,9 @@ URL. `--registry` also accepts a direct `file://` mirror URL.
 
 Official discovery uses `/.well-known/hya-registry-v2.json` and `/v2/**`.
 Hya warns on stderr when using a deprecated Registry v1 community catalog
-or offline URL. Official static v1 files sunset with the HT-19.2 release.
+or offline URL. Registry v1 was deprecated in 0.56.0 (HT-19.2) and remains
+byte-compatible during the transition. Official v1 endpoints are scheduled
+for removal in 0.59.0.
 The index is cached with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/`.
 Portable archives use `target: "any"`. Native archives must match the host
 target triple and the required ABI v3 interface revisions. Downloads

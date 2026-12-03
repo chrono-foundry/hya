@@ -86,10 +86,9 @@ Project-local resources include the following.
 | Variable | Default | Overrides |
 | --- | --- | --- |
 | `HYA_COMPACTION_KEEP_RECENT` | `6` | `compaction.keep_recent` in `hya/compaction`'s TOML settings (read by the bundle) |
-| `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `compaction.summary_max_tokens` in `hya/compaction`'s TOML settings (the terminal handoff cap, read by `hya/multi-agent` at start) |
+| `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `summary_max_tokens` at the top level or under `[compaction]` in `hya/multi-agent`'s TOML settings (the terminal handoff cap, read by `hya/multi-agent` at start) |
 | `HYA_PROVIDER_RETRY_MAX_ATTEMPTS`, `HYA_PROVIDER_RETRY_BACKOFF_BASE_MS`, `HYA_PROVIDER_RETRY_BACKOFF_MAX_MS` | Route retry settings | Override the effective retry fields. The backoff values are in milliseconds. |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | `config.toml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
-| `HYA_SUBAGENT_MAX_CONCURRENCY` | `100` | `subagents.max_concurrency` |
 | `HYA_SUBAGENT_BUDGET` | `1024` | `subagents.per_run_budget` |
 | `HYA_SUBAGENT_TURN_BUDGET` | `1024` | `subagents.per_team_turn_budget` |
 | `HYA_SUBAGENT_MESSAGE_BUDGET` | `1024` | `subagents.per_team_message_budget` |
@@ -118,7 +117,7 @@ Built-in bundle selection and development overrides are listed in the
 | `HYA_BUN_ADAPTER_DIR` / `HYA_CLAUDE_ADAPTER_DIR` | `<prefix>/lib/hya/{bun,claude}-adapter` | Override adapter directories. |
 | `HYA_GRPC_BIND` | — | Optional extra `<host:port>` gRPC listener (in addition to single-port gRPC on `--bind`). |
 | `HYA_DEFER_SIDEPLANES` | `1` (deferred) | Set to `0` or `false` to block server readiness until all MCP servers finish connecting. |
-| `HYA_EVENT_BUS_CAPACITY` | `8192` | In-memory live broadcast ring buffer size. |
+| `HYA_EVENT_BUS_CAPACITY` | `8192` | Live broadcast ring buffer size. Set a positive `usize` through this environment variable. |
 | `HYA_STARTUP_TRACE` | off | Set to `1` or `true` to print JSON startup timing phases on `stderr`. |
 | `HYA_STARTUP_TRACE_FILE` | — | Append Backend + TUI startup timing marks as JSONL to this file. |
 | `HYA_BUNDLE_CONFIG_DIR` / `HYA_BUNDLE_CONFIG_FILE` | Set by Hya | Passed into bundle/plugin child processes so they can read their `config.toml`. |

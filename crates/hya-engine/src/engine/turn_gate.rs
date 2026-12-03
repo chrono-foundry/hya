@@ -620,9 +620,16 @@ impl Drop for TurnLease {
 pub struct AdmittedTurn {
     pub(crate) lease: TurnLease,
     pub(crate) prompt: MessageId,
+    pub(crate) step: Option<super::stream_governor::StepReservation>,
 }
 
 impl AdmittedTurn {
+    /// Let the turn's first step use `step`, reserved before admission.
+    pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
+        self.step = Some(step);
+        self
+    }
+
     /// The admitted prompt.
     #[must_use]
     pub fn prompt(&self) -> MessageId {
@@ -755,7 +762,11 @@ impl SessionEngine {
         if cancel.is_cancelled() {
             self.turn_gate.cancel(session, FinishCause::UserCancel);
         }
-        Ok(admit.await?.map(|prompt| AdmittedTurn { lease, prompt }))
+        Ok(admit.await?.map(|prompt| AdmittedTurn {
+            lease,
+            prompt,
+            step: None,
+        }))
     }
 }
 

@@ -113,9 +113,19 @@ impl PreparedCatalog {
     }
 
     /// Canonical JSON bytes of the prepared document (what the registry stores).
+    /// Empty after [`Self::discard_bytes`].
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Release [`Self::bytes`] from a catalog that will not be re-encoded,
+    /// compared, or packaged; [`Self::digest`] still names them.
+    ///
+    /// A runtime catalog loaded from the registry would otherwise hold a
+    /// second copy of every embedded native library for the process lifetime.
+    pub fn discard_bytes(&mut self) {
+        self.bytes = Vec::new();
     }
 
     /// SHA-256 hex digest of [`Self::bytes`].

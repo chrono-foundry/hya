@@ -221,6 +221,31 @@ impl StreamGovernor {
             .await
     }
 
+    fn reserve_step(self: &Arc<Self>, depth: u32) -> Result<StepReservation, ToolError> {
+        let deadline = self.deadline();
+        let entry = self.enter(pool_key(Resource::Step, depth)?, false)?;
+        Ok(StepReservation { entry, deadline })
+    }
+
+    pub(super) async fn redeem_step(
+        self: &Arc<Self>,
+        reservation: StepReservation,
+        cancel: &CancellationToken,
+    ) -> Result<Permit, crate::CoreError> {
+        let StepReservation { entry, deadline } = reservation;
+        match entry {
+            Entry::Granted(permit) => Ok(permit),
+            Entry::Queued(waiter) => {
+                self.wait(waiter, cancel, deadline, false)
+                    .await
+                    .map_err(|error| match error {
+                        ToolError::Cancelled => crate::CoreError::Cancelled,
+                        other => other.into(),
+                    })
+            }
+        }
+    }
+
     fn deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::now() + self.state().policy.wait_timeout
     }
@@ -277,31 +302,46 @@ impl StreamGovernor {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let key = pool_key(resource, depth)?;
-        let waiter = {
-            let mut state = self.state();
-            let capacity = state.capacity(key);
-            let policy = state.policy;
-            let pool = state.pool(key);
-            if pool.waiting.is_empty() && pool.metrics.active + pool.pending < capacity {
-                if pending {
-                    pool.metrics.queued += 1;
-                }
-                return Ok(self.grant(pool, key, None, pending));
+        match self.enter(pool_key(resource, depth)?, pending)? {
+            Entry::Granted(permit) => Ok(permit),
+            Entry::Queued(waiter) => self.wait(waiter, cancel, deadline, pending).await,
+        }
+    }
+
+    /// Take a free permit or a queue slot without waiting.
+    fn enter(self: &Arc<Self>, key: PoolKey, pending: bool) -> Result<Entry, ToolError> {
+        let mut state = self.state();
+        let capacity = state.capacity(key);
+        let policy = state.policy;
+        let pool = state.pool(key);
+        if pool.waiting.is_empty() && pool.metrics.active + pool.pending < capacity {
+            if pending {
+                pool.metrics.queued += 1;
             }
-            if pool.waiting.len() >= policy.queue_capacity as usize {
-                return Err(reject(pool, key, "queue full"));
-            }
-            let signal = Arc::new(Notify::new());
-            pool.waiting.push_back(signal.clone());
-            pool.metrics.queued += 1;
-            Waiter {
-                governor: self,
-                key,
-                signal,
-                started: Instant::now(),
-            }
-        };
+            return Ok(Entry::Granted(self.grant(pool, key, None, pending)));
+        }
+        if pool.waiting.len() >= policy.queue_capacity as usize {
+            return Err(reject(pool, key, "queue full"));
+        }
+        let signal = Arc::new(Notify::new());
+        pool.waiting.push_back(signal.clone());
+        pool.metrics.queued += 1;
+        Ok(Entry::Queued(Waiter {
+            governor: self.clone(),
+            key,
+            signal,
+            started: Instant::now(),
+        }))
+    }
+
+    async fn wait(
+        self: &Arc<Self>,
+        waiter: Waiter,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+        pending: bool,
+    ) -> Result<Permit, ToolError> {
+        let key = waiter.key;
         let wait = async {
             loop {
                 waiter.signal.notified().await;
@@ -512,14 +552,35 @@ fn release_session_permit(counts: &mut HashMap<SessionId, u32>, session: Session
     }
 }
 
-struct Waiter<'a> {
-    governor: &'a StreamGovernor,
+enum Entry {
+    Granted(Permit),
+    Queued(Waiter),
+}
+
+/// A step permit or queue slot taken when a client submits a turn, redeemed by
+/// the turn's first step. Dropping it releases the slot.
+pub struct StepReservation {
+    entry: Entry,
+    deadline: tokio::time::Instant,
+}
+
+impl std::fmt::Debug for StepReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.entry {
+            Entry::Granted(_) => "StepReservation::Granted",
+            Entry::Queued(_) => "StepReservation::Queued",
+        })
+    }
+}
+
+struct Waiter {
+    governor: Arc<StreamGovernor>,
     key: PoolKey,
     signal: Arc<Notify>,
     started: Instant,
 }
 
-impl Drop for Waiter<'_> {
+impl Drop for Waiter {
     fn drop(&mut self) {
         let mut state = self.governor.state();
         let pool = state.pool(self.key);
@@ -566,6 +627,20 @@ impl SessionEngine {
         self.stream_governor
             .acquire(Resource::Stream, depth, cancel)
             .await
+    }
+
+    /// Take `session`'s next step permit, or a queue slot for it, before a
+    /// client turn admits its prompt: a full step pool and queue refuse the
+    /// submission instead of failing the admitted turn.
+    ///
+    /// # Errors
+    /// [`ToolError::Overloaded`] when the session depth's steps and queue are full.
+    pub async fn reserve_turn_step(
+        &self,
+        session: SessionId,
+    ) -> Result<StepReservation, crate::CoreError> {
+        let depth = self.session_lineage(session).await?.1;
+        Ok(self.stream_governor.reserve_step(depth)?)
     }
 
     /// Replace the shared host policy in place. Existing permits drain normally.
@@ -677,6 +752,29 @@ mod tests {
                 .rejected,
             2
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submitted_turns_hold_their_step_slot_until_redeemed_or_dropped() {
+        let governor = governor(1, 1);
+        let cancel = CancellationToken::new();
+        let granted = governor.reserve_step(0).unwrap();
+        let queued = governor.reserve_step(0).unwrap();
+        // The third submission is refused before its turn could start.
+        assert!(
+            matches!(governor.reserve_step(0), Err(ToolError::Overloaded(reason)) if reason.contains("queue full"))
+        );
+        let first = governor.redeem_step(granted, &cancel).await.unwrap();
+        let mut second = Box::pin(governor.redeem_step(queued, &cancel));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        let second = second.await.unwrap();
+        drop(governor.reserve_step(0).unwrap());
+        drop(second);
+        let state = governor.state();
+        let pool = &state.pools[0][Resource::Step as usize];
+        assert_eq!((pool.metrics.active, pool.waiting.len()), (0, 0));
+        assert_eq!(pool.metrics.rejected, 1);
     }
 
     #[tokio::test]

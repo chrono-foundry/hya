@@ -812,86 +812,25 @@ impl BundleRegistry {
     async fn snapshot_from_transaction(
         transaction: &mut Transaction<'_, Sqlite>,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
-        let generation_row =
-            sqlx::query("SELECT generation FROM bundle_registry_generation WHERE singleton = 1")
-                .fetch_one(&mut **transaction)
-                .await?;
-        let generation: i64 = generation_row.try_get("generation")?;
-        let generation = decode_generation(generation)?;
-
-        let rows = sqlx::query(
-            "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at,
-                    trust_tier, archive_sha256, sigstore_bundle_json, signed_archive
-             FROM installed_bundle ORDER BY bundle_id COLLATE BINARY",
-        )
-        .fetch_all(&mut **transaction)
-        .await?;
+        let generation = Self::generation_in(transaction).await?;
+        let rows = sqlx::query(INSTALLED_ROWS)
+            .fetch_all(&mut **transaction)
+            .await?;
         let mut bundles = Vec::with_capacity(rows.len());
         let mut unreadable = Vec::new();
         for row in rows {
-            let bundle_id: String = row.try_get("bundle_id")?;
-            let source_digest: Vec<u8> = row.try_get("source_digest")?;
-            let source_digest: [u8; 32] = source_digest.try_into().map_err(|digest: Vec<u8>| {
-                BundleRegistryError::BundleRegistryData(format!(
-                    "bundle `{bundle_id}` source digest has {} bytes, expected 32",
-                    digest.len()
-                ))
-            })?;
-            let trust_tier = match row.try_get::<&str, _>("trust_tier")? {
-                "official" => TrustTier::Official,
-                "verified" => TrustTier::Verified,
-                _ => TrustTier::Local,
-            };
-            let record = BundleRegistryRecord {
-                trust_tier,
-                archive_sha256: row
-                    .try_get::<Option<Vec<u8>>, _>("archive_sha256")?
-                    .and_then(|bytes| bytes.try_into().ok()),
-                sigstore_bundle_json: row.try_get("sigstore_bundle_json")?,
-                signed_archive: row.try_get("signed_archive")?,
-                version: row.try_get("version")?,
-                publisher: row.try_get("publisher")?,
-                prepared_digest: row.try_get("prepared_digest")?,
-                prepared_bytes: row.try_get("prepared_bytes")?,
-                installed_at: row.try_get("installed_at")?,
-                bundle_id,
-                source_digest,
-            };
-            let decoded = PreparedCatalog::decode(&record.prepared_bytes, &record.prepared_digest)
-                .map_err(|error| error.to_string())
-                .and_then(|prepared| {
-                    let [bundle] = prepared.bundles() else {
-                        return Err("prepared catalog must contain exactly one bundle".to_string());
-                    };
-                    let identity = bundle.identity();
-                    if identity.id != record.bundle_id
-                        || identity.version != record.version
-                        || identity.publisher != record.publisher
-                    {
-                        return Err(
-                            "registry metadata does not match the prepared catalog".to_string()
-                        );
-                    }
-                    Ok(prepared)
-                });
-            match decoded {
+            let record = record_from_row(&row)?;
+            match decode_record(&record) {
                 Ok(prepared) => bundles.push(LoadedBundleRegistryRecord {
-                    trust_tier: if trust_tier == TrustTier::Official {
+                    trust_tier: if record.trust_tier == TrustTier::Official {
                         TrustTier::Local
                     } else {
-                        trust_tier
+                        record.trust_tier
                     },
                     record,
                     prepared,
                 }),
-                Err(error) => unreadable.push(UnreadableBundleRegistryRecord {
-                    bundle_id: record.bundle_id,
-                    version: record.version,
-                    publisher: record.publisher,
-                    error: format!(
-                        "{error}; please reinstall the bundle with `hya bundle install`"
-                    ),
-                }),
+                Err(error) => unreadable.push(unreadable_record(record, &error)),
             }
         }
         Ok(LoadedBundleRegistrySnapshot {
@@ -899,6 +838,65 @@ impl BundleRegistry {
             bundles,
             unreadable,
         })
+    }
+
+    /// Generation and readable catalogs for runtime publication, with official
+    /// rows re-verified.
+    ///
+    /// Unlike [`Self::snapshot_with_catalogs`], each row is decoded and
+    /// verified as it is read and its stored payloads are then dropped, so
+    /// memory peaks near one signed archive instead of the whole registry.
+    /// The catalogs keep no canonical bytes; the rows still hold them.
+    pub(crate) async fn verified_catalogs(
+        &self,
+    ) -> Result<
+        (
+            u64,
+            Vec<PreparedCatalog>,
+            Vec<UnreadableBundleRegistryRecord>,
+        ),
+        BundleRegistryError,
+    > {
+        use futures::TryStreamExt as _;
+        let mut transaction = self.pool.begin().await?;
+        let generation = Self::generation_in(&mut transaction).await?;
+        let policy = OfficialPolicy::hya_official_bundles();
+        let mut root = None;
+        let mut catalogs = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut rows = sqlx::query(INSTALLED_ROWS).fetch(&mut *transaction);
+        while let Some(row) = rows.try_next().await? {
+            let record = record_from_row(&row)?;
+            drop(row);
+            match decode_record(&record) {
+                Ok(mut prepared) => {
+                    if record.trust_tier == TrustTier::Official {
+                        let root = root.get_or_insert_with(load_bundle_trusted_root);
+                        prepared.set_verified_trust(
+                            root.as_ref().map_or(TrustTier::Local, |root| {
+                                record.verify_stored_trust(root, &policy)
+                            }),
+                        );
+                    }
+                    prepared.discard_bytes();
+                    catalogs.push(prepared);
+                }
+                Err(error) => unreadable.push(unreadable_record(record, &error)),
+            }
+        }
+        drop(rows);
+        transaction.commit().await?;
+        Ok((generation, catalogs, unreadable))
+    }
+
+    async fn generation_in(
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> Result<u64, BundleRegistryError> {
+        let row =
+            sqlx::query("SELECT generation FROM bundle_registry_generation WHERE singleton = 1")
+                .fetch_one(&mut **transaction)
+                .await?;
+        decode_generation(row.try_get("generation")?)
     }
 
     async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), BundleRegistryError> {
@@ -911,6 +909,69 @@ impl BundleRegistry {
             .await?;
         transaction.commit().await?;
         Ok(())
+    }
+}
+
+const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at,
+        trust_tier, archive_sha256, sigstore_bundle_json, signed_archive
+ FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
+
+fn record_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<BundleRegistryRecord, BundleRegistryError> {
+    let bundle_id: String = row.try_get("bundle_id")?;
+    let source_digest: Vec<u8> = row.try_get("source_digest")?;
+    let source_digest: [u8; 32] = source_digest.try_into().map_err(|digest: Vec<u8>| {
+        BundleRegistryError::BundleRegistryData(format!(
+            "bundle `{bundle_id}` source digest has {} bytes, expected 32",
+            digest.len()
+        ))
+    })?;
+    let trust_tier = match row.try_get::<&str, _>("trust_tier")? {
+        "official" => TrustTier::Official,
+        "verified" => TrustTier::Verified,
+        _ => TrustTier::Local,
+    };
+    Ok(BundleRegistryRecord {
+        trust_tier,
+        archive_sha256: row
+            .try_get::<Option<Vec<u8>>, _>("archive_sha256")?
+            .and_then(|bytes| bytes.try_into().ok()),
+        sigstore_bundle_json: row.try_get("sigstore_bundle_json")?,
+        signed_archive: row.try_get("signed_archive")?,
+        version: row.try_get("version")?,
+        publisher: row.try_get("publisher")?,
+        prepared_digest: row.try_get("prepared_digest")?,
+        prepared_bytes: row.try_get("prepared_bytes")?,
+        installed_at: row.try_get("installed_at")?,
+        bundle_id,
+        source_digest,
+    })
+}
+
+/// Decode a row's catalog and check that it matches the row metadata.
+fn decode_record(record: &BundleRegistryRecord) -> Result<PreparedCatalog, String> {
+    let prepared = PreparedCatalog::decode(&record.prepared_bytes, &record.prepared_digest)
+        .map_err(|error| error.to_string())?;
+    let [bundle] = prepared.bundles() else {
+        return Err("prepared catalog must contain exactly one bundle".to_string());
+    };
+    let identity = bundle.identity();
+    if identity.id != record.bundle_id
+        || identity.version != record.version
+        || identity.publisher != record.publisher
+    {
+        return Err("registry metadata does not match the prepared catalog".to_string());
+    }
+    Ok(prepared)
+}
+
+fn unreadable_record(record: BundleRegistryRecord, error: &str) -> UnreadableBundleRegistryRecord {
+    UnreadableBundleRegistryRecord {
+        bundle_id: record.bundle_id,
+        version: record.version,
+        publisher: record.publisher,
+        error: format!("{error}; please reinstall the bundle with `hya bundle install`"),
     }
 }
 

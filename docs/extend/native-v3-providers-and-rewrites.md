@@ -123,7 +123,7 @@ token for the authorization code, and passes it as `redirect_token` on
 | Interface and methods | Contract |
 | --- | --- |
 | `bundle.Rewriter.BeforeRound`, `RewriteNow` | `RewriteContext` gives session, model, revision, workdir, pressure, and a `rewrite_token`. Echo the scope token in reverse call headers. Return `log_changed` for a successful staged mutation. |
-| `host.RewriteHost.Measure` | Takes the rewrite token. Returns message and part identifiers, body sizes and estimated message tokens with the transcript revision. |
+| `host.RewriteHost.Measure` | Takes the rewrite token. Returns message and part identifiers, body sizes and estimated message tokens with the transcript revision. The reply covers the whole scoped transcript and is not bound by the 64 KiB control-message cap. |
 | `host.RewriteHost.ReadTranscript` | Reads up to 64 normalized messages per page. Use `next_cursor` for further pages. The default mask and `messages` return content and attachments. `messages.message_id` selects identifiers. |
 | `host.RewriteHost.Spill` | Takes the rewrite token and a message and part ID. Stores a completed tool output under `.hya/tool-output` and returns its `artifact://` URI and byte count. |
 | `host.RewriteHost.Append`, `Complete` | Stage events in call order and seal the batch. The host appends them together through the originating actor's session log if the callback succeeds and reports a changed log. The batch can include the caller's extension events, new system summary events, and context-compaction markers. |

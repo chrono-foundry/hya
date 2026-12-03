@@ -152,6 +152,28 @@ impl Peer {
         self.finish(running, cancel).await
     }
 
+    /// Call a method the bundle may leave unimplemented; `None` when it does.
+    async fn call_optional<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+        session: Option<SessionId>,
+    ) -> Result<Option<Packet<O, Attachment>>, HostError> {
+        let running = self.start(method, request, session, 0)?;
+        let reply = self.wait(running, None).await;
+        self.optional_reply(reply)
+    }
+
+    fn optional_reply<O: WireMessage>(
+        &self,
+        reply: hya_tool_loader::Reply,
+    ) -> Result<Option<Packet<O, Attachment>>, HostError> {
+        if reply.code == hya_native_v3_wire::ffi::STATUS_UNIMPLEMENTED {
+            return Ok(None);
+        }
+        self.decode_reply(reply).map(Some)
+    }
+
     fn start<I: WireMessage, O>(
         &self,
         method: Method<I, O>,
@@ -185,6 +207,15 @@ impl Peer {
         running: hya_tool_loader::Call,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
+        let reply = self.wait(running, cancel).await;
+        self.decode_reply(reply)
+    }
+
+    async fn wait(
+        &self,
+        running: hya_tool_loader::Call,
+        cancel: Option<&CancellationToken>,
+    ) -> hya_tool_loader::Reply {
         let mut guard = CancelCall {
             client: &self.client,
             id: Some(running.id()),
@@ -194,7 +225,7 @@ impl Peer {
             Some(cancel) => running.wait_cancellable(cancel).await,
         };
         guard.id = None;
-        self.decode_reply(reply)
+        reply
     }
 
     fn decode_reply<O: WireMessage>(

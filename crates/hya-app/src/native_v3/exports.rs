@@ -257,29 +257,28 @@ impl Service {
     }
 }
 
+// The session methods are optional: a service that leaves them
+// unimplemented runs no session-scoped work.
 #[async_trait]
 impl PushService for Service {
     async fn cancel_session(&self, session: SessionId) -> Result<bool, HostError> {
         Ok(self
             .peer
-            .call(
+            .call_optional(
                 service::CANCEL_SESSION,
                 self.session(session),
                 Some(session),
-                None,
             )
             .await?
-            .message
-            .signalled)
+            .is_some_and(|reply| reply.message.signalled))
     }
 
     async fn wait_session_idle(&self, session: SessionId) -> Result<(), HostError> {
         self.peer
-            .call(
+            .call_optional(
                 service::WAIT_SESSION_IDLE,
                 self.session(session),
                 Some(session),
-                None,
             )
             .await?;
         Ok(())

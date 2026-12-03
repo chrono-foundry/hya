@@ -1,0 +1,410 @@
+{
+  "schema_version": 1,
+  "revision": "5ae8bf400529b79bf572d76448a2a94703baa47b",
+  "release_artifact_sha256": {
+    "hya": "9ae0d9d2f30fe628efa553946335ae74dd6e2f0d61ef8f055cea4993c3e8ddb4",
+    "xtask": "f7f035b2437f8710ef9114f719338b28e321fa9c027a74ade75d560af046d263"
+  },
+  "cargo_target_dir": "$PWD/target",
+  "build_command": "cargo build --release -p hya-backend -p xtask",
+  "build_elapsed_seconds": 551,
+  "phases": {
+    "debug-structural": {
+      "command": "cargo run -p xtask -- perf-gate --structural",
+      "exit_code": 0,
+      "output": [
+        "   Compiling hya-store v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-store)",
+        "   Compiling hya-core v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-core)",
+        "   Compiling hya-tool-loader v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-tool-loader)",
+        "   Compiling hya-engine v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-engine)",
+        "   Compiling hya-server v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-server)",
+        "   Compiling hya-app v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-app)",
+        "   Compiling hya-bundle-tooling v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-bundle-tooling)",
+        "   Compiling xtask v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/xtask)",
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.77s",
+        "     Running `target/debug/xtask perf-gate --structural`",
+        "| Counter | Observed | Ceiling | Result |",
+        "|---|---:|---:|---|",
+        "| statements | 203 | 410 | PASS |",
+        "| transactions | 13 | 90 | PASS |",
+        "| projection_clones | 0 | 2 | PASS |",
+        "| live_text_deltas | 33 | 33 | PASS |",
+        "| live_part_appended_frames | 33 | 49 | PASS |",
+        "| stalled_queue_events | 32 | 32 | PASS |",
+        "| decoder_allocations_per_frame | 2 | 40 | PASS |",
+        "| wire_body_serializations | 1 | 1 | PASS |",
+        "Pending probe: stream conversions"
+      ]
+    },
+    "release-structural": {
+      "command": "target/release/xtask perf-gate --structural",
+      "exit_code": 0,
+      "output": [
+        "| Counter | Observed | Ceiling | Result |",
+        "|---|---:|---:|---|",
+        "| statements | 203 | 410 | PASS |",
+        "| transactions | 13 | 90 | PASS |",
+        "| projection_clones | 0 | 2 | PASS |",
+        "| live_text_deltas | 33 | 33 | PASS |",
+        "| live_part_appended_frames | 33 | 49 | PASS |",
+        "| stalled_queue_events | 32 | 32 | PASS |",
+        "| decoder_allocations_per_frame | 2 | 40 | PASS |",
+        "| wire_body_serializations | 1 | 1 | PASS |",
+        "Pending probe: stream conversions"
+      ]
+    },
+    "debug-release-gate": {
+      "command": "cargo run -p xtask -- perf-gate --release --hya-bin target/release/hya",
+      "exit_code": 0,
+      "output": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.20s",
+        "     Running `target/debug/xtask perf-gate --release --hya-bin target/release/hya`",
+        "   Compiling ring v0.17.14",
+        "   Compiling rustls v0.23.45",
+        "   Compiling rustls-webpki v0.103.15",
+        "   Compiling sigstore-tsa v0.17.0",
+        "   Compiling tokio-rustls v0.26.5",
+        "   Compiling rustls-platform-verifier v0.7.1",
+        "   Compiling hyper-rustls v0.27.10",
+        "   Compiling hya-relay v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-relay)",
+        "   Compiling reqwest v0.13.5",
+        "   Compiling reqwest v0.12.28",
+        "   Compiling sigstore-tuf v0.17.0",
+        "   Compiling hya-provider v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-provider)",
+        "   Compiling hya-mcp v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-mcp)",
+        "   Compiling hya-code-mode v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-code-mode)",
+        "   Compiling sigstore-trust-root v0.17.0",
+        "   Compiling sigstore-verify v0.17.0",
+        "   Compiling hya-bundle-trust v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-bundle-trust)",
+        "   Compiling hya-core v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-core)",
+        "   Compiling hya-provider-test-support v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-provider-test-support)",
+        "   Compiling hya-bundle v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-bundle)",
+        "   Compiling hya-tool-loader v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-tool-loader)",
+        "   Compiling hya-bundle-prepare v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-bundle-prepare)",
+        "   Compiling hya-engine v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-engine)",
+        "   Compiling hya-server v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-server)",
+        "   Compiling hya-app v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-app)",
+        "   Compiling hya-bundle-tooling v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/hya-bundle-tooling)",
+        "   Compiling xtask v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/xtask)",
+        "    Finished `release` profile [optimized] target(s) in 7m 38s",
+        "     Running `target/release/xtask perf-gate --release --hya-bin target/release/hya`",
+        "Release baseline ht-0 (5 repetitions/profile; RLIMIT_NOFILE >= 4096)",
+        "load-driver backend pid=2253301",
+        "load-driver backend pid=2253940",
+        "load-driver backend pid=2254176",
+        "load-driver backend pid=2254445",
+        "load-driver backend pid=2255085",
+        "",
+        "text-8 (5 valid runs)",
+        "| Metric | Median | Min\u2013max | Baseline spread | Budget | Result |",
+        "|---|---:|---:|---:|---:|---|",
+        "| delivered_fraction | 1.0000 | 1.0000\u20131.0000 | 0.0000 | 1.0000 | PASS |",
+        "| delta_p95_ms | 18.4310 | 18.4310\u201318.4310 | 0.0000 | 19.4550 | PASS |",
+        "| delta_p99_ms | 18.9730 | 18.4310\u201319.1660 | 2.0480 | 27.6470 | PASS |",
+        "| peak_rss_mib | 51.4297 | 50.5977\u201352.3438 | 2.0820 | 61.9453 | PASS |",
+        "| resyncs | 0.0000 | 0.0000\u20130.0000 | 0.0000 | 0.0000 | PASS |",
+        "| step_p95_ms | 1046.3370 | 1045.5650\u20131053.4720 | 28.1010 | 1128.8720 | PASS |",
+        "| step_p99_ms | 1046.3370 | 1045.5650\u20131053.4720 | 28.1010 | 1128.8720 | PASS |",
+        "text-8 diagnostic: delivered text p99 within 100 ms",
+        "load-driver backend pid=2255628",
+        "load-driver backend pid=2256250",
+        "load-driver backend pid=2256624",
+        "load-driver backend pid=2256948",
+        "load-driver backend pid=2257332",
+        "",
+        "tool-fanout (5 valid runs)",
+        "| Metric | Median | Min\u2013max | Baseline spread | Budget | Result |",
+        "|---|---:|---:|---:|---:|---|",
+        "| delivered_fraction | 1.0000 | 1.0000\u20131.0000 | 0.0000 | 1.0000 | PASS |",
+        "| delta_p95_ms | 18.4310 | 18.4310\u201318.4310 | 0.0000 | 38.9110 | PASS |",
+        "| delta_p99_ms | 18.7240 | 18.4310\u201318.7720 | 0.6610 | 42.2810 | PASS |",
+        "| peak_rss_mib | 87.0859 | 80.5000\u201390.4844 | 11.3008 | 134.0859 | PASS |",
+        "| resyncs | 0.0000 | 0.0000\u20130.0000 | 0.0000 | 0.0000 | PASS |",
+        "| step_p95_ms | 1795.1130 | 1727.2720\u20131958.0990 | 294.1910 | 3875.9970 | PASS |",
+        "| step_p99_ms | 1795.1130 | 1727.2720\u20131958.0990 | 294.1910 | 3875.9970 | PASS |",
+        "tool-fanout diagnostic: delivered text p99 within 100 ms",
+        "Target SLOs: pending target and 3x overload evidence"
+      ]
+    },
+    "xtask-tests": {
+      "command": "cargo test -p xtask",
+      "exit_code": 0,
+      "output": [
+        "   Compiling xtask v0.0.0 (/home/yanweiye/.paseo/worktrees/3m8tvi8a/ht-19-1-acceptance/crates/xtask)",
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.46s",
+        "     Running unittests src/main.rs (target/debug/build/xtask/611980bc45d657b4/out/xtask-611980bc45d657b4)",
+        "",
+        "running 64 tests",
+        "test abi_v3::tests::deprecation_status_changes_after_remove_after_minor ... ok",
+        "test boundary::tests::c_like_scan_skips_strings_comments_and_template_text ... ok",
+        "test boundary::tests::splits_identifier_words ... ok",
+        "test boundary::tests::rust_scan_ignores_comments_literals_tests_and_exemptions ... ok",
+        "test lifecycle_bench::tests::one_member_lifecycle_matches_the_baseline ... ignored, requires installed multi-agent and agent-channels bundles",
+        "test lifecycle_bench::tests::baseline_gates_all_seven_counts_and_rejects_omissions_or_clone_regressions ... ok",
+        "test load_driver::metrics::tests::detects_flat_commit_watermark_during_active_work ... ok",
+        "test lifecycle_bench::tests::statement_tolerance_scales_with_fanout_and_widens_on_racing_rows ... ok",
+        "test gen_api::tests::any_mapping_binds_every_method_and_collides_with_explicit_ones ... ok",
+        "test gen_native::tests::version_metadata ... ok",
+        "test load_driver::metrics::tests::histogram_summarizes_marked_frames ... ok",
+        "test load_driver::tests::nofile_preflight_checks_soft_limit ... ok",
+        "test load_driver::provider::tests::tool_script_and_pacing ... ok",
+        "test perf_gate::structural::tests::ceiling_accepts_improvements_and_rejects_regressions ... ok",
+        "test perf_gate::tests::detects_incomplete_runs_and_keeps_delivery_loss_visible ... ok",
+        "test perf_gate::slo::tests::checks_all_nine_criteria_and_requires_overload_backpressure ... ok",
+        "test perf_gate::tests::spread_uses_the_middle_of_sorted_samples ... ok",
+        "test load_driver::provider::tests::title_reply_bypasses_the_paced_script ... ok",
+        "test profiles::tests::generates_deterministic_registry_profiles ... ok",
+        "test boundary::tests::new_violation_and_stale_entry_fail ... ok",
+        "test package_bundle::native_tests::exposure_yaml_is_rejected_by_package_native_library ... ok",
+        "test perf_gate::tests::parses_exclusive_modes_and_release_options ... ok",
+        "test release_rehearsal::tests::every_release_target_has_an_opentui_native_package ... ok",
+        "test release_rehearsal::tests::rehearsal_args_allow_default_version_and_target_with_no_publish ... ok",
+        "test release_rehearsal::tests::http_responses_decode_chunked_bodies_and_reject_errors ... ok",
+        "test release_rehearsal::tests::rehearsal_target_must_match_the_host ... ok",
+        "test release_rehearsal::tests::packaged_runtime_sources_exist ... ok",
+        "test release_rehearsal::tests::release_metadata_rejects_an_unknown_target ... ok",
+        "test release_rehearsal::tests::release_tag_grammar_requires_v_prefix_and_pure_semver ... ok",
+        "test release_rehearsal::tests::unresolved_import_report_keeps_diagnostics ... ok",
+        "test release_rehearsal::tests::web_host_listen_line_and_page_assets_parse ... ok",
+        "test rings::tests::counts_code_but_not_comments_blanks_or_any_cfg_test_items ... ok",
+        "test rings::tests::inner_ring_must_not_depend_outward ... ok",
+        "test rings::tests::sdk_only_depends_on_the_zero_host_dependency_wire_crate ... ok",
+        "test startup_bench::tests::parse_mark_line_accepts_trace_json ... ok",
+        "test startup_bench::tests::parse_mark_line_ignores_noise ... ok",
+        "test rings::tests::rejects_missing_mapped_directories ... ok",
+        "test release_rehearsal::tests::packaged_lockfiles_are_readable_by_the_pinned_bun ... ok",
+        "test rings::tests::catches_illegal_target_cargo_and_package_json_edges ... ok",
+        "test startup_bench::tests::phase_deltas_label_each_phase_by_its_closing_mark ... ok",
+        "test startup_bench::tests::summarize_marks_deltas_from_t0 ... ok",
+        "test release_rehearsal::tests::version_contract_uses_unified_hya_aggregate ... ok",
+        "test package_bundle::native_tests::native_tool_library_package_has_no_process_and_keeps_binary_bytes ... ok",
+        "test package_bundle::native_tests::standardized_native_bundle_packages_structured_tools_without_native_sources ... ok",
+        "test release_rehearsal::tests::tui_layout_requires_native_package_and_rejects_dev_dependencies ... ok",
+        "test gen_schemas::tests::published_schemas_are_fresh ... ok",
+        "test gen_schemas::tests::validates_toml_fixtures ... ok",
+        "test abi_v3::c_layout::cxx_matches_rust_layout ... ok",
+        "test abi_v3::tests::changed_c_dispatch_assignment ... ok",
+        "test gen_native::tests::existing_enum_rejects_added_variants ... ok",
+        "test abi_v3::tests::check_abi_v3 ... ok",
+        "test abi_v3::tests::retired_field_number_stays_reserved_after_baseline_refresh ... ok",
+        "test abi_v3::tests::optional_field_method_and_new_revisions_are_compatible ... ok",
+        "test gen_plugin::tests::generated_plugin_contract_and_runtime_are_current ... ok",
+        "test abi_v3::tests::ledger_rejects_misspelled_lifecycle_keys ... ok",
+        "test package_abi_v3_sdk::tests::v3_sdk_contains_only_the_two_v3_crates ... ok",
+        "test gen_native::tests::check_native ... ok",
+        "test abi_v3::tests::retirement_requires_a_release_after_the_three_minor_window ... ok",
+        "test abi_v3::tests::retired_dispatch_ids_stay_reserved_after_baseline_refresh ... ok",
+        "test abi_v3::tests::breaking_c_edits ... ok",
+        "test abi_v3::tests::breaking_proto_edits ... ok",
+        "test gen_native::tests::prior_baseline_rejects_a_fresh_breaking_lock ... ok",
+        "test gen_native::tests::append_only_generation_checks_method_and_field_assignments ... ok",
+        "test boundary::tests::repository_respects_the_boundary_allowlist ... ok",
+        "",
+        "test result: ok. 63 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.39s",
+        "",
+        "     Running tests/it/main.rs (target/debug/build/xtask/8cdf37fe272166bf/out/it-8cdf37fe272166bf)",
+        "",
+        "running 3 tests",
+        "test release_rehearsal::release_rehearsal_requires_no_publish ... ok",
+        "test release_rehearsal::release_rehearsal_rejects_non_semver_version ... ok",
+        "test release_rehearsal::release_rehearsal_requires_a_host_target ... ok",
+        "",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        ""
+      ]
+    },
+    "check-abi-v3": {
+      "command": "cargo run -p xtask -- check-abi-v3",
+      "exit_code": 0,
+      "output": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s",
+        "     Running `target/debug/xtask check-abi-v3`",
+        "Native ABI v3 compatibility OK (28 live interfaces, 119 live methods; descriptor, lifecycle ledger and C ABI)"
+      ]
+    },
+    "boundary-check": {
+      "command": "cargo run -p xtask -- boundary-check",
+      "exit_code": 0,
+      "output": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s",
+        "     Running `target/debug/xtask boundary-check`"
+      ]
+    },
+    "check-native": {
+      "command": "cargo run -p xtask -- check-native",
+      "exit_code": 0,
+      "output": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s",
+        "     Running `target/debug/xtask check-native`",
+        "check-native: 13 Rust files, 28 interfaces, 119 methods"
+      ]
+    },
+    "retired-abi": {
+      "command": "bash .github/scripts/check-retired-native-abi.sh",
+      "exit_code": 0,
+      "output": [
+        "No retired native ABI references in active code or config"
+      ]
+    },
+    "interactive-controls": {
+      "command": "cargo test -p hya-server --lib interactive_http_and_grpc_finish_during_three_times_step_capacity -- --nocapture",
+      "exit_code": 0,
+      "output": [
+        "",
+        "running 1 test",
+        "3x overload reply p99: 227.574\u00b5s",
+        "3x overload mode p99: 3.037808ms",
+        "3x overload cancel p99: 174.123\u00b5s",
+        "test v2::turn::admission_tests::interactive_http_and_grpc_finish_during_three_times_step_capacity ... ok",
+        "",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.80s",
+        ""
+      ],
+      "revision": "07b17004d"
+    },
+    "diff": {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "output": []
+    }
+  },
+  "release_profiles": {
+    "text-8": {
+      "reps": 5,
+      "metrics": {
+        "delivered_fraction": {
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "min": 1.0,
+          "max": 1.0,
+          "budget": 1.0,
+          "result": "PASS"
+        },
+        "delta_p95_ms": {
+          "median": 18.431,
+          "p95": 18.431,
+          "p99": 18.431,
+          "min": 18.431,
+          "max": 18.431,
+          "budget": 19.455,
+          "result": "PASS"
+        },
+        "delta_p99_ms": {
+          "median": 18.973,
+          "p95": 19.166,
+          "p99": 19.166,
+          "min": 18.431,
+          "max": 19.166,
+          "budget": 27.647,
+          "result": "PASS"
+        },
+        "peak_rss_mib": {
+          "median": 51.4297,
+          "p95": 52.3438,
+          "p99": 52.3438,
+          "min": 50.5977,
+          "max": 52.3438,
+          "budget": 61.9453,
+          "result": "PASS"
+        },
+        "resyncs": {
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "budget": 0.0,
+          "result": "PASS"
+        },
+        "step_p95_ms": {
+          "median": 1046.337,
+          "p95": 1053.472,
+          "p99": 1053.472,
+          "min": 1045.565,
+          "max": 1053.472,
+          "budget": 1128.872,
+          "result": "PASS"
+        },
+        "step_p99_ms": {
+          "median": 1046.337,
+          "p95": 1053.472,
+          "p99": 1053.472,
+          "min": 1045.565,
+          "max": 1053.472,
+          "budget": 1128.872,
+          "result": "PASS"
+        }
+      }
+    },
+    "tool-fanout": {
+      "reps": 5,
+      "metrics": {
+        "delivered_fraction": {
+          "median": 1.0,
+          "p95": 1.0,
+          "p99": 1.0,
+          "min": 1.0,
+          "max": 1.0,
+          "budget": 1.0,
+          "result": "PASS"
+        },
+        "delta_p95_ms": {
+          "median": 18.431,
+          "p95": 18.431,
+          "p99": 18.431,
+          "min": 18.431,
+          "max": 18.431,
+          "budget": 38.911,
+          "result": "PASS"
+        },
+        "delta_p99_ms": {
+          "median": 18.724,
+          "p95": 18.772,
+          "p99": 18.772,
+          "min": 18.431,
+          "max": 18.772,
+          "budget": 42.281,
+          "result": "PASS"
+        },
+        "peak_rss_mib": {
+          "median": 87.0859,
+          "p95": 90.4844,
+          "p99": 90.4844,
+          "min": 80.5,
+          "max": 90.4844,
+          "budget": 134.0859,
+          "result": "PASS"
+        },
+        "resyncs": {
+          "median": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "min": 0.0,
+          "max": 0.0,
+          "budget": 0.0,
+          "result": "PASS"
+        },
+        "step_p95_ms": {
+          "median": 1795.113,
+          "p95": 1958.099,
+          "p99": 1958.099,
+          "min": 1727.272,
+          "max": 1958.099,
+          "budget": 3875.997,
+          "result": "PASS"
+        },
+        "step_p99_ms": {
+          "median": 1795.113,
+          "p95": 1958.099,
+          "p99": 1958.099,
+          "min": 1727.272,
+          "max": 1958.099,
+          "budget": 3875.997,
+          "result": "PASS"
+        }
+      }
+    }
+  },
+  "gate_driver_sha256": "b2fddc785a0bbfe7fc3ec6228d9d2252542be2f501d533397ff1adb022b59a2d"
+}

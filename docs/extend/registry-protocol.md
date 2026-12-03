@@ -16,16 +16,19 @@ their detached verification material for air-gapped installs.
 ## Registry v1 deprecation and sunset
 
 Registry Schema v1, `/.well-known/hya-registry.json`, and all `/v1/**`
-routes are **deprecated**. The **HT-19.2 release (CHR-147)** is the sunset
-milestone for the official static v1 files in `chrono-foundry/hya-registry`.
-The official registry uses `/.well-known/hya-registry-v2.json` and `/v2/**`.
-Hya still reads deprecated community and offline catalogs for portable
-bundles. The bundle CLI warns on stderr when it uses a v1 catalog or URL.
+routes are **deprecated in Hya 0.56.0 (HT-19.2)**. The v1 discovery and
+`/v1/**` responses stay byte-compatible during the Native ABI v3 transition.
+Official clients use `/.well-known/hya-registry-v2.json` and `/v2/**`.
+The official v1 endpoints are scheduled for removal in **0.59.0**,
+three minor releases after deprecation. During the transition,
+Hya still reads v1 community and offline catalogs for portable bundles.
+The bundle CLI warns on stderr when it uses a v1 catalog or URL.
 
 Native installation requires ABI v3. Existing SQLite rows written for ABI
 v1 or v2 remain visible in `hya bundle list` and can be removed or replaced.
 Run `hya bundle upgrade --all -y` to select compatible releases, including a
-v3 replacement at the installed version. See the [migration guide](native-abi-migration.md).
+v3 replacement at the installed version. Native v3 uses a C boundary and
+batched [conduits](native-v3-conduits.md). See the [migration guide](native-abi-migration.md).
 
 ## Usage
 

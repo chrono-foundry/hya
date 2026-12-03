@@ -57,6 +57,8 @@ wire_codes! {
     /// A required runtime capability is not configured (for example no
     /// summarizer for compact/summarize).
     Unavailable => "unavailable",
+    /// Admission capacity and its queue are full; retry later.
+    Overloaded => "overloaded",
     /// Unhandled internal failure.
     Internal => "internal",
     /// No published bundle endpoint matches the request (unknown bundle, a
@@ -84,6 +86,7 @@ impl Code {
             Self::BundleApiMethodNotAllowed => 405,
             Self::PermissionDenied | Self::ProjectUntrusted => 403,
             Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => 409,
+            Self::Overloaded => 429,
             Self::Unavailable => 503,
             Self::Internal => 500,
             Self::BundleApiFailed => 502,
@@ -103,6 +106,7 @@ impl Code {
             Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => {
                 tonic::Code::FailedPrecondition
             }
+            Self::Overloaded => tonic::Code::ResourceExhausted,
             Self::Unavailable | Self::BundleApiFailed => tonic::Code::Unavailable,
             Self::Internal => tonic::Code::Internal,
         }
@@ -131,6 +135,7 @@ mod tests {
             (Code::FailedPrecondition, "failed_precondition"),
             (Code::Conflict, "conflict"),
             (Code::Unavailable, "unavailable"),
+            (Code::Overloaded, "overloaded"),
             (Code::Internal, "internal"),
             (Code::BundleApiNotFound, "bundle_api_not_found"),
             (

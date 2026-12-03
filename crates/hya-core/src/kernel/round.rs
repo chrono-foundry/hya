@@ -294,18 +294,28 @@ impl LiveDeltas {
         }
     }
 
+    // A tool request carries its complete input, so flushes drop pending input
+    // fragments instead of publishing one frame per call outside the pacing.
     fn flush_part(&mut self, emit: &dyn Emit, part: PartId) {
         let at = self.pending.iter().position(|(id, _)| *id == part);
-        if let Some((_, event)) = at.and_then(|at| self.pending.remove(at)) {
-            self.publish(emit, event);
+        match at.and_then(|at| self.pending.remove(at)) {
+            Some((_, Event::ToolInputDelta { .. })) if self.pending.is_empty() => {
+                self.sleep = None;
+            }
+            Some((_, Event::ToolInputDelta { .. })) | None => {}
+            Some((_, event)) => self.publish(emit, event),
         }
     }
 
     fn flush_all(&mut self, emit: &dyn Emit) {
-        if !self.pending.is_empty() {
-            for (_, event) in self.pending.drain(..) {
+        let mut published = false;
+        for (_, event) in self.pending.drain(..) {
+            if !matches!(event, Event::ToolInputDelta { .. }) {
                 emit.live(event);
+                published = true;
             }
+        }
+        if published {
             self.next_emit_at = Some(Instant::now() + LIVE_DELTA_INTERVAL);
         }
         self.sleep = None;

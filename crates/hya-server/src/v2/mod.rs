@@ -243,7 +243,7 @@ impl From<hya_engine::CoreError> for V2Error {
             hya_engine::CoreError::Tool(error)
                 if matches!(&**error, hya_tool::ToolError::Overloaded(_)) =>
             {
-                Code::Unavailable
+                Code::Overloaded
             }
             _ => Code::Internal,
         };

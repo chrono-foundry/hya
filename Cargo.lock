@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.55.1"
+version = "0.56.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2029,6 +2029,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
+ "rustls-native-certs",
  "secrecy",
  "serde",
  "serde_json",
@@ -6234,6 +6235,7 @@ dependencies = [
  "flate2",
  "futures",
  "heck",
+ "hya-api",
  "hya-app",
  "hya-bundle",
  "hya-bundle-tooling",
@@ -6259,6 +6261,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "sqlx",
  "syn 2.0.119",
  "tar",
@@ -6266,6 +6269,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tonic",
  "tonic-build",
 ]
 

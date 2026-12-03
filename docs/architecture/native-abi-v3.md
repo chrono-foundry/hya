@@ -215,10 +215,10 @@ HT-17 (R1), and is loaded side by side with v3 from HT-13 to HT-17. HT-18 remove
 (`/.well-known/hya-registry-v2.json` → `/v2/**`, schemas without
 `deny_unknown_fields`) carries v3 artifacts. Registry v1
 (`/.well-known/hya-registry.json`, `/v1/**`, Schema v1) is marked
-`deprecated` and kept byte-compatible for `0.53.0` to `0.55.x` clients until
-the HT-18 sunset (R3). Requirement: bundles and clients upgrade
-independently, and no released client loses its registry during the
-overlap.
+`deprecated` in `0.56.0` (HT-19.2) and stays byte-compatible during the
+transition for `0.53.0` to `0.55.x` clients. Official v1 endpoints are
+scheduled for removal in `0.59.0`, three minor releases after deprecation
+(R3). Bundles and clients upgrade independently during the overlap.
 
 **D7. Threading, panic and runtime isolation.** Neither side frees memory
 the other side allocated. Callbacks may arrive on any thread. Every exported
@@ -508,7 +508,7 @@ method retirement window. See [Native ABI v3 compatibility and lifecycle](../ext
 | HT-7.3 (`CHR-129`) | The single `2.0.0` → `2.1.0` bump (`versions.toml`, `ABI_SEMVER`, `update-abi-lock`, `hya-bundles` rebuild); ABI v2 then frozen at `2.1.0` through HT-17 (R1) | — | v1 |
 | HT-13 to HT-16 | `2.0.0` until HT-7.3 lands, frozen `2.1.0` after; lock untouched by these milestones; loader unchanged | C layer (HT-13), services (HT-14), conduits (HT-15), SDK (HT-16); manifest `abi_version: 3` routes to the v3 loader | HT-16.3 adds v2 (`/.well-known/hya-registry-v2.json`, `/v2/**`) and marks v1 `deprecated` in docs and CLI warnings |
 | HT-17 | Frozen `2.1.0`; still loadable for third-party bundles | 19 official native bundles ported at `0.2.0`; `default` profile on v2 Registry after HT-17.4 | v1 byte-compatible for `0.53.0`–`0.55.x` clients, with ABI v2 artifacts (`0.1.0` bundles, ABI `2.1.0`) |
-| HT-18 | Removed from the host | Only native ABI | official static v1 files sunset with HT-19.2 |
+| HT-18 | Removed from the host | Only native ABI | v1 remains byte-compatible. Formal deprecation in HT-19.2 (`0.56.0`), with official v1 endpoints scheduled for removal in `0.59.0` |
 
 HT-13 runs in Wave 3 and HT-7.3 in Wave 5, so v3 work can land on either
 side of the bump. R1 holds either way: only HT-7.3 changes

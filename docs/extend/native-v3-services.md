@@ -145,7 +145,9 @@ negotiate the same interfaces before a live session runtime exists.
 The [host schema](../../proto/hya/native/v3/host.proto) defines all request and
 response fields. The host caps encoded requests, replies and counted frames
 at 65,536 bytes in either encoding. Record-local attachments carry large
-bodies outside that bound. JSON attachments use UTF-8 and the JSON media tag.
+bodies outside that bound. `RewriteHost` replies are exempt: `Measure` lists
+every part of the scoped transcript and the smallest `ReadTranscript` page is
+one whole message. Requests to `RewriteHost` keep the cap. JSON attachments use UTF-8 and the JSON media tag.
 Transcript text over 1,024 UTF-8 bytes uses a text attachment. A dense
 transcript row can carry its encoded `Message` in `ProjectedMessage.message_body`.
 References inside that message use the containing packet's attachment table.
@@ -302,7 +304,7 @@ opens an in-memory session. A read-only database command requires Global scope.
 
 | Interface | ID and revision | Request and reply |
 | --- | --- | --- |
-| `bundle.Service` | 101, rev 1 | `Start(ExportRef) → Empty`, `Stop(StopRequest) → Empty`, `Health(ExportRef) → HealthResponse`, `CancelSession(ServiceSession) → CancelSessionResponse`, `WaitSessionIdle(ServiceSession) → Empty` |
+| `bundle.Service` | 101, rev 1 | `Start(ExportRef) → Empty`, `Stop(StopRequest) → Empty`, `Health(ExportRef) → HealthResponse`, `CancelSession(ServiceSession) → CancelSessionResponse`, `WaitSessionIdle(ServiceSession) → Empty`. The two session methods are optional: the host treats `UNIMPLEMENTED` as a service with no session work (`signalled = false`, already idle). |
 | `host.BusyLeases` | 10, rev 1 | `Acquire({service_handle, session}) → {lease}` and `Release({lease}) → Empty`. Each lease belongs to the live service and its generation. Stop retires remaining leases. |
 | `bundle.Driver` | 103, rev 1 | `Run({handle, session, agent?, model?, workdir, args?, read_only}) → {stdout, stderr, exit_code}`. `args` refers to a JSON attachment. |
 | `bundle.BundleApi` | 104, rev 1 | `Handle({handle, api, method, scope, path, path_params, query, body?, session?}) → BundleApiResult`. Bodies use JSON attachments. Requests are limited to 512 KiB. Status is 200–599. An absent or JSON `null` reply body renders as empty. gRPC retains its legacy `body` field and preserves exact integers through `body_json`. |

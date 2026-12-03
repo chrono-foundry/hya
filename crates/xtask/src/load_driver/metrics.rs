@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tokio::time::Instant;
 use super::{Args, Shared, Subscribers, backend::Backend, provider::MARKER};
 
 const BUCKETS: usize = 512;
+const COMMIT_STALL_WARMUP_SECS: f64 = 5.0;
 
 pub(super) struct Latency {
     buckets: [u64; BUCKETS],
@@ -83,7 +85,10 @@ impl Latency {
 pub(super) struct StreamMetrics {
     pub(super) steps: Latency,
     delta: Latency,
+    interval_delta: Latency,
     live_frames: u64,
+    live_window: VecDeque<u64>,
+    live_window_peak: usize,
 }
 
 pub(super) async fn open(client: &Client, url: String) -> anyhow::Result<Response> {
@@ -92,6 +97,7 @@ pub(super) async fn open(client: &Client, url: String) -> anyhow::Result<Respons
 
 pub(super) async fn receive(response: Response, shared: Arc<Shared>) -> anyhow::Result<()> {
     let mut events = response.bytes_stream().eventsource();
+    let mut rotated_windows: HashMap<String, VecDeque<u64>> = HashMap::new();
     while let Some(frame) = events.try_next().await? {
         let received = shared.elapsed_us();
         let frame: Value = serde_json::from_str(&frame.data).context("decode backend SSE frame")?;
@@ -102,24 +108,46 @@ pub(super) async fn receive(response: Response, shared: Arc<Shared>) -> anyhow::
         let Some(text) = event["partAppended"]["textDelta"].as_str() else {
             continue;
         };
-        let Some(index) = event["session"]
-            .as_str()
-            .and_then(|id| shared.sessions.get()?.get(id))
-        else {
+        let Some(session) = event["session"].as_str() else {
+            continue;
+        };
+        let Some(index) = shared.sessions.get().and_then(|sessions| {
+            sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session)
+                .copied()
+        }) else {
             continue;
         };
         if !event["seq"].is_null() && event["seq"] != "0" {
             continue;
         }
-        let mut metrics = shared.streams[*index]
+        let mut metrics = shared.streams[index]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         metrics.live_frames += 1;
+        let window = if shared.load.rotate_sessions {
+            rotated_windows.entry(session.to_owned()).or_default()
+        } else {
+            &mut metrics.live_window
+        };
+        while window
+            .front()
+            .is_some_and(|&first| received - first >= 1_000_000)
+        {
+            window.pop_front();
+        }
+        window.push_back(received);
+        let count = window.len();
+        metrics.live_window_peak = metrics.live_window_peak.max(count);
         for marker in text.split(MARKER).skip(1) {
             if let Some((stream, timestamp)) = parse_marker(marker)
-                && stream == *index
+                && stream == index
             {
-                metrics.delta.record(received.saturating_sub(timestamp));
+                let latency = received.saturating_sub(timestamp);
+                metrics.delta.record(latency);
+                metrics.interval_delta.record(latency);
             }
         }
     }
@@ -137,6 +165,9 @@ struct Sample {
     seconds: f64,
     rss_mib: f64,
     rss_high_water_mib: f64,
+    rss_anon_mib: f64,
+    rss_file_mib: f64,
+    rss_shmem_mib: f64,
     user_cores: f64,
     system_cores: f64,
     committed_events: Option<u64>,
@@ -145,6 +176,10 @@ struct Sample {
     admitted_turns: usize,
     resyncs: u64,
     emitted_delta_frames: u64,
+    emitted_logical_tokens: u64,
+    interval_text_latency_ms: Option<Value>,
+    open_fds: Option<usize>,
+    inotify_instances: Option<usize>,
 }
 
 pub(super) struct Observer {
@@ -157,10 +192,11 @@ pub(super) struct Observer {
     previous_time: Instant,
     samples: Vec<Sample>,
     backend_pid: u32,
+    observe_resources: bool,
 }
 
 impl Observer {
-    pub(super) async fn new(backend: &Backend) -> anyhow::Result<Self> {
+    pub(super) async fn new(backend: &Backend, observe_resources: bool) -> anyhow::Result<Self> {
         let proc = PathBuf::from(format!("/proc/{}", backend.pid()));
         let previous_ticks = cpu_ticks(&proc)?;
         // SAFETY: sysconf takes a numeric selector and does not access user pointers.
@@ -184,6 +220,7 @@ impl Observer {
             previous_time: Instant::now(),
             samples: Vec::new(),
             backend_pid: backend.pid(),
+            observe_resources,
         })
     }
 
@@ -221,10 +258,35 @@ impl Observer {
                 Ok(Err(error)) => return Err(error).context("read committed event watermark"),
                 Err(_) => None,
             };
+        let (mut open_fds, mut inotify_instances) = (0, 0);
+        if self.observe_resources {
+            for fd in fs::read_dir(self.proc.join("fd"))? {
+                let fd = fd?;
+                open_fds += 1;
+                match fs::read_link(fd.path()) {
+                    Ok(path) => inotify_instances += usize::from(path == *"anon_inode:inotify"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("inspect backend descriptor"),
+                }
+            }
+        }
+        let interval_text_latency_ms = self.observe_resources.then(|| {
+            let mut interval_latency = Latency::default();
+            for stream in &shared.streams {
+                let mut stream = stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                interval_latency.merge(&std::mem::take(&mut stream.interval_delta));
+            }
+            interval_latency.summary()
+        });
         self.samples.push(Sample {
             seconds: (now - start).as_secs_f64(),
             rss_mib: memory("VmRSS:")?,
             rss_high_water_mib: memory("VmHWM:")?,
+            rss_anon_mib: memory("RssAnon:")?,
+            rss_file_mib: memory("RssFile:")?,
+            rss_shmem_mib: memory("RssShmem:")?,
             user_cores: (ticks.0 - self.previous_ticks.0) as f64 / (self.clock_hz * wall),
             system_cores: (ticks.1 - self.previous_ticks.1) as f64 / (self.clock_hz * wall),
             committed_events,
@@ -233,6 +295,10 @@ impl Observer {
             admitted_turns: shared.activity.admitted.current.load(Relaxed),
             resyncs: shared.resyncs.load(Relaxed),
             emitted_delta_frames: shared.activity.emitted.load(Relaxed),
+            emitted_logical_tokens: shared.activity.tokens.load(Relaxed),
+            interval_text_latency_ms,
+            open_fds: self.observe_resources.then_some(open_fds),
+            inotify_instances: self.observe_resources.then_some(inotify_instances),
         });
         self.previous_ticks = ticks;
         self.previous_time = now;
@@ -247,6 +313,26 @@ async fn event_watermark(conn: &mut SqliteConnection) -> Result<u64, sqlx::Error
     .fetch_one(conn)
     .await?;
     Ok(n as u64)
+}
+
+fn max_commit_stall_secs(samples: impl Iterator<Item = (f64, Option<u64>, bool)>) -> f64 {
+    let mut longest: f64 = 0.0;
+    let mut since = None;
+    let mut watermark = None;
+    for (seconds, count, active) in samples {
+        if seconds < COMMIT_STALL_WARMUP_SECS || !active {
+            since = None;
+            watermark = None;
+            continue;
+        }
+        if count.is_some() && count != watermark {
+            watermark = count;
+            since = Some(seconds);
+        }
+        // A busy or timed-out SQLite read does not demonstrate commit progress.
+        longest = longest.max(seconds - *since.get_or_insert(seconds));
+    }
+    longest
 }
 
 fn cpu_ticks(proc: &std::path::Path) -> anyhow::Result<(u64, u64)> {
@@ -267,13 +353,15 @@ pub(super) struct Outcome {
     pub(super) completed_sessions: usize,
     pub(super) failures: usize,
     pub(super) first_error: Option<String>,
+    pub(super) crash_recovery: Option<super::crash::Recovery>,
 }
 
 pub(super) async fn report(
     args: &Args,
     shared: &Shared,
     observer: Observer,
-    outcome: Outcome,
+    backend_stderr: String,
+    mut outcome: Outcome,
 ) -> anyhow::Result<()> {
     let mut delta = Latency::default();
     let mut step = Latency::default();
@@ -288,30 +376,56 @@ pub(super) async fn report(
             "index": index, "completed_steps": metrics.steps.count,
             "live_part_appended_frames": subscribed.then_some(metrics.live_frames),
             "live_part_appended_frames_per_sec": subscribed.then_some(metrics.live_frames as f64 / outcome.seconds),
+            "live_part_appended_frames_max_1s": subscribed.then_some(metrics.live_window_peak),
         })
     }).collect::<Vec<_>>();
-    let events_per_sec = observer
+    if shared.load.rotate_sessions {
+        // Each completed turn belongs to a distinct session in rotation mode.
+        outcome.completed_sessions = step.count as usize;
+    }
+    let committed_events = observer
         .samples
         .iter()
         .rev()
-        .find_map(|s| s.committed_events.map(|count| count as f64 / s.seconds));
+        .find_map(|s| s.committed_events);
+    let max_commit_stall_secs = max_commit_stall_secs(observer.samples.iter().map(|s| {
+        (
+            s.seconds,
+            s.committed_events,
+            s.admitted_turns > 0 || s.provider_in_flight > 0,
+        )
+    }));
+    let max_wal_bytes = observer.samples.iter().map(|s| s.wal_bytes).max();
     let final_sample = observer.samples.last().context("no process sample")?;
     let report = json!({
         "schema_version": 1, "options": args, "load": shared.load, "outcome": outcome,
-        "backend_pid": observer.backend_pid,
+        "backend_pid": observer.backend_pid, "backend_stderr": backend_stderr,
         "peak_rss_mib": final_sample.rss_high_water_mib, "final_rss_mib": final_sample.rss_mib,
-        "committed_events_per_sec": events_per_sec,
+        "committed_events": committed_events,
+        "committed_events_per_sec": committed_events.map(|count| count as f64 / final_sample.seconds),
+        "max_commit_stall_secs": max_commit_stall_secs, "max_wal_bytes": max_wal_bytes,
         "peak_admitted_turns": shared.activity.admitted.peak.load(Relaxed),
         "peak_active_provider_streams": shared.activity.active.peak.load(Relaxed),
+        "peak_active_provider_streams_by_depth": shared.activity.active_by_depth.each_ref().map(|gauge| gauge.peak.load(Relaxed)),
         "root_provider_requests": shared.activity.requests.load(Relaxed),
         "title_provider_requests": shared.activity.title_requests.load(Relaxed),
         "observed_tool_results": shared.activity.tool_results.load(Relaxed),
+        "verified_fixture_reads": shared.activity.verified_reads.load(Relaxed),
         "emitted_delta_frames": shared.activity.emitted.load(Relaxed),
         "emitted_logical_tokens": shared.activity.tokens.load(Relaxed),
         "live_part_appended_frames": subscribed.then_some(live_frames),
         "live_part_appended_frames_per_sec": subscribed.then_some(live_frames as f64 / outcome.seconds),
         "delta_latency_ms": delta.summary(), "step_latency_ms": step.summary(),
         "subscription_resyncs": shared.resyncs.load(Relaxed),
+        "grpc_event_frames": shared.activity.grpc_frames.load(Relaxed),
+        "grpc_resyncs": shared.activity.grpc_resyncs.load(Relaxed),
+        "replay_reads": shared.activity.replay_reads.load(Relaxed),
+        "rotated_sessions": shared.activity.rotated_sessions.load(Relaxed),
+        "offered_turns": shared.activity.offered_turns.load(Relaxed),
+        "accepted_turns": shared.activity.accepted_turns.load(Relaxed),
+        "http_429": shared.activity.http_shed.load(Relaxed),
+        "grpc_resource_exhausted": shared.activity.grpc_shed.load(Relaxed),
+        "terminal_overload": shared.activity.terminal_overload.load(Relaxed),
         "streams": streams, "samples": observer.samples,
     });
     let encoded = serde_json::to_string_pretty(&report)?;
@@ -346,6 +460,21 @@ pub(super) async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_flat_commit_watermark_during_active_work() {
+        let samples = [
+            (0.0, Some(0), true),
+            (5.0, Some(12), true),
+            (34.0, Some(12), true),
+            (35.0, Some(13), true),
+            (47.0, Some(13), false),
+            (60.0, Some(13), true),
+            (91.0, None, true),
+            (92.0, Some(13), true),
+        ];
+        assert_eq!(max_commit_stall_secs(samples.into_iter()), 32.0);
+    }
 
     #[test]
     fn histogram_summarizes_marked_frames() {
