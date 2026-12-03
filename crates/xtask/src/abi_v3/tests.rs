@@ -9,7 +9,7 @@ use super::*;
 const HOST: &str = "proto/hya/native/v3/host.proto";
 const CONTRACT: &str = "proto/hya/native/v3/contract.proto";
 const METHOD: &str = "  rpc SessionExists(SessionRef) returns (SessionExistsResponse) {\n    option (hya.native.v3.method_id) = 1;\n  }\n";
-const INTERFACE: &str = "service OAuthHost {\n  option (hya.native.v3.interface_id) = 203;\n\n  rpc Post(PostRequest) returns (PostResponse) {\n    option (hya.native.v3.method_id) = 1;\n  }\n\n  rpc SaveCredential(SaveCredentialRequest) returns (OAuthCredentialReceipt) {\n    option (hya.native.v3.method_id) = 2;\n  }\n}\n";
+const INTERFACE: &str = "service OAuthHost {\n  option (hya.native.v3.interface_id) = 203;\n  option (hya.native.v3.interface_revision) = 2;\n\n  rpc Post(PostRequest) returns (PostResponse) {\n    option (hya.native.v3.method_id) = 1;\n  }\n\n  rpc SaveCredential(SaveCredentialRequest) returns (OAuthCredentialReceipt) {\n    option (hya.native.v3.method_id) = 2;\n  }\n}\n";
 const PROVIDER: &str = "proto/hya/native/v3/provider.proto";
 
 struct Fixture(tempfile::TempDir);
