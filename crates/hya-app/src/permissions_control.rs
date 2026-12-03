@@ -70,9 +70,11 @@ impl PermissionsControl for PermissionsManager {
         let canonical = config::permissions_file::canonical_path(path)
             .map_err(|error| format!("resolve {}: {error}", path.display()))?;
         config::set_project_trust(self.config(), &canonical, trust).map_err(diagnostic)?;
+        self.engine.invalidate_catalog_inputs();
         self.refresh
             .catalogs
-            .permissions_snapshot()
+            .refresh_permission_slots()
+            .await
             .map_err(diagnostic)?;
         let runtime = self.engine.runtime_registry();
         for key in runtime.scope_keys() {
@@ -129,6 +131,7 @@ impl PermissionsControl for PermissionsManager {
         let rule = format_rule_for_grant(action, pattern);
         config::add_permission_rule(self.config(), project_root, RuleBucket::Allow, &rule)
             .map_err(diagnostic)?;
+        self.engine.invalidate_catalog_inputs();
         self.refresh
             .catalogs
             .refresh_permission_slots()
@@ -151,6 +154,7 @@ impl PermissionsControl for PermissionsManager {
         let removed =
             config::remove_permission_rule(self.config(), root, Some(row.bucket), &row.rule)
                 .map_err(diagnostic)?;
+        self.engine.invalidate_catalog_inputs();
         self.refresh
             .catalogs
             .refresh_permission_slots()

@@ -34,6 +34,7 @@ mod session_hooks;
 mod session_state;
 mod shell;
 mod side_call;
+mod stream_governor;
 mod stream_round;
 mod summary;
 mod text_complete;
@@ -65,22 +66,35 @@ pub use turn::{
 async fn authorize_tool_call(
     resolved: &ResolvedTool,
     input: &Value,
-    permission: PermissionPlane,
+    permission: &permissions::ToolPermission,
     message: MessageId,
     call: ToolCallId,
-) -> Result<PermissionPlane, ToolError> {
+    own_call: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
     let invocation = resolved.invocation(input)?;
-    permission
-        .for_tool_call(message, call)
-        .authorize(&invocation)
-        .await
-        .map_err(ToolError::from)
+    loop {
+        let (generation, plane) = permission.view();
+        let mut plane = plane.for_tool_call(message, call);
+        if own_call {
+            plane = plane.approving_own_call();
+        }
+        let authorized = plane.authorize(&invocation).await?;
+        if permission.generation() == generation {
+            return Ok((
+                permission.follow_approval(authorized, generation),
+                generation,
+            ));
+        }
+    }
 }
 
 pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
 pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
 pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig};
+pub use stream_governor::{
+    AdmissionMetrics, DepthAdmissionMetrics, DepthCapacity, StreamGovernorPolicy,
+};
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
 pub use turn_gate::{AdmittedTurn, TurnLease};
@@ -114,6 +128,7 @@ pub struct SessionEngine {
     /// every clone of this engine.
     scope_cache: Arc<scope_binding::ScopeCache>,
     permission: PermissionPlane,
+    session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::NativeService>>>>,
     /// Every ABI v2 reducer registered so far; the store adapters are rebuilt
@@ -135,7 +150,7 @@ pub struct SessionEngine {
     /// registration order. Per-binding bundle and plugin entries follow it.
     hooks: Arc<crate::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
-    session_bundle_hooks: Arc<RwLock<session_hooks::SessionHookMap>>,
+    session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
     /// Extension events staged by after-hooks of the tool result in flight.
     staged_events: host_runtime::StagedEvents,
@@ -144,6 +159,8 @@ pub struct SessionEngine {
     runtime_owner: hya_proto::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
+    stream_governor: Arc<stream_governor::StreamGovernor>,
+    permission_mode_revisions: permissions::ModeRevisions,
     /// Per-retry backoff schedule for transient/interrupted provider rounds.
     round_retry_waits: &'static [Duration],
     /// Off-thread FIFO dispatcher for `HookPoint::EventObserve` hooks.
@@ -165,6 +182,7 @@ impl Clone for SessionEngine {
             catalog_refresh: self.catalog_refresh.clone(),
             scope_cache: Arc::clone(&self.scope_cache),
             permission: self.permission.clone(),
+            session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
             native_services: Arc::clone(&self.native_services),
             native_reducers: Arc::clone(&self.native_reducers),
@@ -181,6 +199,8 @@ impl Clone for SessionEngine {
             sidecar_environment: self.sidecar_environment.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
+            stream_governor: Arc::clone(&self.stream_governor),
+            permission_mode_revisions: self.permission_mode_revisions.clone(),
             round_retry_waits: self.round_retry_waits,
             event_observers: Arc::clone(&self.event_observers),
         }
@@ -223,6 +243,7 @@ impl SessionEngine {
             catalog_refresh: None,
             scope_cache: Arc::new(scope_binding::ScopeCache::new()),
             permission,
+            session_permissions: Arc::default(),
             interaction,
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),
@@ -233,12 +254,14 @@ impl SessionEngine {
             token_accounting: TokenAccounting::default(),
             rewriters: Arc::from([]),
             hooks: Arc::new(crate::hooks::HookChain::default()),
-            session_bundle_hooks: Arc::new(RwLock::new(HashMap::new())),
+            session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
             sidecar_environment: None,
             runtime_owner,
             turn_gate,
+            stream_governor: Arc::default(),
+            permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::default(),
         }
@@ -587,6 +610,39 @@ impl SessionEngine {
             .any(|service| service.is_session_busy(session))
     }
 
+    /// Snapshot sessions with an active engine turn or native service run.
+    ///
+    /// Native services expose per-session checks, so recovering after a
+    /// missed notification checks both acknowledged and persisted sessions.
+    /// The second result is false when the disk listing failed. The first
+    /// still includes known active sessions and callers can retry the scan.
+    pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
+        let has_services = !self
+            .native_services
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let mut active = std::collections::HashSet::new();
+        let mut complete = true;
+        if has_services {
+            let mut candidates = self.store.in_memory_session_ids();
+            match self.store.list_sessions().await {
+                Ok(sessions) => candidates.extend(sessions.into_iter().map(|info| info.session)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not list persisted sessions for busy resync");
+                    complete = false;
+                }
+            }
+            active.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&session| self.has_active_service_work(session)),
+            );
+        }
+        active.extend(self.turn_gate.active_sessions());
+        (active.into_iter().collect(), complete)
+    }
+
     /// Cancel active background work on `session` across all registered native services.
     #[must_use]
     pub fn cancel_service_work(&self, session: SessionId) -> bool {
@@ -641,7 +697,7 @@ impl SessionEngine {
         self
     }
 
-    /// Live event bus for this engine.
+    /// The host event bus and ordered client feed for this engine.
     #[must_use]
     pub fn bus(&self) -> &EventBus {
         &self.bus

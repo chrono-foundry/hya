@@ -585,31 +585,54 @@ async fn cancel_turn(
     body: axum::body::Bytes,
 ) -> Result<Json<pb::TurnInfo>, V2Error> {
     let session = parse_session(&id)?;
-    ensure_session(&st, session).await?;
-    let cancelled = if body.is_empty()
-        || !serde_json::from_slice::<pb::CancelTurnRequest>(&body)
+    let only_if_current = !body.is_empty()
+        && serde_json::from_slice::<pb::CancelTurnRequest>(&body)
             .map_err(|error| V2Error::invalid_argument(error.to_string()))?
-            .only_if_current
-    {
-        st.cancel_run(session).await
-    } else {
-        // The lead's turn records `user_cancel` while the run is still the
-        // matching one; the `turn.stop` hooks and the subtree follow.
-        let matched = st.runs.cancel_matching(session, &turn, || {
-            st.engine.cancel_user_turn(session);
-        });
-        if matched {
-            st.engine.stop_user_turn(session).await;
+            .only_if_current;
+    st.interactive(async {
+        let finish = st.engine.finish_user_stop(session);
+        let signalled = if only_if_current {
+            if st.runs.admitted_turn(session).is_some() {
+                st.runs.cancel_matching(session, &turn, || {
+                    st.engine.cancel_user_turn(session);
+                })
+            } else {
+                turn.parse()
+                    .is_ok_and(|message| st.engine.cancel_user_turn_matching(session, message))
+            }
+        } else {
+            st.engine.cancel_user_turn(session) | st.runs.cancel(session)
+        };
+        if signalled {
+            let engine = st.engine.clone();
+            st.spawn_background(async move {
+                finish.await;
+                if !only_if_current {
+                    let _ = engine.cancel_service_work(session);
+                }
+            });
+            return Ok(Json(pb::TurnInfo {
+                id: turn,
+                session: session.to_string(),
+                state: pb::TurnState::Cancelled as i32,
+                finish: pb::FinishReason::Cancelled as i32,
+                ..Default::default()
+            }));
         }
-        matched
-    };
-    let projection = st.engine.read_projection_shared(session).await?;
-    let mut info = turn_info(&st, session, &turn, &projection);
-    if cancelled {
-        info.state = pb::TurnState::Cancelled as i32;
-        info.finish = pb::FinishReason::Cancelled as i32;
-    }
-    Ok(Json(info))
+        let was_active = st.runs.is_busy(session) || st.engine.turn_active(session);
+        if !was_active {
+            ensure_session(&st, session).await?;
+        }
+        let cancelled = !only_if_current && st.cancel_run(session).await;
+        let projection = st.engine.read_projection_shared(session).await?;
+        let mut info = turn_info(&st, session, &turn, &projection);
+        if cancelled {
+            info.state = pb::TurnState::Cancelled as i32;
+            info.finish = pb::FinishReason::Cancelled as i32;
+        }
+        Ok(Json(info))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -624,21 +647,36 @@ mod admission_tests {
     use hya_tool::{PermissionPlane, PermissionRules};
 
     async fn fixture() -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
+        fixture_with_store(
+            hya_store::SessionStore::connect_memory().await.unwrap(),
+            None,
+        )
+        .await
+    }
+
+    async fn fixture_with_store(
+        store: hya_store::SessionStore,
+        stop_hook: Option<Arc<dyn hya_runtime_abi::NativeHook>>,
+    ) -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         );
         let (permission, _) = PermissionPlane::new(PermissionRules::default());
-        let engine = Arc::new(SessionEngine::new(
-            hya_store::SessionStore::connect_memory().await.unwrap(),
+        let engine = SessionEngine::new(
+            store,
             Arc::new(ProviderRouter::new()),
             Arc::new(runtime),
             permission,
             EventBus::default(),
-        ));
+        );
+        let engine = Arc::new(match stop_hook {
+            Some(hook) => engine.with_hooks(hook),
+            None => engine,
+        });
         let agent = Arc::new(AgentSpec {
-            name: AgentName::new("hya-main"),
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model: ModelRef::new("hya/offline"),
             workdir: std::env::temp_dir(),
             system_prompt: String::new(),
@@ -662,6 +700,385 @@ mod admission_tests {
             .await
             .unwrap();
         (app, st, agent, session)
+    }
+
+    struct PausedProvider;
+
+    #[async_trait::async_trait]
+    impl hya_provider::Provider for PausedProvider {
+        fn id(&self) -> &str {
+            "hya"
+        }
+
+        fn capabilities(&self, _: &ModelRef) -> Option<hya_provider::Capabilities> {
+            Some(hya_provider::Capabilities {
+                streaming_tool_calls: true,
+                ..Default::default()
+            })
+        }
+
+        async fn stream(
+            &self,
+            _: hya_provider::CompletionRequest,
+            _: SessionId,
+            _: MessageId,
+        ) -> Result<hya_provider::EventStream, hya_provider::ProviderError> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    struct SlowStop(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl hya_runtime_abi::NativeHook for SlowStop {
+        fn id(&self) -> &str {
+            "slow-stop"
+        }
+        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+            &[hya_runtime_abi::HookPoint::TurnStop]
+        }
+        async fn turn_stop(
+            &self,
+            _: hya_runtime_abi::NativeTurnStopInput,
+        ) -> Result<bool, hya_runtime_abi::HostError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_http_and_grpc_finish_during_three_times_step_capacity() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use hya_api::v2::interactions_server::Interactions;
+        use hya_api::v2::session_server::Session;
+        use hya_tool::{Action, Resource};
+        use tower::ServiceExt as _;
+
+        let dir = std::env::temp_dir().join(format!("hya-admission-{}", SessionId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = hya_store::SessionStore::connect(dir.join("sessions.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let stop_hook = Arc::new(SlowStop(tokio::sync::Notify::new()));
+        let (app, st, agent, first) = fixture_with_store(store, Some(stop_hook.clone())).await;
+        let engine = st.engine.clone();
+        let mut policy = hya_engine::StreamGovernorPolicy::default();
+        policy.depths[0].steps = 1;
+        policy.depths[0].streams = 1;
+        policy.queue_capacity = 1;
+        engine.configure_stream_governor(policy).unwrap();
+        engine.publish_provider_catalog(
+            Arc::new(ProviderRouter::new().with(Arc::new(PausedProvider))),
+            Arc::new(hya_provider::ProviderCatalogSnapshot::build(
+                Vec::new(),
+                Vec::new(),
+                None,
+            )),
+        );
+        let (plane, requests) = PermissionPlane::new(PermissionRules::default());
+        let app = app.with_permission_requests(requests);
+        let state = app.server_state();
+        let http = crate::router(app.clone());
+        let grpc = crate::V2Grpc::new(app.clone());
+
+        let start = |session: SessionId| {
+            create_turn(
+                State(state.clone()),
+                AxumPath(session.to_string()),
+                Json(pb::CreateTurnRequest {
+                    session: session.to_string(),
+                    kind: Some(Kind::Prompt(pb::PromptTurn {
+                        text: "hold".into(),
+                        ..Default::default()
+                    })),
+                }),
+            )
+        };
+        let new_session = || {
+            engine.create(CreateSession {
+                parent: None,
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: agent.workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            })
+        };
+        let engine_ref = &engine;
+        let poll = |stage, ready: fn(hya_engine::DepthAdmissionMetrics) -> bool| async move {
+            if tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready(engine_ref.stream_governor_metrics()[0]) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                panic!(
+                    "{stage}: {:?}
+{:#?}",
+                    engine_ref.stream_governor_metrics(),
+                    engine_ref.replay(first).await.unwrap()
+                );
+            }
+        };
+        start(first)
+            .await
+            .map_err(|err| err.text().to_owned())
+            .unwrap();
+        poll("active", |metrics| metrics.streams.active == 1).await;
+        start(new_session().await.unwrap())
+            .await
+            .map_err(|err| err.text().to_owned())
+            .unwrap();
+        poll("queued", |metrics| metrics.steps.queue_depth == 1).await;
+        let excess = new_session().await.unwrap();
+        let rejected = start(excess)
+            .await
+            .map_err(|err| err.text().to_owned())
+            .unwrap()
+            .0
+            .turn
+            .unwrap()
+            .id;
+        poll("rejected", |metrics| metrics.steps.rejected == 1).await;
+        let mut failed = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while failed.is_none() {
+                let projection = engine.read_projection_shared(excess).await.unwrap();
+                let info = turn_info(&state, excess, &rejected, &projection);
+                if is_terminal(info.state) {
+                    failed = Some(info);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed.unwrap().error_code, "overloaded");
+
+        let control = new_session().await.unwrap();
+        let cancel_session = engine
+            .create(CreateSession {
+                parent: Some(control),
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: agent.workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for sample in 0..100 {
+                let plane = plane.for_session(control);
+                let ask = tokio::spawn(async move {
+                    plane
+                        .assert(Action::Bash, Resource::Command("true".into()))
+                        .await
+                });
+                let request = loop {
+                    if let Some(ask) = state.permission_requests.list().await.pop() {
+                        break ask.id;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let mode = if sample % 2 == 0 { "yolo" } else { "manual" };
+                let turn = start(cancel_session)
+                    .await
+                    .map_err(|err| err.text().to_owned())
+                    .unwrap()
+                    .0
+                    .turn
+                    .unwrap()
+                    .id;
+                let reply = async {
+                    let started = std::time::Instant::now();
+                    let response = grpc
+                        .respond_interaction(tonic::Request::new(pb::RespondInteractionRequest {
+                            request,
+                            response: Some(pb::respond_interaction_request::Response::Permission(
+                                pb::PermissionResponse {
+                                    allowed: true,
+                                    persist: false,
+                                },
+                            )),
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    assert!(response.applied);
+                    started.elapsed()
+                };
+                let set_mode = async {
+                    let started = std::time::Instant::now();
+                    let info = grpc
+                        .update_session(tonic::Request::new(pb::UpdateSessionRequest {
+                            session: first.to_string(),
+                            permission_mode: Some(mode.into()),
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    assert_eq!(info.permission_mode, mode);
+                    started.elapsed()
+                };
+                let cancel = async {
+                    let body = if sample % 2 == 0 {
+                        Body::from(r#"{"onlyIfCurrent":true}"#)
+                    } else {
+                        Body::empty()
+                    };
+                    let started = std::time::Instant::now();
+                    let response = http
+                        .clone()
+                        .oneshot(
+                            Request::post(format!(
+                                "/v2/sessions/{cancel_session}/turns/{turn}/cancel"
+                            ))
+                            .body(body)
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), axum::http::StatusCode::OK);
+                    let response: pb::TurnInfo = serde_json::from_slice(
+                        &axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(response.state, pb::TurnState::Cancelled as i32);
+                    started.elapsed()
+                };
+                let (offered, reply, mode, cancel) =
+                    tokio::join!(start(excess), reply, set_mode, cancel);
+                offered.map_err(|err| err.text().to_owned()).unwrap();
+                timings[0].push(reply);
+                timings[1].push(mode);
+                timings[2].push(cancel);
+                ask.await.unwrap().unwrap();
+                while state.runs.is_busy(excess) || state.runs.is_busy(cancel_session) {
+                    tokio::task::yield_now().await;
+                }
+                let metrics = engine.stream_governor_metrics()[0];
+                assert_eq!((metrics.streams.active, metrics.steps.queue_depth), (1, 1));
+                assert_eq!(metrics.steps.rejected, sample + 2);
+            }
+            stop_hook.0.notified().await;
+        })
+        .await
+        .unwrap();
+        for (action, samples) in ["reply", "mode", "cancel"].into_iter().zip(&mut timings) {
+            samples.sort_unstable();
+            eprintln!("3x overload {action} p99: {:?}", samples[98]);
+            assert!(
+                samples[98] <= Duration::from_millis(200),
+                "{action}: {:?}",
+                samples[98]
+            );
+        }
+        app.shutdown().await;
+        drop((grpc, state, engine, st, app));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct HeldStop {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl hya_runtime_abi::NativeHook for HeldStop {
+        fn id(&self) -> &str {
+            "held-stop"
+        }
+        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+            &[hya_runtime_abi::HookPoint::TurnStop]
+        }
+        async fn turn_stop(
+            &self,
+            _: hya_runtime_abi::NativeTurnStopInput,
+        ) -> Result<bool, hya_runtime_abi::HostError> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_matching_cancel_spares_a_replacement_descendant_turn() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let hook = Arc::new(HeldStop {
+                entered: Default::default(),
+                resume: Default::default(),
+            });
+            let store = hya_store::SessionStore::connect_memory().await.unwrap();
+            let (_app, st, agent, root) = fixture_with_store(store, Some(hook.clone())).await;
+            let engine = st.engine.clone();
+            engine.publish_provider_catalog(
+                Arc::new(ProviderRouter::new().with(Arc::new(PausedProvider))),
+                Arc::new(hya_provider::ProviderCatalogSnapshot::build(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )),
+            );
+            let child = engine
+                .create(CreateSession {
+                    parent: Some(root),
+                    agent: agent.name.clone(),
+                    model: agent.model.clone(),
+                    workdir: agent.workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: hya_proto::SessionKind::Project,
+                })
+                .await
+                .unwrap();
+            let old_child = engine.try_begin_turn(child).unwrap();
+            let root_lease = engine.try_begin_turn(root).unwrap();
+            let run = st.start_run(root).unwrap();
+            let prompt = MessageId::new();
+            run.admitted(prompt);
+            let reply = cancel_turn(
+                State(st.clone()),
+                AxumPath((root.to_string(), prompt.to_string())),
+                axum::body::Bytes::from_static(br#"{"onlyIfCurrent":true}"#),
+            )
+            .await
+            .map_err(|error| error.text().to_owned())
+            .unwrap();
+            assert_eq!(reply.0.state, pb::TurnState::Cancelled as i32);
+            assert!(run.token().is_cancelled());
+            hook.entered.notified().await;
+            drop((old_child, root_lease, run));
+
+            engine
+                .admit_user_prompt(child, "replacement".into())
+                .await
+                .unwrap();
+            let caller = tokio_util::sync::CancellationToken::new();
+            let replacement = tokio::spawn({
+                let engine = engine.clone();
+                let caller = caller.clone();
+                async move { engine.run_turn(child, &agent, caller).await }
+            });
+            while engine.stream_governor_metrics()[1].streams.active != 1 {
+                tokio::task::yield_now().await;
+            }
+            hook.resume.notify_one();
+            st.tasks.close();
+            st.tasks.wait().await;
+            assert_eq!(engine.stream_governor_metrics()[1].streams.active, 1);
+            assert!(!replacement.is_finished());
+            caller.cancel();
+            let _ = replacement.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     fn message(session: SessionId, message: MessageId, role: hya_proto::Role) -> [Event; 2] {

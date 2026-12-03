@@ -181,8 +181,15 @@
         }
       ],
       "description": "Context-window settings (`context:` block)."
+    },
+    "admission": {
+      "$ref": "#/$defs/AdmissionFile",
+      "description": "Process-wide stream, step, and leaf tool admission."
     }
   },
+  "required": [
+    "schema_version"
+  ],
   "description": "Top-level shape of `~/.config/hya/config.toml` (v3).",
   "title": "FileConfig",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -534,10 +541,88 @@
         "provider",
         "estimate"
       ]
+    },
+    "AdmissionFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "streams": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent model streams at depths 0, 1, and 2."
+        },
+        "steps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent steps at depths 0, 1, and 2."
+        },
+        "tools": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent leaf calls at depths 0, 1, and 2."
+        },
+        "session_tools": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Concurrent leaf calls per session.",
+          "maximum": 4294967295
+        },
+        "queue_capacity": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Waiting slots per depth, separately for streams and steps.",
+          "maximum": 4294967295
+        },
+        "wait_timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Maximum wait for a step or stream slot in milliseconds.",
+          "maximum": 4294967295
+        }
+      }
     }
   },
-  "required": [
-    "schema_version"
-  ],
   "$id": "https://hya.ed-aisys.com/schema/v3/config.json"
 }

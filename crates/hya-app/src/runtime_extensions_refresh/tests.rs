@@ -397,7 +397,7 @@ for line in sys.stdin:
         )
         .with_sidecar_environment(Arc::new(HookedEnvironment)),
     );
-    let mut live = engine.bus().subscribe();
+    let mut live = engine.bus().subscribe_stream();
     let root_agent = AgentSpec {
         name: AgentName::new("hya-main"),
         model: ModelRef::new("fake"),
@@ -604,5 +604,187 @@ async fn http_refresh_reports_partial_publication_and_retries() -> anyhow::Resul
     let body: Value = serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
     assert!(body.get("errors").is_none());
     assert!(h.bind().await?.resolve_tool("bad__echo").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
+    use futures::FutureExt as _;
+    use hya_engine::CreateSession;
+    const CHILD: &str = "HYA_TEST_REBIND_TRACE_CHILD";
+    const START: &str = "hya-rebind-measure-start";
+    const STOP: &str = "hya-rebind-measure-stop";
+    if std::env::var_os(CHILD).is_none() {
+        let trace = tempfile::NamedTempFile::new()?;
+        let home = tempfile::tempdir()?;
+        let traced = cfg!(target_os = "linux")
+            && std::process::Command::new("strace")
+                .args(["-qq", "-o"])
+                .arg(trace.path())
+                .arg("/bin/true")
+                .status()
+                .is_ok_and(|status| status.success());
+        let binary = std::env::current_exe()?;
+        let mut command = if traced {
+            let mut command = std::process::Command::new("strace");
+            command
+                .args([
+                    "-f",
+                    "-qq",
+                    "-e",
+                    "trace=%file,read,pread64,getdents64,write,futex",
+                    "-o",
+                ])
+                .arg(trace.path())
+                .arg(binary);
+            command
+        } else {
+            std::process::Command::new(binary)
+        };
+        let child = command
+            .args([
+                "--exact",
+                "runtime_extensions_refresh::tests::steady_rebind_with_real_app_runtime",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HYA_HOME", home.path())
+            .env("HOME", home.path())
+            .output()?;
+        anyhow::ensure!(
+            child.status.success(),
+            "isolated test failed: {}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        if traced {
+            let recorded = std::fs::read_to_string(trace.path())?;
+            let start = recorded
+                .lines()
+                .find(|line| line.contains(START))
+                .ok_or_else(|| anyhow::anyhow!("missing trace start"))?;
+            let tid = start.split_whitespace().next().unwrap();
+            let mut measured = recorded
+                .lines()
+                .filter(|line| line.split_whitespace().next() == Some(tid))
+                .skip_while(|line| !line.contains(START))
+                .skip(1);
+            if start.contains("<unfinished ...>") {
+                anyhow::ensure!(
+                    measured
+                        .next()
+                        .is_some_and(|line| line.contains("<... write resumed>")),
+                    "missing completion of the trace start marker"
+                );
+            }
+            let first = measured.next();
+            anyhow::ensure!(
+                first.is_some_and(|line| line.contains(STOP)),
+                "expected zero file/read/futex calls in steady rebind, got {first:?}"
+            );
+        }
+        return Ok(());
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let config = root.join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    crate::config::set_project_trust(
+        &config,
+        root,
+        crate::config::permissions_file::ProjectTrust::All,
+    )?;
+    let registry = Arc::new(RuntimeRegistry::new(
+        hya_tool::ToolRegistry::default(),
+        crate::runtime::builtin_agent_catalog()?,
+    ));
+    let refresh = Arc::new(super::RuntimeExtensionsRefresh::new(
+        crate::ProjectScopeRefresh::new(Arc::new(
+            crate::InstalledBundleRefresh::new(root.join("registry.sqlite3"))
+                .with_config_file(config)
+                .with_builtin_selection(hya_bundle::BuiltinBundleSelection::bare()),
+        )),
+        Arc::new(RuntimeReconciler::new(registry.clone())),
+        false,
+    )?);
+    let _sql_trace = hya_store::bench::enable();
+    let database = tempfile::tempdir()?;
+    let store =
+        hya_store::SessionStore::connect(&database.path().join("sessions.db").to_string_lossy())
+            .await?;
+    let router = Arc::new(hya_provider::ProviderRouter::new());
+    let engine = hya_engine::SessionEngine::new(
+        store.clone(),
+        router.clone(),
+        Arc::clone(&registry),
+        hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default()).0,
+        hya_engine::EventBus::default(),
+    )
+    .with_catalog_refresh(refresh.clone());
+    let workdir = root.to_string_lossy().into_owned();
+    let project = store
+        .create_project("real", std::slice::from_ref(&workdir))
+        .await?;
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            agent: "hya-bare".into(),
+            model: "hya/offline".into(),
+            workdir,
+            project: Some(project.id),
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await?;
+    let projection = store.read_projection_shared(session).await?;
+    let binding = engine.bind_session_runtime(session, root).await?;
+    let mut generation = engine.catalog_input_generation();
+    anyhow::ensure!(generation.is_some(), "watcher must supply a generation");
+
+    // A real process-wide refresh lock is held. Each rebind must be ready
+    // on its first poll while the lock is unavailable.
+    let global_refresh_lock = refresh.applied.lock().await;
+    std::thread::scope(|threads| -> anyhow::Result<()> {
+        let (locked, ready) = std::sync::mpsc::sync_channel(0);
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let publisher = threads.spawn(move || {
+            registry.refresh(|_| {
+                locked.send(()).unwrap();
+                // Bound a regression that synchronously waits for publication.
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        ready.recv()?;
+        let before = hya_store::bench::snapshot().statements;
+        use std::io::Write as _;
+        std::io::stderr().write_all(format!("{START}\n").as_bytes())?;
+        for _ in 0..32 {
+            let result = engine
+                .rebind_round_catalog(&binding, &mut generation, &projection, &router, false)
+                .now_or_never()
+                .expect("unchanged rebind waited on external work or the global refresh mutex")?;
+            assert!(result.is_none());
+        }
+        std::io::stderr().write_all(format!("{STOP}\n").as_bytes())?;
+        release
+            .send(())
+            .expect("unchanged rebind waited on the runtime publication mutex");
+        publisher.join().unwrap()?;
+        assert_eq!(hya_store::bench::snapshot().statements - before, 0);
+        Ok(())
+    })?;
+    drop(global_refresh_lock);
+
+    // Positive control. A dirty binding really enters the Project SQL path.
+    engine.invalidate_catalog_inputs();
+    let before = hya_store::bench::snapshot().statements;
+    assert!(
+        engine
+            .rebind_round_catalog(&binding, &mut generation, &projection, &router, false)
+            .await?
+            .is_some()
+    );
+    assert!(hya_store::bench::snapshot().statements > before);
     Ok(())
 }

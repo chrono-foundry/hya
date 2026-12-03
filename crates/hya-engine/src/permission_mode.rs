@@ -5,9 +5,8 @@
 //! The mode is event-sourced on the lineage root
 //! ([`hya_proto::Event::SessionPermissionModeSet`]) and folded into
 //! `SessionProjection.permission_mode`; descendants inherit the root's mode.
-//! The engine derives each tool call's [`PermissionPlane`] from the mode read
-//! at that call, so a switch applies to the next permission check without a
-//! restart and without mutating the process-wide plane.
+//! The engine folds these events into the live mode of each session's policy.
+//! Subsequent checks see the switch through the session's [`PermissionPlane`].
 
 use std::sync::Arc;
 

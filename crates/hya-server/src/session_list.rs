@@ -14,14 +14,14 @@
 //! starts or ends with one), and sweeps the sessions it believes busy once a
 //! second, so an idle transition whose signal raced the release (an
 //! engine-internal turn, a service run) still arrives. Each turn so yields one `busy: true` and one `busy: false`
-//! notice — never per-token traffic.
+//! notice — never per-token traffic. On lag it also rediscovers active sessions.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hya_proto::{Event, SessionId};
+use hya_proto::SessionId;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -77,14 +77,15 @@ impl SessionListHub {
 /// Whether `session` is a root session (no parent). A missing session is
 /// not: its notices would name a session no listing has.
 pub(crate) async fn is_root(state: &ServerState, session: SessionId) -> bool {
-    if !state.engine.session_exists(session).await.unwrap_or(false) {
-        return false;
-    }
-    state
-        .engine
-        .read_projection_shared(session)
-        .await
-        .is_ok_and(|projection| projection.session.parent.is_none())
+    root_status(state, session).await.unwrap_or(false)
+}
+
+async fn root_status(
+    state: &ServerState,
+    session: SessionId,
+) -> Result<bool, hya_engine::CoreError> {
+    let projection = state.busy_projection(session).await?;
+    Ok(projection.session.id.is_some() && projection.session.parent.is_none())
 }
 
 /// Start the busy tracker for `state`'s hub unless one already runs.
@@ -96,32 +97,45 @@ pub(crate) fn spawn_busy_tracker(state: ServerState) {
     let mut bus = state.engine.bus().subscribe();
     let spawning = state.clone();
     spawning.spawn_background(async move {
-        let mut busy: HashSet<SessionId> = HashSet::new();
+        let mut busy = HashSet::new();
+        let mut pending = HashSet::new();
+        let mut rescan = false;
         let mut sweep = tokio::time::interval(Duration::from_secs(1));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        enum Signal {
+            Session(SessionId),
+            Resync,
+            Sweep,
+        }
         loop {
             let signal = tokio::select! {
                 changed = runs.recv() => match changed {
-                    Ok(session) => Some(session),
-                    Err(RecvError::Lagged(_)) => None,
+                    Ok(session) => Signal::Session(session),
+                    Err(RecvError::Lagged(_)) => Signal::Resync,
                     Err(RecvError::Closed) => break,
                 },
                 envelope = bus.recv() => match envelope {
-                    Ok(envelope) => match turn_signal(&envelope.event) {
-                        Some(session) => Some(session),
+                    Ok(envelope) => match crate::turn_boundary_session(&envelope.event) {
+                        Some(session) => Signal::Session(session),
                         None => continue,
                     },
-                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Lagged(_)) => Signal::Resync,
                     Err(RecvError::Closed) => break,
                 },
-                _ = sweep.tick() => None,
+                _ = sweep.tick() => Signal::Sweep,
             };
             match signal {
-                Some(session) => recheck(&state, &mut busy, session).await,
-                None => {
-                    let known: Vec<SessionId> = busy.iter().copied().collect();
-                    for session in known {
-                        recheck(&state, &mut busy, session).await;
+                Signal::Session(session) => recheck(&state, &mut busy, &mut pending, session).await,
+                Signal::Sweep | Signal::Resync => {
+                    let mut candidates = busy.clone();
+                    candidates.extend(pending.iter().copied());
+                    if rescan || matches!(signal, Signal::Resync) {
+                        let (sessions, complete) = state.active_sessions().await;
+                        candidates.extend(sessions);
+                        rescan = !complete;
+                    }
+                    for session in candidates {
+                        recheck(&state, &mut busy, &mut pending, session).await;
                     }
                 }
             }
@@ -129,25 +143,32 @@ pub(crate) fn spawn_busy_tracker(state: ServerState) {
     });
 }
 
-/// Engine events that can coincide with a busy transition.
-fn turn_signal(event: &Event) -> Option<SessionId> {
-    match event {
-        Event::MessageStarted { session, .. }
-        | Event::MessageFinished { session, .. }
-        | Event::Extension { session, .. } => Some(*session),
-        _ => None,
-    }
-}
-
 /// Publish `session`'s busy state when it differs from the last one seen.
-async fn recheck(state: &ServerState, busy: &mut HashSet<SessionId>, session: SessionId) {
+async fn recheck(
+    state: &ServerState,
+    busy: &mut HashSet<SessionId>,
+    pending: &mut HashSet<SessionId>,
+    session: SessionId,
+) {
     let now = state.is_busy(session);
-    let changed = if now {
-        busy.insert(session)
-    } else {
-        busy.remove(&session)
+    if now == busy.contains(&session) {
+        pending.remove(&session);
+        return;
+    }
+    let root = match root_status(state, session).await {
+        Ok(root) => root,
+        Err(_) => {
+            pending.insert(session);
+            return;
+        }
     };
-    if changed && is_root(state, session).await {
+    pending.remove(&session);
+    if now && root {
+        busy.insert(session);
+    } else {
+        busy.remove(&session);
+    }
+    if root {
         state
             .session_list
             .publish(SessionListNotice::Busy { session, busy: now });

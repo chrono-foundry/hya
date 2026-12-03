@@ -393,6 +393,18 @@ pub fn effective_permission_spec(
         ask: file.ask.clone(),
         allow: file.allow.clone(),
         additional_directories: file.additional_directories.clone(),
+        project_trust: if project_roots.is_empty() {
+            None
+        } else {
+            let trust = runtime_roots_trust(file, project_roots);
+            Some(if trust.has_blocked {
+                ProjectTrust::None
+            } else if trust.trusted_all_roots.len() == project_roots.len() {
+                ProjectTrust::All
+            } else {
+                ProjectTrust::Limited
+            })
+        },
     };
     if let Some(name) = preset {
         let preset = file
@@ -495,6 +507,10 @@ pub struct PermissionsStore {
 }
 
 impl PermissionsStore {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Open and validate the permissions file, using defaults when absent.
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
         Self::with_preset(path, None)

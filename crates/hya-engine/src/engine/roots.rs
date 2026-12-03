@@ -21,6 +21,7 @@ use super::SessionEngine;
 
 /// Where one turn's tools may work without asking, and where their scoped
 /// permission grants are remembered.
+#[derive(Clone)]
 pub(crate) struct SessionWorkspace {
     /// Ordered workspace roots for `ToolCtx::roots`.
     pub(crate) roots: Vec<PathBuf>,

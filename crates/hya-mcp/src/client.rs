@@ -3,13 +3,13 @@
 //! Transport is one JSON object per line on the child stdin/stdout. Responses are
 //! demultiplexed by request `id`. A held `ChildGuard` owns process lifetime.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use hya_child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
 use hya_child_io::{codec, io_tasks};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -26,7 +26,7 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Shorter timeout used only for the `initialize` handshake.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>>;
+pub(crate) type Pending = Arc<PendingReplies<Result<Value, McpError>>>;
 
 /// Failures from spawning, framing, timing out, or decoding MCP traffic.
 #[derive(Error, Debug, Clone)]
@@ -51,6 +51,9 @@ pub enum McpError {
         /// Server error message.
         message: String,
     },
+    /// All ordinary request slots on this connection are occupied.
+    #[error("mcp connection overloaded: too many pending requests")]
+    Overloaded,
     /// No response within the call timeout.
     #[error("mcp call timed out: {method}")]
     Timeout {
@@ -90,6 +93,7 @@ impl From<codec::FrameError> for McpError {
 pub struct McpClient {
     transport: Transport,
     closed: Arc<AtomicBool>,
+    admission: Arc<RequestAdmission>,
 }
 
 #[derive(Clone)]
@@ -100,10 +104,22 @@ enum Transport {
 }
 
 struct ClientInner {
-    writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    writer: Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
     next_id: AtomicU64,
     pending: Pending,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ClientInner {
+    async fn send(&self, frame: &impl serde::Serialize) -> Result<(), McpError> {
+        let mut slot = self.writer.lock().await;
+        let mut writer = slot.take().ok_or(McpError::Closed)?;
+        // An interrupted write may leave a partial NDJSON frame on the wire.
+        // Drop the pipe in that case so a later request cannot extend it.
+        codec::write_frame(&mut writer, frame).await?;
+        *slot = Some(writer);
+        Ok(())
+    }
 }
 
 impl Drop for ClientInner {
@@ -172,12 +188,13 @@ impl McpClient {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(PendingReplies::default());
         let reader_task = spawn_reader(reader, Arc::clone(&pending));
         Self {
             closed: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             transport: Transport::Stdio(Arc::new(ClientInner {
-                writer: Mutex::new(Box::new(writer)),
+                writer: Mutex::new(Some(Box::new(writer))),
                 next_id: AtomicU64::new(1),
                 pending,
                 reader_task: Mutex::new(Some(reader_task)),
@@ -194,6 +211,7 @@ impl McpClient {
     ) -> Result<Self, McpError> {
         Ok(Self {
             closed: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             transport: Transport::StreamableHttp(Arc::new(StreamableHttpTransport::new(
                 url, headers,
             )?)),
@@ -208,6 +226,7 @@ impl McpClient {
     ) -> Result<Self, McpError> {
         Ok(Self {
             closed: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             transport: Transport::ClassicSse(Arc::new(
                 ClassicSseTransport::connect(url, headers).await?,
             )),
@@ -281,7 +300,7 @@ impl McpClient {
                     let _ = task.await;
                 }
                 task.take();
-                close_pending(&inner.pending, McpError::Closed).await;
+                inner.pending.close(Err(McpError::Closed));
             }
             Transport::ClassicSse(transport) => transport.shutdown().await,
             Transport::StreamableHttp(_) => {}
@@ -306,7 +325,7 @@ impl McpClient {
     /// Send MCP `initialize` with hya client info; uses [`INITIALIZE_TIMEOUT`].
     pub async fn initialize(&self) -> Result<Value, McpError> {
         self.call(
-            "initialize",
+            METHOD_INITIALIZE,
             json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
@@ -327,8 +346,7 @@ impl McpClient {
         match &self.transport {
             Transport::Stdio(inner) => {
                 let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-                codec::write_frame(&mut *inner.writer.lock().await, &message).await?;
-                Ok(())
+                inner.send(&message).await
             }
             Transport::StreamableHttp(transport) => transport.notify(method, params).await,
             Transport::ClassicSse(transport) => transport.notify(method, params).await,
@@ -337,7 +355,8 @@ impl McpClient {
 
     /// Send a JSON-RPC request and await the matching response within `timeout`.
     ///
-    /// On timeout the pending entry is removed; late responses for that id are dropped.
+    /// Returns `Overloaded` if all ordinary request slots are occupied.
+    /// Cancellation or timeout removes the reply slot; late replies are dropped.
     pub async fn call(
         &self,
         method: &str,
@@ -347,6 +366,10 @@ impl McpClient {
         if self.closed.load(Ordering::Acquire) {
             return Err(McpError::Closed);
         }
+        let _admission = self
+            .admission
+            .try_acquire(method)
+            .map_err(|_| McpError::Overloaded)?;
         match &self.transport {
             Transport::Stdio(inner) => {
                 let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
@@ -356,22 +379,17 @@ impl McpClient {
                     method: method.to_string(),
                     params,
                 };
-                let (tx, rx) = oneshot::channel();
-                inner.pending.lock().await.insert(id, tx);
-                {
-                    let mut writer = inner.writer.lock().await;
-                    codec::write_frame(&mut *writer, &request).await?;
-                }
-                match tokio::time::timeout(timeout, rx).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err(McpError::Closed),
-                    Err(_) => {
-                        inner.pending.lock().await.remove(&id);
-                        Err(McpError::Timeout {
-                            method: method.to_string(),
-                        })
-                    }
-                }
+                let operation = async {
+                    let (tx, rx) = oneshot::channel();
+                    let _pending = inner.pending.register(id, tx).ok_or(McpError::Closed)?;
+                    inner.send(&request).await?;
+                    rx.await.map_err(|_| McpError::Closed)?
+                };
+                tokio::time::timeout(timeout, operation)
+                    .await
+                    .map_err(|_| McpError::Timeout {
+                        method: method.to_string(),
+                    })?
             }
             Transport::StreamableHttp(transport) => transport.call(method, params, timeout).await,
             Transport::ClassicSse(transport) => transport.call(method, params, timeout).await,
@@ -391,14 +409,14 @@ where
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(error) => {
-                    close_pending(&pending, error.into()).await;
+                    pending.close(Err(error.into()));
                     return;
                 }
             }
             let value: Value = match serde_json::from_slice(buf.trim_ascii_end()) {
                 Ok(value) => value,
                 Err(error) => {
-                    close_pending(&pending, McpError::Json(error.to_string())).await;
+                    pending.close(Err(McpError::Json(error.to_string())));
                     return;
                 }
             };
@@ -410,11 +428,11 @@ where
             let response = match parsed {
                 Ok(response) => response,
                 Err(err) => {
-                    close_pending(&pending, err).await;
+                    pending.close(Err(err));
                     return;
                 }
             };
-            if let Some(tx) = pending.lock().await.remove(&response.id) {
+            if let Some(tx) = pending.take(response.id) {
                 let result = match (response.result, response.error) {
                     (Some(value), None) => Ok(value),
                     (_, Some(error)) => Err(McpError::Rpc {
@@ -426,17 +444,8 @@ where
                 let _ = tx.send(result);
             }
         }
-        close_pending(&pending, McpError::Closed).await;
+        pending.close(Err(McpError::Closed));
     })
-}
-
-pub(crate) async fn close_pending(pending: &Pending, error: McpError) {
-    let mut guard = pending.lock().await;
-    let drained: Vec<_> = guard.drain().map(|(_, tx)| tx).collect();
-    drop(guard);
-    for tx in drained {
-        let _ = tx.send(Err(error.clone()));
-    }
 }
 
 #[cfg(test)]
@@ -683,6 +692,131 @@ mod tests {
         assert_eq!(value["method"], "notifications/initialized");
         assert_eq!(value["jsonrpc"], "2.0");
         assert!(value.get("id").is_none(), "notifications carry no id");
+    }
+
+    #[tokio::test]
+    async fn saturated_client_admits_controls_and_reclaims_cancelled_requests() {
+        use hya_child_io::rpc::{METHOD_SHUTDOWN, REQUEST_CAPACITY, scope_reverse_rpc};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client_io, server_io) = duplex(4096);
+            let (r, w) = tokio::io::split(client_io);
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+            let client = McpClient::new(r, w);
+            let Transport::Stdio(inner) = &client.transport else {
+                unreachable!()
+            };
+            let mut ordinary = Vec::new();
+            for _ in 0..REQUEST_CAPACITY {
+                let task = tokio::spawn({
+                    let client = client.clone();
+                    async move {
+                        client
+                            .call("regular", json!({}), Duration::from_secs(60))
+                            .await
+                    }
+                });
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request.method, "regular");
+                ordinary.push(task);
+            }
+            assert_eq!(inner.pending.pending_count(), REQUEST_CAPACITY);
+            assert!(matches!(
+                client
+                    .call("excess", json!({}), Duration::from_secs(60))
+                    .await,
+                Err(McpError::Overloaded)
+            ));
+
+            for method in [METHOD_INITIALIZE, METHOD_SHUTDOWN, "nested"] {
+                let call = async {
+                    let request = client.call(method, json!({}), Duration::from_secs(2));
+                    if method == "nested" {
+                        scope_reverse_rpc(request).await
+                    } else {
+                        request.await
+                    }
+                };
+                let peer = async {
+                    let request: JsonRpcRequest =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request.method, method);
+                    let reply = json!({"jsonrpc":"2.0","id":request.id,"result":true});
+                    sw.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                };
+                assert_eq!(tokio::join!(call, peer).0.unwrap(), json!(true));
+            }
+
+            // Join the cancelled future before reusing its request slot.
+            for task in ordinary {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(inner.pending.pending_count(), 0);
+            assert!(matches!(
+                client
+                    .call("replacement", json!({}), Duration::from_millis(1))
+                    .await,
+                Err(McpError::Timeout { .. })
+            ));
+            assert_eq!(inner.pending.pending_count(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout_covers_waiting_for_stdio_writer() {
+        use hya_child_io::rpc::REQUEST_CAPACITY;
+
+        let (_peer, reader) = duplex(1);
+        let client = McpClient::new(reader, tokio::io::sink());
+        let Transport::Stdio(inner) = &client.transport else {
+            unreachable!()
+        };
+        let writer_lock = inner.writer.lock().await;
+        let timeout = Duration::from_secs(1);
+        let requests = (0..REQUEST_CAPACITY).map(|_| client.call("blocked", json!({}), timeout));
+        let started = tokio::time::Instant::now();
+        let results = tokio::time::timeout(timeout * 2, futures::future::join_all(requests))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), timeout);
+        assert!(
+            results
+                .into_iter()
+                .all(|result| matches!(result, Err(McpError::Timeout { .. })))
+        );
+        assert_eq!(inner.pending.pending_count(), 0);
+        assert!(client.admission.try_acquire("next").is_ok());
+        assert!(writer_lock.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout_covers_a_partial_stdio_write() {
+        let (_peer, io) = duplex(1);
+        let (reader, writer) = tokio::io::split(io);
+        let client = McpClient::new(reader, writer);
+        let Transport::Stdio(inner) = &client.transport else {
+            unreachable!()
+        };
+        let timeout = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            tokio::time::timeout(timeout * 2, client.call("blocked", json!({}), timeout))
+                .await
+                .unwrap(),
+            Err(McpError::Timeout { .. })
+        ));
+        assert_eq!(started.elapsed(), timeout);
+        assert_eq!(inner.pending.pending_count(), 0);
+        assert!(client.admission.try_acquire("next").is_ok());
+        assert!(matches!(
+            client.call("next", json!({}), timeout).await,
+            Err(McpError::Closed)
+        ));
     }
 
     #[tokio::test]

@@ -146,7 +146,7 @@ async fn measure(dir: &Path) -> anyhow::Result<Counters> {
     let trace = bench::enable();
     let (engine, agent, session) = fixture(dir, "events.db").await?;
     bench::warm(engine.store()).await?;
-    let mut events = engine.bus().subscribe();
+    let mut events = engine.bus().subscribe_stream();
     let before = bench::snapshot();
     turn(&engine, &agent, session).await?;
     let after = bench::snapshot();

@@ -37,9 +37,7 @@ impl SessionEngine {
         let Some((prompt, envelopes)) = restored else {
             return Ok(None);
         };
-        for envelope in envelopes {
-            self.publish_envelope(envelope);
-        }
+        self.emit_committed(envelopes).await;
         Ok(Some(prompt))
     }
 

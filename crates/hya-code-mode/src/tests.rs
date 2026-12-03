@@ -1646,3 +1646,36 @@ async fn configured_quickjs_heap_and_stack_limits_preserve_partial_output() {
     contains(&report, "Maximum call stack size exceeded");
     assert_eq!(stack.records().last().unwrap()["status"], "failed");
 }
+
+#[tokio::test]
+async fn nested_overload_retains_its_type_at_the_script_boundary() {
+    let fixture = Fixture::with_host(
+        true,
+        Host {
+            call: Box::new(|_, _| {
+                async { Err(ToolError::Overloaded("leaf pool full".into())) }.boxed()
+            }),
+            agent: Box::new(|_| {
+                async { Err(ToolError::Overloaded("step pool full".into())) }.boxed()
+            }),
+            ..Host::default()
+        },
+    );
+    for (script, reason) in [
+        ("await tools.echo({value: 'x'});", "leaf pool full"),
+        (
+            "await agent({agent: 'worker', prompt: 'go'});",
+            "step pool full",
+        ),
+    ] {
+        let outcome = fixture.script(script).await;
+        assert!(
+            matches!(&outcome, Err(ToolError::Overloaded(report)) if report.contains(reason)),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(
+        fixture.script("try { await tools.echo({value: 'x'}); } catch {} throw new Error('different failure');").await,
+        Err(ToolError::Other(report)) if report.contains("different failure")
+    ));
+}

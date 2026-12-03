@@ -107,7 +107,7 @@ async fn check_interrupted_route(
         hya_store::SessionStore::connect_memory().await?,
         Arc::new(ProviderRouter::new().with(provider.clone())),
         crate::test_support::runtime(crate::test_support::stand_in_registry()),
-        PermissionPlane::new(hya_tool::PermissionRules::default()).0,
+        hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default()).0,
         EventBus::default(),
     )
     .with_round_retry_waits(&[std::time::Duration::ZERO; 8]);

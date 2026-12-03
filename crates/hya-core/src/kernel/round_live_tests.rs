@@ -1,0 +1,464 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use futures::stream;
+use hya_proto::ToolName;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Trace(Mutex<Vec<(Instant, bool, Event)>>);
+
+#[async_trait]
+impl Emit for Trace {
+    async fn emit(&self, _: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
+        self.0.lock().unwrap().extend(
+            events
+                .into_iter()
+                .map(|event| (Instant::now(), true, event)),
+        );
+        Ok(())
+    }
+
+    fn live(&self, event: Event) {
+        self.0.lock().unwrap().push((Instant::now(), false, event));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TextPart {
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+}
+
+impl TextPart {
+    fn new() -> Self {
+        Self {
+            session: SessionId::new(),
+            message: MessageId::new(),
+            part: PartId::new(),
+        }
+    }
+
+    fn start(self) -> Event {
+        let Self {
+            session,
+            message,
+            part,
+        } = self;
+        Event::TextStart {
+            session,
+            message,
+            part,
+        }
+    }
+
+    fn delta(self, delta: &str) -> Event {
+        let Self {
+            session,
+            message,
+            part,
+        } = self;
+        Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: delta.into(),
+        }
+    }
+
+    fn end(self) -> Event {
+        Event::TextEnd {
+            session: self.session,
+            message: self.message,
+            part: self.part,
+        }
+    }
+
+    async fn drain(
+        self,
+        trace: &Trace,
+        complete: Option<&dyn CompleteText>,
+        events: EventStream,
+        cancel: &CancellationToken,
+    ) -> (Result<(), CoreError>, Option<FinishReason>) {
+        let mut drained = Drained::default();
+        let result = drain(
+            trace,
+            complete,
+            self.session,
+            self.message,
+            events,
+            &mut drained,
+            cancel,
+        )
+        .await;
+        (result, drained.finish)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_batches_at_most_sixty_frames_per_second_and_flushes_during_pause() {
+    // A millisecond clock tick delivers five provider tokens, for 5,000 tokens/s.
+    const TICKS: u32 = 1000;
+    const TOKEN: &str = "é";
+    let part = TextPart::new();
+    let trace = Trace::default();
+    let start = Instant::now();
+    let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sent_in_stream = sent.clone();
+    let deltas = stream::iter(0..TICKS)
+        .then(move |tick| async move {
+            tokio::time::sleep_until(start + Duration::from_millis(tick.into())).await;
+        })
+        .flat_map(|()| stream::iter([TOKEN; 5]))
+        .map(move |token| {
+            sent_in_stream.lock().unwrap().push(Instant::now());
+            Ok(part.delta(token))
+        });
+    let end = stream::once(async move {
+        tokio::time::sleep_until(start + Duration::from_millis(1100)).await;
+        Ok(part.end())
+    });
+    let events = stream::once(async move { Ok(part.start()) })
+        .chain(deltas)
+        .chain(end);
+    part.drain(&trace, None, events.boxed(), &CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+
+    let sent = std::sync::Arc::try_unwrap(sent)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let mut text = String::new();
+    let mut delays = Vec::new();
+    let mut frames = 0;
+    let mut final_text = None;
+    for (at, durable, event) in trace.0.into_inner().unwrap() {
+        match event {
+            Event::TextDelta { delta, .. } => {
+                assert!(!durable);
+                let count = delta.len() / TOKEN.len();
+                if frames == 0 {
+                    assert_eq!(at, sent[0]);
+                }
+                assert!(at < start + Duration::from_millis(1100));
+                let offset = delays.len();
+                delays.extend(
+                    sent[offset..offset + count]
+                        .iter()
+                        .map(|sent_at| at - *sent_at),
+                );
+                text.push_str(&delta);
+                frames += 1;
+            }
+            Event::TextReplace { text, .. } => {
+                assert!(durable);
+                final_text = Some(text);
+            }
+            _ => {}
+        }
+    }
+    assert!(frames <= 60, "{frames} frames");
+    assert_eq!(delays.len(), sent.len());
+    assert!(delays.last().unwrap() <= &Duration::from_millis(18));
+    delays.sort_unstable();
+    let p99 = delays[(delays.len() * 99).div_ceil(100) - 1];
+    assert!(p99 <= Duration::from_millis(100), "p99 = {p99:?}");
+    assert_eq!(text, TOKEN.repeat(5000));
+    assert_eq!(final_text.as_deref(), Some(text.as_str()));
+}
+
+struct Replace<'a> {
+    trace: &'a Trace,
+    observed: Mutex<Vec<(PartId, String)>>,
+}
+
+#[async_trait]
+impl CompleteText for Replace<'_> {
+    async fn complete(
+        &self,
+        _: SessionId,
+        _: MessageId,
+        _: PartId,
+        text: String,
+    ) -> Option<String> {
+        assert_eq!(text, "raw café");
+        self.observed
+            .lock()
+            .unwrap()
+            .extend(self.trace.0.lock().unwrap().iter().filter_map(
+                |(_, durable, event)| match event {
+                    Event::TextDelta { part, delta, .. } if !durable => {
+                        Some((*part, delta.clone()))
+                    }
+                    _ => None,
+                },
+            ));
+        Some("clean 🌿".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_follows_all_live_text() {
+    let part = TextPart::new();
+    let trace = Trace::default();
+    let other = TextPart {
+        part: PartId::new(),
+        ..part
+    };
+    let hook = Replace {
+        trace: &trace,
+        observed: Mutex::default(),
+    };
+    let events = stream::iter([
+        Ok(part.start()),
+        Ok(other.start()),
+        Ok(part.delta("raw ")),
+        Ok(other.delta("still streaming")),
+        Ok(part.delta("ca")),
+        Ok(part.delta("fé")),
+        Ok(part.end()),
+    ]);
+    part.drain(
+        &trace,
+        Some(&hook),
+        events.boxed(),
+        &CancellationToken::new(),
+    )
+    .await
+    .0
+    .unwrap();
+
+    assert_eq!(
+        hook.observed.into_inner().unwrap(),
+        [(part.part, "raw ".into()), (part.part, "café".into())]
+    );
+    let fragments: Vec<_> = trace
+        .0
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, durable, event)| match event {
+            Event::TextDelta { delta, .. } => Some((durable, delta)),
+            Event::TextReplace { text, .. } => Some((durable, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fragments,
+        [
+            (false, "raw ".into()),
+            (false, "café".into()),
+            (false, "clean 🌿".into()),
+            (true, "clean 🌿".into()),
+            (false, "still streaming".into()),
+            (true, "still streaming".into()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_tool_input_precedes_request() {
+    let ids = TextPart::new();
+    let TextPart {
+        session,
+        message,
+        part,
+    } = ids;
+    let call = ToolCallId::new();
+    let name = ToolName::new("read");
+    let input = serde_json::json!({"path": "café"});
+    let mut events = vec![Ok(Event::ToolInputStart {
+        session,
+        message,
+        part,
+        call,
+        name: name.clone(),
+    })];
+    events.extend(["{", "\"path\":", "\"café\"}"].map(|delta| {
+        Ok(Event::ToolInputDelta {
+            session,
+            message,
+            part,
+            call,
+            name: name.clone(),
+            delta: delta.into(),
+        })
+    }));
+    events.push(Ok(Event::ToolCallRequested {
+        session,
+        message,
+        part,
+        call,
+        name,
+        input: input.clone(),
+        provider_data: None,
+    }));
+    let trace = Trace::default();
+    ids.drain(
+        &trace,
+        None,
+        stream::iter(events).boxed(),
+        &CancellationToken::new(),
+    )
+    .await
+    .0
+    .unwrap();
+
+    let trace = trace.0.into_inner().unwrap();
+    assert!(matches!(trace.as_slice(), [
+        (_, true, Event::ToolInputStart { .. }),
+        (_, false, Event::ToolInputDelta { delta: first, .. }),
+        (_, false, Event::ToolInputDelta { delta: tail, .. }),
+        (_, true, Event::ToolCallRequested { input: requested, .. }),
+    ] if first == "{" && tail == "\"path\":\"café\"}" && *requested == input));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_and_provider_error_flush_before_persisting_open_text() {
+    for cancelled in [true, false] {
+        let part = TextPart::new();
+        let trace = Trace::default();
+        let cancel = CancellationToken::new();
+        let cancel_in_stream = cancel.clone();
+        let events = stream::iter([
+            Ok(part.start()),
+            Ok(part.delta("first")),
+            Ok(part.delta("尾")),
+        ])
+        .chain(stream::once(async move {
+            if cancelled {
+                cancel_in_stream.cancel();
+                tokio::task::yield_now().await;
+                futures::future::pending().await
+            } else {
+                Err(ProviderError::StreamInterrupted("test".into()))
+            }
+        }));
+        let (result, finish) = part.drain(&trace, None, events.boxed(), &cancel).await;
+        assert_eq!(result.is_ok(), cancelled);
+        assert_eq!(finish, cancelled.then_some(FinishReason::Cancelled));
+
+        let trace = trace.0.into_inner().unwrap();
+        assert!(matches!(trace.as_slice(), [
+            (_, false, Event::TextStart { .. }),
+            (_, false, Event::TextDelta { delta: first, .. }),
+            (_, false, Event::TextDelta { delta: tail, .. }),
+            (_, true, Event::TextStart { .. }),
+            (_, true, Event::TextReplace { text, .. }),
+            (_, true, Event::TextEnd { .. }),
+        ] if first == "first" && tail == "尾" && text == "first尾"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interleaved_parts_share_one_paced_stream() {
+    let first = TextPart::new();
+    let second = TextPart {
+        part: PartId::new(),
+        ..first
+    };
+    let trace = Trace::default();
+    let start = Instant::now();
+    let deltas = stream::iter(0..1000)
+        .then(move |tick| async move {
+            tokio::time::sleep_until(start + Duration::from_millis(tick)).await;
+            [
+                Ok(first.delta(if tick % 2 == 0 { "é" } else { "a" })),
+                Ok(second.delta(if tick % 2 == 0 { "尾" } else { "b" })),
+            ]
+        })
+        .flat_map(stream::iter);
+    let ends = stream::once(async move {
+        tokio::time::sleep_until(start + Duration::from_millis(1100)).await;
+        [Ok(first.end()), Ok(second.end())]
+    })
+    .flat_map(stream::iter);
+    let events = stream::iter([Ok(first.start()), Ok(second.start())])
+        .chain(deltas)
+        .chain(ends);
+    first
+        .drain(&trace, None, events.boxed(), &CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+
+    let expected = ["éa".repeat(500), "尾b".repeat(500)];
+    let mut text = [String::new(), String::new()];
+    let mut ended = [false, false];
+    let mut last = None;
+    let mut frames = 0;
+    for (at, durable, event) in trace.0.into_inner().unwrap() {
+        match event {
+            Event::TextDelta { part, delta, .. } => {
+                assert!(!durable);
+                let index = usize::from(part == second.part);
+                assert!(!ended[index]);
+                assert!(at < start + Duration::from_millis(1100));
+                if let Some(previous) = last {
+                    assert!(at - previous >= Duration::from_millis(17));
+                }
+                last = Some(at);
+                frames += u32::from(at - start < Duration::from_secs(1));
+                text[index].push_str(&delta);
+            }
+            Event::TextReplace {
+                part,
+                text: persisted,
+                ..
+            } => {
+                let index = usize::from(part == second.part);
+                assert!(durable);
+                assert_eq!(persisted, expected[index]);
+                assert_eq!(text[index], persisted);
+                ended[index] = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(frames <= 60, "{frames} frames in the first second");
+    assert_eq!(ended, [true, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interleaved_durable_starts_follow_the_buffered_tail() {
+    let text = TextPart::new();
+    let other = PartId::new();
+    let trace = Trace::default();
+    let events = stream::iter([
+        Ok(text.start()),
+        Ok(text.delta("first")),
+        Ok(text.delta(" café")),
+        Ok(Event::ToolInputStart {
+            session: text.session,
+            message: text.message,
+            part: other,
+            call: ToolCallId::new(),
+            name: ToolName::new("read"),
+        }),
+        Ok(text.delta(" 尾")),
+        Ok(Event::ReasoningStart {
+            session: text.session,
+            message: text.message,
+            part: PartId::new(),
+            reason: None,
+        }),
+    ]);
+    text.drain(&trace, None, events.boxed(), &CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+
+    let trace = trace.0.into_inner().unwrap();
+    assert!(matches!(&trace[..6], [
+        (_, false, Event::TextStart { .. }),
+        (_, false, Event::TextDelta { delta: first, .. }),
+        (_, false, Event::TextDelta { delta: before_tool, .. }),
+        (_, true, Event::ToolInputStart { .. }),
+        (_, false, Event::TextDelta { delta: before_reasoning, .. }),
+        (_, true, Event::ReasoningStart { .. }),
+    ] if first == "first" && before_tool == " café" && before_reasoning == " 尾"));
+}

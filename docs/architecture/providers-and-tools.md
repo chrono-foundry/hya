@@ -16,6 +16,23 @@ Models vary wildly on the wire—OpenAI Chat Completions, OpenAI Responses (`/re
 - **Reasoning effort & model overrides:** `HttpProvider::with_model_reasoning_defaults` installs per-model defaults from `models.toml` overrides. `Provider::reasoning_default` and `Provider::supports_reasoning_effort` resolve metadata from the **first match** in the router. Non-Workflow model refs accept `#variant` suffixes (stripped before upstream dispatch), while `Workflow` stage routes validate explicit `reasoning:` fields per candidate during admission.
 - **Tool-result images:** Images read by tools (`png`, `jpeg`, `gif`, `webp`) are attached only on the round immediately following the `read` call (up to 2 MiB per round) and replaced by a compact text note on subsequent rounds so history size doesn't explode.
 
+### HTTP stream backpressure
+
+Each established `HttpProvider` SSE response has a 1 MiB queue budget for
+decoded events. The queue charges serialized event bytes plus per-entry
+overhead and releases that charge when the consumer polls the item from
+`EventStream`. One oversized event can take the whole budget by itself.
+The pump can hold the decoded output from one SSE frame while it waits for
+space. The HTTP transport and SSE parser can also buffer incoming bytes.
+
+The round loop awaits durable writes before pulling more provider events. For
+example, when a full SQLite write queue blocks the append of a tool-input start,
+the round stops draining events. The provider pump fills its byte budget and
+then stops polling the HTTP body. The idle timeout runs only while the pump
+is waiting for an SSE frame. `HttpProvider::with_idle_timeout(Duration)` sets
+that wait and defaults to five minutes. Dropping the event stream cancels
+both a body read and a wait for queue space.
+
 ---
 
 ## 2. Native Bundle Tools & Lockstep ABI (`hya-tool`, `hya-tool-loader`)

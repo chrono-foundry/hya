@@ -61,15 +61,17 @@ pub(crate) async fn load_project(st: &ServerState, id: ProjectId) -> Result<Proj
 /// Whether a non-archived session of the Project is running a turn now
 /// (`ServerState::is_busy`, the source of `SessionInfo.busy`).
 pub(crate) async fn project_busy(st: &ServerState, id: ProjectId) -> Result<bool, V2Error> {
-    for row in st.engine.store().list_sessions_in(Some(id)).await? {
-        if st.is_busy(row.session)
-            && !st
-                .engine
-                .read_projection_shared(row.session)
-                .await?
-                .session
-                .is_archived()
-        {
+    let store = st.engine.store();
+    let mut candidates = store.in_memory_session_ids();
+    candidates.extend(
+        store
+            .list_sessions_in(Some(id))
+            .await?
+            .into_iter()
+            .map(|row| row.session),
+    );
+    for session in candidates {
+        if st.is_busy(session) && st.busy_project(session).await? == Some(id) {
             return Ok(true);
         }
     }

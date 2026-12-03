@@ -11,13 +11,12 @@
 //! read for a directory binds the registered Project containing it, else
 //! `Directory(dir)`; a read naming no directory binds `Global`.
 //!
-//! **Cache limits.** Every non-global bind records the scope's last-bind
-//! time. On each bind (and on [`SessionEngine::sweep_catalog_scopes`]) the
+//! **Cache limits.** Every non-global bind and completed Root turn records
+//! the scope's last-use time. On each bind (and on [`SessionEngine::sweep_catalog_scopes`]) the
 //! engine drops overlays idle longer than
 //! [`CatalogScopeCacheConfig::idle_ttl`], then the least recently bound ones
 //! beyond [`CatalogScopeCacheConfig::max_scopes`]. A scope that a live
-//! [`TurnBinding`] still retains (a turn in flight) is never evicted (turns
-//! rebind every round, which refreshes its last-bind time); even if it were
+//! [`TurnBinding`] still retains (a turn in flight) is never evicted; even if it were
 //! dropped, bindings keep their snapshot and its sources alive, and the next
 //! bind republishes the overlay. Captured session hook chains never pin an
 //! evicted or invalidated scope: they are released with it (see
@@ -25,6 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,7 @@ pub(crate) struct ScopeCache {
     config: Mutex<CatalogScopeCacheConfig>,
     last_bound: Mutex<HashMap<ScopeKey, Instant>>,
     invalidated: broadcast::Sender<ScopeKey>,
+    inputs: AtomicU64,
 }
 
 impl ScopeCache {
@@ -77,6 +78,7 @@ impl ScopeCache {
             config: Mutex::new(CatalogScopeCacheConfig::default()),
             last_bound: Mutex::new(HashMap::new()),
             invalidated,
+            inputs: AtomicU64::new(0),
         }
     }
 
@@ -209,6 +211,7 @@ impl SessionEngine {
         let mut errors = Vec::new();
         if let Some(refresh) = &self.catalog_refresh {
             self.validate_catalog_trust(scope, workdir)?;
+            refresh.watch_scope(self.runtime.as_ref(), scope, workdir);
             if let Err(error) = refresh.refresh_explicit(self.runtime.as_ref()).await {
                 errors.push(error);
             }
@@ -244,6 +247,7 @@ impl SessionEngine {
     ) -> Result<TurnBinding, CoreError> {
         if let Some(refresh) = &self.catalog_refresh {
             self.validate_catalog_trust(scope, workdir)?;
+            refresh.watch_scope(self.runtime.as_ref(), scope, workdir);
             if let Err(error) = refresh.refresh_if_changed(self.runtime.as_ref()).await {
                 tracing::warn!(%error, "runtime catalog refresh failed; retaining published sources");
             }
@@ -346,6 +350,62 @@ impl SessionEngine {
         Ok(binding)
     }
 
+    /// Sample the current external and in-process catalog input generations.
+    #[doc(hidden)]
+    pub fn catalog_input_generation(&self) -> Option<(u64, u64)> {
+        let files = self
+            .catalog_refresh
+            .as_ref()
+            .map_or(Some(0), |refresh| refresh.input_generation())?;
+        Some((self.scope_cache.inputs.load(Ordering::Acquire), files))
+    }
+
+    /// Reuse a turn binding until its inputs, runtime publication or provider
+    /// publication change. Preserve edits that race the bind for the next round.
+    ///
+    /// # Errors
+    /// Returns discovery or runtime binding errors.
+    #[doc(hidden)]
+    pub async fn rebind_round_catalog(
+        &self,
+        binding: &TurnBinding,
+        observed: &mut Option<(u64, u64)>,
+        projection: &Projection,
+        router: &ProviderRouter,
+        provider_changed: bool,
+    ) -> Result<Option<TurnBinding>, CoreError> {
+        let current = self.catalog_input_generation();
+        if !provider_changed
+            && current.is_some()
+            && *observed == current
+            && binding.binding_revision() == self.runtime.binding_revision()
+        {
+            return Ok(None);
+        }
+        *observed = current;
+        let session = projection
+            .session
+            .id
+            .ok_or_else(|| CoreError::Invalid("round has no session".into()))?;
+        let workdir = super::session_state::projection_workdir(projection);
+        self.bind_projected_session_runtime(
+            session,
+            projection,
+            workdir.as_deref().unwrap_or(binding.workdir()),
+            router,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Mark catalog inputs dirty after a successful in-process mutation.
+    pub fn invalidate_catalog_inputs(&self) {
+        if let Some(refresh) = &self.catalog_refresh {
+            refresh.invalidate_inputs();
+        }
+        self.scope_cache.inputs.fetch_add(1, Ordering::Release);
+    }
+
     /// Drop Project `project`'s overlay (its roots, manifests, or existence
     /// changed) and tell subscribers of
     /// [`Self::subscribe_catalog_scope_invalidations`]. Existing bindings
@@ -353,6 +413,7 @@ impl SessionEngine {
     /// Sessions' captured hook chains from the Project are released now and
     /// recaptured at each session's next bind.
     pub fn invalidate_catalog_scope(&self, project: ProjectId) {
+        self.invalidate_catalog_inputs();
         let key = ScopeKey::Project(project);
         self.runtime.drop_scope(&key);
         self.release_scope_session_hooks(&key);
@@ -386,7 +447,7 @@ impl SessionEngine {
         self.evict_catalog_scopes(None);
     }
 
-    fn touch_catalog_scope(&self, key: ScopeKey) {
+    pub(super) fn touch_catalog_scope(&self, key: ScopeKey) {
         if key == ScopeKey::Global {
             return;
         }
@@ -641,7 +702,9 @@ impl SessionEngine {
                 model,
             },
         )
-        .await
+        .await?;
+        self.scope_cache.inputs.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// The sources the catalog refresh skipped for `scope`
@@ -755,6 +818,18 @@ impl SessionEngine {
 /// I/O; the engine only rebinds after a successful refresh.
 #[async_trait]
 pub trait RuntimeCatalogRefresh: Send + Sync {
+    /// Generation of external catalog inputs, or `None` when they must be
+    /// checked directly on each bind.
+    fn input_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Register the active scope's filesystem inputs before discovering them.
+    fn watch_scope(&self, _runtime: &RuntimeRegistry, _scope: &CatalogScope, _workdir: &Path) {}
+
+    /// Signal that an in-process operation changed an external input.
+    fn invalidate_inputs(&self) {}
+
     /// Whether non-global binds require a published authorization overlay.
     fn enforces_project_trust(&self) -> bool {
         false

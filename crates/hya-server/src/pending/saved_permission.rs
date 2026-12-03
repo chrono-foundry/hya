@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use hya_store::{SavedPermission, SessionStore, StoreError};
 use hya_tool::{Action, GrantScope, PermissionPlane, RememberScope};
 
@@ -8,12 +10,16 @@ pub(crate) const GLOBAL_PROJECT: &str = "global";
 #[derive(Clone)]
 pub(crate) struct SavedPermissions {
     store: SessionStore,
+    mutation: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SavedPermissions {
     #[must_use]
     pub(crate) fn new(store: SessionStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            mutation: Arc::default(),
+        }
     }
 
     pub(crate) async fn list(
@@ -23,13 +29,14 @@ impl SavedPermissions {
         self.store.list_saved_permissions(project_id).await
     }
 
-    /// Delete a grant, returning the removed row (`None` when absent).
-    pub(crate) async fn remove(&self, id: &str) -> Result<Option<SavedPermission>, StoreError> {
-        let row = self.store.saved_permission(id).await?;
-        if row.is_some() {
+    /// Delete a grant and remove it from the live permission plane.
+    pub(crate) async fn remove(&self, id: &str, plane: &PermissionPlane) -> Result<(), StoreError> {
+        let _mutation = self.mutation.lock().await;
+        if let Some(row) = self.store.saved_permission(id).await? {
             self.store.remove_saved_permission(id).await?;
+            uninstall(plane, &row).await;
         }
-        Ok(row)
+        Ok(())
     }
 
     /// Persist an "allow always" reply. Legacy and exact grants are stored
@@ -40,8 +47,18 @@ impl SavedPermissions {
         request_id: &str,
         action: Action,
         remember: &RememberScope,
+        plane: Option<&PermissionPlane>,
     ) -> Result<(), StoreError> {
+        let _mutation = self.mutation.lock().await;
         let Some((project_id, resource)) = saved_row(remember) else {
+            if let Some(plane) = plane
+                && let RememberScope::Scoped {
+                    scope: Some(scope),
+                    pattern,
+                } = remember
+            {
+                plane.grant_scoped(scope.clone(), action, pattern).await;
+            }
             return Ok(());
         };
         let entry = SavedPermission {
@@ -51,7 +68,11 @@ impl SavedPermissions {
             resource,
             time_created_ms: None,
         };
-        self.store.save_permission(&entry).await
+        self.store.save_permission(&entry).await?;
+        if let Some(plane) = plane {
+            install(plane, &entry).await;
+        }
+        Ok(())
     }
 }
 

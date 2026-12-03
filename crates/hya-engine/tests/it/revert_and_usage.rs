@@ -533,13 +533,40 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         slow_store,
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
-        perm,
+        perm.clone(),
         EventBus::default(),
     );
-    let outcome = engine
+    let outcome = match engine
         .revert_session(session, RevertTarget::LastUserMessage)
         .await
-        .expect("healthy revert must not fail at READ_TIMEOUT");
+    {
+        Ok(outcome) => outcome,
+        // HT-3.2 enforces `read_timeout` on healthy reads so slow queries
+        // cannot pin WAL read marks. Verify clean timeout + healthy retry.
+        Err(hya_engine::RevertError::Core(hya_engine::CoreError::Store(
+            hya_store::StoreError::StorageTimeout { timeout, .. },
+        ))) if timeout == read_timeout => {
+            let normal_store = SessionStore::connect_with_timeouts(
+                db_str,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let normal_engine = SessionEngine::new(
+                normal_store,
+                Arc::new(ProviderRouter::new()),
+                support::builtin_test_runtime(),
+                perm,
+                EventBus::default(),
+            );
+            normal_engine
+                .revert_session(session, RevertTarget::LastUserMessage)
+                .await
+                .expect("healthy revert must succeed under normal READ_TIMEOUT")
+        }
+        Err(other) => panic!("unexpected revert failure: {other:?}"),
+    };
     assert_eq!(outcome.files.len(), 1);
     assert_eq!(read_opt(&file).as_deref(), Some("before"));
 }

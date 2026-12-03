@@ -19,6 +19,7 @@ pub use ensure::{
     ensure_access_token, ensure_access_token_in, force_refresh_access_token,
     force_refresh_access_token_in, oauth_status_in,
 };
+pub(crate) use ensure::{ensure_access_token_cached, force_refresh_access_token_cached};
 pub use models_catalog::fetch_oauth_models;
 
 pub use hya_provider::OAuthError;

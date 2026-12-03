@@ -306,6 +306,7 @@ pub async fn probe_provider(
         authoritative_discovery: false,
     };
     let credential = ProviderCredential {
+        saved: false,
         token: api_key
             .map(str::trim)
             .filter(|key| !key.is_empty())
@@ -453,24 +454,13 @@ fn plan_supported(
         // `x-grok-*` and Codex `chatgpt-account-id`) strictly to partitions
         // matching the provider's configured kind or OAuth credential type so
         // foreign mixed-gateway model overrides do not leak session headers.
-        let session_headers =
-            kind == protocol.kind() || credential.oauth_type.as_deref() == Some(kind);
-        let partition_credential = if session_headers {
-            credential.clone()
-        } else {
-            ProviderCredential {
-                token: credential.token.clone(),
-                account_id: None,
-                oauth_type: credential.oauth_type.clone(),
-            }
-        };
         let route = route_for_models(
             &provider,
-            &partition_credential,
+            credential,
             route_protocol,
-            support.auth_flow.as_ref(),
+            kinds,
             &partition,
-            session_headers,
+            kind == protocol.kind(),
         )?;
         models.extend(hya_provider::Provider::catalog(&route));
         routes.push(route);

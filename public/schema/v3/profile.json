@@ -2,6 +2,10 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "admission": {
+      "$ref": "#/$defs/AdmissionFile",
+      "description": "Process-wide stream, step, and leaf tool admission."
+    },
     "agents": {
       "type": [
         "object",
@@ -179,9 +183,6 @@
       ]
     }
   },
-  "description": "Standalone configuration overrides applied through profile inheritance.",
-  "title": "ProfileConfig",
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "Agent": {
       "type": "object",
@@ -518,7 +519,91 @@
         "provider",
         "estimate"
       ]
+    },
+    "AdmissionFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "streams": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent model streams at depths 0, 1, and 2."
+        },
+        "steps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent steps at depths 0, 1, and 2."
+        },
+        "tools": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Concurrent leaf calls at depths 0, 1, and 2."
+        },
+        "session_tools": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Concurrent leaf calls per session.",
+          "maximum": 4294967295
+        },
+        "queue_capacity": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Waiting slots per depth, separately for streams and steps.",
+          "maximum": 4294967295
+        },
+        "wait_timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "description": "Maximum wait for a step or stream slot in milliseconds.",
+          "maximum": 4294967295
+        }
+      }
     }
   },
+  "description": "Standalone configuration overrides applied through profile inheritance.",
+  "title": "ProfileConfig",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://hya.ed-aisys.com/schema/v3/profile.json"
 }

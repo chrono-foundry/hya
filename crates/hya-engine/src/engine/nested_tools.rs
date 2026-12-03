@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,8 +19,8 @@ use hya_proto::{
 };
 use hya_provider::ReasoningEffort;
 use hya_tool::{
-    Action, GrantScope, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource,
-    ToolCtx, ToolError, ToolPermission,
+    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource, ToolCtx,
+    ToolError, ToolPermission,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -37,10 +38,13 @@ pub(super) struct TurnNestedTools {
     pub(super) resources: Arc<CompiledResourceView>,
     pub(super) agent: AgentName,
     pub(super) session: SessionId,
+    pub(super) depth: u32,
+    pub(super) overloaded: Arc<AtomicBool>,
+    pub(super) leaf: std::sync::Weak<std::sync::Mutex<Option<super::stream_governor::Permit>>>,
     pub(super) message: MessageId,
     pub(super) actor_claim: Option<ActorClaim>,
     pub(super) external_dirs: Arc<[PathBuf]>,
-    pub(super) grant_scope: GrantScope,
+    pub(super) workspace: super::roots::SessionWorkspace,
     pub(super) activation_hooks: Option<Arc<HookChain>>,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
@@ -52,8 +56,23 @@ pub(super) struct TurnNestedTools {
     pub(super) visibility: crate::hooks::ToolVisibilityOutcome,
 }
 
+impl TurnNestedTools {
+    fn release_leaf(&self) {
+        if let Some(leaf) = self.leaf.upgrade() {
+            leaf.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    }
+}
+
 fn core_error(error: crate::error::CoreError) -> ToolError {
-    ToolError::Other(error.to_string())
+    match error {
+        crate::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
+            ToolError::Overloaded(error.to_string())
+        }
+        other => ToolError::Other(other.to_string()),
+    }
 }
 
 #[async_trait]
@@ -89,6 +108,11 @@ impl NestedTools for TurnNestedTools {
                 "tool `{name}` cannot call itself"
             )));
         }
+        self.release_leaf();
+        self.engine
+            .stream_governor
+            .check_leaf(&resolved, self.session, self.depth)
+            .inspect_err(|_| self.overloaded.store(true, Ordering::Relaxed))?;
         let call = self.base.operation.source_tool_call_id();
         let permission = self
             .engine
@@ -97,32 +121,47 @@ impl NestedTools for TurnNestedTools {
                 self.session,
                 &self.agent,
                 &self.external_dirs,
-                &self.grant_scope,
+                &self.workspace,
                 self.activation_hooks.as_ref(),
             )
             .await
             .map_err(core_error)?;
-        let permission =
-            authorize_tool_call(&resolved, &input, permission, self.message, call).await?;
-        let ctx = ToolCtx {
-            permission,
+        let (authorized, mut generation) =
+            authorize_tool_call(&resolved, &input, &permission, self.message, call, false).await?;
+        let mut ctx = ToolCtx {
+            permission: authorized,
             ..self.base.clone()
         };
-        self.engine
-            .validate_actor_claim(self.actor_claim.as_ref())
-            .await
-            .map_err(core_error)?;
         let capture = Box::pin(file_snapshot::FileCapture::full(
             resolved.tool.name(),
             &input,
             self.binding.workdir(),
         ))
         .await;
-        let result = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-            result = resolved.tool.execute(&ctx, input) => result,
+        let mut input = input;
+        let result = loop {
+            self.engine
+                .validate_actor_claim(self.actor_claim.as_ref())
+                .await
+                .map_err(core_error)?;
+            let result = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
+                result = permission.dispatch(generation, async {
+                    let _permit = self.engine.stream_governor.leaf(&resolved, self.session, self.depth)?;
+                    resolved.tool.execute(&ctx, std::mem::take(&mut input)).await
+                }) => result,
+            };
+            if let Some(result) = result {
+                break result;
+            }
+            (ctx.permission, generation) =
+                authorize_tool_call(&resolved, &input, &permission, self.message, call, false)
+                    .await?;
         };
+        if matches!(&result, Err(ToolError::Overloaded(_))) {
+            self.overloaded.store(true, Ordering::Relaxed);
+        }
         let (changed, stamps) = Box::pin(capture.finish(
             &self.engine.store,
             self.session,
@@ -193,12 +232,13 @@ impl NestedTools for TurnNestedTools {
                 self.session,
                 &self.agent,
                 &self.external_dirs,
-                &self.grant_scope,
+                &self.workspace,
                 self.activation_hooks.as_ref(),
             )
             .await
             .map_err(core_error)?;
         permission
+            .plane()
             .assert(Action::Task, Resource::Agent(stable_id.clone()))
             .await?;
 
@@ -267,6 +307,7 @@ impl NestedTools for TurnNestedTools {
             spec.reasoning = Some(effort);
         }
 
+        self.release_leaf();
         let child = self
             .engine
             .create(CreateSession {
@@ -318,6 +359,11 @@ impl NestedTools for TurnNestedTools {
             });
         }
         if let Err(error) = turn_result {
+            if matches!(&error, crate::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
+            {
+                self.overloaded.store(true, Ordering::Relaxed);
+                return Err(core_error(error));
+            }
             return Ok(NestedAgentRunOutcome {
                 handle: child.to_string(),
                 session: child.to_string(),
@@ -448,10 +494,16 @@ mod tests {
             resources,
             agent: AgentName::new("hya-main"),
             session,
+            depth: 0,
+            overloaded: Arc::default(),
+            leaf: std::sync::Weak::new(),
             message: MessageId::new(),
             actor_claim: None,
             external_dirs: Arc::from([]),
-            grant_scope: GrantScope::Session(session),
+            workspace: super::super::roots::SessionWorkspace {
+                roots: vec![dir.clone()],
+                grant_scope: hya_tool::GrantScope::Session(session),
+            },
             activation_hooks: None,
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),

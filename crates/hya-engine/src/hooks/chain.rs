@@ -16,6 +16,7 @@ pub struct HookEntry {
     /// admits; `None` admits every point the hook implements.
     admits: Option<Arc<BTreeSet<String>>>,
     events: bool,
+    live_events: bool,
     _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
 }
 
@@ -27,6 +28,7 @@ impl HookEntry {
             hook,
             admits: None,
             events: true,
+            live_events: false,
             _owner: None,
         }
     }
@@ -74,7 +76,13 @@ impl HookEntry {
         }
     }
 
-    /// The same entry without live events (they reach the source elsewhere).
+    /// Include transient stream envelopes for process hooks.
+    pub(crate) fn with_live_events(mut self) -> Self {
+        self.live_events = true;
+        self
+    }
+
+    /// The same entry without event delivery (it reaches the source elsewhere).
     #[must_use]
     pub fn without_events(mut self) -> Self {
         self.events = false;
@@ -95,6 +103,10 @@ impl HookEntry {
 
     fn handles(&self, point: HookPoint) -> bool {
         self.admits(point.name()) && self.hook.hook_points().contains(&point)
+    }
+
+    fn observes(&self, live: bool) -> bool {
+        self.events && (!live || self.live_events) && self.handles(HookPoint::EventObserve)
     }
 
     fn declares(&self, point: &str) -> bool {
@@ -171,10 +183,14 @@ impl HookChain {
         self.matching(point).next().is_some()
     }
 
-    /// Deliver a live envelope to every `event` observer, in publish order.
+    pub(crate) fn observes(&self, live: bool) -> bool {
+        self.entries.iter().any(|entry| entry.observes(live))
+    }
+
+    /// Deliver an envelope to every eligible `event` observer.
     pub fn dispatch_event(&self, envelope: &Envelope) {
         for entry in &self.entries {
-            if entry.events && entry.handles(HookPoint::EventObserve) {
+            if entry.observes(envelope.seq.0 == 0) {
                 entry.hook.on_event(envelope);
             }
         }
@@ -439,16 +455,14 @@ impl HookChain {
     pub async fn model_stream_permit(
         &self,
         input: NativeStreamPermitInput,
-    ) -> Vec<NativeStreamPermit> {
+    ) -> Result<Vec<NativeStreamPermit>, HostError> {
         let mut permits = Vec::new();
         for hook in self.matching(HookPoint::ModelStreamPermit) {
-            match hook.model_stream_permit(input.clone()).await {
-                Ok(Some(permit)) => permits.push(permit),
-                Ok(None) => {}
-                Err(error) => warn(hook.as_ref(), "model.stream.permit", &error),
+            if let Some(permit) = hook.model_stream_permit(input.clone()).await? {
+                permits.push(permit);
             }
         }
-        permits
+        Ok(permits)
     }
 
     /// `turn.stop` observers, awaited in order; `true` when one held back

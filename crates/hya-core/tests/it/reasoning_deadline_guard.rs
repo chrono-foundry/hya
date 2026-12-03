@@ -202,7 +202,9 @@ impl Emit for Log {
         Ok(())
     }
 
-    fn live(&self, _event: Event) {}
+    fn live(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
 }
 
 async fn collect(
@@ -283,6 +285,23 @@ async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
             assert_eq!(cut.stage, Stage::WrapUp);
             assert_eq!(cut.reasoning, format!("draft{}", "x".repeat(16)));
             assert_eq!(round.tokens, None);
+            let mut streamed = String::new();
+            let mut replaced = false;
+            for event in log {
+                match event {
+                    Event::ReasoningDelta { delta, .. } => {
+                        assert!(!replaced);
+                        streamed.push_str(&delta);
+                    }
+                    Event::ReasoningReplace { text, .. } => {
+                        assert_eq!(streamed, text);
+                        assert_eq!(streamed, cut.reasoning);
+                        replaced = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(replaced);
         }
     }
 }

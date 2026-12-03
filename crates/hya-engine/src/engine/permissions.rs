@@ -1,12 +1,309 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hya_proto::{AgentName, Event, SessionId};
-use hya_tool::PermissionPlane;
+use hya_tool::{
+    Action, GrantScope, Mode, PermissionModel, PermissionPlane, PermissionPolicy, Rule,
+};
+
+use crate::hooks::HookChain;
+use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
 
 use super::SessionEngine;
 use crate::{CoreError, TurnBinding};
 
+type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
+type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
+
+#[derive(Default)]
+pub(super) struct SessionPermissions {
+    modes: RwLock<HashMap<SessionId, RecordedMode>>,
+    changes: AtomicU64,
+    sessions: Mutex<HashMap<SessionId, SessionPolicyCell>>,
+}
+
+struct RecordedMode {
+    seq: u64,
+    revision: u64,
+    value: Option<SessionPermissionMode>,
+}
+
+#[derive(Default)]
+struct CanonicalPathCache {
+    watched: HashMap<OsString, (u64, u64)>,
+}
+
+impl CanonicalPathCache {
+    fn resolve(
+        &mut self,
+        path: &Path,
+        watches: &hya_core::kernel::WorkspaceWatches,
+    ) -> Option<PathBuf> {
+        let raw = path.as_os_str();
+        let revision = watches.path_revision(path);
+        if revision.is_some() && self.watched.get(raw).copied() == revision {
+            return Some(path.to_owned());
+        }
+        let canonical = PermissionPolicy::resolve_subject_path(path);
+        // Symlink targets can depend on directories outside the native watch.
+        // Only reuse canonical spellings inside the watched tree.
+        if let Some(revision) = revision
+            && canonical.as_ref().map(|path| path.as_os_str()) == Some(raw)
+            && !path.components().any(|part| part == Component::ParentDir)
+        {
+            if self.watched.len() == 1024 {
+                self.watched.clear();
+            }
+            self.watched.insert(raw.to_owned(), revision);
+        } else {
+            self.watched.remove(raw);
+        }
+        canonical
+    }
+}
+
+struct SessionPolicy {
+    root: SessionId,
+    binding: TurnBinding,
+    workdir: PathBuf,
+    roots: Vec<PathBuf>,
+    external_dirs: Vec<PathBuf>,
+    grant_scope: GrantScope,
+    view: PolicyView,
+    ask_hooks: Option<Arc<HookChain>>,
+}
+
+pub(super) struct ToolPermission {
+    current: PolicyView,
+    approver: Arc<LiveModeApprover>,
+}
+
+impl ToolPermission {
+    pub(super) fn generation(&self) -> u64 {
+        (self.current)().0
+    }
+
+    pub(super) fn view(&self) -> (u64, PermissionPlane) {
+        let (generation, plane) = (self.current)();
+        let plane = plane
+            .append_interceptor(self.approver.clone())
+            .prepend_interceptor(Arc::new(LivePermissionAsk(Arc::clone(
+                &self.approver.policy,
+            ))));
+        (generation, plane)
+    }
+
+    pub(super) fn plane(&self) -> PermissionPlane {
+        self.view().1
+    }
+
+    /// Fence the execution handoff in the first poll, including when the
+    /// executor defers that poll. Once admitted, the call can finish under
+    /// later generations, with each late resource check using its live policy.
+    pub(super) async fn dispatch<T>(
+        &self,
+        generation: u64,
+        execution: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut execution = std::pin::pin!(execution);
+        let mut admitted = false;
+        std::future::poll_fn(|cx| {
+            if !admitted {
+                if self.generation() != generation {
+                    return std::task::Poll::Ready(None);
+                }
+                admitted = true;
+            }
+            execution.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+
+    pub(super) fn follow_approval(
+        &self,
+        plane: PermissionPlane,
+        generation: u64,
+    ) -> PermissionPlane {
+        plane.follow_session_approval(generation, self.current.clone())
+    }
+}
+
+impl SessionPermissions {
+    pub(super) fn record_mode(&self, session: SessionId, seq: u64, value: Option<&str>) {
+        let mut modes = self
+            .modes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if modes.get(&session).is_none_or(|mode| mode.seq < seq) {
+            modes.insert(
+                session,
+                RecordedMode {
+                    seq,
+                    revision: self.changes.fetch_add(1, Ordering::Relaxed) + 1,
+                    value: value.map(|mode| {
+                        SessionPermissionMode::parse(mode).unwrap_or(SessionPermissionMode::Manual)
+                    }),
+                },
+            );
+        }
+    }
+
+    fn mode(&self, session: SessionId, root: SessionId) -> (u64, Option<SessionPermissionMode>) {
+        let modes = self
+            .modes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let own = modes.get(&session);
+        let inherited = modes.get(&root);
+        let revision = own
+            .map_or(0, |mode| mode.revision)
+            .max(inherited.map_or(0, |mode| mode.revision));
+        let value = inherited
+            .and_then(|mode| mode.value.as_ref())
+            .or_else(|| own.and_then(|mode| mode.value.as_ref()))
+            .cloned();
+        (revision, value)
+    }
+
+    pub(super) fn remove(&self, sessions: &[SessionId]) {
+        let mut cached = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut modes = self
+            .modes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in sessions {
+            cached.remove(session);
+            modes.remove(session);
+        }
+    }
+}
+
+fn effective_model(
+    process: PermissionModel,
+    mode: Option<&SessionPermissionMode>,
+) -> PermissionModel {
+    match mode {
+        Some(SessionPermissionMode::Yolo) => PermissionModel::Bypass,
+        Some(SessionPermissionMode::Policy(model)) => *model,
+        Some(SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. })
+            if matches!(process, PermissionModel::Danger | PermissionModel::Bypass) =>
+        {
+            PermissionModel::Default
+        }
+        _ => process,
+    }
+}
+
+struct LivePermissionAsk(SessionPolicyCell);
+
+impl LivePermissionAsk {
+    fn interceptor(&self) -> Option<crate::bundle_hooks::BundlePermissionInterceptor> {
+        let hooks = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ask_hooks
+            .clone()?;
+        Some(crate::bundle_hooks::BundlePermissionInterceptor::new(hooks))
+    }
+}
+
+#[async_trait::async_trait]
+impl hya_tool::PermissionInterceptor for LivePermissionAsk {
+    fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
+        self.interceptor()?.semantic_identity_v1()
+    }
+
+    async fn intercept(
+        &self,
+        session: Option<SessionId>,
+        action: Action,
+        resource: &hya_tool::Resource,
+    ) -> Option<hya_tool::Decision> {
+        self.interceptor()?
+            .intercept(session, action, resource)
+            .await
+    }
+}
+
+struct LiveModeApprover {
+    modes: Arc<SessionPermissions>,
+    session: SessionId,
+    root: SessionId,
+    policy: SessionPolicyCell,
+    agent: AgentName,
+}
+
+#[async_trait::async_trait]
+impl hya_tool::PermissionInterceptor for LiveModeApprover {
+    async fn intercept(
+        &self,
+        _session: Option<SessionId>,
+        action: Action,
+        resource: &hya_tool::Resource,
+    ) -> Option<hya_tool::Decision> {
+        let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
+            self.modes.mode(self.session, self.root)
+        else {
+            return None;
+        };
+        let hooks = self
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .binding
+            .permission_mode_hooks(&bundle, &mode)?;
+        ModeApprover::new(hooks, self.root, Some(self.agent.clone()), bundle, mode)
+            .intercept(Some(self.session), action, resource)
+            .await
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ModeRevisions(Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<u64>>>>>);
+
+impl ModeRevisions {
+    fn for_root(&self, root: SessionId) -> Arc<tokio::sync::Mutex<u64>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(root)
+            .or_default()
+            .clone()
+    }
+}
+
 impl SessionEngine {
+    /// Read the root mode revision, or return `None` while a mode write is pending.
+    pub fn permission_mode_revision(&self, root: SessionId) -> Option<u64> {
+        self.permission_mode_revisions
+            .for_root(root)
+            .try_lock()
+            .ok()
+            .map(|guard| *guard)
+    }
+
+    /// Apply a decision synchronously if the mode revision still matches.
+    pub fn with_permission_mode_revision(
+        &self,
+        root: SessionId,
+        revision: u64,
+        apply: impl FnOnce(),
+    ) {
+        let state = self.permission_mode_revisions.for_root(root);
+        if let Ok(current) = state.try_lock()
+            && *current == revision
+        {
+            apply();
+        }
+    }
+
     /// The mode inherited from the process-wide permission plane.
     #[must_use]
     pub fn default_permission_mode(&self) -> crate::permission_mode::SessionPermissionMode {
@@ -213,33 +510,79 @@ impl SessionEngine {
                 "session root not found: {root}"
             )));
         }
-        self.emit(
-            root,
-            Event::SessionPermissionModeSet {
-                session: root,
-                mode: parsed.as_wire(),
-            },
-        )
-        .await?;
+        let state = self.permission_mode_revisions.for_root(root);
+        let store = self.store.clone();
+        // The write queue can commit after its caller is dropped. Keep the
+        // revision guarded in the task that observes the write acknowledge.
+        let envelopes = tokio::spawn(async move {
+            let mut revision = state.lock().await;
+            *revision += 1;
+            store
+                .append_interactive_event(
+                    root,
+                    Event::SessionPermissionModeSet {
+                        session: root,
+                        mode: parsed.as_wire(),
+                    },
+                )
+                .await
+        })
+        .await
+        .map_err(CoreError::runtime_refresh)??;
+        self.emit_committed(envelopes).await;
         Ok(root)
     }
 
-    /// Derive one tool call's permission plane for `session` from its tree's
-    /// current mode (read now, so a switch applies to the next check).
-    ///
-    /// A recorded mode this binary cannot parse, or a bundle mode whose
-    /// bundle no longer publishes it in `binding`, behaves as `manual`.
-    pub(crate) async fn mode_permission_plane(
+    /// Find the lineage once for a session. Sequence-aware mode publication
+    /// prevents a concurrent fold from overwriting a newer committed switch.
+    async fn permission_root(&self, session: SessionId) -> Result<SessionId, CoreError> {
+        if let Some(root) = self
+            .session_permissions
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .map(|entry| {
+                entry
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .root
+            })
+        {
+            return Ok(root);
+        }
+        let (root, _) = self.session_lineage(session).await?;
+        for id in [root, session]
+            .into_iter()
+            .take(if root == session { 1 } else { 2 })
+        {
+            let (seq, mode) = self
+                .store
+                .with_projection(id, |projection| {
+                    (
+                        projection.last_seq,
+                        projection.session.permission_mode.clone(),
+                    )
+                })
+                .await?;
+            self.session_permissions
+                .record_mode(id, seq, mode.as_deref());
+        }
+        Ok(root)
+    }
+
+    /// Derive the current permission plane for a control-plane reevaluation.
+    async fn mode_permission_plane(
         &self,
         binding: &TurnBinding,
         session: SessionId,
         agent: Option<&AgentName>,
     ) -> Result<PermissionPlane, CoreError> {
-        use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
         let (root, recorded) = self.recorded_permission_mode(session).await?;
         let scoped = binding.scoped_permission();
-        let plane = scoped.unwrap_or(&self.permission);
-        let plane = plane.with_permission_workdir(binding.workdir().to_path_buf());
+        let plane = scoped
+            .unwrap_or(&self.permission)
+            .with_permission_workdir(binding.workdir().to_path_buf());
         let Some(recorded) = recorded else {
             return Ok(plane);
         };
@@ -256,18 +599,563 @@ impl SessionEngine {
                     )) as Arc<dyn hya_tool::PermissionInterceptor>
                 })
             }
-            SessionPermissionMode::Manual
-            | SessionPermissionMode::Yolo
-            | SessionPermissionMode::Policy(_) => None,
+            _ => None,
         };
-        let plane = if (scoped.is_some()
-            || plane.invocation_model() == Some(hya_tool::PermissionModel::Bypass))
-            && mode == SessionPermissionMode::Yolo
-        {
-            plane.with_invocation_model(hya_tool::PermissionModel::Bypass)
-        } else {
-            derive_plane(&plane, &mode, approver)
+        Ok(derive_plane(&plane, &mode, approver))
+    }
+
+    pub(super) async fn tool_call_permission(
+        &self,
+        binding: &TurnBinding,
+        session: SessionId,
+        agent: &AgentName,
+        external_dirs: &[PathBuf],
+        workspace: &super::roots::SessionWorkspace,
+        activation_hooks: Option<&Arc<HookChain>>,
+    ) -> Result<ToolPermission, CoreError> {
+        let root = self.permission_root(session).await?;
+        let source = binding.scoped_permission().unwrap_or(&self.permission);
+        let mut sessions = self
+            .session_permissions
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = sessions.entry(session);
+        let make_policy = || {
+            let source = source
+                .with_permission_workdir(binding.workdir().to_path_buf())
+                .for_session(session)
+                .with_grant_scope(workspace.grant_scope.clone());
+            let modes = Arc::downgrade(&self.session_permissions);
+            let watches = self.workspace_watches.clone();
+            let paths = Mutex::new(CanonicalPathCache::default());
+            let resolve = move |path: &Path| {
+                paths
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .resolve(path, &watches)
+            };
+            let view = if source.has_policy() {
+                source.compile_for_session(
+                    &workspace.roots,
+                    external_dirs,
+                    move |process| {
+                        let (revision, mode) = modes
+                            .upgrade()
+                            .map_or((0, None), |modes| modes.mode(session, root));
+                        let model = effective_model(process, mode.as_ref());
+                        let approver = match mode {
+                            Some(SessionPermissionMode::Bundle { bundle, mode }) => {
+                                Some((bundle, mode))
+                            }
+                            _ => None,
+                        };
+                        (revision, model, approver)
+                    },
+                    resolve,
+                )
+            } else {
+                let base = source.clone();
+                let attachments = external_dirs.to_vec();
+                source.track_legacy_grants(move || {
+                    let (revision, mode) = modes
+                        .upgrade()
+                        .map_or((0, None), |modes| modes.mode(session, root));
+                    let canonical: Vec<_> =
+                        attachments.iter().filter_map(|dir| resolve(dir)).collect();
+                    let rules = canonical
+                        .iter()
+                        .map(|dir| {
+                            Rule::new(
+                                Action::ExternalDirectory,
+                                dir.join("*").to_string_lossy().replace('\\', "/"),
+                                Mode::Allow,
+                            )
+                        })
+                        .collect();
+                    let plane = base.with_snapshot_rules(rules);
+                    let plane = mode
+                        .map_or_else(|| plane.clone(), |mode| derive_plane(&plane, &mode, None));
+                    (revision, canonical, plane)
+                })
+            };
+            SessionPolicy {
+                root,
+                binding: binding.clone(),
+                workdir: binding.workdir().to_path_buf(),
+                roots: workspace.roots.clone(),
+                external_dirs: external_dirs.to_vec(),
+                grant_scope: workspace.grant_scope.clone(),
+                view,
+                ask_hooks: activation_hooks.cloned(),
+            }
         };
-        Ok(plane)
+        let cell = match entry {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let cell = entry.get();
+                let mut current = cell
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if current.binding.generation() <= binding.generation()
+                    && (current.binding.generation() != binding.generation()
+                        || current.workdir != binding.workdir()
+                        || current.roots != workspace.roots
+                        || current.external_dirs != external_dirs
+                        || current.grant_scope != workspace.grant_scope)
+                {
+                    *current = make_policy();
+                } else if current.binding.generation() == binding.generation() {
+                    current.ask_hooks = activation_hooks.cloned();
+                }
+                cell.clone()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::new(RwLock::new(make_policy()))).clone()
+            }
+        };
+        drop(sessions);
+        let current = {
+            let cell = Arc::clone(&cell);
+            Arc::new(move || {
+                let state = cell
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.view)()
+            })
+        };
+        Ok(ToolPermission {
+            current,
+            approver: Arc::new(LiveModeApprover {
+                modes: Arc::clone(&self.session_permissions),
+                session,
+                root,
+                policy: cell,
+                agent: agent.clone(),
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use hya_proto::{ModelRef, SessionKind};
+    use hya_provider::ProviderRouter;
+    use hya_tool::{Invocation, PermissionRuleSpec, PermissionRules, ToolRegistry};
+
+    use super::*;
+    use crate::engine::roots::SessionWorkspace;
+    use crate::{CreateSession, EventBus};
+
+    #[tokio::test]
+    async fn concurrent_lineage_checks_see_modes_rules_and_rebind_without_folding_again() {
+        let workdir = std::env::current_dir().unwrap();
+        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let base = PermissionPlane::new(PermissionRules::default())
+            .0
+            .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
+        let engine = SessionEngine::new(
+            hya_store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new()),
+            runtime.clone(),
+            base.clone(),
+            EventBus::default(),
+        );
+        let agent = AgentName::new("hya-main");
+        let create = |parent| {
+            engine.create(CreateSession {
+                parent,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+        };
+        let root = create(None).await.unwrap();
+        let child = create(Some(root)).await.unwrap();
+        let bound = runtime.bind_turn(&workdir).unwrap();
+        let workspace = SessionWorkspace {
+            roots: vec![workdir.clone()],
+            grant_scope: GrantScope::Session(root),
+        };
+        let check = |binding, session| {
+            engine.tool_call_permission(binding, session, &agent, &[], &workspace, None)
+        };
+        let ((root_policy, child_policy), reads) = hya_store::count_projection_reads(async {
+            tokio::join!(check(&bound, root), check(&bound, child))
+        })
+        .await;
+        let root_policy = root_policy.unwrap();
+        let child_policy = child_policy.unwrap();
+        let initial = [root_policy.generation(), child_policy.generation()];
+        assert!(reads > 0);
+
+        let command = Invocation::command("bash", "git status");
+        assert_eq!(
+            child_policy.plane().evaluate_invocation(&command).mode,
+            Mode::Ask
+        );
+        engine.set_permission_mode(child, "yolo").await.unwrap();
+        let ((), reads) = hya_store::count_projection_reads(async {
+            let (next_root, next_child) = tokio::join!(check(&bound, root), check(&bound, child));
+            assert!(next_root.unwrap().generation() > initial[0]);
+            assert!(next_child.unwrap().generation() > initial[1]);
+            assert_eq!(
+                child_policy.plane().evaluate_invocation(&command).mode,
+                Mode::Allow
+            );
+        })
+        .await;
+        assert_eq!(reads, 0);
+
+        let before_rebind = child_policy.generation();
+        runtime
+            .publish_catalog(Arc::new(
+                crate::AgentCatalog::new(Arc::new(
+                    hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
+                ))
+                .unwrap(),
+            ))
+            .unwrap();
+        let rebound = runtime.bind_turn(&workdir).unwrap();
+        assert_ne!(bound.generation(), rebound.generation());
+        let deny = PermissionPolicy::compile(PermissionRuleSpec {
+            deny: vec!["Bash(git *)".into()],
+            ..PermissionRuleSpec::default()
+        })
+        .unwrap();
+        let rebound = std::thread::scope(|scope| {
+            let race = Arc::new(std::sync::Barrier::new(2));
+            let writer = Arc::clone(&race);
+            let writer = scope.spawn(move || {
+                writer.wait();
+                base.replace_policy(deny);
+            });
+            race.wait();
+            let rebound = futures::FutureExt::now_or_never(check(&rebound, child))
+                .unwrap()
+                .unwrap();
+            writer.join().unwrap();
+            rebound
+        });
+        let live_binding =
+            |handle: &ToolPermission| handle.approver.policy.read().unwrap().binding.generation();
+        assert_eq!(live_binding(&child_policy), live_binding(&rebound));
+        assert_ne!(live_binding(&child_policy), bound.generation());
+        assert!(child_policy.generation() > before_rebind);
+        assert_eq!(child_policy.generation(), rebound.generation());
+        let ((), reads) = hya_store::count_projection_reads(async {
+            for handle in [&child_policy, &rebound] {
+                assert_eq!(
+                    handle.plane().evaluate_invocation(&command).mode,
+                    Mode::Deny
+                );
+                assert_eq!(
+                    handle
+                        .dispatch(before_rebind, async { panic!("stale handle dispatched") })
+                        .await,
+                    None::<()>
+                );
+            }
+        })
+        .await;
+        assert_eq!(reads, 0);
+    }
+
+    #[tokio::test]
+    async fn standalone_saved_grant_revocation_fences_an_authorized_dispatch() {
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let (base, mut asks) = PermissionPlane::new_with_policy(
+            PermissionRules::default(),
+            hya_tool::InvocationPolicy::compile(PermissionModel::Default, vec![]).unwrap(),
+        );
+        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let engine = SessionEngine::new(
+            store.clone(),
+            Arc::new(ProviderRouter::new()),
+            runtime.clone(),
+            base.clone(),
+            EventBus::default(),
+        );
+        let workdir = std::env::current_dir().unwrap();
+        let agent = AgentName::new("hya-main");
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let binding = runtime.bind_turn(&workdir).unwrap();
+        let workspace = SessionWorkspace {
+            roots: vec![workdir],
+            grant_scope: GrantScope::Session(session),
+        };
+        let handle = engine
+            .tool_call_permission(&binding, session, &agent, &[], &workspace, None)
+            .await
+            .unwrap();
+        let command = "git status";
+        let row = hya_store::SavedPermission {
+            id: "row".into(),
+            project_id: "global".into(),
+            action: "bash".into(),
+            resource: command.into(),
+            time_created_ms: None,
+        };
+        store.save_permission(&row).await.unwrap();
+        base.grant_saved(Action::Bash, &row.resource).await;
+        let invocation = Invocation::command("bash", command);
+        let (generation, plane) = handle.view();
+        assert!(plane.authorize(&invocation).await.is_ok());
+        let dispatch = handle.dispatch(generation, async { panic!("revoked grant dispatched") });
+        store.remove_saved_permission(&row.id).await.unwrap();
+        base.revoke_saved(Action::Bash, &row.resource).await;
+        assert_eq!(dispatch.await, None::<()>);
+        assert!(handle.generation() > generation);
+        let plane = handle.plane();
+        let (result, ()) = tokio::join!(plane.authorize(&invocation), async {
+            asks.recv()
+                .await
+                .unwrap()
+                .reply
+                .send(hya_tool::Decision::Reject { feedback: None })
+                .unwrap();
+        });
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn running_standalone_tool_uses_live_mode_for_late_external_directory() {
+        let (base, mut asks) = PermissionPlane::new_with_policy(
+            PermissionRules::default(),
+            hya_tool::InvocationPolicy::compile(PermissionModel::Default, vec![]).unwrap(),
+        );
+        let (engine, binding, session, agent, workspace) = permission_fixture(base).await;
+        engine.set_permission_mode(session, "yolo").await.unwrap();
+        let handle = engine
+            .tool_call_permission(&binding, session, &agent, &[], &workspace, None)
+            .await
+            .unwrap();
+        let (generation, plane) = handle.view();
+        let authorized = plane
+            .authorize(&Invocation::command("bash", "pwd"))
+            .await
+            .unwrap();
+        let approved = handle.follow_approval(authorized, generation);
+        let started = tokio::sync::Notify::new();
+        let changed = tokio::sync::Notify::new();
+        let execution = handle.dispatch(generation, async {
+            assert_eq!(approved.invocation_model(), Some(PermissionModel::Danger));
+            started.notify_one();
+            changed.notified().await;
+            approved
+                .assert(
+                    Action::ExternalDirectory,
+                    hya_tool::Resource::Path("/outside/*".into()),
+                )
+                .await
+        });
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(execution, async {
+                started.notified().await;
+                engine.set_permission_mode(session, "manual").await.unwrap();
+                changed.notify_one();
+                let ask = asks.recv().await.unwrap();
+                assert_eq!(ask.action, Action::ExternalDirectory);
+                ask.reply
+                    .send(hya_tool::Decision::Reject { feedback: None })
+                    .unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().is_err());
+    }
+
+    struct AllowPermissionAsk;
+
+    #[async_trait::async_trait]
+    impl hya_runtime_abi::NativeHook for AllowPermissionAsk {
+        fn id(&self) -> &str {
+            "allow-before-rebind"
+        }
+        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+            &[hya_runtime_abi::HookPoint::PermissionAsk]
+        }
+        async fn permission_ask(
+            &self,
+            _: Option<SessionId>,
+            _: Action,
+            _: &hya_tool::Resource,
+        ) -> Result<Option<hya_tool::Decision>, hya_runtime_abi::HostError> {
+            Ok(Some(hya_tool::Decision::AllowOnce))
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_removes_permission_ask_hook_from_acquired_handle_and_running_plane() {
+        let (base, mut asks) = PermissionPlane::new(PermissionRules::default());
+        let base =
+            base.with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
+        let (engine, binding, session, agent, workspace) = permission_fixture(base).await;
+        let hooks = Arc::new(HookChain::new(vec![crate::hooks::HookEntry::scoped(
+            Arc::new(AllowPermissionAsk),
+            &["test/hook/permission.ask".into()],
+        )]));
+        let old = engine
+            .tool_call_permission(&binding, session, &agent, &[], &workspace, Some(&hooks))
+            .await
+            .unwrap();
+        let (generation, plane) = old.view();
+        let invocation = Invocation::command("bash", "pwd");
+        let authorized = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            plane.authorize(&invocation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let running = old.follow_approval(authorized, generation);
+        let runtime = engine.runtime_registry();
+        runtime
+            .publish_catalog(Arc::new(
+                crate::AgentCatalog::new(Arc::new(
+                    hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
+                ))
+                .unwrap(),
+            ))
+            .unwrap();
+        let fresh = runtime.bind_turn(binding.workdir()).unwrap();
+        assert_ne!(fresh.generation(), binding.generation());
+        engine
+            .tool_call_permission(&fresh, session, &agent, &[], &workspace, None)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let post_rebind = old.plane();
+            let (fresh_result, late_result, ()) = tokio::join!(
+                post_rebind.authorize(&invocation),
+                running.assert(
+                    Action::ExternalDirectory,
+                    hya_tool::Resource::Path("/outside/*".into())
+                ),
+                async {
+                    let mut actions = Vec::new();
+                    for _ in 0..2 {
+                        let ask = asks.recv().await.unwrap();
+                        actions.push(ask.action);
+                        ask.reply
+                            .send(hya_tool::Decision::Reject { feedback: None })
+                            .unwrap();
+                    }
+                    assert!(
+                        actions.contains(&Action::Bash)
+                            && actions.contains(&Action::ExternalDirectory)
+                    );
+                }
+            );
+            (fresh_result, late_result)
+        })
+        .await
+        .unwrap();
+        assert!(result.0.is_err());
+        assert!(result.1.is_err());
+    }
+
+    async fn permission_fixture(
+        base: PermissionPlane,
+    ) -> (
+        SessionEngine,
+        TurnBinding,
+        SessionId,
+        AgentName,
+        SessionWorkspace,
+    ) {
+        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let engine = SessionEngine::new(
+            hya_store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new()),
+            runtime.clone(),
+            base,
+            EventBus::default(),
+        );
+        let workdir = std::env::current_dir().unwrap();
+        let agent = AgentName::new("hya-main");
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let binding = runtime.bind_turn(&workdir).unwrap();
+        let workspace = SessionWorkspace {
+            roots: vec![workdir],
+            grant_scope: GrantScope::Session(session),
+        };
+        (engine, binding, session, agent, workspace)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watched_cache_rechecks_a_path_replaced_by_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("hya-policy-watch-{}", SessionId::new()));
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let workdir = dir.join("repo");
+        let path = workdir.join("cached");
+        let target = dir.join("outside");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&target, "").unwrap();
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let engine = SessionEngine::new(
+            store.clone(),
+            Arc::new(ProviderRouter::new()),
+            crate::test_support::runtime(ToolRegistry::default()),
+            PermissionPlane::new(PermissionRules::default()).0,
+            EventBus::default(),
+        );
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: AgentName::new("hya-main"),
+                model: ModelRef::new("fake"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let emit = super::super::stream_round::TurnEmit {
+            engine: &engine,
+            actor_claim: None,
+        };
+        let watches = &engine.workspace_watches;
+        assert!(
+            watches
+                .reconcile(&store, &emit, session, Default::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let mut cache = CanonicalPathCache::default();
+        assert_eq!(cache.resolve(&path, watches).as_ref(), Some(&path));
+        assert!(cache.watched.contains_key(path.as_os_str()));
+        assert_eq!(cache.resolve(&path, watches).as_ref(), Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(cache.resolve(&path, watches), Some(target));
+        assert!(!cache.watched.contains_key(path.as_os_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

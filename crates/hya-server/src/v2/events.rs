@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::Router;
@@ -159,6 +160,7 @@ pub(crate) struct FrameHub {
     notices: tokio::sync::broadcast::Sender<Arc<PublishedFrame>>,
     sources: Arc<OnceLock<Weak<Sources>>>,
     subscribers: Arc<Mutex<Vec<Weak<Subscriber>>>>,
+    gap_fill_requests: Arc<AtomicU64>,
 }
 
 impl FrameHub {
@@ -168,7 +170,17 @@ impl FrameHub {
             notices: tokio::sync::broadcast::channel(256).0,
             sources: Default::default(),
             subscribers: Default::default(),
+            gap_fill_requests: Arc::default(),
         }
+    }
+
+    pub(crate) fn gap_fill_requests(&self) -> u64 {
+        self.gap_fill_requests.load(Ordering::Relaxed)
+    }
+
+    fn request_gap_fill(&self, since_seq: u64) -> Arc<SharedFrame> {
+        self.gap_fill_requests.fetch_add(1, Ordering::Relaxed);
+        SharedFrame::new(resync_frame(since_seq))
     }
 
     fn wants_engine(
@@ -331,7 +343,7 @@ enum Audience {
 /// Conversion and JSON encoding happen here, before the shared broadcasts.
 pub(crate) fn spawn_frame_hub(st: &ServerState) {
     use tokio::sync::broadcast::error::RecvError;
-    let (bus, mut bus_wake) = Source::new(st.engine.bus().subscribe());
+    let (bus, mut bus_wake) = Source::new(st.engine.bus().subscribe_stream());
     let (permissions, mut permission_wake) = Source::new(st.permission_requests.subscribe());
     let (questions, mut question_wake) = Source::new(st.question_requests.subscribe());
     let (catalogs, mut catalog_wake) = Source::new(st.catalog_updates.subscribe());
@@ -473,7 +485,7 @@ pub(crate) fn frame_stream(
         async move {
             let published = match result {
                 Ok(frame) => frame,
-                Err(_) => return Some(SharedFrame::new(resync_frame(since_seq))),
+                Err(_) => return Some(st.frames.request_gap_fill(since_seq)),
             };
             if published.index <= tails[published.source] {
                 return None;
@@ -501,7 +513,7 @@ pub(crate) fn frame_stream(
                 Audience::Global => matches!(scope, StreamScope::Global),
                 Audience::Resync { global_only } => {
                     return (!global_only || matches!(scope, StreamScope::Global))
-                        .then(|| SharedFrame::new(resync_frame(since_seq)));
+                        .then(|| st.frames.request_gap_fill(since_seq));
                 }
             };
             visible.then(|| published.encoded.clone())
@@ -736,6 +748,10 @@ mod fanout_tests {
     use std::sync::{Arc, atomic::Ordering};
 
     async fn state() -> crate::AppState {
+        state_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
+    }
+
+    fn state_with_store(store: hya_store::SessionStore) -> crate::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
@@ -743,7 +759,7 @@ mod fanout_tests {
         );
         let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
         let engine = SessionEngine::new(
-            hya_store::SessionStore::connect_memory().await.unwrap(),
+            store,
             Arc::new(ProviderRouter::new()),
             Arc::new(runtime),
             permission,
@@ -939,18 +955,370 @@ mod fanout_tests {
                 .unwrap()
                 .unwrap();
         }
+        assert_eq!(app.gap_fill_requests(), 0);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut requested_gap_fill = false;
+            let mut saw_notice = false;
             loop {
                 let frame = slow.next().await.unwrap();
+                if matches!(frame.frame.frame, Some(pb::stream_frame::Frame::Resync(_))) {
+                    requested_gap_fill = true;
+                }
                 if let Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
                     payload: Some(pb::stream_event::Payload::CatalogUpdated(notice)),
                     ..
                 })) = &frame.frame.frame
                 {
                     assert_eq!(notice.project_id, "keep-notice");
+                    saw_notice = true;
+                }
+                if requested_gap_fill && saw_notice {
                     break;
                 }
             }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.gap_fill_requests(), 1);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_trackers_rediscover_turns_after_missing_their_start() {
+        let app = state().await;
+        let session = SessionId::new();
+        let store = app.engine.store();
+        store
+            .append_events(
+                session,
+                vec![Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: app.agent.name.clone(),
+                    model: app.agent.model.clone(),
+                    workdir: app.agent.workdir.display().to_string(),
+                    project: Some(hya_proto::ProjectId::new()),
+                    kind: hya_proto::SessionKind::Project,
+                }],
+            )
+            .await
+            .unwrap();
+        let start = store
+            .append_events(
+                session,
+                vec![Event::MessageStarted {
+                    session,
+                    message: hya_proto::MessageId::new(),
+                    role: hya_proto::Role::Assistant,
+                    agent: None,
+                    model: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let st = app.server_state();
+        let mut projects = st.projects_updates.subscribe();
+        let mut sessions = st.session_list.subscribe();
+        let lease = app.engine.try_begin_turn(session).unwrap();
+        // Both receivers have subscribed on this thread. Fill their ring
+        // before yielding, so neither can see the only turn-boundary event.
+        app.engine.publish_envelopes(start);
+        for _ in 0..app.engine.bus().capacity() {
+            app.engine.bus().publish(hya_proto::Envelope {
+                seq: hya_proto::EventSeq(0),
+                ts_millis: 0,
+                event: Event::SessionTitled {
+                    session,
+                    title: "unrelated".into(),
+                },
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            projects.recv().await.unwrap();
+            assert_eq!(
+                sessions.recv().await.unwrap(),
+                crate::session_list::SessionListNotice::Busy {
+                    session,
+                    busy: true
+                }
+            );
+        })
+        .await
+        .unwrap();
+        drop(lease);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            projects.recv().await.unwrap();
+            assert_eq!(
+                sessions.recv().await.unwrap(),
+                crate::session_list::SessionListNotice::Busy {
+                    session,
+                    busy: false
+                }
+            );
+        })
+        .await
+        .unwrap();
+        app.shutdown().await;
+    }
+
+    async fn busy_metadata_recovers(project_watcher: bool) {
+        use std::time::Duration;
+
+        let app = state().await;
+        let session = SessionId::new();
+        app.engine
+            .store()
+            .append_events(
+                session,
+                vec![Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: app.agent.name.clone(),
+                    model: app.agent.model.clone(),
+                    workdir: app.agent.workdir.display().to_string(),
+                    project: Some(hya_proto::ProjectId::new()),
+                    kind: hya_proto::SessionKind::Project,
+                }],
+            )
+            .await
+            .unwrap();
+        let mut st = ServerState::new(app.clone());
+        let fault = Arc::new((
+            std::sync::atomic::AtomicBool::new(true),
+            tokio::sync::Notify::new(),
+        ));
+        st.fail_busy_read = Some(fault.clone());
+        let mut projects = st.projects_updates.subscribe();
+        let mut sessions = st.session_list.subscribe();
+        if project_watcher {
+            crate::spawn_project_busy_watcher(st);
+        } else {
+            crate::session_list::spawn_busy_tracker(st);
+        }
+        let lease = app.engine.try_begin_turn(session).unwrap();
+        app.engine.publish_envelopes(vec![hya_proto::Envelope {
+            seq: hya_proto::EventSeq(1),
+            ts_millis: 0,
+            event: Event::MessageStarted {
+                session,
+                message: hya_proto::MessageId::new(),
+                role: hya_proto::Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        }]);
+
+        tokio::time::timeout(Duration::from_secs(5), fault.1.notified())
+            .await
+            .unwrap();
+        assert!(projects.try_recv().is_err());
+        assert!(sessions.try_recv().is_err());
+        fault.0.store(false, Ordering::Relaxed);
+        // Only the periodic sweep can recover the missed notice.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if project_watcher {
+                projects.recv().await.unwrap();
+            } else {
+                assert_eq!(
+                    sessions.recv().await.unwrap(),
+                    crate::session_list::SessionListNotice::Busy {
+                        session,
+                        busy: true
+                    }
+                );
+            }
+        })
+        .await
+        .unwrap();
+        drop(lease);
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_busy_notice_retries_failed_metadata_read() {
+        busy_metadata_recovers(true).await;
+    }
+
+    #[tokio::test]
+    async fn root_busy_notice_retries_failed_metadata_read() {
+        busy_metadata_recovers(false).await;
+    }
+
+    fn project_session(
+        app: &crate::AppState,
+        session: SessionId,
+        project: hya_proto::ProjectId,
+    ) -> Event {
+        Event::SessionCreated {
+            session,
+            parent: None,
+            agent: app.agent.name.clone(),
+            model: app.agent.model.clone(),
+            workdir: app.agent.workdir.display().to_string(),
+            project: Some(project),
+            kind: hya_proto::SessionKind::Project,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_projects_reports_busy_before_session_creation_commits() {
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+
+        let dir = crate::test_support::tempdir("project-busy-ram");
+        let path = dir.join("events.db");
+        let path = path.to_str().unwrap();
+        let store =
+            hya_store::SessionStore::connect_with_write_timeout(path, Duration::from_millis(100))
+                .await
+                .unwrap();
+        let blocker = hya_store::SessionStore::connect(path).await.unwrap();
+        let app = state_with_store(store.clone());
+        let project = store
+            .create_project("busy", &[dir.display().to_string()])
+            .await
+            .unwrap();
+        let session = SessionId::new();
+        // This connection holds the SQLite lock without submitting any events.
+        let transaction = blocker.begin_transaction().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.append_events(session, vec![project_session(&app, session, project.id)]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(store.write_queue_metrics().unwrap().degraded);
+        assert!(
+            store
+                .list_sessions_in(Some(project.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let lease = app.engine.try_begin_turn(session).unwrap();
+
+        let response = crate::router(app.clone())
+            .oneshot(
+                axum::http::Request::get("/v2/projects")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let projects: pb::ListProjectsResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(projects.projects.len(), 1);
+        assert_eq!(projects.projects[0].id, project.id.to_string());
+        assert!(projects.projects[0].busy);
+
+        drop(lease);
+        transaction.rollback().await.unwrap();
+        assert!(matches!(
+            store.drain_for_exit(Duration::from_secs(5)).await,
+            hya_store::ExitDrainReport::Recovered { .. }
+        ));
+        app.shutdown().await;
+        drop((app, blocker, store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_trackers_retry_an_incomplete_snapshot_after_lag() {
+        use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+        use std::time::Duration;
+
+        struct Work(SessionId);
+        #[async_trait::async_trait]
+        impl NativeService for Work {
+            fn id(&self) -> &str {
+                "busy-fixture"
+            }
+            async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+                Ok(())
+            }
+            async fn stop(&self) -> Result<(), HostError> {
+                Ok(())
+            }
+            async fn health(&self) -> ServiceHealth {
+                ServiceHealth::healthy("running")
+            }
+            fn is_session_busy(&self, session: SessionId) -> bool {
+                self.0 == session
+            }
+        }
+
+        let app = state().await;
+        let session = SessionId::new();
+        let store = app.engine.store();
+        store
+            .append_events(
+                session,
+                vec![project_session(&app, session, hya_proto::ProjectId::new())],
+            )
+            .await
+            .unwrap();
+        assert!(!store.in_memory_session_ids().contains(&session));
+        assert!(
+            store
+                .list_sessions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.session == session)
+        );
+        app.engine
+            .register_native_services(vec![Arc::new(Work(session))]);
+
+        let mut project_state = ServerState::new(app.clone());
+        let mut session_state = project_state.clone();
+        let new_fault = || {
+            Arc::new((
+                std::sync::atomic::AtomicBool::new(true),
+                tokio::sync::Notify::new(),
+            ))
+        };
+        let project_fault = new_fault();
+        let session_fault = new_fault();
+        project_state.fail_busy_scan = Some(project_fault.clone());
+        session_state.fail_busy_scan = Some(session_fault.clone());
+        let mut projects = project_state.projects_updates.subscribe();
+        let mut sessions = session_state.session_list.subscribe();
+        crate::spawn_project_busy_watcher(project_state);
+        crate::session_list::spawn_busy_tracker(session_state);
+
+        for _ in 0..=app.engine.bus().capacity() {
+            app.engine.bus().publish(hya_proto::Envelope {
+                seq: hya_proto::EventSeq(0),
+                ts_millis: 0,
+                event: Event::SessionTitled {
+                    session,
+                    title: "fill the ring".into(),
+                },
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(project_fault.1.notified(), session_fault.1.notified());
+        })
+        .await
+        .unwrap();
+        assert!(projects.try_recv().is_err());
+        assert!(sessions.try_recv().is_err());
+        project_fault.0.store(false, Ordering::Relaxed);
+        session_fault.0.store(false, Ordering::Relaxed);
+        // No lifecycle signal names the session after the listing recovers.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            projects.recv().await.unwrap();
+            assert_eq!(
+                sessions.recv().await.unwrap(),
+                crate::session_list::SessionListNotice::Busy {
+                    session,
+                    busy: true
+                }
+            );
         })
         .await
         .unwrap();

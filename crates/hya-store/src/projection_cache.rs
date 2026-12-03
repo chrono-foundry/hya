@@ -180,6 +180,13 @@ impl ProjectionCache {
             .store(events.max(1), Ordering::Relaxed);
     }
 
+    pub(crate) fn known_sessions(&self) -> Vec<SessionId> {
+        self.entries()
+            .iter()
+            .filter_map(|(&id, entry)| entry.projection.session.id.map(|_| id))
+            .collect()
+    }
+
     /// The cached base for `session`, if any.
     pub(crate) fn get(&self, session: SessionId) -> Option<Base> {
         let now = self.tick();

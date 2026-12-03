@@ -23,6 +23,7 @@ mod bundle_runtime;
 pub mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
+mod file_changes;
 mod headless;
 mod headless_run;
 mod host_runtime;

@@ -73,6 +73,9 @@ pub enum PluginError {
         /// Repeated declaration id.
         id: String,
     },
+    /// All ordinary request slots on this connection are occupied.
+    #[error("plugin connection overloaded: too many pending requests")]
+    Overloaded,
     /// A request exceeded its per-call timeout.
     #[error("plugin call timed out: {method}")]
     Timeout {

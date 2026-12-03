@@ -390,6 +390,7 @@ impl SessionEngine {
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session).await?;
         let (deleted, removed_sessions) = self.store.delete_session_tree(session).await?;
+        self.session_permissions.remove(&removed_sessions);
         super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
         super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);
         if deleted {

@@ -172,7 +172,7 @@ impl Fixture {
         engine
             .admit_user_prompt(self.session, prompt.into())
             .await?;
-        let mut events = engine.bus().subscribe();
+        let mut events = engine.bus().subscribe_stream();
         let agent = AgentSpec {
             name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model: self.model.clone(),

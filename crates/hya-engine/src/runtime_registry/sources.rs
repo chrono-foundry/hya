@@ -590,10 +590,9 @@ impl RuntimeSource {
     /// Attach process hooks retained by this immutable runtime generation.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn crate::hooks::NativeHook>) -> Self {
-        self.hooks = Some(crate::hooks::HookEntry::retaining(
-            hooks,
-            Arc::clone(&self.owner),
-        ));
+        self.hooks = Some(
+            crate::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner)).with_live_events(),
+        );
         self
     }
 

@@ -150,59 +150,48 @@ fn spawn_catalog_scope_notices(state: &ServerState) {
 /// released shortly after the closing event. So the watcher tracks every
 /// session a turn-boundary event named, re-checks the tracked ones on each
 /// such event and every 100 ms while any is tracked, and drops a session
-/// once it is idle. A tracked session counts toward its Project only while
-/// it is not archived (`UpdateSession.archived` publishes directly).
+/// once it is idle. Lag triggers a fresh snapshot of all active sessions.
+/// A tracked session counts toward its Project while it is unarchived.
 fn spawn_project_busy_watcher(state: ServerState) {
     use std::collections::{BTreeSet, HashMap};
 
     let mut rx = state.engine.bus().subscribe();
     let spawning = state.clone();
     spawning.spawn_background(async move {
-        let mut tracked: HashMap<hya_proto::SessionId, Option<hya_proto::ProjectId>> =
-            HashMap::new();
+        let mut tracked = HashMap::new();
+        let mut rescan = false;
         let mut busy_projects: BTreeSet<hya_proto::ProjectId> = BTreeSet::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
+            let scan = tokio::select! {
                 received = rx.recv() => match received {
                     Ok(envelope) => {
                         let Some(session) = turn_boundary_session(&envelope.event) else {
                             continue;
                         };
-                        if let std::collections::hash_map::Entry::Vacant(slot) =
-                            tracked.entry(session)
-                        {
-                            slot.insert(
-                                state
-                                    .engine
-                                    .read_projection_shared(session)
-                                    .await
-                                    .ok()
-                                    .and_then(|projection| projection.session.project),
-                            );
-                        }
+                        tracked.entry(session).or_insert(None);
+                        false
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
                     Err(_) => break,
                 },
-                _ = tick.tick(), if !tracked.is_empty() => {}
+                _ = tick.tick(), if rescan || !tracked.is_empty() => rescan,
+            };
+            if scan {
+                let (sessions, complete) = state.active_sessions().await;
+                rescan = !complete;
+                for session in sessions {
+                    tracked.entry(session).or_insert(None);
+                }
             }
             tracked.retain(|session, _| state.is_busy(*session));
             let mut now = BTreeSet::new();
-            for (session, project) in &tracked {
-                let Some(project) = project else { continue };
-                if now.contains(project) {
-                    continue;
+            for (&session, project) in &mut tracked {
+                if let Ok(current) = state.busy_project(session).await {
+                    *project = current;
                 }
-                let archived = state
-                    .engine
-                    .read_projection_shared(*session)
-                    .await
-                    .is_ok_and(|projection| projection.session.is_archived());
-                if !archived {
-                    now.insert(*project);
-                }
+                now.extend(*project);
             }
             if now != busy_projects {
                 busy_projects = now;

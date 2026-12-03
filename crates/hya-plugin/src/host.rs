@@ -212,6 +212,8 @@ pub(crate) struct PluginConn {
     declaration_drift: AtomicBool,
     event_tx: mpsc::Sender<Envelope>,
     event_drops: AtomicU64,
+    #[cfg(test)]
+    event_clones: AtomicU64,
     event_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Read-only host services behind bundle capabilities (bundle processes
     /// only; `None` for configured plugins and hosts without a store).
@@ -483,7 +485,11 @@ impl PluginConn {
     }
 
     fn enqueue_event(&self, envelope: &Envelope) {
-        if self.event_tx.try_send(envelope.clone()).is_err() {
+        if let Ok(permit) = self.event_tx.try_reserve() {
+            #[cfg(test)]
+            self.event_clones.fetch_add(1, Ordering::Relaxed);
+            permit.send(envelope.clone());
+        } else {
             let dropped = self.event_drops.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped % EVENT_DROP_WARN_EVERY == 1 {
                 tracing::warn!(plugin = %self.id, dropped, "event backpressure; dropping notification");
@@ -884,7 +890,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn stopping_connection_joins_event_worker_with_retained_plugin() {
+    async fn full_event_queue_skips_clones_and_worker_joins_on_shutdown() {
         let spec = crate::config::PluginSpec {
             id: "events".into(), kind: PluginKindWire::Rust,
             command: vec!["python3".into(), "-c".into(), r#"
@@ -909,6 +915,28 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
+        let envelope = hya_proto::Envelope {
+            seq: hya_proto::EventSeq(0),
+            ts_millis: 0,
+            event: hya_proto::Event::SessionTitled {
+                session: hya_proto::SessionId::new(),
+                title: "queued".into(),
+            },
+        };
+        // The drain task cannot run during this burst on the current-thread runtime.
+        for _ in 0..super::EVENT_QUEUE_CAP + 16 {
+            conn.enqueue_event(&envelope);
+        }
+        assert_eq!(conn.event_tx.capacity(), 0);
+        assert_eq!(
+            conn.event_clones.load(std::sync::atomic::Ordering::Relaxed),
+            super::EVENT_QUEUE_CAP as u64
+        );
+        assert_eq!(
+            conn.event_drops.load(std::sync::atomic::Ordering::Relaxed),
+            16
+        );
+
         let event = conn
             .event_task
             .lock()

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_tool::{AgentDef, ToolCtx, ToolError};
@@ -55,6 +56,7 @@ pub(super) struct TurnToolGate<'a> {
 #[derive(Default)]
 pub(super) struct ToolState {
     pub(super) done: bool,
+    pub(super) overloaded: bool,
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
 }
@@ -158,6 +160,7 @@ impl TurnToolGate<'_> {
             hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str())
         };
         let mut ends_turn = false;
+        let nested_overload = Arc::new(AtomicBool::new(false));
         let mut notices = hya_tool::Notices::Allowed;
         let collect_tool = async {
             Ok::<_, CoreError>(match (behind, resources.resolve_tool(&tc.name)) {
@@ -170,29 +173,44 @@ impl TurnToolGate<'_> {
                 ),
                 (_, Some(resolved)) => {
                     let result_policy = resolved.tool.result_policy();
-                    let perm_t = hya_proto::bench::phase::start();
-                    let permission = engine
-                        .tool_call_permission(
-                            binding,
-                            session,
-                            &live_agent.name,
-                            external_dirs,
-                            &workspace.grant_scope,
-                            activation_hooks.as_ref(),
-                        )
-                        .await?;
-                    let permission = if own_call {
-                        permission.approving_own_call()
-                    } else {
-                        permission
-                    };
-                    let authorized = {
-                        authorize_tool_call(&resolved, &tc.input, permission, message, tc.call)
-                            .await
-                    };
-                    hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
-                    let result = match authorized {
-                        Ok(permission) => {
+                    let mut permission = None;
+                    let authorized =
+                        match engine.stream_governor.check_leaf(&resolved, session, depth) {
+                            Err(error) => Err(error),
+                            Ok(()) => {
+                                let perm_t = hya_proto::bench::phase::start();
+                                let live = engine
+                                    .tool_call_permission(
+                                        binding,
+                                        session,
+                                        &live_agent.name,
+                                        external_dirs,
+                                        workspace,
+                                        activation_hooks.as_ref(),
+                                    )
+                                    .await?;
+                                let authorized = authorize_tool_call(
+                                    &resolved, &tc.input, &live, message, tc.call, own_call,
+                                )
+                                .await;
+                                hya_proto::bench::phase::end(
+                                    hya_proto::bench::phase::PERMISSION,
+                                    perm_t,
+                                );
+                                permission = Some(live);
+                                authorized
+                            }
+                        };
+                    let admitted = authorized.and_then(|(authorized, generation)| {
+                        engine
+                            .stream_governor
+                            .leaf(&resolved, session, depth)
+                            .map(|permit| (authorized, generation, permit))
+                    });
+                    let result = match admitted {
+                        Ok((authorized, mut generation, permit)) => {
+                            let permission = permission
+                                .unwrap_or_else(|| unreachable!("permission built when admitted"));
                             let mut extensions =
                                 hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
@@ -208,7 +226,7 @@ impl TurnToolGate<'_> {
                                 session: Some(session),
                                 operation: hya_tool::ToolOperation::from_tool_call(tc.call)
                                     .with_actor_claim(actor_claim.copied()),
-                                permission,
+                                permission: authorized,
                                 interaction: engine.interaction.for_session(session),
                                 skills: resources.skill_plane(),
                                 artifacts: engine.artifacts,
@@ -229,6 +247,7 @@ impl TurnToolGate<'_> {
                                     )
                                     .await
                             };
+                            let leaf = Arc::new(std::sync::Mutex::new(permit));
                             let nested = super::super::nested_tools::TurnNestedTools {
                                 engine: Arc::clone(
                                     nested_engine.get_or_insert_with(|| Arc::new(engine.clone())),
@@ -237,10 +256,13 @@ impl TurnToolGate<'_> {
                                 resources: Arc::clone(resources),
                                 agent: live_agent.name.clone(),
                                 session,
+                                depth,
+                                overloaded: nested_overload.clone(),
+                                leaf: Arc::downgrade(&leaf),
                                 message,
                                 actor_claim: actor_claim.copied(),
                                 external_dirs: external_dirs.into(),
-                                grant_scope: workspace.grant_scope.clone(),
+                                workspace: workspace.clone(),
                                 activation_hooks: activation_hooks.clone(),
                                 caller: resolved.tool.name().to_string(),
                                 stamps: Arc::clone(&nested_stamps),
@@ -263,13 +285,46 @@ impl TurnToolGate<'_> {
                                 hya_proto::bench::phase::FILE_CAPTURE,
                                 cap_t,
                             );
-                            engine.validate_actor_claim(actor_claim).await?;
-                            let exec_t = hya_proto::bench::phase::start();
-                            let result = resolved
-                                .tool
-                                .execute(&ctx, std::mem::take(&mut tc.input))
-                                .await;
-                            hya_proto::bench::phase::end(hya_proto::bench::phase::EXECUTE, exec_t);
+                            let result = loop {
+                                engine.validate_actor_claim(actor_claim).await?;
+                                let result = permission
+                                    .dispatch(generation, async {
+                                        let exec_t = hya_proto::bench::phase::start();
+                                        let result = resolved
+                                            .tool
+                                            .execute(&ctx, std::mem::take(&mut tc.input))
+                                            .await;
+                                        hya_proto::bench::phase::end(
+                                            hya_proto::bench::phase::EXECUTE,
+                                            exec_t,
+                                        );
+                                        result
+                                    })
+                                    .await;
+                                if let Some(result) = result {
+                                    break result;
+                                }
+                                match authorize_tool_call(
+                                    &resolved,
+                                    &tc.input,
+                                    &permission,
+                                    message,
+                                    tc.call,
+                                    own_call,
+                                )
+                                .await
+                                {
+                                    Ok((authorized, current)) => {
+                                        ctx.permission = authorized;
+                                        generation = current;
+                                    }
+                                    Err(error) => {
+                                        file_capture = FileCapture::default();
+                                        break Err(error);
+                                    }
+                                }
+                            };
+                            drop(leaf);
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
                             if let Ok(output) = &result {
                                 notices = resolved.tool.notices(output);
@@ -291,6 +346,8 @@ impl TurnToolGate<'_> {
             () = cancel.cancelled() => (Err(ToolError::Cancelled), hya_tool::ToolResultPolicy::Default),
             result = collect_tool => result?,
         };
+        state.overloaded |= matches!(&result, Err(ToolError::Overloaded(_)))
+            || nested_overload.load(Ordering::Relaxed);
         let mut artifact_guard =
             BashArtifactGuard::capture(tc.name.as_str(), result.as_ref().ok(), binding.workdir());
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -301,7 +358,10 @@ impl TurnToolGate<'_> {
             && !matches!(&result, Err(ToolError::Cancelled))
             && has_after_hooks
         {
-            let was_permission_err = matches!(&result, Err(ToolError::Permission(_)));
+            let preserve_error = matches!(
+                &result,
+                Err(ToolError::Permission(_) | ToolError::Overloaded(_))
+            );
             let mut native = match &result {
                 Ok(output) => NativeToolResult::Ok {
                     output: output.clone(),
@@ -330,7 +390,7 @@ impl TurnToolGate<'_> {
             hooks_unhealthy = activation_hooks
                 .as_ref()
                 .is_some_and(|hooks| !hooks.is_healthy());
-            (!was_permission_err && native != original_native).then(|| match native {
+            (!preserve_error && native != original_native).then(|| match native {
                 NativeToolResult::Ok { output, .. } => Ok(output),
                 NativeToolResult::Err { message } => Err(ToolError::Other(message)),
             })

@@ -2,22 +2,18 @@
 //! `Event` stream. One provider per upstream route, selected by the model id
 //! it serves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use hya_proto::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_proto::{Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::time::{sleep, timeout};
 
 #[cfg(test)]
 mod output_limit_tests;
@@ -76,6 +72,7 @@ struct RouteCore {
     credential: Option<RouteCredential>,
     session_headers: bool,
     bearer_resolver: Option<BearerResolver>,
+    credential_resolver: Option<CredentialResolver>,
     auth_refresher: Option<AuthRefresher>,
     response_header_timeout: Duration,
     retry: RetryConfig,
@@ -110,6 +107,14 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub type BearerResolver = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<SecretString, ProviderError>> + Send>>
         + Send
+        + Sync,
+>;
+
+/// Live credential and whether the request may use protocol-specific session headers.
+pub type CredentialResolver = Arc<
+    dyn Fn() -> Pin<
+            Box<dyn Future<Output = Result<(Option<RouteCredential>, bool), ProviderError>> + Send>,
+        > + Send
         + Sync,
 >;
 
@@ -172,7 +177,8 @@ pub struct HttpProvider {
     protocol: Arc<dyn Protocol>,
     core: RouteCore,
     base_url: String,
-    models: BTreeMap<String, RouteModel>,
+    models: HashMap<String, RouteModel>,
+    has_reasoning_variants: bool,
     caps: Capabilities,
     catalog_source: ModelCatalogSource,
     stream_idle_timeout: Duration,
@@ -209,6 +215,7 @@ impl HttpProvider {
                 credential: credential.filter(|credential| !credential.token().is_empty()),
                 session_headers: true,
                 bearer_resolver: None,
+                credential_resolver: None,
                 auth_refresher: None,
                 response_header_timeout: RESPONSE_HEADER_TIMEOUT,
                 retry: RetryConfig::default(),
@@ -227,6 +234,7 @@ impl HttpProvider {
                 })
                 .collect(),
             catalog_source: ModelCatalogSource::Configured,
+            has_reasoning_variants: false,
             prompt_caching,
             caps: Capabilities {
                 streaming_tool_calls: true,
@@ -278,6 +286,13 @@ impl HttpProvider {
         self
     }
 
+    /// Resolve a complete credential and its session-header policy per attempt.
+    #[must_use]
+    pub fn with_credential_resolver(mut self, resolver: CredentialResolver) -> Self {
+        self.core.credential_resolver = Some(resolver);
+        self
+    }
+
     /// Attach the single-shot forced-refresh hook (auth-recovery level).
     ///
     /// See [`AuthRefresher`] for the contract. Strictly pre-stream: once an
@@ -297,7 +312,9 @@ impl HttpProvider {
         for row in self.models.values_mut() {
             row.reasoning_variants = None;
         }
+        self.has_reasoning_variants = false;
         for (id, value) in variants {
+            self.has_reasoning_variants = true;
             self.models.entry(id).or_default().reasoning_variants = Some(value);
         }
         self
@@ -444,17 +461,20 @@ impl HttpProvider {
 }
 
 impl RouteCore {
-    /// Token this route authenticates with right now.
-    async fn active_token(&self) -> Result<Option<SecretString>, ProviderError> {
-        if let Some(resolver) = &self.bearer_resolver {
-            return resolver()
-                .await
-                .map(|token| (!token.expose_secret().is_empty()).then_some(token));
+    async fn active_credential(&self) -> Result<(Option<RouteCredential>, bool), ProviderError> {
+        if let Some(resolver) = &self.credential_resolver {
+            return resolver().await;
         }
-        Ok(self
-            .credential
-            .as_ref()
-            .map(|credential| credential.token.clone()))
+        let credential = if let Some(resolver) = &self.bearer_resolver {
+            let token = resolver().await?;
+            (!token.expose_secret().is_empty()).then(|| RouteCredential {
+                token,
+                account_id: self.credential.as_ref().and_then(|c| c.account_id.clone()),
+            })
+        } else {
+            self.credential.clone()
+        };
+        Ok((credential, self.session_headers))
     }
 
     /// The protocol's auth headers for one request, and the token they used.
@@ -462,15 +482,8 @@ impl RouteCore {
         &self,
         model: Option<&str>,
     ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
-        let token = self.active_token().await?;
-        let credential = token.as_ref().map(|token| RouteCredential {
-            token: token.clone(),
-            account_id: self
-                .credential
-                .as_ref()
-                .and_then(|credential| credential.account_id.clone()),
-        });
-        let protocol_headers = if self.session_headers {
+        let (credential, session_headers) = self.active_credential().await?;
+        let protocol_headers = if session_headers {
             self.protocol
                 .auth_headers(credential.as_ref(), RequestPurpose::Completion, model)
         } else {
@@ -482,7 +495,7 @@ impl RouteCore {
         };
         let mut headers = HeaderMap::new();
         insert_headers(&mut headers, protocol_headers)?;
-        Ok((headers, token))
+        Ok((headers, credential.map(|credential| credential.token)))
     }
 
     async fn request_headers(
@@ -566,12 +579,11 @@ impl RouteCore {
                         if let Some(stale) = attempted_credential {
                             match refresher(stale.clone()).await {
                                 Ok(()) => {
-                                    let rotated = self.active_token().await.is_ok_and(|current| {
-                                        current
-                                            .as_ref()
-                                            .map(|secret| secret.expose_secret().as_str())
-                                            != Some(stale.expose_secret().as_str())
-                                    });
+                                    let rotated =
+                                        self.active_credential().await.is_ok_and(|(current, _)| {
+                                            current.as_ref().map(RouteCredential::token)
+                                                != Some(stale.expose_secret().as_str())
+                                        });
                                     if rotated {
                                         auth_recovered = true;
                                         continue;
@@ -669,12 +681,7 @@ impl HttpProvider {
         if let Some(image_input) = row.and_then(|row| row.image_input) {
             caps.image_input = Some(image_input);
         }
-        if self
-            .models
-            .values()
-            .any(|row| row.reasoning_variants.is_some())
-            || row.is_some_and(|row| row.reasoning_default.is_some())
-        {
+        if self.has_reasoning_variants || row.is_some_and(|row| row.reasoning_default.is_some()) {
             caps.reasoning_request = true;
         }
         caps
@@ -906,9 +913,10 @@ impl Provider for HttpProvider {
         } else {
             Vec::new()
         };
-        self.models
-            .iter()
-            .filter(|(_, row)| row.served)
+        let mut models: Vec<_> = self.models.iter().filter(|(_, row)| row.served).collect();
+        models.sort_unstable_by_key(|(id, _)| *id);
+        models
+            .into_iter()
             .map(|(model, row)| ProviderModel {
                 provider_id: self.id.clone(),
                 model_id: model.clone(),
@@ -946,12 +954,7 @@ impl Provider for HttpProvider {
             )
             .await?;
         let decoder = self.protocol.decoder(session, message, req.reasoning);
-        let idle_timeout = self.stream_idle_timeout;
-        let (tx, rx) = mpsc::channel::<Result<Event, ProviderError>>(64);
-        tokio::spawn(async move {
-            stream::pump(resp, decoder, tx, idle_timeout).await;
-        });
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(stream::start(resp, decoder, self.stream_idle_timeout))
     }
 
     async fn compact_responses(

@@ -412,9 +412,7 @@ impl SessionEngine {
             .store
             .append_events_with_blobs(session, &blobs, events)
             .await?;
-        for envelope in envelopes {
-            self.publish_envelope(envelope);
-        }
+        self.emit_committed(envelopes).await;
         Ok(message)
     }
 

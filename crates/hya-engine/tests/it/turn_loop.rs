@@ -896,6 +896,70 @@ async fn next_text_delta(live: &mut broadcast::Receiver<Envelope>, expected: &st
 }
 
 #[tokio::test]
+async fn live_delta_flood_does_not_lag_host_observers() {
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted(vec![])),
+        PermissionRules::default(),
+    )
+    .await;
+    let host = engine.host_runtime();
+    let mut durable = host.event_bus().subscribe().unwrap();
+    let mut client = engine.bus().subscribe_stream();
+    let session = SessionId::new();
+    let message = MessageId::new();
+    let part = PartId::new();
+    let lifecycle = Envelope {
+        seq: hya_proto::EventSeq(1),
+        ts_millis: 0,
+        event: Event::TextStart {
+            session,
+            message,
+            part,
+        },
+    };
+    engine.publish_envelopes(vec![lifecycle.clone()]);
+    let deltas = [
+        Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: "text".into(),
+        },
+        Event::ReasoningDelta {
+            session,
+            message,
+            part,
+            delta: "reason".into(),
+        },
+        Event::ToolInputDelta {
+            session,
+            message,
+            part,
+            call: hya_proto::ToolCallId::new(),
+            name: "read".into(),
+            delta: "{}".into(),
+        },
+    ];
+    for i in 0..engine.bus().capacity() * 2 {
+        engine.publish_envelopes(vec![Envelope {
+            seq: hya_proto::EventSeq(0),
+            ts_millis: 0,
+            event: deltas[i % deltas.len()].clone(),
+        }]);
+    }
+
+    assert!(matches!(
+        client.try_recv(),
+        Err(broadcast::error::TryRecvError::Lagged(_))
+    ));
+    assert_eq!(durable.try_recv().unwrap(), lifecycle);
+    assert!(matches!(
+        durable.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
 async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     let dir = support::TestDir::new("stream-live");
 
@@ -916,7 +980,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
         .admit_user_prompt(session, "stream".into())
         .await
         .unwrap();
-    let mut live = engine.bus().subscribe();
+    let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
     let turn = tokio::spawn(async move {
@@ -1099,7 +1163,7 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
         .admit_user_prompt(session, "read".into())
         .await
         .unwrap();
-    let mut live = engine.bus().subscribe();
+    let mut live = engine.bus().subscribe_stream();
     let runner = engine.clone();
     let agent = support::agent_spec("build", "fake", dir.path());
     let turn = tokio::spawn(async move {
@@ -1775,4 +1839,125 @@ async fn slow_event_observer_does_not_block_append_events() {
 
     let _ = release_tx.send(());
     engine.flush_event_observers().await;
+}
+
+#[tokio::test]
+async fn active_sessions_keeps_known_native_work_when_persistence_or_listing_is_stalled() {
+    use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
+    use sqlx::{Connection as _, sqlite::SqliteConnectOptions};
+
+    struct BusyService(SessionId);
+
+    #[async_trait]
+    impl NativeService for BusyService {
+        fn id(&self) -> &str {
+            "busy-test"
+        }
+
+        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        async fn health(&self) -> ServiceHealth {
+            ServiceHealth::healthy("running")
+        }
+
+        fn is_session_busy(&self, session: SessionId) -> bool {
+            self.0 == session
+        }
+    }
+
+    let dir = support::TestDir::new("busy-ram-ack");
+    let path = dir.path().join("events.db");
+    let store = SessionStore::connect_with_write_timeout(
+        path.to_str().unwrap(),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    let (permission, _) = PermissionPlane::new(PermissionRules::default());
+    let engine = SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new()),
+        support::builtin_test_runtime(),
+        permission,
+        EventBus::default(),
+    );
+
+    let mut external =
+        sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
+            .await
+            .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut external)
+        .await
+        .unwrap();
+    let session = SessionId::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.append_events(
+            session,
+            vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: hya_proto::SessionKind::Temporary,
+            }],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(store.write_queue_metrics().unwrap().degraded);
+    assert!(store.list_sessions().await.unwrap().is_empty());
+    engine.register_native_services(vec![Arc::new(BusyService(session))]);
+    assert_eq!(engine.active_sessions().await, (vec![session], true));
+
+    sqlx::query("COMMIT").execute(&mut external).await.unwrap();
+    assert!(matches!(
+        store.drain_for_exit(Duration::from_secs(5)).await,
+        hya_store::ExitDrainReport::Recovered { .. }
+    ));
+
+    let persisted = SessionId::new();
+    store
+        .append_events(
+            persisted,
+            vec![Event::SessionCreated {
+                session: persisted,
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: hya_proto::SessionKind::Temporary,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(!store.in_memory_session_ids().contains(&persisted));
+    engine.register_native_services(vec![Arc::new(BusyService(persisted))]);
+    sqlx::query("ALTER TABLE event_log RENAME TO unavailable_log")
+        .execute(&mut external)
+        .await
+        .unwrap();
+    assert_eq!(engine.active_sessions().await, (vec![session], false));
+
+    sqlx::query("ALTER TABLE unavailable_log RENAME TO event_log")
+        .execute(&mut external)
+        .await
+        .unwrap();
+    let (active, complete) = engine.active_sessions().await;
+    assert!(complete);
+    assert_eq!(
+        active.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([session, persisted])
+    );
 }

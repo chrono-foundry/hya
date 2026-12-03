@@ -253,6 +253,7 @@ fn classify_summary(call: &mut String, output: &Value) -> String {
 
 #[derive(Default)]
 pub(crate) struct RunLog {
+    pub(crate) overloaded: bool,
     pub(crate) items: Vec<String>,
     pub(crate) logs: Vec<String>,
     pub(crate) entries: Vec<Entry>,

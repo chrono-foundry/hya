@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::engine::read_in_code_tests::engine;
+use crate::hooks::{HookEntry, HookPoint};
 use hya_api::v2 as pb;
 use hya_proto::{MessageId, PartId};
 use hya_runtime_abi::NativeHook;
@@ -34,7 +35,7 @@ pub(super) fn end(start: Option<Instant>) {
 }
 
 #[derive(Default)]
-struct Observer(AtomicUsize);
+pub(super) struct Observer(pub(super) AtomicUsize);
 impl NativeHook for Observer {
     fn id(&self) -> &str {
         "baseline-observer"
@@ -84,18 +85,17 @@ async fn read_in_code_event_publish() {
                     let mut engine = engine().await;
                     engine.bus = crate::EventBus::new(COUNT);
                     let observer = Arc::new(Observer::default());
-                    let engine = if active {
-                        engine.with_hooks(observer.clone())
-                    } else {
-                        engine
-                    };
+                    if active {
+                        Arc::make_mut(&mut engine.hooks)
+                            .push(HookEntry::new(observer.clone()).with_live_events());
+                    }
                     let session = SessionId::new();
                     let message = MessageId::new();
                     let part = PartId::new();
                     let ready = Arc::new(tokio::sync::Barrier::new(subscribers + 1));
                     let mut readers = Vec::new();
                     for _ in 0..subscribers {
-                        let mut rx = engine.bus.subscribe();
+                        let mut rx = engine.bus.subscribe_stream();
                         let ready = Arc::clone(&ready);
                         readers.push(tokio::spawn(async move {
                             use pb::stream_event::Payload;
@@ -169,7 +169,11 @@ async fn read_in_code_event_publish() {
                     engine.flush_event_observers().await;
                     assert_eq!(
                         observer.0.load(Ordering::Relaxed),
-                        if active { COUNT } else { 0 }
+                        if active {
+                            COUNT - engine.dropped_observer_events().0 as usize
+                        } else {
+                            0
+                        }
                     );
                     match phase {
                         None => {

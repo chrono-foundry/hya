@@ -152,6 +152,12 @@ group falls outside that cleanup.
 
 ## 3. Built-in Kernel Safeguards
 
+Before a model round, the engine reserves a step slot at the session's
+recursion depth. The model stream has its own permit, released when collection
+ends or the round retries. The step slot covers its tool batch. Leaf tool
+execution uses a separate pool, leaving orchestration and nested waits free
+to make progress at the next depth. See the [Config v3 admission policy](../reference/configuration.md#admission).
+
 Because both bare mode and full mode share `hya-core::kernel`, every agent gets three tricky edge-case protections automatically:
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.
@@ -214,3 +220,33 @@ flowchart LR
     - `kind: "context_status"`: `{ "tokens": u64, "source": "provider" | "estimate", "mode": "auto" | "provider" | "estimate", "threshold": u64 }` → folds into `projection.extensions["hya/compaction"].context_status`.
     - `kind: "context_evicted"`: `{ "parts": [{ "part": string, "notice": string }] }` → folds into `projection.extensions["hya/compaction"].evicted_parts`; the reducer's `tool_output_overrides` set `PartProjection::Tool.eviction_notice`.
   - Disabling `hya/compaction` (via `--bare` or `bundles.builtin.disable = ["hya/compaction"]`) skips loading `libhya_compaction` and relies strictly on Kernel `Rewrite`.
+
+### Runtime changes during a turn
+
+Root turns check the catalog input and publication generations between model
+rounds. A changed generation refreshes the binding before the next model call.
+The runtime watches the installed bundle registry and its SQLite WAL, the
+active configuration and permissions files, and the bundle and plugin roots
+of bound Projects. Filesystem notifications arrive asynchronously. When native
+watching is unavailable, the runtime polls filesystem metadata. Server bundle,
+permission, and provider mutations invalidate the relevant runtime views
+immediately.
+
+For example, after editing `.hya/plugins/example/plugin.toml` in a registered
+Project with full trust, the next bind uses the new declaration. Use the
+existing catalog refresh operation to retry a source that previously failed
+without editing its declaration. Send `POST /v2/bundles:refresh` with
+`{"directory":"/absolute/project/path"}` to refresh that Project and the
+installed catalog. The response reports the generation, scope, published
+bundles, and source errors. [Catalog.RefreshBundles](../protocol/api-reference.md#catalogrefreshbundles)
+
+Provider model references accept bare model IDs and `provider/model` IDs.
+The first claiming route wins. A turn retains each resolved route and its
+metadata by model ID for the current provider catalog publication. A new
+provider router clears that turn cache. Credential
+resolution watches the data directory for replacements of `auth.json`. For
+example, `hya auth login anthropic` updates the key used by an already configured
+Anthropic route. When a login adds or changes an OAuth credential, the
+published route selects the newly saved issuer's registered OAuth flow. The
+provider's configured protocol and base URL still govern requests.
+Concurrent OAuth refreshes for the same provider share one in-flight request.

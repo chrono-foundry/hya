@@ -10,6 +10,7 @@
 //! stop drains every in-flight turn in every session; a crash is repaired by
 //! the next runtime owner (`SessionStore::recover_interrupted_turns`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hya_proto::{
@@ -51,6 +52,9 @@ pub(crate) fn error_code(error: &CoreError) -> &'static str {
             "provider_auth"
         }
         CoreError::Provider(_) => "provider_error",
+        CoreError::Tool(error) if matches!(&**error, hya_tool::ToolError::Overloaded(_)) => {
+            "overloaded"
+        }
         CoreError::Tool(_) => "tool_error",
         CoreError::Store(_) => "store_error",
         CoreError::Bundle(_) => "bundle_error",
@@ -150,11 +154,37 @@ impl SessionEngine {
         self.cancel_turn(session, FinishCause::UserCancel)
     }
 
-    /// The user stops `session`: the `turn.stop` hooks run first, so a hook
-    /// sees the turns still live, then `session`'s turn and every active turn
-    /// of a session below it are cancelled with `cause: user_cancel`. `false`
-    /// when no turn was active and no hook held back work of its own.
+    /// Signal an active turn only if its current assistant message matches.
+    pub fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
+        self.turn_gate
+            .cancel_matching(session, FinishCause::UserCancel, Some(message))
+    }
+
+    /// Stop the session and its active descendants, running stop hooks before cancellation.
     pub async fn stop_user_turn(&self, session: SessionId) -> bool {
+        self.stop_user_turn_inner(session, true, self.turn_gate.active_leases())
+            .await
+    }
+
+    /// Capture active leases now and return the deferred stop work for those leases.
+    /// The caller signals the root separately before polling the returned future.
+    pub fn finish_user_stop(
+        self: &Arc<Self>,
+        session: SessionId,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let leases = self.turn_gate.active_leases();
+        let engine = self.clone();
+        async move {
+            engine.stop_user_turn_inner(session, false, leases).await;
+        }
+    }
+
+    async fn stop_user_turn_inner(
+        &self,
+        session: SessionId,
+        signal_root: bool,
+        leases: Vec<(SessionId, u64)>,
+    ) -> bool {
         let mut cancelled = match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
@@ -166,10 +196,14 @@ impl SessionEngine {
             }
             None => false,
         };
-        cancelled |= self.cancel_user_turn(session);
-        for active in self.turn_gate.active_sessions() {
+        if signal_root {
+            cancelled |= self.cancel_user_turn(session);
+        }
+        for (active, id) in leases {
             if active != session && self.descends_from(active, session).await {
-                cancelled |= self.cancel_turn(active, FinishCause::UserCancel);
+                cancelled |= self
+                    .turn_gate
+                    .cancel_lease(active, id, FinishCause::UserCancel);
             }
         }
         cancelled
@@ -180,11 +214,15 @@ impl SessionEngine {
         let mut current = session;
         // Bounded like `session_lineage`: a corrupt parent cycle ends here.
         for _ in 0..1024 {
-            match self
-                .store
-                .with_projection(current, |projection| projection.session.parent)
-                .await
-            {
+            let parent = match self.store.cached_parent(current) {
+                Some(parent) => Ok(parent),
+                None => {
+                    self.store
+                        .with_projection(current, |projection| projection.session.parent)
+                        .await
+                }
+            };
+            match parent {
                 Ok(Some(parent)) if parent == ancestor => return true,
                 Ok(Some(parent)) => current = parent,
                 Ok(None) => return false,
@@ -242,9 +280,7 @@ impl SessionEngine {
             .close_open_turns(session, cause, "stopped: the stop deadline passed")
             .await
         {
-            for envelope in envelopes {
-                self.publish_envelope(envelope);
-            }
+            self.publish_envelopes(envelopes);
         }
         true
     }
@@ -313,9 +349,7 @@ impl SessionEngine {
                 .close_open_turns(*session, cause, "stopped: the drain deadline passed")
                 .await
             {
-                for envelope in envelopes {
-                    self.publish_envelope(envelope);
-                }
+                self.publish_envelopes(envelopes);
             }
         }
         report
@@ -363,7 +397,7 @@ impl SessionEngine {
         tokens: Option<hya_proto::TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
-        let _message_guard = self.turn_gate.message_guard(session).await;
+        let message_guard = self.turn_gate.message_guard(session).await;
         let answers_prompt = self.turn_gate.answers_prompt(session, message);
         let projection = self.store.read_projection_shared(session).await?;
         let error_event = error.map(|error| Event::Error {
@@ -379,24 +413,36 @@ impl SessionEngine {
             .find(|entry| entry.id == message)
         else {
             if answers_prompt {
-                self.emit_batch_for_actor(
-                    actor_claim,
-                    session,
-                    unstarted_answer(session, message, finish, cause, error_event),
-                )
-                .await?;
+                let envelopes = self
+                    .commit_events(
+                        actor_claim,
+                        session,
+                        unstarted_answer(session, message, finish, cause, error_event),
+                    )
+                    .await?;
+                drop(message_guard);
+                self.publish_envelopes(envelopes);
             }
             return Ok(());
         };
         if entry.finish.is_some() {
             return Ok(());
         }
-        if let Some(error_event) = error_event
-            && let Err(record) = self.emit_for_actor(actor_claim, session, error_event).await
-        {
-            // The finish is what clients wait for; never skip it.
-            tracing::warn!(%session, "turn error record was not appended: {record:#}");
-        }
+        let mut recorded_error = if let Some(error_event) = error_event {
+            match self
+                .commit_events(actor_claim, session, vec![error_event])
+                .await
+            {
+                Ok(envelopes) => envelopes,
+                Err(record) => {
+                    // The finish is what clients wait for; never skip it.
+                    tracing::warn!(%session, "turn error record was not appended: {record:#}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let (reason, code) = match finish {
             FinishReason::Error => (
                 "the turn failed before this tool call finished",
@@ -407,7 +453,7 @@ impl SessionEngine {
                 "CANCELLED",
             ),
         };
-        let open_parts: Vec<_> = entry
+        let mut events: Vec<_> = entry
             .parts
             .iter()
             .filter_map(|part| match part {
@@ -416,37 +462,37 @@ impl SessionEngine {
                     call,
                     state: ToolPartState::Pending { .. } | ToolPartState::Running { .. },
                     ..
-                } => Some((*id, *call)),
+                } => Some(Event::ToolError {
+                    session,
+                    message,
+                    part: *id,
+                    call: *call,
+                    message_text: reason.to_string(),
+                    value: Some(serde_json::json!({ "code": code })),
+                }),
                 _ => None,
             })
             .collect();
-        for (part, call) in open_parts {
-            self.emit_for_actor(
-                actor_claim,
-                session,
-                Event::ToolError {
-                    session,
-                    message,
-                    part,
-                    call,
-                    message_text: reason.to_string(),
-                    value: Some(serde_json::json!({ "code": code })),
-                },
-            )
-            .await?;
-        }
-        self.emit_for_actor(
-            actor_claim,
+        events.push(Event::MessageFinished {
             session,
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish,
-                tokens,
-                cause,
-            },
-        )
-        .await
+            message,
+            role: Role::Assistant,
+            finish,
+            tokens,
+            cause,
+        });
+        let finished = self.commit_events(actor_claim, session, events).await;
+        drop(message_guard);
+        match finished {
+            Ok(envelopes) => {
+                recorded_error.extend(envelopes);
+                self.publish_envelopes(recorded_error);
+                Ok(())
+            }
+            Err(error) => {
+                self.publish_envelopes(recorded_error);
+                Err(error)
+            }
+        }
     }
 }

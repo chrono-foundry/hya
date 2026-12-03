@@ -54,6 +54,7 @@ pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_termin
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,
+    WriteQueueConfig, WriteQueueMetrics,
 };
 
 /// SQLite-backed session event log, bundle storage/claims, and related tables.
@@ -66,6 +67,7 @@ pub use write_queue::{
 pub struct SessionStore {
     writer_pool: sqlx::SqlitePool,
     read_pool: sqlx::SqlitePool,
+    interactive_reads: sqlx::SqlitePool,
     write_queue: Option<write_queue::WriteQueue>,
     read_timeout: Duration,
     runtime_owner: Arc<RuntimeOwnerState>,
@@ -80,6 +82,22 @@ pub struct SessionStore {
     _memory_keeper: Option<Arc<Mutex<sqlx::SqliteConnection>>>,
 }
 
+tokio::task_local! {
+    static PROJECTION_READS: std::cell::Cell<usize>;
+}
+
+/// Count projection reads in the supplied task scope, independently of other
+/// store users, including callers sharing the same projection cache.
+#[doc(hidden)]
+pub async fn count_projection_reads<T>(check: impl std::future::Future<Output = T>) -> (T, usize) {
+    PROJECTION_READS
+        .scope(std::cell::Cell::new(0), async {
+            let result = check.await;
+            (result, PROJECTION_READS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 /// One session row from `list_sessions`: id, time bounds, and event count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -92,7 +110,29 @@ pub struct SessionInfo {
     /// Number of rows in `event_log` for this session.
     pub events: u64,
 }
+tokio::task_local! {
+    static INTERACTIVE_READ: ();
+}
+
 impl SessionStore {
+    /// Run reads on the reserved pool for an interactive request.
+    pub async fn with_interactive_reads<T>(
+        &self,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        INTERACTIVE_READ.scope((), future).await
+    }
+
+    /// Read the immutable parent link from an already folded session.
+    pub fn cached_parent(&self, session: SessionId) -> Option<Option<SessionId>> {
+        self.projections.get(session).and_then(|base| {
+            base.projection
+                .session
+                .id
+                .map(|_| base.projection.session.parent)
+        })
+    }
+
     /// Set how many newly folded events make a projection read persist a
     /// durable snapshot (default 1024; `0` is treated as `1`, a snapshot on
     /// every read that folded new events). Applies to every clone of this store.
@@ -161,7 +201,20 @@ impl SessionStore {
         Ok((envelope.seq, envelope.ts_millis))
     }
 
-    /// Append an owned batch in order, returning envelopes only after commit.
+    /// Append one interactive event with reserved admission and priority over waiting bulk writes.
+    /// Like ordinary appends, this can acknowledge from memory during a storage stall.
+    pub async fn append_interactive_event(
+        &self,
+        session: SessionId,
+        event: Event,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        if let Some(queue) = &self.write_queue {
+            return queue.submit_interactive(session, event).await;
+        }
+        self.append_events(session, vec![event]).await
+    }
+
+    /// Append an owned batch in order. A storage stall can acknowledge the batch before commit.
     pub async fn append_events(
         &self,
         session: SessionId,
@@ -180,7 +233,7 @@ impl SessionStore {
         Ok(envelopes)
     }
 
-    /// Append an owned cross-session batch in order, returning envelopes only after commit.
+    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
     pub async fn append_events_batch(
         &self,
         batch: Vec<(SessionId, Event)>,
@@ -703,7 +756,11 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
         }
-        Ok(&self.read_pool)
+        Ok(if INTERACTIVE_READ.try_with(|()| ()).is_ok() {
+            &self.interactive_reads
+        } else {
+            &self.read_pool
+        })
     }
 
     pub(crate) async fn run_read_bounded<F, T>(
@@ -742,6 +799,7 @@ impl SessionStore {
     /// snapshot) plus the events after it; persist a durable snapshot once
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        let _ = PROJECTION_READS.try_with(|reads| reads.set(reads.get() + 1));
         let read_t = hya_proto::bench::phase::start();
         let projection = self.cached_projection_inner(session).await;
         hya_proto::bench::phase::end(hya_proto::bench::phase::READ_PROJECTION, read_t);
@@ -825,6 +883,7 @@ impl SessionStore {
         };
         let last_seq = projection.last_seq;
         if allow_snapshot
+            && INTERACTIVE_READ.try_with(|()| ()).is_err()
             && !self.read_only
             && last_seq > persisted_seq
             && unpersisted >= self.projections.snapshot_interval()
@@ -862,6 +921,19 @@ impl SessionStore {
             }
         }
         Ok(projection)
+    }
+
+    /// Session IDs known from acknowledged writes or cached projections.
+    /// Take this snapshot before a disk listing so a concurrent flush cannot
+    /// move an acknowledged session out of view.
+    pub fn in_memory_session_ids(&self) -> std::collections::HashSet<SessionId> {
+        let queued = self.write_queue.as_ref().map(|q| q.acknowledged_batches());
+        let mut sessions = std::collections::HashSet::new();
+        for batch in queued.into_iter().flatten() {
+            sessions.extend(batch.events.iter().map(|(session, _, _)| *session));
+        }
+        sessions.extend(self.projections.known_sessions());
+        sessions
     }
 
     /// Sessions present in the event log, newest-updated first.

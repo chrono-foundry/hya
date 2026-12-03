@@ -95,6 +95,34 @@ fn known(
 }
 
 impl WorkspaceWatches {
+    /// Fence the native watch that covers this path's parent. A missing
+    /// revision means a caller must resolve the path again on the next check.
+    #[must_use]
+    pub fn path_revision(&self, path: &Path) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = lock(&self.roots)
+                .iter()
+                .filter(|root| root.filter.contains(path))
+                .max_by_key(|root| root.path.components().count())?
+                .clone();
+            let mut state = lock(&root.monitor);
+            let monitor = state.active.as_mut()?;
+            match monitor.path_revision(&root.path, &root.filter, path) {
+                Ok(revision) => revision,
+                Err(_) => {
+                    state.active = None;
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     /// Reconcile `session`'s workspace record with its root's native watch
     /// outside a round, as a round does, appending any observation through
     /// `emit`. `pending` holds stamps the running tool call has observed but

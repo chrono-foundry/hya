@@ -400,8 +400,27 @@ async fn update_session(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<pb::UpdateSessionRequest>,
 ) -> Result<Json<pb::SessionInfo>, V2Error> {
-    let session = parse_session(&id)?;
-    session_exists(&st, session).await?;
+    let interactive = request.permission_mode.is_some()
+        && request.model.is_none()
+        && request.agent.is_none()
+        && request.title.is_none()
+        && request.background.is_none()
+        && request.archived.is_none();
+    let operation = apply_session_update(&st, &id, request);
+    if interactive {
+        st.interactive(operation).await
+    } else {
+        operation.await
+    }
+}
+
+async fn apply_session_update(
+    st: &ServerState,
+    id: &str,
+    request: pb::UpdateSessionRequest,
+) -> Result<Json<pb::SessionInfo>, V2Error> {
+    let session = parse_session(id)?;
+    session_exists(st, session).await?;
     if request
         .model
         .as_ref()
@@ -504,7 +523,7 @@ async fn update_session(
         // A Project's `busy` counts only non-archived sessions.
         st.notify_projects_updated();
     }
-    Ok(Json(projection_info(&st, session).await?))
+    Ok(Json(projection_info(st, session).await?))
 }
 
 fn archive_error(error: hya_engine::CoreError) -> V2Error {

@@ -49,6 +49,7 @@
       const error = new ScriptError(value);
       error.stack = `    at ${JS}:${line}`;
       reject(error);
+      return error;
     }
   };
 }

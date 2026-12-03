@@ -51,6 +51,7 @@ struct ActiveRun {
     id: u64,
     token: CancellationToken,
     admission_closed: Arc<AtomicBool>,
+    quiet: bool,
 }
 
 pub(crate) struct RunGuard {
@@ -59,8 +60,6 @@ pub(crate) struct RunGuard {
     id: u64,
     token: CancellationToken,
     admission_closed: Arc<AtomicBool>,
-    /// No change signal on start or end (no busy notice).
-    quiet: bool,
 }
 
 impl RunRegistry {
@@ -92,6 +91,7 @@ impl RunRegistry {
                 id,
                 token: token.clone(),
                 admission_closed: admission_closed.clone(),
+                quiet,
             },
         );
         drop(state);
@@ -104,7 +104,6 @@ impl RunRegistry {
             id,
             token,
             admission_closed,
-            quiet,
         })
     }
 
@@ -147,6 +146,15 @@ impl RunRegistry {
 
     pub(crate) fn is_busy(&self, session: SessionId) -> bool {
         self.lock_state().runs.contains_key(&session)
+    }
+
+    /// Reservations that participate in busy notifications.
+    pub(crate) fn active_sessions(&self) -> Vec<SessionId> {
+        self.lock_state()
+            .runs
+            .iter()
+            .filter_map(|(&session, run)| (!run.quiet).then_some(session))
+            .collect()
     }
 
     /// The client prompt admitted by the session's current run, if any.
@@ -251,15 +259,14 @@ impl Drop for RunGuard {
         let removed = {
             let mut state = self.registry.lock_state();
             if matches!(state.runs.get(&self.session), Some(active) if active.id == self.id) {
-                state.runs.remove(&self.session);
-                true
+                state.runs.remove(&self.session)
             } else {
-                false
+                None
             }
         };
-        if removed {
+        if let Some(run) = removed {
             self.registry.inner.released.notify_waiters();
-            if !self.quiet {
+            if !run.quiet {
                 let _ = self.registry.inner.changes.send(self.session);
             }
         }

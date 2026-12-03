@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+arc-swap = "1.7"
 hya-paths.workspace = true
 hya-bundle = { workspace = true }
 hya-core = { workspace = true }

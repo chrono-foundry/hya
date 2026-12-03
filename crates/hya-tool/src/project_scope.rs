@@ -162,7 +162,19 @@ pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
     resolve(path, MAX_SYMLINK_HOPS)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILESYSTEM_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn filesystem_ops() -> usize {
+    FILESYSTEM_OPS.with(std::cell::Cell::get)
+}
+
 fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
+    #[cfg(test)]
+    FILESYSTEM_OPS.with(|count| count.set(count.get() + 1));
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(canonical),
         Err(error) if is_missing(error.kind()) => resolve_missing(path, hops),
@@ -177,10 +189,14 @@ fn resolve_missing(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
         return Err(Unresolved::Other);
     };
     let parent = path.parent().ok_or(Unresolved::Other)?;
+    #[cfg(test)]
+    FILESYSTEM_OPS.with(|count| count.set(count.get() + 1));
     match std::fs::symlink_metadata(path) {
         // A dangling symlink: judge where it would land, not where it sits.
         Ok(metadata) if metadata.file_type().is_symlink() => {
             let hops = hops.checked_sub(1).ok_or(Unresolved::Loop)?;
+            #[cfg(test)]
+            FILESYSTEM_OPS.with(|count| count.set(count.get() + 1));
             let target = std::fs::read_link(path).map_err(|_| Unresolved::Other)?;
             let base = resolve(parent, hops)?;
             resolve(&base.join(target), hops)

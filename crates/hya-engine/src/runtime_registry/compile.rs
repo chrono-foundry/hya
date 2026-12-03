@@ -23,6 +23,7 @@ pub struct TurnBinding {
 
 /// Where a [`TurnBinding`] was bound: one `Arc` keeps the binding small.
 pub(super) struct BindingPlace {
+    pub(super) binding_revision: u64,
     pub(super) workdir: PathBuf,
     pub(super) permission: Option<PermissionPlane>,
     pub(super) trusted_skill_roots: Option<Vec<PathBuf>>,
@@ -41,6 +42,7 @@ pub(super) struct BindingPlace {
 impl BindingPlace {
     fn new(workdir: PathBuf, scope: CatalogScope) -> Arc<Self> {
         Arc::new(Self {
+            binding_revision: 0,
             workdir,
             permission: None,
             trusted_skill_roots: None,
@@ -55,6 +57,10 @@ impl BindingPlace {
 }
 
 impl TurnBinding {
+    pub(crate) fn binding_revision(&self) -> u64 {
+        self.place.binding_revision
+    }
+
     /// Roots authorized for discovery of repository skills and prompt templates.
     /// Absent when the runtime host did not configure Project trust.
     #[must_use]

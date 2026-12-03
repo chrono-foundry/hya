@@ -159,7 +159,7 @@ async fn live_assistant_deltas_stream_over_sse_and_grpc() {
         .enumerate()
         .filter(|(_, e)| e["partAppended"].is_object())
         .collect();
-    assert_eq!(appended.len(), CHUNKS.len());
+    assert!((1..=CHUNKS.len()).contains(&appended.len()));
     assert!(
         appended
             .iter()

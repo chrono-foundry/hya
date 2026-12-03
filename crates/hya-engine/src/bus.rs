@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use hya_proto::Envelope;
+use hya_proto::{Envelope, Event};
 use tokio::sync::broadcast;
 
 /// Default live-broadcast capacity. Raised well above the original 1024 so bursts
@@ -8,11 +8,11 @@ use tokio::sync::broadcast;
 /// subscribers into a resync. The production runtime can override this from config/env.
 pub const DEFAULT_BUS_CAPACITY: usize = 8192;
 
-/// In-process fan-out of persisted (or live) event envelopes.
+/// Separate fan-out for host observers and ordered client streams.
 ///
 /// Publishers call [`EventBus::publish`]; observers hold a
 /// [`broadcast::Receiver`] from [`EventBus::subscribe`]. Slow subscribers lag
-/// after `capacity` buffered envelopes (SSE then resyncs from the store).
+/// after `capacity` buffered envelopes. Streaming clients resync from the store.
 #[derive(Clone)]
 pub struct EventBus {
     inner: Arc<EventBusInner>,
@@ -20,6 +20,7 @@ pub struct EventBus {
 
 struct EventBusInner {
     tx: OnceLock<broadcast::Sender<Envelope>>,
+    stream: OnceLock<broadcast::Sender<Envelope>>,
     capacity: usize,
 }
 
@@ -30,6 +31,7 @@ impl EventBus {
         Self {
             inner: Arc::new(EventBusInner {
                 tx: OnceLock::new(),
+                stream: OnceLock::new(),
                 capacity: capacity.max(1),
             }),
         }
@@ -42,14 +44,30 @@ impl EventBus {
         self.inner.capacity
     }
 
-    /// Broadcast `envelope` to all current subscribers (errors if none are listening are ignored).
+    /// Publish to clients and, except for transient deltas, host observers.
     pub fn publish(&self, envelope: Envelope) {
-        if let Some(tx) = self.inner.tx.get() {
-            let _ = tx.send(envelope);
+        let live_delta = envelope.seq.0 == 0
+            && matches!(
+                envelope.event,
+                Event::TextDelta { .. }
+                    | Event::ReasoningDelta { .. }
+                    | Event::ToolInputDelta { .. }
+            );
+        let observers = self.inner.tx.get().filter(|_| !live_delta);
+        let clients = self.inner.stream.get();
+        match (observers, clients) {
+            (Some(observers), Some(clients)) => {
+                let _ = observers.send(envelope.clone());
+                let _ = clients.send(envelope);
+            }
+            (Some(tx), None) | (None, Some(tx)) => {
+                let _ = tx.send(envelope);
+            }
+            (None, None) => {}
         }
     }
 
-    /// Subscribe for subsequent envelopes (does not replay history).
+    /// Subscribe to durable events and transient non-delta notifications.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Envelope> {
         self.inner
@@ -58,7 +76,18 @@ impl EventBus {
             .subscribe()
     }
 
-    /// Number of active live-broadcast receivers currently attached to this bus.
+    /// Subscribe to the client feed, including transient deltas. All client
+    /// events use one ring to preserve part starts, deltas and snapshots in
+    /// publication order. Lag requires resync from the durable log.
+    #[must_use]
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<Envelope> {
+        self.inner
+            .stream
+            .get_or_init(|| broadcast::channel(self.capacity()).0)
+            .subscribe()
+    }
+
+    /// Number of active host observers.
     #[must_use]
     pub fn receiver_count(&self) -> usize {
         self.inner

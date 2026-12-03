@@ -104,6 +104,7 @@ export default defineConfig({
           { label: 'Server, Relay & Frontend', slug: 'architecture/server-relay-and-tui' },
           { label: 'Domain Glossary', slug: 'architecture/glossary' },
           { label: 'Native ABI v3 (ADR)', slug: 'architecture/native-abi-v3' },
+          { label: 'Permissions & Execution v2 (ADR)', slug: 'architecture/permissions-and-execution-v2' },
         ],
       },
       {

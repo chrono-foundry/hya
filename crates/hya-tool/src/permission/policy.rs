@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use crate::path::{absolutize, normalize};
@@ -70,6 +72,9 @@ pub struct PermissionRuleSpec {
     pub allow: Vec<String>,
     /// Absolute directories trusted for external-directory checks.
     pub additional_directories: Vec<PathBuf>,
+    /// Effective trust of the bound Project roots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_trust: Option<ProjectTrust>,
 }
 
 /// An invalid entry in a permission policy.
@@ -89,10 +94,76 @@ pub enum PermissionRuleError {
 #[derive(Clone, Debug)]
 enum Pattern {
     Any,
-    Glob(String),
+    Glob(Glob),
     Regex(Regex),
     Domain(String),
-    Directory(String),
+    Directory {
+        raw: PathBuf,
+        lexical: PathBuf,
+        canonical: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Glob {
+    pattern: String,
+    prefix_len: usize,
+    absolute: bool,
+    argument_prefix: Option<Box<Glob>>,
+    tab_arguments: Option<Box<Glob>>,
+}
+
+impl Glob {
+    fn new(pattern: &str, action: &Action) -> Self {
+        let pattern = if is_file_action(action) {
+            pattern.trim_start_matches("./")
+        } else {
+            pattern
+        };
+        let mut glob = Self::plain(pattern);
+        if *action == Action::Bash
+            && let Some(prefix) = pattern.strip_suffix(" *")
+        {
+            glob.argument_prefix = Some(Box::new(Self::plain(prefix)));
+            glob.tab_arguments = Some(Box::new(Self::plain(&format!("{prefix}\t*"))));
+        }
+        glob
+    }
+
+    fn plain(pattern: &str) -> Self {
+        Self {
+            pattern: pattern.to_owned(),
+            prefix_len: pattern.find('*').unwrap_or(pattern.len()),
+            absolute: Path::new(pattern).is_absolute(),
+            argument_prefix: None,
+            tab_arguments: None,
+        }
+    }
+
+    fn is_exact(&self) -> bool {
+        self.prefix_len == self.pattern.len()
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        if self.is_exact() {
+            self.pattern == target
+        } else {
+            target.starts_with(&self.pattern[..self.prefix_len])
+                && glob_match(&self.pattern[self.prefix_len..], &target[self.prefix_len..])
+        }
+    }
+
+    fn matches_command(&self, command: &str) -> bool {
+        self.matches(command)
+            || self
+                .argument_prefix
+                .as_ref()
+                .is_some_and(|prefix| prefix.matches(command))
+            || self
+                .tab_arguments
+                .as_ref()
+                .is_some_and(|glob| glob.matches(command))
+    }
 }
 
 /// Compiled Claude Code-style rule for a single tool or operation.
@@ -150,7 +221,7 @@ impl ParsedRule {
                 }
                 return Ok(Self {
                     action: Action::Mcp,
-                    pattern: Pattern::Glob(name.to_owned()),
+                    pattern: Pattern::Glob(Glob::plain(name)),
                 });
             }
             _ => {
@@ -159,7 +230,7 @@ impl ParsedRule {
                 }
                 return Ok(Self {
                     action: Action::Tool,
-                    pattern: Pattern::Glob(name.to_owned()),
+                    pattern: Pattern::Glob(Glob::plain(name)),
                 });
             }
         };
@@ -167,7 +238,12 @@ impl ParsedRule {
             (Action::ExternalDirectory, Some(path))
                 if clean_absolute(Path::new(path)) && !path.contains('*') =>
             {
-                Pattern::Directory(path.to_owned())
+                let path = Path::new(path);
+                Pattern::Directory {
+                    raw: path.to_owned(),
+                    lexical: normalize(path),
+                    canonical: resolve_path(path).ok(),
+                }
             }
             (Action::ExternalDirectory, _) => {
                 return Err(invalid("expected an exact absolute directory"));
@@ -185,8 +261,8 @@ impl ParsedRule {
                 }
                 Pattern::Domain(domain.to_ascii_lowercase())
             }
-            (Action::Mcp, Some(pattern)) => Pattern::Glob(normalize_mcp(pattern)),
-            (_, Some(pattern)) => Pattern::Glob(pattern.to_owned()),
+            (Action::Mcp, Some(pattern)) => Pattern::Glob(Glob::plain(&normalize_mcp(pattern))),
+            (_, Some(pattern)) => Pattern::Glob(Glob::new(pattern, &action)),
         };
         Ok(Self { action, pattern })
     }
@@ -197,7 +273,19 @@ impl ParsedRule {
     /// allows are evaluated across all configured rules by [`PermissionPolicy`].
     #[must_use]
     pub fn matches(&self, action: &Action, resource: &Resource, workdir: Option<&Path>) -> bool {
-        self.matches_subject(&Subject::new(action.clone(), resource, workdir))
+        let subject = Subject::new(action.clone(), resource, workdir);
+        if let Pattern::Directory { raw, lexical, .. } = &self.pattern {
+            let current = Self {
+                action: self.action.clone(),
+                pattern: Pattern::Directory {
+                    raw: raw.clone(),
+                    lexical: lexical.clone(),
+                    canonical: canonical_path(raw),
+                },
+            };
+            return current.matches_subject(&subject);
+        }
+        self.matches_subject(&subject)
     }
 
     fn covers(&self, action: &Action) -> bool {
@@ -207,38 +295,48 @@ impl ParsedRule {
     }
 
     fn matches_subject(&self, subject: &Subject) -> bool {
-        if !self.covers(&subject.action) {
-            return false;
-        }
-        if let Target::Shell(shell) = &subject.target {
+        self.covers(&subject.action) && self.matches_target(&subject.target)
+    }
+
+    fn matches_target(&self, target: &Target) -> bool {
+        if let Target::Shell(shell) = target {
             return shell.targets().any(|unit| self.matches_command(unit));
         }
-        match (&self.pattern, &subject.target) {
+        match (&self.pattern, target) {
             (Pattern::Any, _) => true,
-            (Pattern::Glob(glob), Target::Paths(paths)) => {
-                let glob = glob.trim_start_matches("./");
-                paths.iter().any(|path| {
-                    path.is_absolute() == Path::new(glob).is_absolute()
-                        && glob_match(glob, &path.to_string_lossy())
-                })
+            (Pattern::Glob(glob), Target::Paths(paths)) => paths
+                .iter()
+                .any(|(absolute, path)| *absolute == glob.absolute && glob.matches(path)),
+            (Pattern::Glob(glob), Target::Text(target)) => glob.matches(target),
+            (Pattern::Glob(glob), Target::Url { raw, .. }) => glob.matches(raw),
+            (
+                Pattern::Domain(domain),
+                Target::Url {
+                    host: Some(host), ..
+                },
+            ) => {
+                if let Some(suffix) = domain.strip_prefix("*.") {
+                    host.strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                } else {
+                    host == domain
+                }
             }
-            (Pattern::Glob(glob), Target::Text(target)) if subject.action == Action::Mcp => {
-                glob_match(glob, &normalize_mcp(target))
-            }
-            (Pattern::Glob(glob), Target::Text(target)) => glob_match(glob, target),
-            (Pattern::Domain(domain), Target::Text(target)) => {
-                http_host(target).is_some_and(|host| {
-                    let host = host.to_ascii_lowercase();
-                    if let Some(suffix) = domain.strip_prefix("*.") {
-                        host.strip_suffix(suffix)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                    } else {
-                        host == *domain
-                    }
-                })
-            }
-            (Pattern::Directory(path), Target::Text(target)) => {
-                directory_matches(Path::new(path), Path::new(grant_directory(target)))
+            (
+                Pattern::Directory {
+                    lexical, canonical, ..
+                },
+                Target::Directory {
+                    lexical: target,
+                    canonical: resolved,
+                },
+            ) => {
+                target.is_absolute()
+                    && (target.starts_with(lexical)
+                        || canonical
+                            .as_ref()
+                            .zip(resolved.as_ref())
+                            .is_some_and(|(rule, target)| target.starts_with(rule)))
             }
             _ => false,
         }
@@ -248,7 +346,7 @@ impl ParsedRule {
         self.action == Action::Bash
             && match &self.pattern {
                 Pattern::Any => true,
-                Pattern::Glob(glob) => bash_glob_matches(glob, command),
+                Pattern::Glob(glob) => glob.matches_command(command),
                 Pattern::Regex(regex) => regex.is_match(command),
                 _ => false,
             }
@@ -257,7 +355,7 @@ impl ParsedRule {
     fn explicitly_allows_command(&self, command: &str) -> bool {
         self.action == Action::Bash
             && match &self.pattern {
-                Pattern::Glob(glob) => !glob.contains('*') && glob == command,
+                Pattern::Glob(glob) => glob.is_exact() && glob.pattern == command,
                 Pattern::Regex(regex) => regex.is_match(command),
                 _ => false,
             }
@@ -271,20 +369,66 @@ struct Subject {
 
 enum Target {
     Shell(ShellCommand),
-    Paths(Vec<PathBuf>),
+    Paths(Vec<(bool, String)>),
     Text(String),
+    Url {
+        raw: String,
+        host: Option<String>,
+    },
+    Directory {
+        lexical: PathBuf,
+        canonical: Option<PathBuf>,
+    },
     Unspecified,
+}
+
+type PathResolver<'a> = dyn FnMut(&Path) -> Option<PathBuf> + 'a;
+
+fn resolve_once(
+    paths: &mut HashMap<OsString, Option<PathBuf>>,
+    path: &Path,
+    canonical: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    paths
+        .entry(path.as_os_str().to_owned())
+        .or_insert_with(|| canonical(path))
+        .clone()
+}
+
+fn canonical_path(path: &Path) -> Option<PathBuf> {
+    resolve_path(path).ok()
 }
 
 impl Subject {
     fn new(action: Action, resource: &Resource, workdir: Option<&Path>) -> Self {
+        Self::resolve(action, resource, workdir, &mut canonical_path)
+    }
+
+    fn resolve(
+        action: Action,
+        resource: &Resource,
+        workdir: Option<&Path>,
+        resolve: &mut PathResolver<'_>,
+    ) -> Self {
         let target = match (&action, resource) {
             (Action::Bash, Resource::Command(command)) => Target::Shell(ShellCommand::new(command)),
             (_, Resource::Path(path)) if is_file_action(&action) => {
-                Target::Paths(path_candidates(Path::new(path), workdir))
+                Target::Paths(path_candidates(Path::new(path), workdir, resolve))
             }
-            // An invocation without a concrete path can match an action-wide
-            // rule, but a grep query is not a file path.
+            (Action::ExternalDirectory, _) => {
+                let path = PathBuf::from(grant_directory(&resource.pattern()));
+                Target::Directory {
+                    lexical: normalize(&path),
+                    canonical: path.is_absolute().then(|| resolve(&path)).flatten(),
+                }
+            }
+            (Action::Mcp, _) => Target::Text(normalize_mcp(&resource.pattern())),
+            (Action::WebFetch, _) => {
+                let raw = resource.pattern();
+                let host = http_host(&raw).map(str::to_ascii_lowercase);
+                Target::Url { raw, host }
+            }
+            // A grep query is not a file path.
             _ if is_file_action(&action) => Target::Unspecified,
             _ => Target::Text(resource.pattern()),
         };
@@ -300,24 +444,11 @@ fn clean_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn directory_matches(rule_dir: &Path, target_dir: &Path) -> bool {
-    if !target_dir.is_absolute() {
-        return false;
-    }
-    let lexical_rule = normalize(rule_dir);
-    let lexical_target = normalize(target_dir);
-    if lexical_target.starts_with(&lexical_rule) {
-        return true;
-    }
-    if let (Ok(canonical_rule), Ok(canonical_target)) =
-        (resolve_path(rule_dir), resolve_path(target_dir))
-    {
-        return canonical_target.starts_with(&canonical_rule);
-    }
-    false
-}
-
-fn path_candidates(path: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
+fn path_candidates(
+    path: &Path,
+    workdir: Option<&Path>,
+    resolve: &mut PathResolver<'_>,
+) -> Vec<(bool, String)> {
     let base = workdir.map(absolutize);
     let absolute = match &base {
         Some(base) => base.join(path),
@@ -325,42 +456,42 @@ fn path_candidates(path: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
     };
     let lexical = normalize(&absolute);
     let mut candidates = Vec::with_capacity(4);
+    let mut push = |path: &Path| {
+        let candidate = (path.is_absolute(), path.to_string_lossy());
+        if !candidates
+            .iter()
+            .any(|(absolute, text)| *absolute == candidate.0 && text == candidate.1.as_ref())
+        {
+            candidates.push((candidate.0, candidate.1.into_owned()));
+        }
+    };
     if let Some(base) = &base {
         if let Ok(relative) = lexical.strip_prefix(normalize(base)) {
-            candidates.push(relative.to_path_buf());
+            push(relative);
         }
     } else if path.is_relative() {
-        candidates.push(normalize(path));
+        push(&normalize(path));
     }
-    candidates.push(lexical);
+    push(&lexical);
     // Resolve the original spelling: a parent component after a symlink
     // can reach a different directory than lexical normalization does.
-    if let Ok(canonical) = resolve_path(&absolute) {
+    if let Some(canonical) = resolve(&absolute) {
         let canonical_base = match base {
-            Some(base) => resolve_path(&base).ok(),
+            Some(base) => resolve(&base),
             None if path.is_relative() => std::env::current_dir().ok(),
             None => None,
         };
-        if let Some(relative) =
-            canonical_base.and_then(|base| canonical.strip_prefix(base).ok().map(Path::to_path_buf))
+        if let Some(base) = canonical_base
+            && let Ok(relative) = canonical.strip_prefix(base)
         {
-            candidates.push(relative);
+            push(relative);
         }
-        candidates.push(canonical);
+        push(&canonical);
     }
     candidates
 }
 
-fn bash_glob_matches(glob: &str, command: &str) -> bool {
-    // The final space-star means zero or more arguments at a shell word boundary.
-    if let Some(prefix) = glob.strip_suffix(" *") {
-        glob_match(prefix, command)
-            || glob_match(glob, command)
-            || glob_match(&format!("{prefix}\t*"), command)
-    } else {
-        glob_match(glob, command)
-    }
-}
+mod snapshot;
 
 const MAX_SHELL_PARSE_DEPTH: usize = 32;
 
@@ -938,13 +1069,45 @@ pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
     format!("{name}({pattern})")
 }
 
+#[derive(Clone, Debug, Default)]
+struct RuleTier(HashMap<Action, Vec<ParsedRule>>);
+
+impl RuleTier {
+    fn compile(selectors: &[String]) -> Result<Self, PermissionRuleError> {
+        let mut tier = Self::default();
+        for selector in selectors {
+            let rule = ParsedRule::parse(selector)?;
+            tier.0.entry(rule.action.clone()).or_default().push(rule);
+        }
+        Ok(tier)
+    }
+
+    fn for_action(&self, action: &Action) -> &[ParsedRule] {
+        self.0.get(action).map_or(&[], Vec::as_slice)
+    }
+
+    fn matches(&self, subjects: &[Subject]) -> bool {
+        subjects.iter().any(|subject| {
+            let aliased = match &subject.action {
+                Action::Grep => self.for_action(&Action::Read),
+                action if action.as_str() == "write" => self.for_action(&Action::Edit),
+                _ => &[],
+            };
+            self.for_action(&subject.action)
+                .iter()
+                .chain(aliased)
+                .any(|rule| rule.matches_target(&subject.target))
+        })
+    }
+}
+
 /// Compiled policy for one project or the user default scope.
 #[derive(Clone, Debug)]
 pub struct PermissionPolicy {
     pub(super) spec: PermissionRuleSpec,
-    deny: Vec<ParsedRule>,
-    ask: Vec<ParsedRule>,
-    allow: Vec<ParsedRule>,
+    deny: RuleTier,
+    ask: RuleTier,
+    allow: RuleTier,
     pub(super) additional_directories: Vec<PathBuf>,
 }
 
@@ -954,15 +1117,6 @@ impl PermissionPolicy {
     /// # Errors
     /// Returns the first invalid rule or additional directory.
     pub fn compile(spec: PermissionRuleSpec) -> Result<Self, PermissionRuleError> {
-        let compile = |rules: &[String]| {
-            rules
-                .iter()
-                .map(|rule| ParsedRule::parse(rule))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let deny = compile(&spec.deny)?;
-        let ask = compile(&spec.ask)?;
-        let allow = compile(&spec.allow)?;
         let additional_directories = spec
             .additional_directories
             .iter()
@@ -980,6 +1134,16 @@ impl PermissionPolicy {
                     .map_err(|error| PermissionRuleError::Directory(path.clone(), error))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Self::compile_with_directories(spec, additional_directories)
+    }
+
+    fn compile_with_directories(
+        spec: PermissionRuleSpec,
+        additional_directories: Vec<PathBuf>,
+    ) -> Result<Self, PermissionRuleError> {
+        let deny = RuleTier::compile(&spec.deny)?;
+        let ask = RuleTier::compile(&spec.ask)?;
+        let allow = RuleTier::compile(&spec.allow)?;
         Ok(Self {
             spec,
             deny,
@@ -1000,14 +1164,12 @@ impl PermissionPolicy {
             return Some(Mode::Allow);
         }
         // Compare every spelling at each tier before considering mode fallback.
-        let matches =
-            |rule: &ParsedRule| subjects.iter().any(|subject| rule.matches_subject(subject));
         if !(model == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && self.deny.iter().any(matches)
+            && self.deny.matches(subjects)
         {
             return Some(Mode::Deny);
         }
-        if self.ask.iter().any(matches) {
+        if self.ask.matches(subjects) {
             return Some(model.resolve_ask());
         }
         let mut compound_commands = subjects.iter().filter_map(|subject| match &subject.target {
@@ -1016,12 +1178,23 @@ impl PermissionPolicy {
         });
         let allowed = match compound_commands.next() {
             Some(shell) => {
-                shell.allowed_by(&self.allow)
-                    && compound_commands.all(|shell| shell.allowed_by(&self.allow))
+                let rules = self.allow.for_action(&Action::Bash);
+                shell.allowed_by(rules) && compound_commands.all(|shell| shell.allowed_by(rules))
             }
-            None => self.allow.iter().any(matches),
+            None => self.allow.matches(subjects),
         };
         allowed.then_some(Mode::Allow)
+    }
+
+    fn live_decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {
+        if subjects
+            .iter()
+            .any(|subject| matches!(subject.target, Target::Directory { .. }))
+            && let Some(policy) = snapshot::refresh_selectors(self, &mut canonical_path)
+        {
+            return policy.decision(model, subjects);
+        }
+        self.decision(model, subjects)
     }
 
     pub(super) fn resource_rule(
@@ -1031,7 +1204,7 @@ impl PermissionPolicy {
         resource: &Resource,
         workdir: Option<&Path>,
     ) -> Option<Mode> {
-        self.decision(model, &[Subject::new(action.clone(), resource, workdir)])
+        self.live_decision(model, &[Subject::new(action.clone(), resource, workdir)])
     }
 
     pub(super) fn resource_fallback(
@@ -1045,8 +1218,10 @@ impl PermissionPolicy {
             && let path = Path::new(grant_directory(target))
             && clean_absolute(path)
             && resolve_path(path).is_ok_and(|resolved| {
-                self.additional_directories
+                self.spec
+                    .additional_directories
                     .iter()
+                    .filter_map(|dir| canonical_path(dir))
                     .any(|dir| resolved.starts_with(dir))
             })
         {
@@ -1088,7 +1263,7 @@ impl PermissionPolicy {
         workdir: Option<&Path>,
     ) -> InvocationDecision {
         let (action, resource) = invocation.permission();
-        let matched = self.decision(model, &invocation_subjects(invocation, workdir));
+        let matched = self.live_decision(model, &invocation_subjects(invocation, workdir));
         let mode = matched.unwrap_or_else(|| {
             if action == Action::Tool {
                 model.fallback(
@@ -1119,7 +1294,7 @@ impl PermissionPolicy {
         if let Some(invocation) = invocation {
             subjects.extend(invocation_subjects(invocation, workdir));
         }
-        self.decision(model, &subjects).unwrap_or_else(|| {
+        self.live_decision(model, &subjects).unwrap_or_else(|| {
             if let Some(invocation) = invocation
                 && matches!(action, Action::Custom(_))
                 && invocation.fallback == Mode::Allow
@@ -1202,16 +1377,27 @@ impl super::PermissionPlane {
 }
 
 fn invocation_subjects(invocation: &Invocation, workdir: Option<&Path>) -> Vec<Subject> {
+    let mut paths = HashMap::new();
+    resolved_invocation_subjects(invocation, workdir, &mut |path| {
+        resolve_once(&mut paths, path, &canonical_path)
+    })
+}
+
+fn resolved_invocation_subjects(
+    invocation: &Invocation,
+    workdir: Option<&Path>,
+    resolve: &mut PathResolver<'_>,
+) -> Vec<Subject> {
     let mut subjects: Vec<_> = invocation
         .subjects
         .iter()
         .map(|subject| {
             let (action, resource) = subject.permission();
-            Subject::new(action, &resource, workdir)
+            Subject::resolve(action, &resource, workdir, resolve)
         })
         .collect();
     if let Some((action, resource)) = &invocation.resource {
-        subjects.push(Subject::new(action.clone(), resource, workdir));
+        subjects.push(Subject::resolve(action.clone(), resource, workdir, resolve));
     } else if invocation.primary.target == super::PermissionTarget::Tool
         && let Some(action) = invocation.operation()
     {

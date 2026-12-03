@@ -289,6 +289,7 @@ impl ProviderControl for ProviderManager {
         Box::pin(async move {
             let _guard = self.lock.lock().await;
             crate::auth::save_token(&provider_id, &key).map_err(failure)?;
+            self.engine.invalidate_catalog_inputs();
             self.rebuild(&provider_id, DiscoverMode::IfUncached).await
         })
     }
@@ -297,6 +298,9 @@ impl ProviderControl for ProviderManager {
         Box::pin(async move {
             let _guard = self.lock.lock().await;
             let removed = crate::auth::remove_token(&provider_id).map_err(failure)?;
+            if removed {
+                self.engine.invalidate_catalog_inputs();
+            }
             let change = self.rebuild(&provider_id, DiscoverMode::Never).await?;
             Ok((removed, change))
         })
@@ -308,7 +312,7 @@ impl ProviderControl for ProviderManager {
     ) -> ProviderControlFuture<'_, ProviderChange> {
         Box::pin(async move {
             let _guard = self.lock.lock().await;
-            persist_provider_upsert(
+            let persisted = persist_provider_upsert(
                 &config::active_config_path(),
                 &request.id,
                 &request.kind,
@@ -320,8 +324,10 @@ impl ProviderControl for ProviderManager {
                 None,
                 &self.kinds,
             )
-            .await
-            .map_err(edit_error)?;
+            .await;
+            // The declaration is written before the credential update, which may fail.
+            self.engine.invalidate_catalog_inputs();
+            persisted.map_err(edit_error)?;
             self.rebuild(&request.id, DiscoverMode::ProviderUpsert)
                 .await
         })
@@ -355,6 +361,7 @@ impl ProviderControl for ProviderManager {
                 },
             )
             .map_err(edit_error)?;
+            self.engine.invalidate_catalog_inputs();
             self.rebuild(&provider_id, DiscoverMode::Never).await
         })
     }
@@ -375,6 +382,7 @@ impl ProviderControl for ProviderManager {
                     format!("no config entry for model {model_id} on provider {provider_id}"),
                 ));
             }
+            self.engine.invalidate_catalog_inputs();
             self.rebuild(&provider_id, DiscoverMode::Never).await
         })
     }

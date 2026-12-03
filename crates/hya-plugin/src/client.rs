@@ -31,6 +31,7 @@ use crate::messages::{
 use crate::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
+use hya_child_io::rpc::{PendingReplies, RequestAdmission, scope_reverse_rpc};
 use hya_proto::{SessionId, ToolCallId};
 
 /// Default timeout for ordinary host→plugin requests (30s).
@@ -41,8 +42,7 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
-type PendingEntries = HashMap<u64, oneshot::Sender<Result<Value, PluginError>>>;
-type Pending = Arc<StdMutex<PendingEntries>>;
+type Pending = Arc<PendingReplies<Result<Value, PluginError>>>;
 type Writer = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 type Capabilities = Arc<StdMutex<HashMap<String, RegisteredCapability>>>;
 
@@ -89,35 +89,6 @@ fn lock_capabilities(
     }
 }
 
-struct PendingRegistration {
-    pending: Pending,
-    id: u64,
-}
-
-impl PendingRegistration {
-    fn insert(
-        pending: Pending,
-        id: u64,
-        sender: oneshot::Sender<Result<Value, PluginError>>,
-    ) -> Self {
-        lock_pending(&pending).insert(id, sender);
-        Self { pending, id }
-    }
-}
-
-impl Drop for PendingRegistration {
-    fn drop(&mut self) {
-        lock_pending(&self.pending).remove(&self.id);
-    }
-}
-
-fn lock_pending(pending: &Pending) -> std::sync::MutexGuard<'_, PendingEntries> {
-    match pending.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 /// Cloneable JSON-RPC client bound to one plugin's stdin/stdout.
 ///
 /// Multiplexes concurrent calls by request id, with optional timeouts and a
@@ -131,6 +102,7 @@ struct ClientInner {
     writer: Writer,
     next_id: AtomicU64,
     pending: Pending,
+    admission: RequestAdmission,
     capabilities: Capabilities,
     closed: Arc<std::sync::atomic::AtomicBool>,
     closed_token: CancellationToken,
@@ -382,7 +354,7 @@ impl PluginClient {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(PendingReplies::default());
         let capabilities: Capabilities = Arc::new(StdMutex::new(HashMap::new()));
         let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -401,6 +373,7 @@ impl PluginClient {
                 writer,
                 next_id: AtomicU64::new(1),
                 pending,
+                admission: RequestAdmission::default(),
                 capabilities,
                 closed,
                 closed_token,
@@ -557,7 +530,7 @@ impl PluginClient {
     /// # Errors
     /// `Json` on serialize failure, `Io` on write failure, `Timeout` if no reply
     /// arrives in `timeout`, `Closed` if the channel ends, or `Rpc` on a plugin
-    /// error reply.
+    /// error reply. `Overloaded` means all ordinary request slots are occupied.
     pub async fn call(
         &self,
         method: &str,
@@ -567,10 +540,19 @@ impl PluginClient {
         if self.is_closed() {
             return Err(PluginError::Closed);
         }
+        let _admission = self
+            .inner
+            .admission
+            .try_acquire(method)
+            .map_err(|_| PluginError::Overloaded)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let request = JsonRpcRequest::new(id, method, params);
         let (tx, rx) = oneshot::channel();
-        let _pending_registration = PendingRegistration::insert(self.inner.pending.clone(), id, tx);
+        let _pending = self
+            .inner
+            .pending
+            .register(id, tx)
+            .ok_or(PluginError::Closed)?;
         let operation = async {
             if let Err(error) = self.write_frame(&request).await {
                 self.mark_closed(error.clone());
@@ -797,7 +779,7 @@ impl PluginClient {
             return;
         }
         self.inner.closed_token.cancel();
-        close_pending(&self.inner.pending, error);
+        self.inner.pending.close(Err(error));
     }
 
     async fn initialize_with_params<T: Serialize>(
@@ -873,7 +855,7 @@ where
             }
             match Frame::parse(line) {
                 Ok(Frame::Response(resp)) => {
-                    if let Some(tx) = lock_pending(&pending).remove(&resp.id) {
+                    if let Some(tx) = pending.take(resp.id) {
                         let result = match (resp.result, resp.error) {
                             (Some(value), _) => Ok(value),
                             (None, Some(err)) => Err(PluginError::Rpc {
@@ -966,7 +948,7 @@ async fn dispatch_host_capability(
             message: "plugin connection closed".to_string(),
             data: None,
         }),
-        result = entry.handler.handle(&params.method, params.params) => result,
+        result = scope_reverse_rpc(entry.handler.handle(&params.method, params.params)) => result,
     };
     match result {
         Ok(value) => JsonRpcResponse::ok(request.id, value),
@@ -1024,13 +1006,6 @@ fn append_stderr_tail(tail: &StderrTail, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
 }
 
-fn close_pending(pending: &Pending, error: PluginError) {
-    let mut map = lock_pending(pending);
-    for (_, tx) in map.drain() {
-        let _ = tx.send(Err(error.clone()));
-    }
-}
-
 async fn close_transport(
     closed: &std::sync::atomic::AtomicBool,
     closed_token: &CancellationToken,
@@ -1039,7 +1014,7 @@ async fn close_transport(
 ) {
     if !closed.swap(true, Ordering::SeqCst) {
         closed_token.cancel();
-        close_pending(pending, error);
+        pending.close(Err(error));
     }
 }
 
@@ -1050,7 +1025,7 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
-    use super::{PluginClient, lock_pending};
+    use super::PluginClient;
 
     struct PendingReader(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -1277,28 +1252,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_inflight_call_removes_pending_entry() {
-        let (_server_to_client, client_reader) = duplex(1024);
-        let (client_writer, server_reader) = duplex(1024);
-        let client = PluginClient::new(client_reader, client_writer);
-        let call_client = client.clone();
-        let call_task = tokio::spawn(async move {
-            call_client
-                .call("test/method", json!({}), std::time::Duration::from_secs(60))
-                .await
-        });
+    async fn saturated_client_admits_controls_and_validated_reverse_rpc() {
+        use crate::messages::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
+        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use serde_json::Value;
+        use std::sync::Arc;
+        use std::time::Duration;
 
-        let mut lines = BufReader::new(server_reader).lines();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(request["jsonrpc"], "2.0");
-        assert_eq!(request["method"], "test/method");
-        assert!(request["id"].is_u64());
-        assert_eq!(lock_pending(&client.inner.pending).len(), 1);
+        struct NestedCall(PluginClient);
 
-        call_task.abort();
-        let _ = call_task.await;
-        assert!(lock_pending(&client.inner.pending).is_empty());
+        #[async_trait::async_trait]
+        impl super::HostCapabilityHandler for NestedCall {
+            async fn handle(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<Value, crate::protocol::JsonRpcError> {
+                self.0
+                    .call("nested", json!({}), Duration::from_secs(2))
+                    .await
+                    .map_err(|error| crate::protocol::JsonRpcError {
+                        code: crate::protocol::codes::INTERNAL_ERROR,
+                        message: error.to_string(),
+                        data: None,
+                    })
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut server_writer, client_reader) = duplex(4096);
+            let (client_writer, server_reader) = duplex(4096);
+            let client = PluginClient::new(client_reader, client_writer);
+            let mut lines = BufReader::new(server_reader).lines();
+
+            let session = hya_proto::SessionId::new();
+            let call = hya_proto::ToolCallId::new();
+            let outer = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client.call_tool_with_capability(
+                        "outer", session, call, json!({}), Arc::new(NestedCall(client.clone()))
+                    ).await
+                }
+            });
+            let outer_request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let mut ordinary = Vec::new();
+            for _ in 1..REQUEST_CAPACITY {
+                ordinary.push(tokio::spawn({
+                    let client = client.clone();
+                    async move { client.call("regular", json!({}), Duration::from_secs(60)).await }
+                }));
+                let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], "regular");
+            }
+            assert_eq!(client.inner.pending.pending_count(), REQUEST_CAPACITY);
+            assert!(matches!(
+                client.call("excess", json!({}), Duration::from_secs(60)).await,
+                Err(PluginError::Overloaded)
+            ));
+
+            for method in [METHOD_INITIALIZE, METHOD_SHUTDOWN] {
+                let control = client.call(method, json!({}), Duration::from_secs(2));
+                let peer = async {
+                    let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(req["method"], method);
+                    let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":true});
+                    server_writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                };
+                assert_eq!(tokio::join!(control, peer).0.unwrap(), json!(true));
+            }
+
+            let reverse_request = json!({
+                "jsonrpc":"2.0", "id":9000, "method":"host/capability",
+                "params":{
+                    "capability":outer_request["params"]["host_capability"],"session":session,
+                    "call":call,"method":"tools.call","params":{}
+                }
+            });
+            server_writer.write_all(format!("{reverse_request}\n").as_bytes()).await.unwrap();
+            let nested: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(nested["method"], "nested");
+            let reply = json!({"jsonrpc":"2.0","id":nested["id"],"result":42});
+            server_writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            let host_reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(host_reply["id"], 9000);
+            assert_eq!(host_reply["result"], 42);
+            assert_eq!(client.inner.pending.pending_count(), REQUEST_CAPACITY);
+
+            for task in ordinary {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(client.inner.pending.pending_count(), 1);
+            let reply = json!({"jsonrpc":"2.0","id":outer_request["id"],"result":{"ok":true,"output":null}});
+            server_writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            assert!(outer.await.unwrap().unwrap().ok);
+            assert_eq!(client.inner.pending.pending_count(), 0);
+
+            let call = client.call("reused slot", json!({}), Duration::from_millis(1));
+            assert!(matches!(call.await, Err(PluginError::Timeout { .. })));
+            assert_eq!(client.inner.pending.pending_count(), 0);
+            assert!(client.inner.admission.try_acquire("regular").unwrap().is_some());
+        }).await.unwrap();
     }
 
     #[tokio::test]
