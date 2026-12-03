@@ -4243,6 +4243,9 @@ impl serde::Serialize for OAuthRegistration {
         if !self.http_origins.is_empty() {
             len += 1;
         }
+        if self.loopback_only {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OAuthRegistration", len)?;
         if !self.oauth_type.is_empty() {
             struct_ser.serialize_field("oauthType", &self.oauth_type)?;
@@ -4263,6 +4266,9 @@ impl serde::Serialize for OAuthRegistration {
         }
         if !self.http_origins.is_empty() {
             struct_ser.serialize_field("httpOrigins", &self.http_origins)?;
+        }
+        if self.loopback_only {
+            struct_ser.serialize_field("loopbackOnly", &self.loopback_only)?;
         }
         struct_ser.end()
     }
@@ -4286,6 +4292,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             "protocolHandle",
             "http_origins",
             "httpOrigins",
+            "loopback_only",
+            "loopbackOnly",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4296,6 +4304,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             SupportsLoopback,
             ProtocolHandle,
             HttpOrigins,
+            LoopbackOnly,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4324,6 +4333,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             "supportsLoopback" | "supports_loopback" => Ok(GeneratedField::SupportsLoopback),
                             "protocolHandle" | "protocol_handle" => Ok(GeneratedField::ProtocolHandle),
                             "httpOrigins" | "http_origins" => Ok(GeneratedField::HttpOrigins),
+                            "loopbackOnly" | "loopback_only" => Ok(GeneratedField::LoopbackOnly),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4349,6 +4359,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                 let mut supports_loopback__ = None;
                 let mut protocol_handle__ = None;
                 let mut http_origins__ = None;
+                let mut loopback_only__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::OauthType => {
@@ -4389,6 +4400,12 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             }
                             http_origins__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::LoopbackOnly => {
+                            if loopback_only__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("loopbackOnly"));
+                            }
+                            loopback_only__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4401,6 +4418,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                     supports_loopback: supports_loopback__.unwrap_or_default(),
                     protocol_handle: protocol_handle__.unwrap_or_default(),
                     http_origins: http_origins__.unwrap_or_default(),
+                    loopback_only: loopback_only__.unwrap_or_default(),
                 })
             }
         }

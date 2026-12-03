@@ -403,6 +403,10 @@ pub struct OAuthRegistration {
     pub protocol_handle: u64,
     #[prost(string, repeated, tag = "6")]
     pub http_origins: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Revision 2: every login uses the loopback callback, with or without the
+    /// user's `--loopback`; the flow has no device-code login.
+    #[prost(bool, tag = "7")]
+    pub loopback_only: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OAuthPrompt {

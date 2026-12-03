@@ -321,6 +321,9 @@ message OAuthRegistration {
   bool supports_loopback = 4;
   uint64 protocol_handle = 5;
   repeated string http_origins = 6;
+  // Revision 2: every login uses the loopback callback, with or without the
+  // user's `--loopback`; the flow has no device-code login.
+  bool loopback_only = 7;
 }
 
 enum OAuthOperation {
