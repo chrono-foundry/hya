@@ -103,25 +103,26 @@ impl<M: WireMessage, A> Packet<M, A> {
 impl<A> Encoded<A> {
     /// Decode only the message. Unknown protojson keys are ignored.
     pub fn decode<M: WireMessage>(self, encoding: u32) -> Result<Packet<M, A>, CallError> {
-        let message = match encoding {
-            ffi::ENCODING_PROTOBUF => {
-                M::decode(self.message.as_slice()).map_err(|err| err.to_string())
-            }
-            ffi::ENCODING_PROTOJSON => {
-                serde_json::from_slice(&self.message).map_err(|err| err.to_string())
-            }
-            _ => return Err(ffi::STATUS_INVALID_ARGUMENT.into()),
-        }
-        .map_err(|message| CallError {
-            code: ffi::STATUS_INVALID_ARGUMENT,
-            message,
-            detail: Vec::new(),
-        })?;
+        let message = decode_message(&self.message, encoding)?;
         Ok(Packet {
             message,
             attachments: self.attachments,
         })
     }
+}
+
+/// Decode a message directly from borrowed bytes, such as a conduit slab.
+pub fn decode_message<M: WireMessage>(bytes: &[u8], encoding: u32) -> Result<M, CallError> {
+    match encoding {
+        ffi::ENCODING_PROTOBUF => M::decode(bytes).map_err(|err| err.to_string()),
+        ffi::ENCODING_PROTOJSON => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
+        _ => return Err(ffi::STATUS_INVALID_ARGUMENT.into()),
+    }
+    .map_err(|message| CallError {
+        code: ffi::STATUS_INVALID_ARGUMENT,
+        message,
+        detail: Vec::new(),
+    })
 }
 
 /// A frame batch and its charge against the existing C transport's credit counter.

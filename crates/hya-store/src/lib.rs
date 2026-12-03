@@ -39,7 +39,12 @@ use hya_proto::{
     SessionId, now_millis,
 };
 use projection_cache::ProjectionCache;
+mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
+pub use stateful_reducer::{
+    ReducerBatch, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle, StatefulReducer,
+    replace_tool_outputs,
+};
 
 use connect::MemoryFallbackInfo;
 pub(crate) use connect::run_on_detached_thread;
@@ -659,6 +664,35 @@ impl SessionStore {
         Ok((deleted, sessions))
     }
 
+    /// Install the bundle-owned reducers for this store and invalidate stale folds.
+    pub fn set_stateful_reducers(
+        &self,
+        reducers: Vec<Arc<dyn StatefulReducer>>,
+    ) -> Result<(), StoreError> {
+        self.projections.set_stateful_reducers(reducers)
+    }
+
+    /// Fold a historical prefix independently of the live cache.
+    pub async fn read_projection_at(
+        &self,
+        session: SessionId,
+        through_seq: EventSeq,
+    ) -> Result<Arc<Projection>, StoreError> {
+        let events = self.replay(session).await?;
+        let registry = self.projections.stateful();
+        let reducers = self.projections.reducers();
+        projection_cache::historical_view(session, through_seq, &events, &registry, &reducers)
+    }
+
+    /// Shared session fold with transcript overrides applied, before rendering
+    /// bundle JSON views. Use this for model requests and metadata-only reads.
+    pub async fn read_projection_core(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, StoreError> {
+        Ok(self.cached_base(session).await?.projection)
+    }
+
     /// Fold the session event log into a [`Projection`] via the shared reducer.
     ///
     /// Served from the projection cache: only events after the cached fold are
@@ -694,7 +728,7 @@ impl SessionStore {
     /// Advance the cached fold of `session` before a writer transaction folds
     /// it, so the transaction reads only the tail.
     pub async fn warm_projection(&self, session: SessionId) -> Result<(), StoreError> {
-        self.cached_projection(session).await.map(drop)
+        self.read_projection_core(session).await.map(drop)
     }
 
     /// Fold one Session log inside an existing writer transaction, seeing
@@ -773,21 +807,15 @@ impl SessionStore {
         base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
         let (reducers, epoch) = self.projections.reducer_generation();
-        let signature = reducers.signature();
+        let registry = self.projections.stateful();
+        let signature = registry.signature(reducers.signature());
         let base = match base_override {
             Some((base, generation)) if generation == epoch => Some(base),
             _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => {
                     hya_proto::bench::phase::count(hya_proto::bench::phase::CACHE_MISS, 1);
-                    projection_cache::load_snapshot(conn, session, &signature)
-                        .await?
-                        .map(|projection| projection_cache::Base {
-                            persisted_seq: projection.last_seq,
-                            unpersisted: 0,
-                            projection: Arc::new(projection),
-                            bytes: None,
-                        })
+                    projection_cache::load_base(conn, session, &signature, &registry).await?
                 }
             },
         };
@@ -795,9 +823,17 @@ impl SessionStore {
             .as_ref()
             .map_or((0, 0), |base| (base.persisted_seq, base.unpersisted));
         let bytes = base.as_ref().and_then(|base| base.bytes);
-        let prepared =
-            projection_cache::fold(conn, session, base.map(|base| base.projection), reducers)
-                .await?;
+        let (base_projection, sidecar) =
+            base.map_or((None, None), |base| (Some(base.projection), base.sidecar));
+        let prepared = projection_cache::fold_with_states(
+            conn,
+            session,
+            base_projection,
+            reducers,
+            sidecar,
+            Some((registry, epoch)),
+        )
+        .await?;
         Ok((prepared.with_base_bytes(bytes), persisted_seq, unpersisted))
     }
 
@@ -904,13 +940,18 @@ impl SessionStore {
                     .await
             })
             .await?;
-        Ok(queue.finish_fold(session, snapshot, prepared, p, u))
+        queue.finish_fold(session, snapshot, prepared, p, u)
     }
 
     /// Fold through the cache: cached base (in-process, else the durable
     /// snapshot) plus the events after it; persist a durable snapshot once
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
+        self.projections
+            .render(session, &self.cached_base(session).await?)
+    }
+
+    async fn cached_base(&self, session: SessionId) -> Result<projection_cache::Base, StoreError> {
         let _ = PROJECTION_READS.try_with(|reads| reads.set(reads.get() + 1));
         let read_t = hya_proto::bench::phase::start();
         let projection = self.cached_projection_inner(session).await;
@@ -921,7 +962,7 @@ impl SessionStore {
     async fn cached_projection_inner(
         &self,
         session: SessionId,
-    ) -> Result<Arc<Projection>, StoreError> {
+    ) -> Result<projection_cache::Base, StoreError> {
         loop {
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
@@ -935,11 +976,11 @@ impl SessionStore {
         &self,
         session: SessionId,
         reducers_epoch: u64,
-    ) -> Result<Arc<Projection>, StoreError> {
+    ) -> Result<projection_cache::Base, StoreError> {
         if let Some(projection) = self
             .write_queue
             .as_ref()
-            .and_then(|queue| queue.cached_projection(session))
+            .and_then(|queue| queue.cached_base(session))
         {
             return Ok(projection);
         }
@@ -958,8 +999,8 @@ impl SessionStore {
                     std::iter::empty(),
                     None,
                     || true,
-                );
-                (folded.projection, p, u, true)
+                )?;
+                (folded.into_base(p, u), p, u, true)
             }
             Some(queue) => {
                 let outcome = match self.fold_once_with_queue(queue, session, None, None).await {
@@ -969,14 +1010,15 @@ impl SessionStore {
                         persisted_seq,
                         unpersisted,
                     }) => {
-                        let first_projection = Arc::clone(&folded.projection);
+                        let first = folded.into_base(persisted_seq, unpersisted);
                         match self
                             .fold_once_with_queue(
                                 queue,
                                 session,
                                 Some((
                                     projection_cache::Base {
-                                        projection: folded.projection,
+                                        projection: Arc::clone(&first.projection),
+                                        sidecar: first.sidecar.clone(),
                                         persisted_seq,
                                         unpersisted,
                                         bytes: None,
@@ -989,13 +1031,13 @@ impl SessionStore {
                         {
                             Ok(outcome) => outcome,
                             Err(error) if error.is_storage_fault() => {
-                                return Ok(first_projection);
+                                return Ok(first);
                             }
                             Err(error) => return Err(error),
                         }
                     }
                     Err(error) if error.is_storage_fault() => {
-                        if let Some(projection) = queue.degraded_cached_projection(session) {
+                        if let Some(projection) = queue.degraded_cached_base(session) {
                             return Ok(projection);
                         }
                         return Err(error);
@@ -1009,18 +1051,18 @@ impl SessionStore {
                         unpersisted,
                         allow_snapshot,
                     } => (
-                        folded.projection,
+                        folded.into_base(persisted_seq, unpersisted),
                         persisted_seq,
                         unpersisted,
                         allow_snapshot,
                     ),
                     write_queue::FoldOutcome::Uncached { folded, .. } => {
-                        (folded.projection, 0, 0, false)
+                        (folded.into_base(0, 0), 0, 0, false)
                     }
                 }
             }
         };
-        let last_seq = projection.last_seq;
+        let last_seq = projection.projection.last_seq;
         let can_snapshot = allow_snapshot
             && INTERACTIVE_READ.try_with(|()| ()).is_err()
             && !self.read_only
@@ -1048,14 +1090,17 @@ impl SessionStore {
                 self.run_bounded(
                     "persist_snapshot",
                     true,
-                    queue.request_snapshot(session, &projection, reducers_epoch),
+                    queue.request_snapshot(session, &projection.projection, reducers_epoch),
                 )
                 .await
             } else {
                 async {
                     let reducers = self.projections.reducers();
                     if self.projections.reducers_epoch() == reducers_epoch {
-                        let payload = projection.encode_snapshot_with(&reducers.signature())?;
+                        let payload = self
+                            .projections
+                            .render(session, &projection)?
+                            .encode_snapshot_with(&self.projections.signature(&reducers))?;
                         let mut conn = self.writer_pool.acquire().await?;
                         if projection_cache::persist_snapshot(
                             &mut conn, session, last_seq, &payload,
@@ -1617,13 +1662,25 @@ pub(crate) async fn replay_projection(
     tx: &mut StoreTransaction<'_>,
     session: SessionId,
 ) -> Result<Arc<Projection>, StoreError> {
-    let reducers = cache.reducers();
-    let signature = reducers.signature();
-    let base = projection_cache::transaction_base(cache, tx, session, &signature).await?;
-    let folded = projection_cache::fold(tx, session, base, reducers)
-        .await?
-        .finish();
-    Ok(folded.projection)
+    let (reducers, epoch) = cache.reducer_generation();
+    let registry = cache.stateful();
+    let signature = registry.signature(reducers.signature());
+    let base = match cache.get(session) {
+        Some(base) => Some(base),
+        None => projection_cache::load_base(tx, session, &signature, &registry).await?,
+    };
+    let (projection, sidecar) =
+        base.map_or((None, None), |base| (Some(base.projection), base.sidecar));
+    projection_cache::fold_with_states(
+        tx,
+        session,
+        projection,
+        reducers,
+        sidecar,
+        Some((registry, epoch)),
+    )
+    .await?
+    .finish_isolated(session)
 }
 
 /// Decode `list_sessions`-shaped rows (`session_id`, `started`, `updated`,

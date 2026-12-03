@@ -95,6 +95,11 @@ message HookInterest {
   repeated string tools = 3;
   repeated string agents = 4;
   repeated string event_kinds = 5;
+  string hook_point_id = 6;
+  string observe_conduit = 7;
+  ChatHistory chat_history = 8;
+  FieldMask chat_fields = 9;
+  string tool_matcher = 10;
 }
 
 // Declared points are fully qualified bundle-owned names. Permission identity is 32 bytes when present.
@@ -103,6 +108,71 @@ message HookRegistration {
   repeated string declared_points = 2;
   optional bytes permission_identity = 3;
   optional uint64 health_service_handle = 4;
+}
+
+enum ChatHistory {
+  CHAT_HISTORY_PARAMS_ONLY = 0;
+  CHAT_HISTORY_LAST_MESSAGE = 1;
+  CHAT_HISTORY_FULL_HISTORY = 2;
+}
+
+message ToolBeforeInput {
+  string message_id = 1;
+  ToolInvocation call = 2;
+}
+
+message ToolBeforeOutcome {
+  oneof decision {
+    AttachmentRef arguments = 1;
+    string veto = 2;
+    TurnGrant grant = 3;
+  }
+}
+
+message TurnGrant {
+  optional bytes directory = 1;
+}
+
+message CompactionInput {
+  string trigger = 1;
+  uint64 messages_token_estimate = 2;
+}
+
+message CompactionOutcome {
+  oneof decision {
+    string replacement_instructions = 1;
+    string skip_reason = 2;
+  }
+}
+
+message TextCompleteInput {
+  string message_id = 1;
+  string part_id = 2;
+  string text = 3;
+}
+
+message ModelFallbackInput {
+  string root_session = 1;
+  optional string agent = 2;
+  string message_id = 3;
+  ModelRef model = 4;
+  string error_class = 5;
+  string error_message = 6;
+  uint32 attempt = 7;
+  repeated ModelRef tried = 8;
+}
+
+message PermissionApproveInput {
+  string root_session = 1;
+  optional string agent = 2;
+  string mode = 3;
+  PermissionAskInput permission = 4;
+}
+
+enum DecisionScope {
+  DECISION_SCOPE_CALL = 0;
+  DECISION_SCOPE_TURN = 1;
+  DECISION_SCOPE_SESSION = 2;
 }
 
 message ToolAfterInput {
@@ -208,10 +278,16 @@ message InterceptRequest {
     HeadlessInput headless = 13;
     Empty session_restore = 14;
     Empty runtime_restored = 15;
+    ToolBeforeInput tool_before = 16;
+    CompactionInput compaction_before = 17;
+    TextCompleteInput text_complete = 18;
+    ModelFallbackInput model_fallback = 19;
+    PermissionApproveInput permission_approve = 20;
   }
 }
 
 message InterceptResponse {
+  DecisionScope decision_scope = 16;
   oneof outcome {
     ToolResult tool_after = 1;
     VisibilityOutcome visibility = 2;
@@ -223,6 +299,11 @@ message InterceptResponse {
     bool held_work = 8;
     string pending_line = 9;
     string restore_text = 10;
+    ToolBeforeOutcome tool_before = 11;
+    CompactionOutcome compaction_before = 12;
+    string text_complete = 13;
+    ModelRef model_fallback = 14;
+    PermissionOutcome permission_approve = 15;
   }
 }
 
@@ -433,6 +514,8 @@ message InitRequest {
   uint64 handle = 1;
   string session = 2;
   uint64 watermark = 3;
+  // Restore this JSON snapshot, or create an empty generation when absent.
+  AttachmentRef snapshot = 4;
 }
 
 message InitResponse {
@@ -449,6 +532,8 @@ message ApplyRequest {
 message ApplyResponse {
   StateHandle state = 1;
   repeated ToolOutputOverride tool_output_overrides = 2;
+  // True when Read returns different JSON from the base generation.
+  bool dirty = 3;
 }
 
 message ReducerReadRequest {
@@ -464,6 +549,7 @@ message ReducerReadResponse {
 message ReleaseRequest {
   uint64 handle = 1;
   uint64 state_id = 2;
+  repeated uint64 state_ids = 3;
 }
 
 enum ToolResultPolicy {
@@ -479,6 +565,8 @@ message ToolRegistration {
   ToolResultPolicy result_policy = 2;
   bool ends_turn = 3;
   NoticesPolicy notices = 4;
+  bool conduit_completions = 5;
+  uint32 bundle_parallelism = 6;
 }
 
 message RosterEntry {
@@ -522,6 +610,7 @@ message ToolCompletion {
 // Return one outcome per operation. Batch transport status is separate from each tool outcome. The host commits results in its ordered transaction and emits post-commit receipts.
 service Tool {
   option (hya.native.v3.interface_id) = 108;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -530,11 +619,23 @@ service Tool {
   rpc CancelOperation(CancelOperationRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 2;
   }
+
+  rpc Effects(EffectsRequest) returns (EffectsResponse) {
+    option (hya.native.v3.method_id) = 3;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+
+  rpc CancelBatch(CancelBatchRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
+  }
 }
 
 message SubmitBatchRequest {
   uint64 handle = 1;
   repeated ToolBatchItem calls = 2;
+  // Nonzero selects terminal records on this lossless bundle-to-host conduit.
+  uint64 completion_conduit = 3;
 }
 
 message SubmitBatchResponse {
@@ -544,6 +645,50 @@ message SubmitBatchResponse {
 message CancelOperationRequest {
   uint64 handle = 1;
   string operation_id = 2;
+}
+
+enum ToolCompletionRecord {
+  TOOL_COMPLETION_RECORD_UNSPECIFIED = 0;
+  TOOL_COMPLETION_RECORD_TERMINAL = 1;
+}
+
+message CancelledCall {
+  string call_id = 1;
+  uint64 context_token = 2;
+}
+
+message CancelBatchRequest {
+  uint64 handle = 1;
+  uint64 completion_conduit = 2;
+  repeated CancelledCall calls = 3;
+}
+
+enum EffectClass {
+  EFFECT_CLASS_UNSPECIFIED = 0;
+  EFFECT_CLASS_READ_ONLY = 1;
+  EFFECT_CLASS_WORKSPACE_WRITE = 2;
+  EFFECT_CLASS_PROCESS_EXEC = 3;
+  EFFECT_CLASS_NETWORK_EXTERNAL = 4;
+  EFFECT_CLASS_SESSION_CONTROL = 5;
+  EFFECT_CLASS_IRREVERSIBLE = 6;
+}
+
+message EffectFootprint {
+  EffectClass effect_class = 1;
+  repeated string read_set = 2;
+  repeated string write_set = 3;
+  bool exclusive = 4;
+}
+
+message EffectsRequest {
+  uint64 handle = 1;
+  bytes workdir = 2;
+  repeated AttachmentRef arguments = 3;
+}
+
+message EffectsResponse {
+  // One footprint per argument in request order.
+  repeated EffectFootprint footprints = 1;
 }
 
 enum TokenAccounting {
@@ -567,9 +712,10 @@ message RewriteContext {
   bytes workdir = 11;
   TokenAccounting token_accounting = 12;
   uint64 projection_revision = 13;
+  uint64 rewrite_token = 14;
 }
 
-// Read projected state and transcripts through the scoped host services. Reread after durable mutations before estimating or rewriting again.
+// Read transcript data and stage durable changes through RewriteHost.
 service Rewriter {
   option (hya.native.v3.interface_id) = 109;
 

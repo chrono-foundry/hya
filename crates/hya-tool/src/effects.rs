@@ -50,6 +50,8 @@ pub enum ResourceKey {
     WorkspaceTree,
     /// A canonical filesystem target.
     Path(PathResource),
+    /// Bundle-resolved URI resource, keyed by its canonical URI.
+    Uri(String),
 }
 
 /// Canonical path and inode information used when comparing file targets.
@@ -81,6 +83,14 @@ impl ResourceKey {
         }))
     }
 
+    /// Resolve a file or use the supplied canonical URI as an exact key.
+    pub fn for_target(workdir: &Path, target: &str) -> Option<Self> {
+        if let Some((scheme, rest)) = target.split_once("://") {
+            return (!scheme.is_empty() && !rest.is_empty()).then(|| Self::Uri(target.to_owned()));
+        }
+        Self::for_path(workdir, target)
+    }
+
     /// Whether this reservation covers the file at the target's canonical path.
     pub fn covers_file(&self, target: &Self) -> bool {
         match (self, target) {
@@ -96,7 +106,12 @@ impl ResourceKey {
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         let (Self::Path(left), Self::Path(right)) = (self, other) else {
-            return true;
+            return match (self, other) {
+                (Self::WorkspaceTree, Self::Path(_) | Self::WorkspaceTree)
+                | (Self::Path(_), Self::WorkspaceTree) => true,
+                (Self::Uri(left), Self::Uri(right)) => left == right,
+                _ => false,
+            };
         };
         left.path == right.path
             || (left.inode.is_some() && left.inode == right.inode)
@@ -300,4 +315,56 @@ pub fn grep_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
         None => effects.exclusivity = Exclusivity::Exclusive,
     }
     effects
+}
+
+/// One argument set as seen by a native effects query.
+pub struct Candidate<'a> {
+    /// Effective, validated host arguments.
+    pub input: &'a Value,
+    /// Original UTF-8 JSON when the arguments were preserved.
+    pub raw: Option<&'a str>,
+}
+
+/// Paths and URI keys reported by a native tool before dispatch.
+pub struct ReportedEffects {
+    /// Classification of the invocation.
+    pub class: EffectClass,
+    /// Requested execution ordering.
+    pub exclusivity: Exclusivity,
+    /// Targets read by the tool.
+    pub reads: Vec<String>,
+    /// Targets changed by the tool.
+    pub writes: Vec<String>,
+}
+
+impl ReportedEffects {
+    /// Resolve file identities at each scheduling epoch.
+    pub fn resolve(&self, workdir: &Path) -> ToolCallEffects {
+        let mut effects = ToolCallEffects::new(self.class, self.exclusivity);
+        for (targets, read) in [(&self.reads, true), (&self.writes, false)] {
+            for target in targets {
+                if let Some(key) = ResourceKey::for_target(workdir, target) {
+                    if read {
+                        effects.read_set.insert(key);
+                    } else {
+                        effects.write_set.insert(key);
+                    }
+                } else {
+                    effects.exclusivity = Exclusivity::Exclusive;
+                }
+            }
+        }
+        effects
+    }
+}
+
+/// Optional host-only query attached to a native registration.
+#[async_trait::async_trait]
+pub trait EffectQuery: Send + Sync {
+    /// Compute footprints in candidate order without executing the calls.
+    async fn query(
+        &self,
+        workdir: &Path,
+        candidates: &[Candidate<'_>],
+    ) -> Result<Vec<ReportedEffects>, crate::ToolError>;
 }

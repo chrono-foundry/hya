@@ -19,11 +19,13 @@ use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::{sleep, timeout};
 
+pub mod host_codec;
 #[cfg(test)]
 mod output_limit_tests;
 #[cfg(test)]
 mod shard_tests;
 mod stream;
+use host_codec::{Authority, EncodeInput, Encoded, HostEncoder, HostProtocol, Purpose};
 
 use crate::{
     Capabilities, CompactedWindow, CompletionRequest, EventStream, ModelCatalogSource,
@@ -225,6 +227,7 @@ pub struct ModelMetadata {
 /// disabled so auth headers are never followed cross-origin.
 pub struct HttpProvider {
     openai_chat: bool,
+    host_codec: Option<Arc<dyn HostProtocol>>,
     identity: Arc<()>,
     /// Whether prompt-cache breakpoints are enabled on this route.
     prompt_caching: bool,
@@ -246,12 +249,17 @@ pub struct RequestBodyCache {
     prepared: Vec<PreparedBody>,
     chat: crate::openai::ChatWireCache,
     tool_revision: Option<u64>,
+    host_encoders: Vec<HostEncoderCache>,
 }
 
 impl RequestBodyCache {
     /// Discard cached encodings after the first changed rendered message.
     pub fn invalidate_from(&mut self, unchanged_messages: usize) {
         self.chat.invalidate_from(unchanged_messages);
+        for entry in &mut self.host_encoders {
+            entry.unchanged = entry.unchanged.min(unchanged_messages);
+            entry.prepared = None;
+        }
     }
 
     /// Start a request revision. Only the leading `unchanged_messages` from
@@ -267,12 +275,39 @@ impl RequestBodyCache {
     }
 }
 
+struct HostEncoderCache {
+    route: Arc<()>,
+    encoder: Box<dyn HostEncoder>,
+    unchanged: usize,
+    prepared: Option<HostPrepared>,
+}
+
+struct HostPrepared {
+    model: ModelRef,
+    reasoning: Option<ReasoningEffort>,
+    has_bearer: bool,
+    account_id: Option<String>,
+    gateway_partition: bool,
+    encoded: Arc<Encoded>,
+}
+
 #[derive(Clone)]
 struct PreparedRequest {
     model: ModelRef,
     reasoning: Option<ReasoningEffort>,
     headers: BTreeMap<String, String>,
     body: Bytes,
+}
+
+#[derive(Clone, Copy)]
+enum HttpBody<'a> {
+    Bytes(&'a Bytes),
+    Host {
+        encoded: &'a Encoded,
+        base_url: &'a str,
+        initial_credential: Option<&'a RouteCredential>,
+        authority: Authority<'a>,
+    },
 }
 
 struct PreparedBody {
@@ -299,6 +334,17 @@ impl HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
+        if self.host_codec.is_some() {
+            let model = req.model.clone();
+            let reasoning = req.reasoning;
+            return self
+                .stream_view(
+                    CompletionRequestView::new(&mut req, &model, reasoning),
+                    session,
+                    message,
+                )
+                .await;
+        }
         let prepared = self.prepare_bytes(&mut req, None)?;
         self.open_encoded(prepared, session, message).await
     }
@@ -310,6 +356,20 @@ impl HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
+        if let Some(codec) = &self.host_codec {
+            let (request, model, reasoning, cache) = view.into_host_parts();
+            return self
+                .open_host_encoded(
+                    codec.as_ref(),
+                    request,
+                    model,
+                    reasoning,
+                    cache,
+                    session,
+                    message,
+                )
+                .await;
+        }
         let prepared = view.encode(|request, cache| self.prepare_bytes(request, cache))?;
         self.open_encoded(prepared, session, message).await
     }
@@ -331,7 +391,7 @@ impl HttpProvider {
             .core
             .send_request(
                 &url,
-                &body,
+                HttpBody::Bytes(&body),
                 &headers,
                 Some(model.as_str()),
                 self.core.retry.max_attempts,
@@ -343,6 +403,141 @@ impl HttpProvider {
             Box::new(self.protocol.decoder(session, message, reasoning))
         };
         Ok(stream::start(resp, slot, decoder, self.stream_idle_timeout))
+    }
+
+    /// Mount an async host codec over the route metadata and HTTP transport.
+    #[must_use]
+    pub fn with_host_codec(mut self, codec: Arc<dyn HostProtocol>) -> Self {
+        self.host_codec = Some(codec);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_host_encoded(
+        &self,
+        codec: &dyn HostProtocol,
+        request: &CompletionRequest,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        cache: Option<&mut RequestBodyCache>,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let mut meta = CompletionRequest {
+            model: model.clone(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: request.temperature,
+            max_output_tokens: request.max_output_tokens,
+            reasoning,
+            headers: request.headers.clone(),
+        };
+        let (row, output_limit, images) = self.prepare_model(&mut meta);
+        let mut compat = self
+            .apply_compat_headers(&mut meta, row)
+            .unwrap_or_default();
+        compat.headers.clear();
+        let (credential, session_headers) = self.core.active_credential().await?;
+        let authority = Authority::new(Purpose::Completion, credential.as_ref(), session_headers);
+        let (entry, tool_revision);
+        let mut temporary;
+        if let Some(cache) = cache {
+            tool_revision = cache.tool_revision;
+            let index = cache
+                .host_encoders
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.route, &self.identity));
+            entry = match index {
+                Some(index) => &mut cache.host_encoders[index],
+                None => {
+                    cache.host_encoders.push(HostEncoderCache {
+                        route: self.identity.clone(),
+                        encoder: codec.encoder(),
+                        unchanged: 0,
+                        prepared: None,
+                    });
+                    let index = cache.host_encoders.len() - 1;
+                    &mut cache.host_encoders[index]
+                }
+            };
+        } else {
+            tool_revision = None;
+            temporary = HostEncoderCache {
+                route: self.identity.clone(),
+                encoder: codec.encoder(),
+                unchanged: 0,
+                prepared: None,
+            };
+            entry = &mut temporary;
+        }
+        let encoded = if let Some(hit) = &entry.prepared
+            && hit.model == meta.model
+            && hit.reasoning == meta.reasoning
+            && hit.has_bearer == authority.has_bearer
+            && hit.account_id.as_deref() == authority.account_id
+            && hit.gateway_partition == authority.gateway_partition
+        {
+            hit.encoded.clone()
+        } else {
+            let encoded = Arc::new(
+                entry
+                    .encoder
+                    .encode(EncodeInput {
+                        base_url: &self.base_url,
+                        model: &meta.model,
+                        session: Some(session),
+                        authority,
+                        messages: &request.messages,
+                        system: request.system.as_deref(),
+                        tools: &request.tools,
+                        output_limit,
+                        max_output_tokens: meta.max_output_tokens,
+                        temperature: meta.temperature,
+                        reasoning: meta.reasoning,
+                        images,
+                        prompt_cache: row
+                            .and_then(|row| row.metadata.prompt_cache)
+                            .unwrap_or(self.prompt_caching),
+                        compat: &compat,
+                        unchanged_messages: entry.unchanged,
+                        tool_revision,
+                    })
+                    .await?,
+            );
+            entry.unchanged = request.messages.len();
+            entry.prepared = Some(HostPrepared {
+                model: meta.model.clone(),
+                reasoning: meta.reasoning,
+                has_bearer: authority.has_bearer,
+                account_id: authority.account_id.map(str::to_owned),
+                gateway_partition: authority.gateway_partition,
+                encoded: encoded.clone(),
+            });
+            encoded
+        };
+        let (resp, slot) = self
+            .core
+            .send_request(
+                &encoded.url,
+                HttpBody::Host {
+                    encoded: &encoded,
+                    base_url: &self.base_url,
+                    initial_credential: credential.as_ref(),
+                    authority,
+                },
+                &meta.headers,
+                Some(meta.model.as_str()),
+                self.core.retry.max_attempts,
+            )
+            .await?;
+        let decoder = codec.decoder(session, message, meta.reasoning).await?;
+        Ok(stream::start_host(
+            resp,
+            slot,
+            decoder,
+            self.stream_idle_timeout,
+        ))
     }
 
     /// Build a route using the built-in OpenAI Chat encoder and batched decoder.
@@ -380,6 +575,7 @@ impl HttpProvider {
         let prompt_caching = protocol.supports_prompt_cache();
         Ok(Self {
             openai_chat: false,
+            host_codec: None,
             identity: Arc::new(()),
             id: id.into(),
             protocol: Arc::clone(&protocol),
@@ -750,7 +946,7 @@ impl RouteCore {
     async fn send_request(
         &self,
         url: &str,
-        body: &Bytes,
+        body: HttpBody<'_>,
         extra_headers: &BTreeMap<String, String>,
         model: Option<&str>,
         max_attempts: usize,
@@ -777,15 +973,61 @@ impl RouteCore {
             // Resolve auth exactly once per attempt. The captured value is the
             // credential this request sent, even if another concurrent request
             // rotates storage before this response is handled.
-            let (headers, attempted_credential) =
-                self.request_headers(extra_headers, model).await?;
+            let (mut headers, attempted_credential) = match body {
+                HttpBody::Bytes(_) => self.request_headers(extra_headers, model).await?,
+                HttpBody::Host {
+                    encoded,
+                    base_url,
+                    initial_credential,
+                    authority,
+                } => {
+                    let refreshed;
+                    let credential = if attempt == 0 {
+                        initial_credential
+                    } else {
+                        let (credential, session_headers) = self.active_credential().await?;
+                        if Authority::new(authority.purpose, credential.as_ref(), session_headers)
+                            != authority
+                        {
+                            return Err(ProviderError::Http(
+                                "route credential scope changed during retry".into(),
+                            ));
+                        }
+                        refreshed = credential;
+                        refreshed.as_ref()
+                    };
+                    let headers = encoded.header_map(
+                        base_url,
+                        credential,
+                        !authority.gateway_partition,
+                        extra_headers,
+                    )?;
+                    let attempted = (!encoded.bindings.is_empty()
+                        && !extra_headers
+                            .keys()
+                            .any(|name| name.eq_ignore_ascii_case("authorization")))
+                    .then(|| credential.map(|credential| credential.token.clone()))
+                    .flatten();
+                    (headers, attempted)
+                }
+            };
+            let body = match body {
+                HttpBody::Bytes(bytes) => reqwest::Body::from(bytes.clone()),
+                HttpBody::Host { encoded, .. } => {
+                    headers.insert(
+                        reqwest::header::CONTENT_LENGTH,
+                        HeaderValue::from(encoded.content_length()),
+                    );
+                    encoded.body()
+                }
+            };
             let result = timeout(
                 self.response_header_timeout,
                 client
                     .post(url)
                     .header(CONTENT_TYPE, "application/json")
                     .headers(headers)
-                    .body(body.clone())
+                    .body(body)
                     .send(),
             )
             .await;
@@ -1256,6 +1498,60 @@ impl Provider for HttpProvider {
         messages: &[Message],
         system: Option<&str>,
     ) -> Result<Option<CompactedWindow>, ProviderError> {
+        if let Some(codec) = &self.host_codec {
+            let model = ModelRef::new(self.served_model_name(model).unwrap_or(model.as_str()));
+            let (credential, session_headers) = self.core.active_credential().await?;
+            let authority =
+                Authority::new(Purpose::Compaction, credential.as_ref(), session_headers);
+            let Some(encoded) = codec
+                .compact_request(EncodeInput {
+                    base_url: &self.base_url,
+                    model: &model,
+                    session: None,
+                    authority,
+                    system,
+                    messages,
+                    tools: &[],
+                    output_limit: None,
+                    max_output_tokens: None,
+                    reasoning: None,
+                    temperature: None,
+                    images: self
+                        .capabilities(&model)
+                        .is_some_and(|caps| self.sends_tool_images(&caps)),
+                    prompt_cache: false,
+                    compat: &crate::ModelCompat::default(),
+                    unchanged_messages: 0,
+                    tool_revision: None,
+                })
+                .await?
+            else {
+                return Ok(None);
+            };
+            let (response, slot) = self
+                .core
+                .send_request(
+                    &encoded.url,
+                    HttpBody::Host {
+                        encoded: &encoded,
+                        base_url: &self.base_url,
+                        initial_credential: credential.as_ref(),
+                        authority,
+                    },
+                    &BTreeMap::new(),
+                    Some(model.as_str()),
+                    1,
+                )
+                .await?;
+            let payload = response
+                .bytes()
+                .await
+                .map_err(|error| ProviderError::Http(error.to_string()))?;
+            drop(slot);
+            return Ok(Some(CompactedWindow {
+                items: codec.compact_reply(payload.to_vec()).await?,
+            }));
+        }
         let Some(wire) = self.protocol.compaction() else {
             return Ok(None);
         };
@@ -1271,7 +1567,7 @@ impl Provider for HttpProvider {
             .core
             .send_request(
                 &wire.endpoint(&self.base_url),
-                &body,
+                HttpBody::Bytes(&body),
                 &BTreeMap::new(),
                 Some(&model_id),
                 1,

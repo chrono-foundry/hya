@@ -22,6 +22,11 @@ pub enum SessionActivity {
 /// Observer called inline to enqueue an activity update without blocking.
 pub type SessionActivityObserver = dyn Fn(SessionActivity) + Send + Sync;
 
+/// Host-side selection for a native event subscriber.
+pub type EventInterest = dyn Fn(&Envelope) -> bool + Send + Sync;
+
+type FilteredFeed = (Arc<EventInterest>, broadcast::Sender<Envelope>);
+
 /// Separate fan-out for host observers and ordered client streams.
 ///
 /// Publishers call [`EventBus::publish`]; observers hold a
@@ -36,6 +41,7 @@ struct EventBusInner {
     tx: OnceLock<broadcast::Sender<Envelope>>,
     stream: OnceLock<broadcast::Sender<Envelope>>,
     activities: OnceLock<Mutex<Vec<Weak<SessionActivityObserver>>>>,
+    filtered: OnceLock<Mutex<Vec<FilteredFeed>>>,
     capacity: usize,
 }
 
@@ -48,6 +54,7 @@ impl EventBus {
                 tx: OnceLock::new(),
                 stream: OnceLock::new(),
                 activities: OnceLock::new(),
+                filtered: OnceLock::new(),
                 capacity: capacity.max(1),
             }),
         }
@@ -81,6 +88,20 @@ impl EventBus {
                     | Event::ReasoningDelta { .. }
                     | Event::ToolInputDelta { .. }
             );
+        if let Some(subscribers) = self.inner.filtered.get() {
+            subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(interest, sender)| {
+                    if sender.receiver_count() == 0 {
+                        return false;
+                    }
+                    if interest(&envelope) {
+                        let _ = sender.send(envelope.clone());
+                    }
+                    true
+                });
+        }
         let observers = self.inner.tx.get().filter(|_| !live_delta);
         let clients = self.inner.stream.get();
         match (observers, clients) {
@@ -127,6 +148,23 @@ impl EventBus {
             .tx
             .get_or_init(|| broadcast::channel(self.capacity()).0)
             .subscribe()
+    }
+
+    /// Subscribe to events selected before they enter the subscriber's buffer.
+    pub fn subscribe_filtered(
+        &self,
+        interest: Arc<EventInterest>,
+    ) -> broadcast::Receiver<Envelope> {
+        let (sender, receiver) = broadcast::channel(self.capacity());
+        let mut subscribers = self
+            .inner
+            .filtered
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        subscribers.retain(|(_, sender)| sender.receiver_count() != 0);
+        subscribers.push((interest, sender));
+        receiver
     }
 
     /// Subscribe to the client feed, including transient deltas. All client

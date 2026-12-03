@@ -560,8 +560,7 @@ async fn fork_session(
     if envs.is_empty() {
         return Err(V2Error::session_not_found(&id));
     }
-    let projection =
-        hya_proto::Projection::from_events_with(&envs, &st.engine.store().projection_reducers());
+    let projection = hya_proto::Projection::from_events(&envs);
     let workdir = projection
         .session
         .workdir

@@ -306,11 +306,14 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) schemas: &'a [PreparedSchema],
     /// Declared API endpoints (explicit process only).
     pub(crate) apis: &'a [PreparedApi],
-    /// Declared session permission modes (explicit process only).
+    /// Declared session permission modes.
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
     /// Read-only host services behind the process's capabilities.
     pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
+    pub(crate) startup_native_hooks: Option<&'a [hya_engine::HookEntry]>,
+    /// Project native hooks are bound to the scope. Installed hooks use the startup chain.
+    pub(crate) project_native_hooks: bool,
 }
 
 /// Publishable endpoint declarations: parsed path templates plus the JSON
@@ -370,6 +373,8 @@ pub(crate) async fn prepare_source(
         permission_modes,
         reads,
         host_runtime,
+        startup_native_hooks,
+        project_native_hooks,
     } = parts;
     let bundle_config = config.location();
     let id = &bundle.identity().id;
@@ -427,7 +432,7 @@ pub(crate) async fn prepare_source(
     let mut exports = Vec::new();
     let mut owner = BundleOwner {
         plugin: None,
-        _native_v3: hya_tool_loader::is_v3_bundle(bundle)
+        _native_v3: (startup_native_hooks.is_none() && hya_tool_loader::is_v3_bundle(bundle))
             .then(|| {
                 #[cfg(unix)]
                 return crate::native_v3::load_scoped(bundle, host_runtime);
@@ -674,6 +679,16 @@ pub(crate) async fn prepare_source(
         .map(|loaded| crate::native_v3::apis(bundle, loaded))
         .transpose()?
         .flatten();
+    #[cfg(unix)]
+    let native_hooks = match (startup_native_hooks, &owner._native_v3, host_runtime) {
+        (Some(entries), _, _) if !permission_modes.is_empty() => entries.to_vec(),
+        (_, Some(loaded), Some(host)) if project_native_hooks || !permission_modes.is_empty() => {
+            crate::native_v3::hooks::entries(bundle, loaded, host, !permission_modes.is_empty())?
+        }
+        _ => Vec::new(),
+    };
+    #[cfg(not(unix))]
+    let _ = project_native_hooks;
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         declaration.finalize().into(),
@@ -683,11 +698,26 @@ pub(crate) async fn prepare_source(
     .with_skills(skills)
     .with_resources(resources)
     .with_schemas(claims);
+    let mut publishes_modes = hooks.is_some();
     if let Some(hooks) = hooks {
         source = source.with_hooks(hooks);
-        // Prepare accepts modes only with an explicit process that declares
-        // `permission.approve`, and the process's hooks must equal the
-        // declared hook resources, so these hooks answer the modes.
+    }
+    #[cfg(unix)]
+    if !native_hooks.is_empty() {
+        publishes_modes = true;
+        let native_hooks = if project_native_hooks && startup_native_hooks.is_none() {
+            native_hooks
+        } else {
+            let approve = [format!("{id}/hook/permission.approve")];
+            native_hooks
+                .into_iter()
+                .map(|entry| entry.restrict(&approve))
+                .collect()
+        };
+        source = source.with_hook_entries(native_hooks);
+    }
+    if publishes_modes {
+        // Preparation requires a declared approver and activation verifies its hook.
         source = source.with_permission_modes(
             permission_modes
                 .iter()
@@ -786,6 +816,8 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
+                startup_native_hooks: None,
+                project_native_hooks: false,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -922,6 +954,8 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
+                startup_native_hooks: None,
+                project_native_hooks: false,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -997,6 +1031,8 @@ for line in sys.stdin:
                 permission_modes: modes,
                 reads: None,
                 host_runtime: None,
+                startup_native_hooks: None,
+                project_native_hooks: false,
             },
             &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
         )

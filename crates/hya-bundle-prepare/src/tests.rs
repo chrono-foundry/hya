@@ -866,3 +866,23 @@ fn tool_descriptor_view_flags_are_validated() {
         );
     }
 }
+
+#[test]
+fn stream_permit_hook_resource_is_specific_to_native_abi_v2() {
+    let prepare = |abi_version, point: &str| {
+        prepare_package(BundleSource::new("stream-hook", vec![
+            SourceFile::new("bundle.yaml", format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/stream-hook, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: native, abi_version: {abi_version}, library: hook.so, capabilities: [hooks] }}\nresources:\n  hooks: [{{ id: {point}, path: hook.json }}]\n"
+            ).into_bytes()),
+            SourceFile::new("hook.so", b"fixture".as_slice()),
+            SourceFile::new("hook.json", b"{}".as_slice()),
+        ]))
+    };
+    assert!(prepare(2, "model.stream.permit").is_ok());
+    let error = prepare(3, "model.stream.permit").unwrap_err();
+    assert!(error.to_string().contains("native ABI v2 only"), "{error}");
+    assert!(prepare(3, "session.idle").is_ok());
+    assert!(prepare(3, "session.error").is_ok());
+    assert!(prepare(3, "acme/stream-hook:custom").is_ok());
+    assert!(prepare(3, "unknown.point").is_err());
+}

@@ -459,7 +459,11 @@ fn tools_case(path: Path) -> Sample {
                         .collect();
                     (
                         host::ApplyEffectsRequest { effects },
-                        bundle::SubmitBatchRequest { handle: 1, calls },
+                        bundle::SubmitBatchRequest {
+                            handle: 1,
+                            calls,
+                            completion_conduit: 0,
+                        },
                         input,
                     )
                 })
@@ -553,7 +557,8 @@ fn reducer_release(endpoint: &Endpoint, encoding: Encoding, id: u64) {
         RELEASE,
         &bundle::ReleaseRequest {
             handle: 1,
-            state_id: id,
+            state_id: 0,
+            state_ids: vec![id],
         },
         &[],
     );
@@ -594,6 +599,7 @@ fn reducer_case(path: Path) -> Sample {
                     handle: 1,
                     session: SESSION.into(),
                     watermark: 0,
+                    snapshot: None,
                 },
                 &[],
             );
@@ -751,6 +757,7 @@ fn stream_case(path: Path, streams: usize, tokens_per_second: usize) -> Sample {
                     eof: false,
                     durable_conduit: grant.id,
                     live_conduit: None,
+                    ..Default::default()
                 };
                 for tick in 0..READS_PER_STREAM {
                     request.eof = tick + 1 == READS_PER_STREAM;

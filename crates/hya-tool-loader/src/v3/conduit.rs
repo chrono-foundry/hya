@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use hashlink::LinkedHashMap;
+use hya_proto::SessionId;
 use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
@@ -24,12 +25,17 @@ pub struct ConduitItem {
 /// The host endpoint of a generation-scoped ABI v3 conduit.
 /// Dropping the endpoint, including on unwind, closes it.
 pub struct Conduit {
-    id: ConduitHandle,
+    pub(super) id: ConduitHandle,
     owner: Arc<Conduits>,
     queue: Arc<ConduitQueue>,
 }
 
 impl Conduit {
+    /// Generation-local ID passed to the peer for this endpoint.
+    pub fn id(&self) -> ConduitHandle {
+        self.id
+    }
+
     /// The configuration selected at open.
     pub fn config(&self) -> ConduitConfig {
         self.queue.config
@@ -78,6 +84,71 @@ impl Conduit {
         )
     }
 
+    /// Enqueue a hook observation directly in its dedicated host-to-bundle queue.
+    ///
+    /// Route IDs identify pending sessions and are retired when the session's
+    /// queue empties. The encoded observation carries the durable session ID.
+    pub fn push_observation(
+        &self,
+        session: Option<SessionId>,
+        interest: u64,
+        payload: Slab,
+    ) -> StatusCode {
+        let mut result = ConduitPushBatchResult::default();
+        let status = self.queue.write(HOST_TO_BUNDLE, &mut result, |state| {
+            let route = match session {
+                None => 1,
+                Some(session) => match state.observation_routes.get(&session) {
+                    Some(&route) => route,
+                    None => state
+                        .next_observation_route
+                        .checked_add(1)
+                        .ok_or(STATUS_RESOURCE_EXHAUSTED)?
+                        .max(2),
+                },
+            };
+            let header = ConduitRecordHeader {
+                header_size: size_of::<ConduitRecordHeader>() as u32,
+                kind: CONDUIT_RECORD_DATA,
+                flags: 0,
+                session_id: route,
+                stream_id: 0,
+                conflation_key: interest,
+                seq: state.observation_sequence + 1,
+                slab_id: 0,
+                slab_offset: payload.range.start,
+                payload_len: payload.range.len(),
+            };
+            let candidate = self.queue.candidate(header, payload.data.len())?;
+            let result = self
+                .queue
+                .push(state, [(candidate, payload)], |payload| ConduitItem {
+                    header,
+                    payload: Some(payload),
+                });
+            if result.consumed > result.dropped {
+                state.observation_sequence = header.seq;
+                if let Some(session) = session {
+                    let entry = state.observation_routes.entry(session);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = entry {
+                        entry.insert(route);
+                        state.next_observation_route = route;
+                        let Some(queue) = state.sessions.get_mut(&route) else {
+                            unreachable!("accepted observation has a queue");
+                        };
+                        queue.observation_session = Some(session);
+                    }
+                }
+            }
+            Ok(result)
+        });
+        if status == STATUS_OK && result.consumed == 0 {
+            STATUS_TRY_AGAIN
+        } else {
+            status
+        }
+    }
+
     /// Drain bundle-to-host data. Zero selects all sessions in round-robin order.
     ///
     /// # Errors
@@ -112,14 +183,30 @@ impl Conduit {
     /// # Errors
     /// Returns `INVALID_ARGUMENT` for an invalid record, `CLOSED` for a closed conduit
     /// or `FAILED_PRECONDITION` for the wrong direction.
-    pub async fn wait_writable(&self, item: &ConduitItem) -> Result<(), StatusCode> {
+    pub fn wait_writable(
+        &self,
+        item: &ConduitItem,
+    ) -> impl std::future::Future<Output = Result<(), StatusCode>> + Send + use<'_> {
         let candidate = self.queue.candidate(
             item.header,
             item.payload.as_ref().map_or(0, |s| s.data.len()),
-        )?;
-        self.queue
-            .wait(HOST_TO_BUNDLE, |state| self.queue.fits(state, candidate))
-            .await
+        );
+        async move {
+            let candidate = candidate?;
+            self.queue
+                .wait(HOST_TO_BUNDLE, |state| self.queue.fits(state, candidate))
+                .await
+        }
+    }
+
+    pub(super) async fn wait_closed(&self) {
+        loop {
+            let changed = self.queue.changed.notified();
+            if lock(&self.queue.state).closed {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Close the conduit and return the number of lossless records still queued.
@@ -154,17 +241,36 @@ struct Registry {
 }
 
 impl Conduits {
-    pub(super) fn activate(&self, table: BundleTable) {
-        lock(&self.state).peer = table.conduit_notify.map(|notify| Peer {
+    pub(super) fn activate(&self, table: BundleTable, runtime: &tokio::runtime::Handle) {
+        let mut state = lock(&self.state);
+        state.peer = table.conduit_notify.map(|notify| Peer {
             ctx: table.ctx as usize,
             notify,
         });
+        if let Some(peer) = state.peer {
+            for (&id, queue) in &state.queues {
+                self.workers
+                    .spawn_on(Arc::clone(queue).notify_peer(peer, id), runtime);
+            }
+        }
     }
 
-    fn open(
+    pub(super) fn reserve(&self, config: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
+        self.insert(config, None)
+    }
+
+    pub(super) fn open(
         &self,
         config: ConduitConfig,
         runtime: &tokio::runtime::Handle,
+    ) -> Result<ConduitHandle, StatusCode> {
+        self.insert(config, Some(runtime))
+    }
+
+    fn insert(
+        &self,
+        config: ConduitConfig,
+        runtime: Option<&tokio::runtime::Handle>,
     ) -> Result<ConduitHandle, StatusCode> {
         if !matches!(config.direction, HOST_TO_BUNDLE | BUNDLE_TO_HOST)
             || !matches!(
@@ -180,11 +286,18 @@ impl Conduits {
             return Err(STATUS_INVALID_ARGUMENT);
         }
         let mut state = lock(&self.state);
-        let peer = state.peer.ok_or(if self.workers.is_closed() {
-            STATUS_CLOSED
-        } else {
-            STATUS_FAILED_PRECONDITION
-        })?;
+        let worker = runtime
+            .map(|runtime| {
+                state
+                    .peer
+                    .map(|peer| (peer, runtime))
+                    .ok_or(if self.workers.is_closed() {
+                        STATUS_CLOSED
+                    } else {
+                        STATUS_FAILED_PRECONDITION
+                    })
+            })
+            .transpose()?;
         let id = state.next.checked_add(1).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
         state.next = id;
         let queue = Arc::new(ConduitQueue {
@@ -193,9 +306,27 @@ impl Conduits {
             changed: Notify::new(),
             pending: Notify::new(),
         });
-        self.workers
-            .spawn_on(Arc::clone(&queue).notify_peer(peer, id), runtime);
+        if let Some((peer, runtime)) = worker {
+            self.workers
+                .spawn_on(Arc::clone(&queue).notify_peer(peer, id), runtime);
+        }
         state.queues.insert(id, queue);
+        Ok(id)
+    }
+
+    pub(super) fn spawn_host<F, Fut>(
+        self: &Arc<Self>,
+        config: ConduitConfig,
+        runtime: &tokio::runtime::Handle,
+        produce: F,
+    ) -> Result<ConduitHandle, StatusCode>
+    where
+        F: FnOnce(Conduit) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self.open(config, runtime)?;
+        let conduit = self.take(id)?;
+        self.workers.spawn_on(produce(conduit), runtime);
         Ok(id)
     }
 
@@ -225,7 +356,7 @@ impl Conduits {
         })
     }
 
-    fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
+    pub(super) fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
         let mut state = lock(&self.state);
         let queue = state.queues.remove(&id).ok_or(STATUS_CLOSED)?;
         Ok(queue.close())
@@ -255,6 +386,9 @@ struct ConduitQueue {
 #[derive(Default)]
 struct State {
     sessions: LinkedHashMap<u64, Session>,
+    observation_routes: HashMap<SessionId, u64>,
+    next_observation_route: u64,
+    observation_sequence: u64,
     bytes: u64,
     records: usize,
     blocked: HashMap<u64, Candidate>,
@@ -264,6 +398,7 @@ struct State {
 }
 
 struct Session {
+    observation_session: Option<SessionId>,
     records: Records,
     bytes: u64,
 }
@@ -410,6 +545,7 @@ impl ConduitQueue {
                 let session = state.sessions.entry(next.session).or_insert_with(|| {
                     session_became_ready = true;
                     Session {
+                        observation_session: None,
                         records: if conflatable {
                             Records::Conflatable(LinkedHashMap::new())
                         } else {
@@ -470,6 +606,9 @@ impl ConduitQueue {
             };
             session.bytes -= bytes;
             if session.records.len() == 0 {
+                if let Some(session) = session.observation_session {
+                    state.observation_routes.remove(&session);
+                }
                 state.sessions.remove(&id);
             } else if session_id == 0 {
                 state.sessions.to_back(&id);

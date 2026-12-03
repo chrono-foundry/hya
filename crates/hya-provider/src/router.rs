@@ -60,6 +60,18 @@ impl<'a> CompletionRequestView<'a> {
     }
 
     #[cfg(feature = "http-client")]
+    pub(crate) fn into_host_parts(
+        self,
+    ) -> (
+        &'a CompletionRequest,
+        &'a ModelRef,
+        Option<crate::ReasoningEffort>,
+        Option<&'a mut crate::http::RequestBodyCache>,
+    ) {
+        (self.request, self.model, self.reasoning, self.body_cache)
+    }
+
+    #[cfg(feature = "http-client")]
     pub(crate) fn encode<T>(
         self,
         encode: impl FnOnce(&mut CompletionRequest, Option<&mut crate::http::RequestBodyCache>) -> T,

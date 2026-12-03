@@ -127,7 +127,7 @@ impl NestedTools for TurnNestedTools {
                 .before_hooks
                 .as_ref()
                 .filter(|hooks| hooks.needs_before_effects(name, false))
-                .map(|_| call_effects(&self.binding, &resolved, &input).effect_class),
+                .map(|_| call_effects(&self.binding, &resolved, &input, None).effect_class),
             session: self.session,
             message: self.message,
             call,
@@ -156,6 +156,20 @@ impl NestedTools for TurnNestedTools {
         } else {
             input
         };
+        let reported = if let Some(query) = &resolved.effect_query {
+            let candidates = [hya_tool::effects::Candidate {
+                input: &input,
+                raw: None,
+            }];
+            let mut effects = tokio::select! {
+                biased;
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                result = query.query(self.binding.workdir(), &candidates) => result?,
+            };
+            effects.pop()
+        } else {
+            None
+        };
         let permission = self
             .engine
             .tool_call_permission(
@@ -175,10 +189,9 @@ impl NestedTools for TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
-        hook_context.effect = self
-            .after_hooks
-            .as_ref()
-            .map(|_| call_effects(&self.binding, &resolved, &input).effect_class);
+        hook_context.effect = self.after_hooks.as_ref().map(|_| {
+            call_effects(&self.binding, &resolved, &input, reported.as_ref()).effect_class
+        });
         let mut after_hooks = self
             .after_hooks
             .as_deref()
@@ -187,10 +200,11 @@ impl NestedTools for TurnNestedTools {
         let mut input = input;
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
-        let (result, capture, reservation) = loop {
+        let execution = super::turn::tool_gate::ExecutionContext::default();
+        let (result, mut capture, mut reservation) = loop {
             let classify = || {
                 Footprint::new(
-                    call_effects(&self.binding, &resolved, &input),
+                    call_effects(&self.binding, &resolved, &input, reported.as_ref()),
                     resolved.tool.name(),
                     &input,
                     self.binding.workdir(),
@@ -202,6 +216,11 @@ impl NestedTools for TurnNestedTools {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .upgrade();
+            let bundle_slot = hya_tool::tool_host::acquire_bundle_slot(
+                resolved.bundle_slots.as_ref(),
+                &ctx.cancel,
+            )
+            .await?;
             let reservation = if StreamGovernor::orchestrates(&resolved) {
                 None
             } else {
@@ -214,8 +233,8 @@ impl NestedTools for TurnNestedTools {
                 }
             };
             let name = resolved.tool.name();
-            let capture = if matches!(name, "bash" | "shell")
-                && call_effects(&self.binding, &resolved, &input).exclusivity
+            let mut capture = if matches!(name, "bash" | "shell")
+                && call_effects(&self.binding, &resolved, &input, reported.as_ref()).exclusivity
                     != hya_tool::effects::Exclusivity::Exclusive
             {
                 file_snapshot::FileCapture::default()
@@ -228,6 +247,14 @@ impl NestedTools for TurnNestedTools {
                 ))
                 .await
             };
+            if let Some(reported) = &reported {
+                super::turn::tool_gate::capture_reported_writes(
+                    &mut capture,
+                    &ctx,
+                    &reported.writes,
+                )
+                .await;
+            }
             self.engine
                 .validate_actor_claim(self.actor_claim.as_ref())
                 .await
@@ -249,6 +276,8 @@ impl NestedTools for TurnNestedTools {
                             &self.engine,
                             self.message,
                             self.depth,
+                            &execution,
+                            bundle_slot,
                         ))
                         .await
                 })
@@ -262,6 +291,9 @@ impl NestedTools for TurnNestedTools {
                 authorize_tool_call(&resolved, &input, &permission, self.message, call, false)
                     .await?;
         };
+        execution
+            .take_secondary(&mut reservation, &mut capture)
+            .await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
@@ -293,9 +325,11 @@ impl NestedTools for TurnNestedTools {
             .lock_tool_completion(self.session, &ctx.cancel)
             .await
             .map_err(core_error)?;
-        let notices = result
-            .as_ref()
-            .map_or(Notices::Allowed, |output| resolved.tool.notices(output));
+        let notices = execution.notices.get().copied().unwrap_or_else(|| {
+            result
+                .as_ref()
+                .map_or(Notices::Allowed, |output| resolved.tool.notices(output))
+        });
         let replacement = match (after_hooks, input_for_after) {
             (Some(hooks), Some(input)) => {
                 hook_context

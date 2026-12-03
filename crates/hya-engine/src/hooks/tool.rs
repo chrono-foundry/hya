@@ -26,6 +26,16 @@ pub trait HostHook: Send + Sync {
         ControlFlow::Continue(None)
     }
 
+    /// Enqueue a before observation directly when the callback owns its queue.
+    fn enqueue_before(&self, _input: &NativeToolBeforeInput) -> bool {
+        false
+    }
+
+    /// Enqueue an after observation directly when the callback owns its queue.
+    fn enqueue_after(&self, _input: &NativeToolAfterInput) -> bool {
+        false
+    }
+
     /// Observe or intercept a proposed tool call.
     async fn before(
         &self,
@@ -156,7 +166,9 @@ impl HostToolHook {
         workdir: &Path,
     ) -> BeforeHookOutcome {
         if self.0.mode == HookMode::Observe {
-            self.observe(Observation::Before(Arc::clone(input)));
+            if !self.0.callback.enqueue_before(input) {
+                self.observe(Observation::Before(Arc::clone(input)));
+            }
             return BeforeHookOutcome::Continue;
         }
         if self.0.cache_grants {
@@ -220,7 +232,9 @@ impl HostToolHook {
         input: &Arc<NativeToolAfterInput>,
     ) -> Option<NativeToolResult> {
         if self.0.mode == HookMode::Observe {
-            self.observe(Observation::After(Arc::clone(input)));
+            if !self.0.callback.enqueue_after(input) {
+                self.observe(Observation::After(Arc::clone(input)));
+            }
             return None;
         }
         match self.0.callback.after(Arc::clone(input)).await {

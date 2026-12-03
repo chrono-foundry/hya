@@ -20,6 +20,11 @@ fn compile_v3_fixture(dir: &std::path::Path, mode: u32) -> Vec<u8> {
     .unwrap();
     std::fs::write(dir.join("v3_rpc.c"), include_str!("v3_rpc.c")).unwrap();
     std::fs::write(dir.join("v3_extensions.c"), include_str!("v3_extensions.c")).unwrap();
+    std::fs::write(
+        dir.join("v3_tool_fixture.c"),
+        include_str!("v3_tool_fixture.c"),
+    )
+    .unwrap();
     let sanitize = std::env::var_os("HYA_V3_TEST_ASAN").is_some();
     let mut compiler = std::process::Command::new(if sanitize { "clang" } else { "cc" });
     if sanitize {

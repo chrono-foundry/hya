@@ -412,3 +412,31 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
         "{ROUNDS} closes, {ROUNDS} endpoint unwinds, and 1 caught generation panic: {allocated} slab allocations reclaimed, 0 leaked"
     );
 }
+
+#[tokio::test]
+async fn observation_routes_exist_only_while_the_session_has_pending_records() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let id = conduits
+        .open(
+            config(HOST_TO_BUNDLE, 2, 4),
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+    let host = conduits.take(id).unwrap();
+    let write =
+        |session| host.push_observation(Some(session), 1, Slab::new(MEDIA_OPAQUE, Box::new([1])));
+    let mut last_route = 0;
+    for _ in 0..1024 {
+        let session = SessionId::new();
+        assert_eq!(write(session), STATUS_OK);
+        assert_eq!(write(session), STATUS_OK);
+        assert_eq!(write(SessionId::new()), STATUS_OK);
+        let items = host.queue.drain(HOST_TO_BUNDLE, 0, 3).unwrap();
+        assert_eq!(items[0].header.session_id, items[2].header.session_id);
+        assert!(items[0].header.session_id > last_route);
+        last_route = items[1].header.session_id;
+        assert!(lock(&host.queue.state).observation_routes.is_empty());
+    }
+    edges.shutdown(&conduits).await;
+}

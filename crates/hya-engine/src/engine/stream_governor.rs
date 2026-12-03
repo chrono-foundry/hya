@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -165,22 +166,32 @@ impl State {
     }
 }
 
-pub(super) struct StreamGovernor(Mutex<State>);
+pub(super) struct StreamGovernor {
+    state: Mutex<State>,
+    host_owned: AtomicBool,
+}
 
 impl Default for StreamGovernor {
     fn default() -> Self {
-        Self(Mutex::new(State {
-            policy: StreamGovernorPolicy::default(),
-            pools: Default::default(),
-            session_tools: HashMap::new(),
-            hashline_readers: HashMap::new(),
-        }))
+        Self {
+            state: Mutex::new(State {
+                policy: StreamGovernorPolicy::default(),
+                pools: Default::default(),
+                session_tools: HashMap::new(),
+                hashline_readers: HashMap::new(),
+            }),
+            host_owned: AtomicBool::new(false),
+        }
     }
 }
 
 impl StreamGovernor {
+    pub(super) fn uses_legacy_permits(&self) -> bool {
+        !self.host_owned.load(Ordering::Acquire)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -568,6 +579,18 @@ impl SessionEngine {
         for pool in state.pools.iter().flatten() {
             pool.wake_head();
         }
+        Ok(())
+    }
+
+    /// Select the host as the sole admission authority for model streams.
+    pub fn configure_host_stream_governor(
+        &self,
+        policy: StreamGovernorPolicy,
+    ) -> Result<(), crate::CoreError> {
+        self.configure_stream_governor(policy)?;
+        self.stream_governor
+            .host_owned
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1016,6 +1039,26 @@ mod tests {
             self.0.notify_one();
             std::future::pending().await
         }
+    }
+
+    #[tokio::test]
+    async fn configured_host_governor_starts_stream_without_calling_legacy_hook() {
+        use hya_provider_test_support::{FakeProvider, FakeStep};
+        let provider = Arc::new(FakeProvider::scripted(vec![FakeStep::Text("ready".into())]));
+        let (engine, session, agent) = harness(provider.clone()).await;
+        let hook = Arc::new(PendingHook(tokio::sync::Notify::new()));
+        let engine = engine.with_hooks(hook.clone());
+        let policy = engine.stream_governor.state().policy;
+        engine.configure_host_stream_governor(policy).unwrap();
+
+        tokio::select! {
+            biased;
+            () = hook.0.notified() => panic!("legacy hook called during host-owned admission"),
+            result = engine.run_turn(session, &agent, CancellationToken::new()) => { result.unwrap(); }
+        }
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(engine.stream_governor_metrics()[0].streams.admitted, 1);
+        assert_eq!(engine.stream_governor_metrics()[0].streams.active, 0);
     }
 
     #[tokio::test]

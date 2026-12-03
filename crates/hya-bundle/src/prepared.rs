@@ -14,8 +14,9 @@ use crate::error::BundleError;
 use crate::{
     AgentRole, Bundle, PreparedAgent, PreparedApi, PreparedBundleApis, PreparedBundleIndex,
     PreparedBundlePermissionModes, PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog,
-    PreparedJsRuntimeMode, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
-    PreparedResource, PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, SPAWN_ANY_AGENT,
+    PreparedJsRuntimeMode, PreparedNativeCapability, PreparedPermissionMode,
+    PreparedProcessExtension, PreparedProcessKind, PreparedResource, PreparedRuntime,
+    PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, SPAWN_ANY_AGENT,
 };
 
 /// Current canonical prepared-bundle JSON format version.
@@ -301,7 +302,7 @@ fn validate_prepared_references(bundles: &[Bundle]) -> Result<(), BundleError> {
             }
         }
         for hook in bundle.hooks() {
-            validate_hook_local_id(&bundle.identity().id, &hook.local_id)?;
+            validate_bundle_hook_local_id(bundle, &hook.local_id)?;
         }
         let local_resources = bundle
             .tools()
@@ -1057,7 +1058,7 @@ fn validate_prepared_api_rows(
 pub fn validate_permission_modes(
     bundle_id: &str,
     modes: &[PreparedPermissionMode],
-    process: Option<&PreparedProcessExtension>,
+    has_approver_runtime: bool,
     hooks: &[PreparedResource],
 ) -> Result<Vec<PreparedPermissionMode>, BundleError> {
     let invalid = |detail: String| BundleError::InvalidManifest {
@@ -1067,10 +1068,10 @@ pub fn validate_permission_modes(
     if modes.is_empty() {
         return Ok(Vec::new());
     }
-    if process.is_none() {
+    if !has_approver_runtime {
         return Err(invalid(
             "permission_modes: a bundle may declare permission modes only with an explicit \
-             `runtime` (`mode: process`) that approves them"
+             `runtime` (`mode: process` or native ABI v3 with hooks) that approves them"
                 .to_string(),
         ));
     }
@@ -1136,6 +1137,17 @@ pub fn validate_permission_modes(
     Ok(prepared)
 }
 
+/// Whether the runtime declares native ABI v3 hooks.
+pub fn native_v3_hooks(runtime: Option<&PreparedRuntime>) -> bool {
+    runtime.is_some_and(|runtime| {
+        runtime.kind == PreparedRuntimeKind::Native
+            && runtime.abi_version == Some(3)
+            && runtime
+                .capabilities
+                .contains(&PreparedNativeCapability::Hooks)
+    })
+}
+
 fn is_valid_permission_mode_id(id: &str) -> bool {
     id.len() <= MAX_PERMISSION_MODE_ID_BYTES
         && id
@@ -1169,9 +1181,14 @@ fn validate_prepared_permission_mode_rows(
             .iter()
             .find(|process| process.bundle_id == row.bundle_id)
             .map(|process| &process.process);
-        let prepared =
-            validate_permission_modes(&row.bundle_id, &row.modes, process, bundle.hooks())
-                .map_err(|_| BundleError::NonCanonicalPreparedCatalog)?;
+        let has_approver_runtime = process.is_some() || native_v3_hooks(bundle.runtime());
+        let prepared = validate_permission_modes(
+            &row.bundle_id,
+            &row.modes,
+            has_approver_runtime,
+            bundle.hooks(),
+        )
+        .map_err(|_| BundleError::NonCanonicalPreparedCatalog)?;
         if prepared != row.modes {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
@@ -1379,7 +1396,25 @@ fn is_declared_point(name: &str) -> bool {
         .is_some_and(|(bundle, point)| bundle.contains('/') && !point.is_empty())
 }
 
-/// Validate a hook resource's `local_id`.
+pub(crate) fn validate_bundle_hook_local_id(
+    bundle: &Bundle,
+    local_id: &str,
+) -> Result<(), BundleError> {
+    if local_id == "model.stream.permit"
+        && !bundle.runtime().is_some_and(|runtime| {
+            runtime.kind == PreparedRuntimeKind::Native && runtime.abi_version == Some(2)
+        })
+    {
+        return Err(BundleError::UnsupportedBundleFeature {
+            bundle_id: bundle.identity().id.clone(),
+            feature: "hook:model.stream.permit (native ABI v2 only)".into(),
+        });
+    }
+    validate_hook_local_id(&bundle.identity().id, local_id)
+}
+
+/// Validate the hook vocabulary before the bundle runtime is resolved.
+/// Prepared validation restricts the legacy stream permit to native ABI v2.
 pub fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), BundleError> {
     if matches!(
         local_id,
@@ -1397,6 +1432,15 @@ pub fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), Bun
             | "compaction.after"
             | "session.start"
             | "session.end"
+            | "session.idle"
+            | "session.error"
+            | "session.restore"
+            | "session.close.before"
+            | "turn.admit"
+            | "turn.stop"
+            | "run.headless"
+            | "runtime.restored"
+            | "model.stream.permit"
             | "model.fallback"
     ) || is_declared_point(local_id)
     {

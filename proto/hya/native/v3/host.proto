@@ -675,7 +675,8 @@ message ModelCatalogResponse {
 
 // A supplied cursor replays later durable stream.ObserverEvent records before
 // tailing live events. Without a cursor, start at the current live edge.
-// Counted transport uses one item credit per observer event.
+// Unary Subscribe returns a host-to-bundle conduit. Counted transport uses
+// one item credit per observer event.
 service EventBus {
   option (hya.native.v3.interface_id) = 5;
 
@@ -1093,9 +1094,11 @@ message ConfigureRequest {
   uint32 total_capacity = 2;
 }
 
-// Scoped helpers for a rewrite call; after appending, reread the transcript at the new durable revision.
+// Scoped helpers for a rewrite call. Transcript reads refer to its original revision.
+// Complete seals staged events for the host to append after a successful return.
 service RewriteHost {
   option (hya.native.v3.interface_id) = 12;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc ReadTranscript(ReadTranscriptRequest) returns (ReadTranscriptResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -1108,6 +1111,73 @@ service RewriteHost {
   rpc AfterCompaction(AfterCompactionRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 3;
   }
+  rpc Measure(MeasureRequest) returns (MeasureResponse) {
+    option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+  rpc Spill(SpillRequest) returns (SpillResponse) {
+    option (hya.native.v3.method_id) = 5;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+  rpc Append(AppendRewriteRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 6;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+  rpc Complete(CompleteRewriteRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 7;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+  rpc CompactWindow(CompactRewriteRequest) returns (CompactWindowResponse) {
+    option (hya.native.v3.method_id) = 8;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+}
+
+message CompactRewriteRequest {
+  uint64 rewrite_token = 1;
+}
+
+message MeasureRequest {
+  uint64 rewrite_token = 1;
+}
+
+message MeasureResponse {
+  repeated RewriteMessageSize messages = 1;
+  uint64 projection_revision = 2;
+}
+
+message RewriteMessageSize {
+  string message_id = 1;
+  MessageRole role = 2;
+  uint64 tokens = 3;
+  repeated RewritePartSize parts = 4;
+}
+
+message RewritePartSize {
+  string part_id = 1;
+  uint64 bytes = 2;
+  string kind = 3;
+  optional string tool = 4;
+}
+
+message SpillRequest {
+  uint64 rewrite_token = 1;
+  string message_id = 2;
+  string part_id = 3;
+}
+
+message SpillResponse {
+  string uri = 1;
+  uint64 bytes = 2;
+}
+
+message AppendRewriteRequest {
+  uint64 rewrite_token = 1;
+  repeated Event events = 2;
+}
+
+message CompleteRewriteRequest {
+  uint64 rewrite_token = 1;
 }
 
 message ReadTranscriptRequest {
@@ -1193,6 +1263,11 @@ message Answers {
   repeated QuestionAnswer answers = 1;
 }
 
+message ReserveTargets {
+  repeated string targets = 1;
+  bool write = 2;
+}
+
 message ToolEffect {
   uint64 effect_id = 1;
   oneof effect {
@@ -1204,6 +1279,7 @@ message ToolEffect {
     AskQuestions ask = 7;
     string read_uri = 8;
     UriWriteEffect write_uri = 9;
+    ReserveTargets reserve_targets = 10;
   }
 }
 
@@ -1218,6 +1294,10 @@ message UriContent {
   AttachmentRef metadata = 3;
 }
 
+message ReservedTargets {
+  repeated string targets = 1;
+}
+
 message EffectCompletion {
   uint64 effect_id = 1;
   oneof outcome {
@@ -1230,6 +1310,7 @@ message EffectCompletion {
     UriContent uri_content = 8;
     AttachmentRef uri_result = 9;
     Empty released = 10;
+    ReservedTargets targets_reserved = 11;
   }
 }
 

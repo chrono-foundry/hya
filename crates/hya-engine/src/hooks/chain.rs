@@ -8,6 +8,24 @@ use serde_json::Value;
 
 use super::*;
 
+/// Host dispatch for named observations and session-aware custom calls.
+#[async_trait::async_trait]
+pub trait ScopedHook: Send + Sync {
+    /// Whether at least one event point is admitted by the binding.
+    fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool;
+
+    /// Dispatch an envelope at the binding's admitted point names.
+    fn observe(&self, envelope: &Envelope, admits: &dyn Fn(&str) -> bool);
+
+    /// Invoke a custom hook in the caller's session scope.
+    async fn invoke_declared(
+        &self,
+        session: Option<SessionId>,
+        point: &str,
+        input: Value,
+    ) -> Result<Option<Value>, HostError>;
+}
+
 /// One hook source in a [`HookChain`], with its scope.
 #[derive(Clone)]
 pub struct HookEntry {
@@ -21,6 +39,7 @@ pub struct HookEntry {
     chat_params_scope: ChatParamsScope,
     chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
     tool_hooks: Option<Arc<[HostToolHook]>>,
+    scoped_hook: Option<Arc<dyn ScopedHook>>,
 }
 
 impl HookEntry {
@@ -36,6 +55,7 @@ impl HookEntry {
             chat_params_scope: ChatParamsScope::default(),
             chat_params_hook: None,
             tool_hooks: None,
+            scoped_hook: None,
         }
     }
 
@@ -66,6 +86,11 @@ impl HookEntry {
             _owner: Some(owner),
             ..Self::new(hook)
         }
+    }
+
+    pub(crate) fn retain_owner(mut self, owner: Arc<dyn crate::RuntimeSourceOwner>) -> Self {
+        self._owner = Some(owner);
+        self
     }
 
     /// Narrow the entry to the names it already admits that `references`
@@ -105,6 +130,13 @@ impl HookEntry {
         self
     }
 
+    /// Use named, scope-aware dispatch for events and custom calls.
+    #[must_use]
+    pub fn with_scoped_hook(mut self, hook: Arc<dyn ScopedHook>) -> Self {
+        self.scoped_hook = Some(hook);
+        self
+    }
+
     /// Include transient stream envelopes for process hooks.
     pub(crate) fn with_live_events(mut self) -> Self {
         self.live_events = true;
@@ -135,7 +167,12 @@ impl HookEntry {
     }
 
     fn observes(&self, live: bool) -> bool {
-        self.events && (!live || self.live_events) && self.handles(HookPoint::EventObserve)
+        self.events
+            && (!live || self.live_events)
+            && self.scoped_hook.as_ref().map_or_else(
+                || self.handles(HookPoint::EventObserve),
+                |hook| hook.observes(&|name| self.admits(name)),
+            )
     }
 
     fn declares(&self, point: &str) -> bool {
@@ -236,10 +273,31 @@ impl HookChain {
         self.entries.iter().any(|entry| entry.observes(live))
     }
 
-    /// Deliver an envelope to every eligible `event` observer.
+    /// Deliver an envelope to every eligible event observer.
     pub fn dispatch_event(&self, envelope: &Envelope) {
+        self.enqueue_scoped_events(envelope);
+        self.dispatch_legacy_event(envelope);
+    }
+
+    /// Send conduit observers directly to their host queues before entering
+    /// the best-effort callback FIFO. Return whether the FIFO has any work.
+    pub(crate) fn enqueue_scoped_events(&self, envelope: &Envelope) -> bool {
+        let mut legacy = false;
         for entry in &self.entries {
             if entry.observes(envelope.seq.0 == 0) {
+                if let Some(hook) = &entry.scoped_hook {
+                    hook.observe(envelope, &|name| entry.admits(name));
+                } else {
+                    legacy = true;
+                }
+            }
+        }
+        legacy
+    }
+
+    pub(crate) fn dispatch_legacy_event(&self, envelope: &Envelope) {
+        for entry in &self.entries {
+            if entry.scoped_hook.is_none() && entry.observes(envelope.seq.0 == 0) {
                 entry.hook.on_event(envelope);
             }
         }
@@ -754,13 +812,28 @@ impl HookChain {
     /// Dispatch the bundle-declared point `point`: the latest entry that
     /// answers wins; `None` when no entry answered.
     pub async fn invoke_declared(&self, point: &str, input: Value) -> Option<Value> {
+        self.invoke_declared_in(None, point, input).await
+    }
+
+    /// Dispatch a custom point with the caller's optional session.
+    pub async fn invoke_declared_in(
+        &self,
+        session: Option<SessionId>,
+        point: &str,
+        input: Value,
+    ) -> Option<Value> {
         for entry in self
             .entries
             .iter()
             .rev()
             .filter(|entry| entry.declares(point))
         {
-            match entry.hook.invoke_declared(point, input.clone()).await {
+            let result = if let Some(hook) = &entry.scoped_hook {
+                hook.invoke_declared(session, point, input.clone()).await
+            } else {
+                entry.hook.invoke_declared(point, input.clone()).await
+            };
+            match result {
                 Ok(Some(reply)) => return Some(reply),
                 Ok(None) => {}
                 Err(error) => warn(entry.hook.as_ref(), point, &error),

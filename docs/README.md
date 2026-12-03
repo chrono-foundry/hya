@@ -55,7 +55,11 @@ Customize Hya or build your own apps and scripts on top of it—without touching
 - **[Native Bundle Runtime ABI v2](extend/native-abi.md)** — Writing compiled Rust `cdylib` bundles with `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, `NativeRegistrations`, and `ExtensionPlanes`.
 - **[Native ABI v2 Usage Inventory](extend/abi-v2-inventory.md)** — Official bundle and fixture dependencies, method usage, and ABI v3 migration scope.
 - **[Native ABI v3 batch conduits](extend/native-v3-conduits.md)** — Batch transfer, delivery classes, readiness, and slab ownership.
+- **[Native ABI v3 projection reducers](extend/native-v3-reducers.md)** — Bundle-owned state, batch folds, and checkpoints.
+- **[Native ABI v3 hooks and stream admission](extend/native-v3-hooks.md)** — Filtered observations, typed intercepts, and depth-reserved stream capacity.
 - **[Native ABI v3 service bindings](extend/native-v3-services.md)** — Generate and use the typed host and bundle RPC bindings.
+- **[Native ABI v3 tool batches](extend/native-v3-tools.md)** — Tool registrations, scheduling effects, cancellation, and conduit completions.
+- **[Native ABI v3 providers and rewrites](extend/native-v3-providers-and-rewrites.md)** — Provider codecs, OAuth, scoped context rewrites, and post-write normalization.
 - **[Native ABI v2 to v3 Contract Map](extend/abi-v3-contract-map.md)** — C header, protobuf dispatch, and migration destinations for v2 traits and types.
 - **[Sidecar Plugins, Custom Tools & Hooks](extend/plugins-and-hooks.md)** — Writing Bun JS modules or NDJSON JSON-RPC 2.0 plugins, `host/capability` calls, and all 20 hooks.
 - **[TUI Extensions (`@hya/tui-sdk` v2)](extend/tui-extensions.md)** — Building sandboxed custom UI panels, dynamic panes, slash commands, status items, renderers, and embedded transcripts.

@@ -382,6 +382,11 @@ pub struct V3Client {
 }
 
 impl V3Client {
+    /// Snapshot counters for the tool conduit transport in this generation.
+    pub fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
+        self.outbound.tool_metrics.snapshot()
+    }
+
     /// Take the host endpoint of a conduit opened by this bundle generation.
     ///
     /// # Errors
@@ -500,6 +505,21 @@ impl V3Client {
         } else {
             services.remove(&handle);
         }
+    }
+
+    /// Build a staged request with the same token supplied in its call header.
+    pub fn invoke_with_staging_token(
+        &self,
+        session: SessionId,
+        options: CallOptions,
+        stage: Arc<EventStager>,
+        payload: impl FnOnce(u64) -> Result<Payload, ffi::StatusCode>,
+    ) -> Result<Call, ffi::StatusCode> {
+        if !self.encodings.contains(&options.encoding) {
+            return Err(ffi::STATUS_INVALID_ARGUMENT);
+        }
+        self.outbound
+            .invoke_with(options, payload, None, Some((session, Some(stage))), false)
     }
 
     /// Signal advisory cancellation without freeing request state.

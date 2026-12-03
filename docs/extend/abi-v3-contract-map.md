@@ -185,26 +185,26 @@ local tokenizer seam is listed for reference.
 | `NativeService::wait_session_idle` | `bundle.Service.WaitSessionIdle` |
 | `NativeHook::id` | `handshake.Export.name` |
 | `NativeHook::hook_points` | `bundle.HookRegistration.interests` |
-| `NativeHook::tool_execute_before` | Deferred. The point keeps its enum ID for interest vocabulary. |
+| `NativeHook::tool_execute_before` | `Hook.Intercept` with `ToolBeforeInput` and a continue, rewrite, veto, or turn grant. |
 | `NativeHook::tool_execute_after` | `Hook.Intercept` with `ToolAfterInput` and a staging token. The reply can replace the tool result. |
 | `NativeHook::tool_visibility` | `Hook.Intercept` with candidate tools, session binding and depth. The reply preserves, hides or allows only named tools. |
-| `NativeHook::compaction_before` | Deferred bundle intercept. The rewriter can invoke the host chain through `RewriteHost.BeforeCompaction`. |
-| `NativeHook::compaction_after` | Deferred bundle intercept. The rewriter can invoke the host chain through `RewriteHost.AfterCompaction`. |
-| `NativeHook::session_start` | Deferred. The point keeps its enum ID for interest vocabulary. |
-| `NativeHook::session_end` | Batched `stream.SessionLifecycle` observer records. |
+| `NativeHook::compaction_before` | `Hook.Intercept` with `CompactionInput` and an optional skip or replacement. |
+| `NativeHook::compaction_after` | Batched `stream.HookObservation` records. |
+| `NativeHook::session_start` | Batched `stream.HookObservation` records. |
+| `NativeHook::session_end` | Batched `stream.HookObservation` records. |
 | `NativeHook::command_execute_before` | `Hook.Intercept` with `CommandInput`, returning rewritten text or a declarative `ExecuteUserTool` outcome for an authentic shell request. |
 | `NativeHook::message_user_before` | `Hook.Intercept` with `user_text`, returning rewritten text. |
 | `NativeHook::turn_admit` | `Hook.Intercept` with `TurnAdmitInput`. Deferred readiness uses `Hook.AwaitReadiness`. |
-| `NativeHook::text_complete` | Deferred. The point keeps its enum ID for interest vocabulary. |
+| `NativeHook::text_complete` | `Hook.Intercept` with `TextCompleteInput` and optional replacement text. |
 | `NativeHook::chat_params` | `Hook.Intercept` with `ChatParamsInput` and a JSON attachment. |
-| `NativeHook::model_fallback` | Deferred. Existing route fallback remains host-owned. |
+| `NativeHook::model_fallback` | `Hook.Intercept` with `ModelFallbackInput` and an optional replacement model. |
 | `NativeHook::permission_ask` | `Hook.Intercept` with the action and resource. Absent outcome defers; a decision preserves once, always or rejection with feedback. |
-| `NativeHook::permission_approve` | Deferred. The point keeps its enum ID for interest vocabulary. |
+| `NativeHook::permission_approve` | `Hook.Intercept` with `PermissionApproveInput` and an optional scoped decision. |
 | `NativeHook::declared_points` | `bundle.HookRegistration.declared_points` |
 | `NativeHook::invoke_declared` | `Hook.InvokeDeclared`. Absent output defers to the next implementer. |
-| `NativeHook::is_healthy` | `Service.Health` via the hook's optional health service handle. |
+| `NativeHook::is_healthy` | `Service.Health`. |
 | `NativeHook::permission_identity` | `bundle.HookRegistration.permission_identity` |
-| `NativeHook::on_event` | Batched `stream.ObserverEvent` over a filtered conduit. |
+| `NativeHook::on_event` | Batched `stream.HookObservation` over a filtered conduit. |
 | `NativeHook::model_stream_permit` | R4. `host.StreamGovernor.Configure` sets depth tiers. The host admits and releases per-stream capacity locally. |
 | `NativeHook::turn_stop` | `Hook.Intercept` with the finish cause. The reply reports whether the bundle held work. |
 | `NativeHook::session_close` | `Hook.Intercept` close barrier. An error refuses deletion. |
@@ -238,7 +238,7 @@ local tokenizer seam is listed for reference.
 | `Tool::result_policy` | `bundle.ToolRegistration.result_policy` |
 | `Tool::ends_turn` | `bundle.ToolRegistration.ends_turn` |
 | `Tool::notices` | `ToolResult.notices`, with registration-level policy and per-result restriction. |
-| `Tool::execute` | `bundle.Tool.SubmitBatch`, per-item scoped context, batched effects and operation-correlated completions. `CancelOperation` cancels an item. |
+| `Tool::execute` | `bundle.Tool.SubmitBatch`, per-item scoped context, batched effects and operation-correlated completions. `CancelBatch` cancels selected calls in the [conduit protocol](native-v3-tools.md). |
 | `NestedTools::list` | `host.ToolHost.ListNested` |
 | `NestedTools::call` | `host.ToolHost.CallNested` or the nested-call batch effect. |
 | `NestedTools::workspace_state` | `host.ToolHost.WorkspaceState` |
@@ -252,10 +252,10 @@ local tokenizer seam is listed for reference.
 | `DynamicUriHandler::write` | `bundle.UriHandler.Write` for custom handlers; use the scoped URI-write effect from a tool. |
 | `ExtensionPlane::into_stored` | Replaced by `bundle.ToolCallContext` lineage/roster data and host reservation capability. |
 | `ExtensionPlane::from_stored` | Use `host.ToolHost.ReadContext` for ParentSession and AgentRoster or send the scoped PostWrite effect. |
-| `SessionLog::projection` | `host.SessionStore.ReadProjection`, bounded and field-masked. |
-| `SessionLog::append` | `host.SessionStore.AppendEvents` / `AppendBatch`, under the call fence. |
+| `SessionLog::projection` | `host.RewriteHost.Measure` and `ReadTranscript` expose scoped sizes and messages. |
+| `SessionLog::append` | `host.RewriteHost.Append` and `Complete` stage a batch under the active rewrite token. |
 | `Transcript::messages` | `host.RewriteHost.ReadTranscript` at a returned projection revision. |
-| `ModelHost::compact_window` | `host.ModelCaller.CompactWindow` |
+| `ModelHost::compact_window` | `host.RewriteHost.CompactWindow` uses the rewrite scope and bound route. |
 | `CompactionHooks::before` | `host.RewriteHost.BeforeCompaction` |
 | `CompactionHooks::after` | `host.RewriteHost.AfterCompaction` |
 | `Rewriter::before_round` | `bundle.Rewriter.BeforeRound` |

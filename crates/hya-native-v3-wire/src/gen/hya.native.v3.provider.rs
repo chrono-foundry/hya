@@ -100,6 +100,8 @@ pub struct EncodeInput {
 pub struct SystemSegment {
     #[prost(string, optional, tag = "1")]
     pub instructions: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "2")]
+    pub body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolsSegment {
@@ -150,6 +152,25 @@ pub struct EncodedRequest {
     pub auth_headers: ::prost::alloc::vec::Vec<HeaderBinding>,
     #[prost(message, optional, tag = "4")]
     pub json_body: ::core::option::Option<super::AttachmentRef>,
+    /// Ordered body slices. Each slice attaches new bytes or reuses a slice
+    /// from the preceding successful Encode on this encoder.
+    #[prost(message, repeated, tag = "5")]
+    pub body_slices: ::prost::alloc::vec::Vec<BodySlice>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct BodySlice {
+    #[prost(oneof = "body_slice::Source", tags = "1, 2")]
+    pub source: ::core::option::Option<body_slice::Source>,
+}
+/// Nested message and enum types in `BodySlice`.
+pub mod body_slice {
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Source {
+        #[prost(message, tag = "1")]
+        Bytes(super::super::AttachmentRef),
+        #[prost(uint64, tag = "2")]
+        PreviousIndex(u64),
+    }
 }
 /// Host-framed SSE. Data is the joined UTF-8 data payload, with line breaks preserved.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -250,11 +271,13 @@ pub struct OpenDecoderRequest {
 pub struct OpenDecoderResponse {
     #[prost(uint64, tag = "1")]
     pub decoder: u64,
+    #[prost(uint64, tag = "2")]
+    pub durable_conduit: u64,
 }
 /// Submit reads in order for each decoder. EOF may accompany the final frames.
 /// Complete only when the read's output is queued or a terminal error occurs.
 /// On backpressure keep the unaccepted suffix and wait for a writable edge
-/// without decoding the input again. The durable conduit carries ObserverEvent
+/// without decoding the input again. The durable conduit carries DecodeRecord
 /// records, while the optional live conduit carries LiveDelta records.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DecodeReadRequest {
@@ -268,6 +291,28 @@ pub struct DecodeReadRequest {
     pub durable_conduit: u64,
     #[prost(uint64, optional, tag = "5")]
     pub live_conduit: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "6")]
+    pub data: ::core::option::Option<super::AttachmentRef>,
+    /// Packed little-endian uint32 end offsets into data, one per complete frame.
+    /// A frame starts at the preceding offset (zero for the first frame).
+    #[prost(message, optional, tag = "7")]
+    pub frame_offsets: ::core::option::Option<super::AttachmentRef>,
+}
+/// A conduit has one slab per record. This packet owns the observer event's
+/// local attachment table so opaque reasoning and structured tool input survive EOF.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DecodeRecord {
+    #[prost(message, optional, tag = "1")]
+    pub event: ::core::option::Option<super::stream::ObserverEvent>,
+    #[prost(message, repeated, tag = "2")]
+    pub attachments: ::prost::alloc::vec::Vec<DecodeAttachment>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DecodeAttachment {
+    #[prost(uint32, tag = "1")]
+    pub media: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DecodeReadResponse {
@@ -324,6 +369,8 @@ pub struct CompactEncodeRequest {
     pub system: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "3")]
     pub messages: ::prost::alloc::vec::Vec<super::Message>,
+    #[prost(message, optional, tag = "4")]
+    pub system_body: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactEncodeResponse {
@@ -352,6 +399,10 @@ pub struct OAuthRegistration {
     pub default_model: ::prost::alloc::string::String,
     #[prost(bool, tag = "4")]
     pub supports_loopback: bool,
+    #[prost(uint64, tag = "5")]
+    pub protocol_handle: u64,
+    #[prost(string, repeated, tag = "6")]
+    pub http_origins: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OAuthPrompt {
@@ -361,6 +412,8 @@ pub struct OAuthPrompt {
     pub verification_code: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, tag = "3")]
     pub loopback: bool,
+    #[prost(string, optional, tag = "4")]
+    pub callback_state: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// A receipt for host-owned credential storage.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -391,7 +444,7 @@ pub mod o_auth_step_response {
         Credential(super::OAuthCredentialReceipt),
     }
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartRequest {
     #[prost(uint64, tag = "1")]
     pub handle: u64,
@@ -401,6 +454,8 @@ pub struct StartRequest {
     pub loopback: bool,
     #[prost(uint64, optional, tag = "4")]
     pub credential_token: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "5")]
+    pub redirect_uri: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct AdvanceRequest {

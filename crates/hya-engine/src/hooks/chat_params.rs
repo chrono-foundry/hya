@@ -159,6 +159,28 @@ impl<'a> ChatParamsState<'a> {
         self.request
     }
 
+    /// Project the allowed fields without serializing unrequested history.
+    pub fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
+        let mut params = self.scalar_params();
+        if (fields.is_empty() || fields.iter().any(|field| field == "messages"))
+            && let Some(messages) = scope.messages(&self.request.messages)
+        {
+            params.insert("messages".into(), json!(messages));
+        }
+        if (fields.is_empty() || fields.iter().any(|field| field == "tools"))
+            && let Some(tools) = scope.tools(&self.request.tools)
+        {
+            params.insert("tools".into(), json!(tools));
+        }
+        params.retain(|field, _| fields.is_empty() || fields.contains(field));
+        Value::Object(params)
+    }
+
+    /// Apply a compact patch through the engine's tracked request state.
+    pub fn apply_patch(&mut self, scope: ChatParamsScope, patch: Value) -> Result<(), HostError> {
+        self.apply_native_patch(scope, &Map::new(), patch)
+    }
+
     pub(super) fn finish(self) -> ChatParamsEdits {
         self.edits
     }

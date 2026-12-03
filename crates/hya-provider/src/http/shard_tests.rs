@@ -255,7 +255,7 @@ async fn concurrent_http1_requests_dial_in_parallel() {
         try_join_all((0..2).map(|_| async {
             let (response, _slot) = route
                 .core
-                .send_request(&url, &body, &headers, None, 1)
+                .send_request(&url, HttpBody::Bytes(&body), &headers, None, 1)
                 .await?;
             assert_eq!(response.version(), reqwest::Version::HTTP_11);
             assert_eq!(response.text().await.unwrap(), "ok");

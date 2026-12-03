@@ -32,7 +32,7 @@ pub async fn fetch_oauth_models(
     preview_models_from_outcome(outcome)
 }
 
-fn preview_models_from_outcome(
+pub(super) fn preview_models_from_outcome(
     outcome: hya_provider::ProviderDiscoveryOutcome,
 ) -> Result<Vec<hya_provider::DiscoveredModel>, OAuthError> {
     match outcome {

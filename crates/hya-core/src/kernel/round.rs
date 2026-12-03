@@ -28,6 +28,8 @@ pub struct ToolCall {
     pub name: String,
     /// Arguments as the model sent them.
     pub input: serde_json::Value,
+    /// Raw argument text from the provider's live deltas when available.
+    pub raw_input: Option<std::sync::Arc<str>>,
 }
 
 impl ToolCall {
@@ -143,6 +145,7 @@ struct CompleteBuilder {
     // Parts still streaming, in stream order.
     text: Open,
     reasoning: Open,
+    tool_input: std::collections::HashMap<PartId, String>,
     // Reasoning parts already ended, in stream order.
     reasoned: Vec<String>,
     // Ended reasoning parts that carry data a route replays.
@@ -510,7 +513,12 @@ async fn drain(
                     emit.live(event.clone());
                     batch.push(event);
                 }
-                Event::ToolInputDelta { .. } => live.push(emit, event),
+                Event::ToolInputDelta {
+                    part, ref delta, ..
+                } => {
+                    drained.tool_input.entry(part).or_default().push_str(delta);
+                    live.push(emit, event);
+                }
                 Event::ReasoningStart { part, .. } => {
                     live.flush_all(emit);
                     drained.reasoning.0.push((part, String::new()));
@@ -580,6 +588,11 @@ async fn drain(
                         call,
                         name: name.to_string(),
                         input: input.clone(),
+                        raw_input: drained
+                            .tool_input
+                            .remove(&part)
+                            .filter(|raw| !raw.trim().is_empty())
+                            .map(Into::into),
                     });
                     batch.push(event);
                 }

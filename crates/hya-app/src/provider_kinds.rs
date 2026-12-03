@@ -1,12 +1,124 @@
 //! Provider kinds the runtime routes: the core OpenAI-compatible kind plus
 //! the kinds every enabled installed provider bundle registers.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use hya_bundle::{
     BuiltinBundleSelection, PreparedCatalog, PreparedNativeCapability, PreparedRuntimeKind,
 };
-use hya_provider::ProviderKinds;
+use hya_provider::{
+    KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
+    http::host_codec::HostProtocol,
+};
+
+/// Host provider publication. ABI v2 kinds and v3 codec state are registered
+/// together without extending the lockstep provider registry.
+#[derive(Clone)]
+pub struct ProviderKinds {
+    kinds: AbiProviderKinds,
+    aliases: BTreeMap<String, String>,
+    codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
+}
+
+impl std::ops::Deref for ProviderKinds {
+    type Target = AbiProviderKinds;
+
+    fn deref(&self) -> &Self::Target {
+        &self.kinds
+    }
+}
+
+impl ProviderKinds {
+    /// Core provider kinds without installed bundles.
+    #[must_use]
+    pub fn core() -> Self {
+        Self {
+            kinds: AbiProviderKinds::core(),
+            aliases: BTreeMap::new(),
+            codecs: BTreeMap::new(),
+        }
+    }
+
+    /// Register an in-process provider kind.
+    pub fn register(&mut self, source: &str, entry: ProviderKindEntry) -> Result<(), KindConflict> {
+        for label in
+            std::iter::once(entry.protocol.kind()).chain(entry.protocol.aliases().iter().copied())
+        {
+            if let Some(existing) = self.aliases.get(label) {
+                return Err(conflict(source, label, existing));
+            }
+        }
+        self.kinds.register(source, entry)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn register_host_codec(
+        &mut self,
+        source: &str,
+        entry: ProviderKindEntry,
+        codec: Arc<dyn HostProtocol>,
+        aliases: &[String],
+    ) -> Result<(), KindConflict> {
+        let kind = entry.protocol.kind().to_owned();
+        let mut seen = std::collections::HashSet::from([kind.as_str()]);
+        for label in aliases {
+            if !seen.insert(label.as_str()) {
+                return Err(conflict(source, label, source));
+            }
+            if let Some(existing) = self.protocol(label) {
+                return Err(conflict(source, label, existing.kind()));
+            }
+        }
+        self.register(source, entry)?;
+        for label in aliases {
+            self.aliases.insert(label.clone(), kind.clone());
+        }
+        self.codecs.insert(kind, codec);
+        Ok(())
+    }
+
+    fn canonical<'a>(&'a self, label: &'a str) -> &'a str {
+        self.aliases.get(label).map_or(label, String::as_str)
+    }
+
+    /// Protocol facts for a registered kind or alias.
+    #[must_use]
+    pub fn protocol(&self, label: &str) -> Option<&Arc<dyn Protocol>> {
+        self.kinds.protocol(self.canonical(label))
+    }
+
+    /// Async wire codec of a negotiated v3 kind.
+    #[must_use]
+    pub fn host_codec(&self, label: &str) -> Option<&Arc<dyn HostProtocol>> {
+        self.codecs.get(self.canonical(label))
+    }
+
+    /// Whether the kind or alias has a registered OAuth flow.
+    #[must_use]
+    pub fn supports_oauth(&self, label: &str) -> bool {
+        self.kinds.supports_oauth(self.canonical(label))
+    }
+
+    /// Every accepted kind or alias, sorted by label.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        let mut labels = self
+            .kinds
+            .labels()
+            .chain(self.aliases.keys().map(String::as_str))
+            .collect::<Vec<_>>();
+        labels.sort_unstable();
+        labels.into_iter()
+    }
+}
+
+fn conflict(source: &str, label: &str, existing: &str) -> KindConflict {
+    KindConflict {
+        what: "kind",
+        name: label.into(),
+        bundle: source.into(),
+        existing: existing.into(),
+    }
+}
 
 /// Load core provider kinds and the kinds registered by enabled installed bundles.
 ///
@@ -78,6 +190,9 @@ fn register_installed(
             continue;
         }
         if hya_tool_loader::is_v3_bundle(bundle) {
+            #[cfg(unix)]
+            crate::native_v3::model_provider::register(kinds, bundle)?;
+            #[cfg(not(unix))]
             hya_tool_loader::load_bundle_v3(bundle)?;
             continue;
         }

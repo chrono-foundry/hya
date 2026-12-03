@@ -46,10 +46,11 @@ pub mod validation {
     pub use crate::cli_validation::validate_cli;
     pub use crate::prepared::{
         PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, is_bundle_identity,
-        is_strictly_sorted, normalize_js_entry, normalize_source_path, resource_order,
-        set_bundle_digest, validate_apis, validate_hook_local_id, validate_identity,
-        validate_override_target, validate_overrides, validate_permission_modes, validate_process,
-        validate_relations, validate_resource_views, validate_schemas, validate_tui,
+        is_strictly_sorted, native_v3_hooks, normalize_js_entry, normalize_source_path,
+        resource_order, set_bundle_digest, validate_apis, validate_hook_local_id,
+        validate_identity, validate_override_target, validate_overrides, validate_permission_modes,
+        validate_process, validate_relations, validate_resource_views, validate_schemas,
+        validate_tui,
     };
 }
 

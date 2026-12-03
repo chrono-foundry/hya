@@ -132,6 +132,10 @@ pub struct ResolvedTool {
     /// How the engine builds the pre-execution [`Invocation`].
     pub permission: ToolPermission,
     effects: Option<EffectsFn>,
+    /// Host-only pre-dispatch effects provider.
+    pub effect_query: Option<Arc<dyn crate::effects::EffectQuery>>,
+    /// Optional generation-wide tool admission budget.
+    pub bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Temporary snapshot limit for ABI v2 hashline readers.
     hashline_reader: bool,
 }
@@ -144,6 +148,8 @@ impl ResolvedTool {
             tool,
             permission,
             effects: None,
+            effect_query: None,
+            bundle_slots: None,
             hashline_reader: false,
         }
     }

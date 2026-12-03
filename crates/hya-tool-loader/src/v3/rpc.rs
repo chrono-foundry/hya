@@ -204,6 +204,7 @@ struct Credit {
     cancelled: bool,
     terminal: bool,
     provisional: Vec<ffi::Handle>,
+    provisional_conduits: Vec<ffi::ConduitHandle>,
 }
 
 struct InboundCall {
@@ -260,6 +261,27 @@ impl Incoming {
         self.inner.id
     }
 
+    pub(super) fn start_event_conduit<F, Fut>(
+        &self,
+        config: ffi::ConduitConfig,
+        produce: F,
+    ) -> Result<ffi::ConduitHandle, ffi::StatusCode>
+    where
+        F: FnOnce(super::Conduit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut state = lock(&self.inner.state);
+        if state.cancelled || state.terminal {
+            return Err(ffi::STATUS_CANCELLED);
+        }
+        let id = self
+            .endpoint
+            .conduits
+            .spawn_host(config, &self.endpoint.runtime, produce)?;
+        state.provisional_conduits.push(id);
+        Ok(id)
+    }
+
     pub(super) fn require_counted(&self) -> Result<(), CallError> {
         if matches!(self.inner.callback.frame, Some(FrameCallback::Counted(_))) {
             Ok(())
@@ -285,14 +307,24 @@ impl Incoming {
         }
     }
 
-    pub(super) fn event_stager(&self, token: u64) -> Option<Arc<EventStager>> {
+    pub(super) fn event_stager(
+        &self,
+        token: u64,
+    ) -> Result<
+        (
+            Arc<EventStager>,
+            Option<tokio_util::task::task_tracker::TaskTrackerToken>,
+        ),
+        CallError,
+    > {
         if token == 0 || token != self.options.context_token {
-            return None;
+            return Err(ffi::STATUS_PERMISSION_DENIED.into());
         }
-        lock(&self.endpoint.controls.scopes)
-            .get(&token)?
-            .stage
-            .clone()
+        let scopes = lock(&self.endpoint.controls.scopes);
+        let scope = scopes.get(&token).ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        let stage = scope.stage.clone().ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+        let active = scope.tool.as_ref().map(|tool| tool.active()).transpose()?;
+        Ok((stage, active))
     }
 
     pub(super) fn tool_scope(&self) -> Result<Arc<super::tool::ToolScope>, CallError> {
@@ -410,14 +442,22 @@ impl Incoming {
 
     async fn complete(&self, mut reply: Reply, endpoint: &Inbound) {
         let _delivery = self.inner.delivery.lock().await;
-        let provisional = {
+        let (provisional, provisional_conduits) = {
             let mut state = lock(&self.inner.state);
             state.terminal = true;
             if state.cancelled && reply.code != ffi::STATUS_INTERNAL {
                 reply = Reply::status(ffi::STATUS_CANCELLED);
             }
-            std::mem::take(&mut state.provisional)
+            (
+                std::mem::take(&mut state.provisional),
+                std::mem::take(&mut state.provisional_conduits),
+            )
         };
+        if reply.code != ffi::STATUS_OK {
+            for id in provisional_conduits {
+                let _ = endpoint.conduits.close(id);
+            }
+        }
         if reply.code != ffi::STATUS_OK && !provisional.is_empty() {
             let handles = Arc::clone(&self.inner.handles);
             let bundle_id = Arc::clone(&endpoint.bundle_id);
@@ -708,6 +748,7 @@ struct OutboundState {
 }
 
 pub(super) struct Outbound {
+    pub(super) tool_metrics: super::tool::batch::Metrics,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -715,8 +756,8 @@ pub(super) struct Outbound {
     changed: Notify,
     slabs: Arc<Slabs>,
     bundle_id: Arc<str>,
-    runtime: tokio::runtime::Handle,
-    controls: Arc<Controls>,
+    pub(super) runtime: tokio::runtime::Handle,
+    pub(super) controls: Arc<Controls>,
 }
 
 // SAFETY: the bundle table is immutable and usable across threads. The
@@ -740,8 +781,14 @@ impl Call {
     }
 
     /// Await the terminal reply.
-    pub async fn wait(self) -> Reply {
-        self.result
+    pub async fn wait(mut self) -> Reply {
+        self.wait_ref().await
+    }
+
+    /// Wait without consuming the handle. The waiter may be dropped before
+    /// completion so the caller can signal cancellation and resume waiting.
+    pub async fn wait_ref(&mut self) -> Reply {
+        (&mut self.result)
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
     }
@@ -790,9 +837,15 @@ pub(super) fn next_call_id() -> Option<u64> {
         .ok()
 }
 
+/// Reserve a unique context token from the same allocator used by RPC calls.
+pub fn reserve_v3_scope_token() -> Option<u64> {
+    next_call_id()
+}
+
 impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
+            tool_metrics: Default::default(),
             conduits: Arc::clone(&inbound.conduits),
             table,
             call,
@@ -817,7 +870,19 @@ impl Outbound {
         session: Option<(SessionId, Option<Arc<EventStager>>)>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with(options, |_| Ok(payload), frame, session, teardown)
+    }
+
+    pub(super) fn invoke_with(
+        self: &Arc<Self>,
+        options: CallOptions,
+        payload: impl FnOnce(u64) -> Result<Payload, ffi::StatusCode>,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        session: Option<(SessionId, Option<Arc<EventStager>>)>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        let payload = payload(id)?;
         self.invoke_scoped(
             id,
             options,

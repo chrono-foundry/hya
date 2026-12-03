@@ -589,15 +589,10 @@ impl RawTxGuard {
                     st.next_seq = st.next_seq.max(env.seq.0);
                 }
             }
-            let due: Vec<_> = committed
-                .iter()
-                .filter_map(|(session, env)| {
-                    self.inner
-                        .projections
-                        .apply_envelope(*session, env, true)
-                        .then_some(*session)
-                })
-                .collect();
+            let due = self
+                .inner
+                .projections
+                .apply_envelopes(committed.iter().map(|(session, env)| (*session, env)), true);
             let mut st = self.inner.state();
             st.schedule_snapshots(due, self.inner.bulk_budget.max_ops);
             st.publishing_events = false;
@@ -819,7 +814,12 @@ impl WriteQueue {
         metrics
     }
 
+    #[cfg(test)]
     pub(crate) fn cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
+        self.cached_base(session).map(|base| base.projection)
+    }
+
+    pub(crate) fn cached_base(&self, session: SessionId) -> Option<crate::projection_cache::Base> {
         let inner = &self.0.0;
         let st = inner.state();
         if inner.identity_halted.load(Ordering::Acquire)
@@ -831,12 +831,15 @@ impl WriteQueue {
         let queued_seq = st.acknowledged_seq.get(&session).copied().unwrap_or(0);
         let epoch = inner.projection_epoch();
         drop(st);
-        let projection = inner.projections.verified_projection(session, queued_seq)?;
+        let projection = inner.projections.verified_base(session, queued_seq)?;
         (inner.projection_epoch() == epoch).then_some(projection)
     }
 
     // Disk faults retain the degraded-mode fallback to the last cached view.
-    pub(crate) fn degraded_cached_projection(&self, session: SessionId) -> Option<Arc<Projection>> {
+    pub(crate) fn degraded_cached_base(
+        &self,
+        session: SessionId,
+    ) -> Option<crate::projection_cache::Base> {
         let inner = &self.0.0;
         let st = inner.state();
         if st.degraded.is_none() || st.publishing_events {
@@ -845,7 +848,7 @@ impl WriteQueue {
         let epoch = inner.projection_epoch();
         drop(st);
         let base = inner.projections.get(session)?;
-        (inner.projection_epoch() == epoch).then_some(base.projection)
+        (inner.projection_epoch() == epoch).then_some(base)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -1084,7 +1087,7 @@ impl WriteQueue {
         prepared: PreparedFold,
         persisted_seq: u64,
         unpersisted: u64,
-    ) -> FoldOutcome {
+    ) -> Result<FoldOutcome, StoreError> {
         let inner = &self.0.0;
         let committed_seq = prepared.final_seq();
         let tail = snapshot
@@ -1101,8 +1104,8 @@ impl WriteQueue {
             tail,
             Some(committed_seq),
             || !snapshot.publishing_events && inner.projection_epoch() == snapshot.epoch,
-        );
-        if published {
+        )?;
+        Ok(if published {
             FoldOutcome::Cached {
                 folded,
                 persisted_seq,
@@ -1115,7 +1118,7 @@ impl WriteQueue {
                 persisted_seq,
                 unpersisted,
             }
-        }
+        })
     }
 
     /// Submit one bulk blob+event append batch.
@@ -1413,9 +1416,10 @@ fn acknowledge_degraded(inner: &Inner) {
         let acks: Vec<_> = ready
             .into_iter()
             .map(|(op, waiter)| {
-                for (session, env, _) in &op.events {
-                    inner.projections.apply_envelope(*session, env, false);
-                }
+                inner.projections.apply_envelopes(
+                    op.events.iter().map(|(session, env, _)| (*session, env)),
+                    false,
+                );
                 let envelopes = if waiter {
                     op.events.iter().map(|(_, env, _)| env.clone()).collect()
                 } else {
@@ -1689,7 +1693,7 @@ fn submit_pending_snapshot(inner: &Inner) {
         } else {
             let waiter = request.and_then(|request| request.waiter);
             let (reducers, generation) = inner.projections.reducer_generation();
-            let Some((projection, epoch)) = inner
+            let Some((base, epoch)) = inner
                 .projections
                 .periodic_snapshot(session)
                 .filter(|(_, epoch)| *epoch == generation)
@@ -1701,7 +1705,7 @@ fn submit_pending_snapshot(inner: &Inner) {
                 }
                 continue;
             };
-            let seq = projection.last_seq;
+            let seq = base.projection.last_seq;
             let superseded = {
                 let mut st = inner.state();
                 if st.snapshot_in_flight != Some((session, 0, 0)) {
@@ -1727,8 +1731,11 @@ fn submit_pending_snapshot(inner: &Inner) {
                 bytes: Vec::new(),
                 limit: budget.max_bytes as usize,
             };
-            if let Err(error) = projection.write_snapshot_with(&mut buffer, &reducers.signature()) {
-                let oversized = error.io_error_kind() == Some(io::ErrorKind::FileTooLarge);
+            if let Err(error) = inner.projections.render(session, &base).and_then(|view| {
+                view.write_snapshot_with(&mut buffer, &inner.projections.signature(&reducers))
+                    .map_err(StoreError::from)
+            }) {
+                let oversized = matches!(&error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge));
                 if oversized {
                     inner
                         .projections
@@ -1742,7 +1749,7 @@ fn submit_pending_snapshot(inner: &Inner) {
                     let _ = waiter.send(if oversized {
                         Ok(WriteResult::default())
                     } else {
-                        Err(error.into())
+                        Err(error)
                     });
                 }
                 continue;
@@ -2060,26 +2067,31 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
         }
     }
     let apply_t = hya_proto::bench::phase::start();
-    let mut due = Vec::new();
+    let due = inner.projections.apply_envelopes(
+        ops.iter()
+            .zip(&completion.results)
+            .filter_map(|(op, result)| {
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|result| committed_envelopes(op, result))
+            })
+            .flatten(),
+        true,
+    );
     for (op, result) in ops.iter().zip(&completion.results) {
-        if let Ok(result) = result {
-            for (session, env) in committed_envelopes(op, result) {
-                if inner.projections.apply_envelope(session, env, true) {
-                    due.push(session);
-                }
-            }
-            if result.snapshot_written
-                && let Some(DurableWrite::Snapshot {
-                    session,
-                    seq,
-                    reducers_epoch,
-                    ..
-                }) = &op.durable
-            {
-                inner
-                    .projections
-                    .mark_persisted(*session, *seq, *reducers_epoch);
-            }
+        if let Ok(result) = result
+            && result.snapshot_written
+            && let Some(DurableWrite::Snapshot {
+                session,
+                seq,
+                reducers_epoch,
+                ..
+            }) = &op.durable
+        {
+            inner
+                .projections
+                .mark_persisted(*session, *seq, *reducers_epoch);
         }
     }
     hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);

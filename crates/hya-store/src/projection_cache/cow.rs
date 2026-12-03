@@ -902,6 +902,8 @@ mod tests {
         cache.entries().insert(
             session,
             super::super::Entry {
+                sidecar: None,
+                charged_sidecar_bytes: 0,
                 projection: Arc::clone(&base),
                 overlay: None,
                 view_bytes: bytes,

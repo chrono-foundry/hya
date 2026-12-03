@@ -207,6 +207,8 @@ pub struct Message {
     pub tokens: ::core::option::Option<TokenUsage>,
     #[prost(string, optional, tag = "10")]
     pub system_content: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "11")]
+    pub system_body: ::core::option::Option<AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolPartState {

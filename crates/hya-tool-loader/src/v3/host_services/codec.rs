@@ -11,7 +11,8 @@ pub(super) fn path_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
-pub(super) fn model(value: &p::ModelRef) -> w::ModelRef {
+/// Convert a domain model reference to the native wire shape.
+pub fn model(value: &p::ModelRef) -> w::ModelRef {
     let (provider, model) = value
         .as_str()
         .split_once("/")
@@ -171,6 +172,15 @@ pub(super) fn tool_state<M>(
     state: &p::ToolPartState,
     bodies: bool,
 ) -> Result<w::ToolPartState> {
+    encode_tool_state(packet, state, bodies, json)
+}
+
+fn encode_tool_state<M>(
+    packet: &mut Request<M>,
+    state: &p::ToolPartState,
+    bodies: bool,
+    attach_json: impl Fn(&mut Request<M>, &serde_json::Value) -> Result<w::AttachmentRef>,
+) -> Result<w::ToolPartState> {
     use p::ToolPartState::*;
     use w::ToolPartPhase as Phase;
     let (phase, input) = match state {
@@ -184,19 +194,19 @@ pub(super) fn tool_state<M>(
         ..Default::default()
     };
     if bodies {
-        wire.input = Some(json(packet, input)?);
+        wire.input = Some(attach_json(packet, input)?);
         match state {
             Completed {
                 output, time_ms, ..
             } => {
-                wire.output = Some(json(packet, output)?);
+                wire.output = Some(attach_json(packet, output)?);
                 wire.time_millis = Some(*time_ms);
             }
             Error { message, value, .. } => {
                 wire.error_message = Some(message.clone());
                 wire.error_value = value
                     .as_ref()
-                    .map(|value| json(packet, value))
+                    .map(|value| attach_json(packet, value))
                     .transpose()?;
             }
             _ => {}
@@ -226,7 +236,145 @@ fn decode_tool_state<M>(packet: &Request<M>, state: &w::ToolPartState) -> Result
     })
 }
 
-pub(super) fn decode_message<M>(packet: &Request<M>, value: &w::Message) -> Result<p::Message> {
+fn borrowed_json<M>(
+    packet: &mut Request<M>,
+    value: &serde_json::Value,
+) -> Result<w::AttachmentRef> {
+    let data = serde_json::to_vec(value).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
+    packet.attach(Attachment::Bytes {
+        media: MEDIA_JSON,
+        data,
+    })
+}
+
+fn borrowed_text<M>(
+    packet: &mut Request<M>,
+    value: &str,
+) -> Result<(String, Option<w::AttachmentRef>)> {
+    if value.len() <= INLINE_TEXT_BYTES {
+        return Ok((value.to_owned(), None));
+    }
+    let attachment = packet.attach(Attachment::Bytes {
+        media: MEDIA_TEXT,
+        data: value.as_bytes().to_vec(),
+    })?;
+    Ok((String::new(), Some(attachment)))
+}
+
+/// Encode a normalized message, putting large bodies in call attachments.
+pub fn encode_message<M>(packet: &mut Request<M>, value: &p::Message) -> Result<w::Message> {
+    use w::message_part::Content;
+    let mut wire = w::Message {
+        message_id: value.id().to_string(),
+        ..Default::default()
+    };
+    let parts = match value {
+        p::Message::System { content, .. } => {
+            wire.role = w::MessageRole::System as i32;
+            let (inline, attachment) = borrowed_text(packet, content)?;
+            wire.system_content = attachment.is_none().then_some(inline);
+            wire.system_body = attachment;
+            return Ok(wire);
+        }
+        p::Message::User { parts, .. } => {
+            wire.role = w::MessageRole::User as i32;
+            parts
+        }
+        p::Message::Assistant {
+            parts,
+            agent,
+            model: model_ref,
+            last_step_start,
+            last_round,
+            finish: finish_reason,
+            tokens,
+            ..
+        } => {
+            wire.role = w::MessageRole::Assistant as i32;
+            wire.agent = Some(agent.to_string());
+            wire.model = Some(model(model_ref));
+            wire.last_step_start = last_step_start.map(|offset| offset as u64);
+            wire.last_round = last_round.map(usage);
+            wire.finish = finish_reason.map_or(0, finish);
+            wire.tokens = tokens.map(usage);
+            parts
+        }
+    };
+    for part in parts {
+        let (id, content) = match part {
+            p::Part::Text { id, text: value } => {
+                let (inline, attachment) = borrowed_text(packet, value)?;
+                (
+                    id,
+                    attachment.map_or(Content::Text(inline), Content::TextBody),
+                )
+            }
+            p::Part::Reasoning {
+                id,
+                text: value,
+                provider_data,
+            } => {
+                let (text, text_body) = borrowed_text(packet, value)?;
+                (
+                    id,
+                    Content::Reasoning(w::ReasoningPart {
+                        text,
+                        text_body,
+                        reason: None,
+                        provider_data: provider_data
+                            .as_ref()
+                            .map(|value| borrowed_json(packet, value))
+                            .transpose()?,
+                    }),
+                )
+            }
+            p::Part::Media {
+                id,
+                media_type,
+                data,
+                filename,
+            } => (
+                id,
+                Content::Media(w::MediaPart {
+                    media_type: media_type.clone(),
+                    filename: filename.clone(),
+                    data: Some(packet.attach(Attachment::Bytes {
+                        media: MEDIA_TEXT,
+                        data: data.as_bytes().to_vec(),
+                    })?),
+                    ..Default::default()
+                }),
+            ),
+            p::Part::Tool {
+                id,
+                call_id,
+                name,
+                state,
+                provider_data,
+            } => (
+                id,
+                Content::Tool(w::ToolPart {
+                    call_id: call_id.to_string(),
+                    name: name.to_string(),
+                    state: Some(encode_tool_state(packet, state, true, borrowed_json)?),
+                    provider_data: provider_data
+                        .as_ref()
+                        .map(|value| borrowed_json(packet, value))
+                        .transpose()?,
+                    eviction_notice: None,
+                }),
+            ),
+        };
+        wire.parts.push(w::MessagePart {
+            part_id: id.to_string(),
+            content: Some(content),
+        });
+    }
+    Ok(wire)
+}
+
+/// Decode a native message with its local attachment table.
+pub fn decode_message<M>(packet: &Request<M>, value: &w::Message) -> Result<p::Message> {
     use w::message_part::Content;
     let id = parse(&value.message_id)?;
     let parts = value
@@ -276,7 +424,15 @@ pub(super) fn decode_message<M>(packet: &Request<M>, value: &w::Message) -> Resu
         p::Role::User => p::Message::User { id, parts },
         p::Role::System => p::Message::System {
             id,
-            content: required(value.system_content.clone(), "system content")?,
+            content: if value.system_body.is_some() {
+                decode_text(
+                    packet,
+                    value.system_content.as_deref().unwrap_or(""),
+                    &value.system_body,
+                )?
+            } else {
+                required(value.system_content.clone(), "system content")?
+            },
         },
         p::Role::Assistant => p::Message::Assistant {
             id,
@@ -808,7 +964,8 @@ pub(super) fn attached_event<M>(
     })
 }
 
-pub(super) fn decode_event<M>(
+/// Decode a native event in the supplied session scope.
+pub fn decode_event<M>(
     packet: &Request<M>,
     session: p::SessionId,
     value: w::Event,
@@ -1133,61 +1290,6 @@ pub(super) fn decode_event<M>(
             ));
         }
     })
-}
-
-pub(super) fn event_kind(event: &w::Event) -> &str {
-    use w::event::Payload;
-    match event
-        .payload
-        .as_ref()
-        .unwrap_or_else(|| unreachable!("encoded event"))
-    {
-        Payload::SessionCreated(_) => "session_created",
-        Payload::InitialContextRecorded(_) => "initial_context_recorded",
-        Payload::InitialContextInvalidated(_) => "initial_context_invalidated",
-        Payload::SessionAgentModelOverrideSet(_) => "session_agent_model_override_set",
-        Payload::SessionPermissionModeSet(_) => "session_permission_mode_set",
-        Payload::SessionTitled(_) => "session_titled",
-        Payload::SessionMetadataSet(_) => "session_metadata_set",
-        Payload::SessionArchived(_) => "session_archived",
-        Payload::SessionUnarchived(_) => "session_unarchived",
-        Payload::SessionEphemeralSet(_) => "session_ephemeral_set",
-        Payload::AgentSwitched(_) => "agent_switched",
-        Payload::ModelSwitched(_) => "model_switched",
-        Payload::CommandExecuted(_) => "command_executed",
-        Payload::MessageStarted(_) => "message_started",
-        Payload::TurnBindingRecorded(_) => "turn_binding_recorded",
-        Payload::UserPromptContextRecorded(_) => "user_prompt_context_recorded",
-        Payload::MessageFinished(_) => "message_finished",
-        Payload::PartDeleted(_) => "part_deleted",
-        Payload::StepStarted(_) => "step_started",
-        Payload::StepFinished(_) => "step_finished",
-        Payload::TextStart(_) => "text_start",
-        Payload::TextDelta(_) => "text_delta",
-        Payload::TextReplace(_) => "text_replace",
-        Payload::TextEnd(_) => "text_end",
-        Payload::ReasoningStart(_) => "reasoning_start",
-        Payload::ReasoningDelta(_) => "reasoning_delta",
-        Payload::ReasoningEnd(_) => "reasoning_end",
-        Payload::ReasoningReplace(_) => "reasoning_replace",
-        Payload::ToolInputStart(_) => "tool_input_start",
-        Payload::ToolInputDelta(_) => "tool_input_delta",
-        Payload::ToolCallRequested(_) => "tool_call_requested",
-        Payload::ToolResult(_) => "tool_result",
-        Payload::ToolError(_) => "tool_error",
-        Payload::ToolPartUpdated(_) => "tool_part_updated",
-        Payload::ContextCompacted(_) => "context_compacted",
-        Payload::SessionForked(_) => "session_forked",
-        Payload::UsageRecorded(_) => "usage_recorded",
-        Payload::TodosUpdated(_) => "todos_updated",
-        Payload::FilesChanged(_) => "files_changed",
-        Payload::FilesObserved(_) => "files_observed",
-        Payload::SessionReverted(_) => "session_reverted",
-        Payload::SessionUnreverted(_) => "session_unreverted",
-        Payload::Error(_) => "error",
-        Payload::Extension(_) => "extension",
-        Payload::AttachedEvent(event) => &event.kind,
-    }
 }
 
 enum_codec!(

@@ -2230,6 +2230,8 @@ for line in sys.stdin:
             permission_modes: &[],
             reads: None,
             host_runtime: None,
+            startup_native_hooks: None,
+            project_native_hooks: false,
         },
         &crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )

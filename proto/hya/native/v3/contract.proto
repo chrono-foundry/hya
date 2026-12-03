@@ -179,6 +179,7 @@ message Message {
   FinishReason finish = 8;
   TokenUsage tokens = 9;
   optional string system_content = 10;
+  AttachmentRef system_body = 11;
 }
 
 enum ReasoningReplay {

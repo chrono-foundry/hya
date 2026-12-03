@@ -55,3 +55,43 @@ resources:
     ))
     .unwrap()
 }
+
+pub(crate) fn prepare_tool_batch() -> PreparedCatalog {
+    let temp = tempfile::tempdir().unwrap();
+    hya_bundle_prepare::prepare_package(BundleSource::new(
+        "tool-batch-conformance",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                r#"kind: Bundle
+schema_version: 2
+identity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }
+runtime:
+  kind: native
+  abi_version: 3
+  library: libfixture.so
+  capabilities: [tools]
+default_agent: build
+agents: [{ path: agents/build.md }]
+resources:
+  tools: [{ id: v3_probe, path: tools/probe.json }]
+"#,
+            ),
+            SourceFile::new("libfixture.so", compile_v3_fixture(temp.path(), 18)),
+            SourceFile::new(
+                "agents/build.md",
+                "---\nid: build\nrole: main\n---\nTool batch fixture.\n",
+            ),
+            SourceFile::new(
+                "tools/probe.json",
+                r#"{
+  "name": "v3_probe",
+  "description": "Exercise the native tool batch",
+  "permission": "read_only",
+  "parameters": {"type": "object"}
+}"#,
+            ),
+        ],
+    ))
+    .unwrap()
+}

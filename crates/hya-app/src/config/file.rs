@@ -177,6 +177,11 @@ impl EngineSettings {
         self.file.admission.policy()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn has_stream_override(&self) -> bool {
+        self.file.admission.streams.is_some()
+    }
+
     pub(crate) fn load_at(path: &Path) -> anyhow::Result<Self> {
         Ok(super::load_layers(path, &[])?.settings)
     }

@@ -19,8 +19,11 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::control::{self, Scope};
-use super::host_services::{HOST_MESSAGE_BYTES, body, json};
+use super::host_services::{HOST_MESSAGE_BYTES, body};
 use super::rpc::next_call_id;
+pub(super) mod batch;
+pub use batch::ToolBatchMetrics;
+
 use super::{Attachment, CallOptions, EventStager, LoadedV3, V3Client};
 
 pub(super) struct ToolScope {
@@ -29,8 +32,10 @@ pub(super) struct ToolScope {
     pub metadata: b::ToolCallContext,
     pub expired: CancellationToken,
     pub reserve: Option<Arc<hya_tool::tool_host::Reserve>>,
+    pub extend: Option<Arc<hya_tool::tool_host::Extend>>,
     pub effects: Mutex<Reservations>,
     pub reverse_calls: tokio_util::task::TaskTracker,
+    pub permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 #[derive(Default)]
@@ -53,6 +58,8 @@ struct NativeTool {
     policy: ToolResultPolicy,
     notices: Notices,
     ends_turn: bool,
+    conduit: bool,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Encode the existing actor claim for a call scoped to this bundle.
@@ -75,14 +82,47 @@ pub fn register_v3_tools(
     bundle: &Bundle,
     loaded: &LoadedV3,
 ) -> Result<(), String> {
-    crate::v2_tools::register_native_tools(registry, bundle, v3_tools(bundle, loaded)?)
+    let tools = v3_tools(bundle, loaded)?;
+    let bundle_slots = tools.first().and_then(|tool| tool.permits.clone());
+    let queries = tools
+        .iter()
+        .filter(|tool| tool.conduit)
+        .map(|tool| {
+            (
+                tool.name().to_owned(),
+                tool.clone() as Arc<dyn hya_tool::effects::EffectQuery>,
+            )
+        })
+        .collect();
+    crate::v2_tools::register_native_tools(
+        registry,
+        bundle,
+        tools
+            .into_iter()
+            .map(|tool| tool as Arc<dyn Tool>)
+            .collect(),
+        queries,
+        bundle_slots,
+    )
 }
 
 /// Construct adapters for the tool registrations in one negotiated generation.
-pub fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<dyn Tool>>, String> {
+fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, String> {
     use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
     let mut tools = Vec::new();
+    let limit = loaded
+        .description
+        .registrations
+        .iter()
+        .filter_map(|entry| match &entry.descriptor {
+            Some(Descriptor::Tool(tool)) if tool.bundle_parallelism != 0 => {
+                Some(tool.bundle_parallelism)
+            }
+            _ => None,
+        })
+        .min();
+    let permits = limit.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit as usize)));
     for registration in &loaded.description.registrations {
         let Some(Descriptor::Tool(tool)) = &registration.descriptor else {
             continue;
@@ -126,24 +166,141 @@ pub fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<dyn Tool>>
             Ok(b::ToolResultPolicy::CodingWithDiff) => ToolResultPolicy::CodingWithDiff,
             Err(_) => return Err(format!("{id}: invalid policy for {}", schema.name)),
         };
-        let notices = match w::NoticesPolicy::try_from(tool.notices) {
-            Ok(w::NoticesPolicy::Unspecified | w::NoticesPolicy::Allowed) => Notices::Allowed,
-            Ok(w::NoticesPolicy::NotInResult) => Notices::NotInResult,
-            Ok(w::NoticesPolicy::NotInRound) => Notices::NotInRound,
-            Err(_) => return Err(format!("{id}: invalid notices for {}", schema.name)),
-        };
+        let notices = notices_policy(tool.notices)
+            .map_err(|_| format!("{id}: invalid notices for {}", schema.name))?
+            .unwrap_or(Notices::Allowed);
         tools.push(Arc::new(NativeTool {
             handle: registration.handle,
             schema,
             policy,
             notices,
             ends_turn: tool.ends_turn,
+            conduit: tool.conduit_completions,
+            permits: permits.clone(),
             client: loaded.client(),
             encoding: loaded.encoding as u32,
             bundle: id.clone(),
-        }) as Arc<dyn Tool>);
+        }));
     }
     Ok(tools)
+}
+
+fn notices_policy(value: i32) -> Result<Option<Notices>, CallError> {
+    Ok(
+        match w::NoticesPolicy::try_from(value).map_err(|_| STATUS_INVALID_ARGUMENT)? {
+            w::NoticesPolicy::Unspecified => None,
+            w::NoticesPolicy::Allowed => Some(Notices::Allowed),
+            w::NoticesPolicy::NotInResult => Some(Notices::NotInResult),
+            w::NoticesPolicy::NotInRound => Some(Notices::NotInRound),
+        },
+    )
+}
+
+fn apply_notices(
+    value: i32,
+    minimum: Notices,
+    cell: Option<&std::sync::OnceLock<Notices>>,
+) -> Result<(), CallError> {
+    let Some(policy) = notices_policy(value)? else {
+        return Ok(());
+    };
+    let policy = match (policy, minimum) {
+        (Notices::NotInRound, _) | (_, Notices::NotInRound) => Notices::NotInRound,
+        (Notices::NotInResult, _) | (_, Notices::NotInResult) => Notices::NotInResult,
+        _ => Notices::Allowed,
+    };
+    if let Some(cell) = cell {
+        let _ = cell.set(policy);
+    }
+    Ok(())
+}
+
+fn raw_arguments(
+    metrics: &batch::Metrics,
+    raw: Option<&str>,
+    input: &Value,
+) -> Result<Attachment, ToolError> {
+    let data = match raw {
+        Some(raw) => raw.as_bytes().to_vec(),
+        None => {
+            metrics
+                .argument_encodes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            serde_json::to_vec(input).map_err(|err| ToolError::Input(err.to_string()))?
+        }
+    };
+    Ok(Attachment::Bytes {
+        media: MEDIA_JSON,
+        data,
+    })
+}
+
+#[async_trait::async_trait]
+impl hya_tool::effects::EffectQuery for NativeTool {
+    async fn query(
+        &self,
+        workdir: &std::path::Path,
+        candidates: &[hya_tool::effects::Candidate<'_>],
+    ) -> Result<Vec<hya_tool::effects::ReportedEffects>, ToolError> {
+        use hya_tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let mut effects = Vec::with_capacity(candidates.len());
+        for candidates in candidates.chunks(batch::MAX_CALLS) {
+            let mut packet = Packet::new(b::EffectsRequest {
+                handle: self.handle,
+                workdir: workdir.as_os_str().as_bytes().to_vec(),
+                arguments: Vec::with_capacity(candidates.len()),
+            });
+            for candidate in candidates {
+                let reference = packet
+                    .attach(raw_arguments(
+                        &self.client.outbound.tool_metrics,
+                        candidate.raw,
+                        candidate.input,
+                    )?)
+                    .map_err(call_error)?;
+                packet.message.arguments.push(reference);
+            }
+            self.client
+                .outbound
+                .tool_metrics
+                .effects
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let response = self
+                .client
+                .call(tool::EFFECTS, batch::options(self.encoding), packet)
+                .await
+                .map_err(call_error)?;
+            if response.message.footprints.len() != candidates.len() {
+                return Err(ToolError::Other(
+                    "v3 effects reply does not match candidate count".into(),
+                ));
+            }
+            for footprint in response.message.footprints {
+                let class = match footprint.effect_class() {
+                    b::EffectClass::ReadOnly => EffectClass::ReadOnly,
+                    b::EffectClass::WorkspaceWrite => EffectClass::WorkspaceWrite,
+                    b::EffectClass::ProcessExec => EffectClass::ProcessExec,
+                    b::EffectClass::NetworkExternal => EffectClass::NetworkExternal,
+                    b::EffectClass::SessionControl => EffectClass::SessionControl,
+                    b::EffectClass::Irreversible => EffectClass::Irreversible,
+                    b::EffectClass::Unspecified => {
+                        return Err(call_error(STATUS_INVALID_ARGUMENT.into()));
+                    }
+                };
+                effects.push(ReportedEffects {
+                    class,
+                    exclusivity: if footprint.exclusive {
+                        Exclusivity::Exclusive
+                    } else {
+                        Exclusivity::Concurrent
+                    },
+                    reads: footprint.read_set,
+                    writes: footprint.write_set,
+                });
+            }
+        }
+        Ok(effects)
+    }
 }
 
 fn call_error(error: CallError) -> ToolError {
@@ -175,21 +332,27 @@ impl Tool for NativeTool {
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         let token = next_call_id().ok_or_else(|| call_error(STATUS_RESOURCE_EXHAUSTED.into()))?;
-        let (message, depth, reserve, tasks, stage) = hya_tool::tool_host::CONTEXT
-            .try_with(|metadata| {
-                (
-                    Some(metadata.message.to_string()),
-                    metadata.depth,
-                    Some(metadata.reserve.clone()),
-                    Some(metadata.tasks.clone()),
-                    metadata.stager.clone().map(|stager| {
-                        Arc::new(move |event, receipt| {
-                            stager(event, receipt).map_err(hya_runtime_abi::HostError::InvalidInput)
-                        }) as Arc<EventStager>
-                    }),
-                )
-            })
-            .unwrap_or_default();
+        let (message, depth, reserve, tasks, stage, raw, notices, extend, host_slot) =
+            hya_tool::tool_host::CONTEXT
+                .try_with(|metadata| {
+                    (
+                        Some(metadata.message.to_string()),
+                        metadata.depth,
+                        Some(metadata.reserve.clone()),
+                        Some(metadata.tasks.clone()),
+                        metadata.stager.clone().map(|stager| {
+                            Arc::new(move |event, receipt| {
+                                stager(event, receipt)
+                                    .map_err(hya_runtime_abi::HostError::InvalidInput)
+                            }) as Arc<EventStager>
+                        }),
+                        metadata.raw_input.clone(),
+                        Some(metadata.notices.clone()),
+                        self.conduit.then(|| metadata.extend.clone()),
+                        Some(super::rpc::lock(&metadata.bundle_slot).take()),
+                    )
+                })
+                .unwrap_or_default();
         let metadata = b::ToolCallContext {
             session: ctx.session.map(|id| id.to_string()).unwrap_or_default(),
             parent_session: ctx.extension::<ParentSession>().map(|p| p.0.to_string()),
@@ -231,12 +394,7 @@ impl Tool for NativeTool {
         };
         control::apply_run(&mut options, control::current_run());
         let operation = ctx.operation.operation_id().to_string();
-        let mut packet = Packet::new(b::SubmitBatchRequest {
-            handle: self.handle,
-            calls: Vec::new(),
-        });
-        let arguments = json(&mut packet, &input).map_err(call_error)?;
-        packet.message.calls.push(b::ToolBatchItem {
+        let item = b::ToolBatchItem {
             operation_id: operation.clone(),
             context_token: token,
             staging_token: if stage.is_some() { token } else { 0 },
@@ -245,40 +403,78 @@ impl Tool for NativeTool {
             call: Some(w::ToolInvocation {
                 call_id: ctx.operation.source_tool_call_id().to_string(),
                 tool: self.name().into(),
-                arguments: Some(arguments),
+                arguments: None,
             }),
             context: Some(metadata.clone()),
-        });
-        let payload = packet.encode(self.encoding).map_err(call_error)?;
-        if payload.message.len() > HOST_MESSAGE_BYTES {
-            return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
-        }
+        };
+        let permit = match host_slot {
+            Some(slot) => slot,
+            None => {
+                hya_tool::tool_host::acquire_bundle_slot(self.permits.as_ref(), &ctx.cancel).await?
+            }
+        };
         let scope = Arc::new(ToolScope {
             ctx: ctx.clone(),
             name: self.name().into(),
             metadata,
             reserve,
+            extend,
             expired: CancellationToken::new(),
             effects: Mutex::default(),
             reverse_calls: Default::default(),
+            permit: std::sync::Mutex::new(permit),
         });
+        let run = control::current_run();
+        let context = Scope {
+            session: ctx.session,
+            run,
+            deadline_mono_ns: options.deadline_mono_ns,
+            stage,
+            tool: Some(scope.clone()),
+        };
+        let attachment = raw_arguments(&self.client.outbound.tool_metrics, raw.as_deref(), &input)?;
+        if self.conduit {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let pending = batch::Pending {
+                client: self.client.clone(),
+                handle: self.handle,
+                encoding: self.encoding,
+                item,
+                attachment,
+                context,
+                scope,
+                notices,
+                static_notices: self.notices,
+                send,
+                _task: tasks.as_ref().map(tokio_util::task::TaskTracker::token),
+            };
+            if let Ok(queue) = hya_tool::tool_host::BATCH.try_with(Arc::clone) {
+                queue.push(self as *const Self as usize, pending, batch::dispatch);
+            } else {
+                batch::dispatch(vec![pending]);
+            }
+            return receive
+                .await
+                .map_err(|_| call_error(STATUS_UNAVAILABLE.into()))?;
+        }
+        let mut packet = Packet::new(b::SubmitBatchRequest {
+            handle: self.handle,
+            ..Default::default()
+        });
+        let mut item = item;
+        let Some(invocation) = item.call.as_mut() else {
+            unreachable!("submitted items carry their tool invocation");
+        };
+        invocation.arguments = Some(packet.attach(attachment).map_err(call_error)?);
+        packet.message.calls.push(item);
+        let payload = packet.encode(self.encoding).map_err(call_error)?;
+        if payload.message.len() > HOST_MESSAGE_BYTES {
+            return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
+        }
         let call = self
             .client
             .outbound
-            .invoke_scoped(
-                token,
-                options,
-                payload,
-                None,
-                Some(Scope {
-                    session: ctx.session,
-                    run: None,
-                    deadline_mono_ns: 0,
-                    stage,
-                    tool: Some(scope.clone()),
-                }),
-                false,
-            )
+            .invoke_scoped(token, options, payload, None, Some(context), false)
             .map_err(|code| call_error(code.into()))?;
         let cancel = ctx.cancel.clone();
         let wait = async move {
@@ -312,7 +508,13 @@ impl Tool for NativeTool {
                 "v3 tool completion names a different operation".into(),
             ));
         }
-        match completion.result.take().and_then(|result| result.outcome) {
+        let outcome = if let Some(result) = completion.result.take() {
+            apply_notices(result.notices, self.notices, notices.as_deref()).map_err(call_error)?;
+            result.outcome
+        } else {
+            None
+        };
+        match outcome {
             Some(w::tool_result::Outcome::Output(reference)) => {
                 body(&reply, &Some(reference)).map_err(call_error)
             }

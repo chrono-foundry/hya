@@ -19,6 +19,8 @@ __attribute__((constructor)) static void mark_loaded(void) {
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":1,\"minHostRelease\":\"0.60.0\"}],"
 #elif MODE == 15
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.SessionStore\",\"minRevision\":2}],"
+#elif MODE == 18
+#define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.ToolHost\",\"minRevision\":2}],"
 #elif MODE == 17
 #define REQUIREMENTS "\"requires\":[{\"interface\":\"hya.native.v3.host.ToolHost\",\"minRevision\":2},{\"interface\":\"hya.native.v3.host.BusyLeases\",\"minRevision\":1},{\"interface\":\"hya.native.v3.host.CatalogReader\",\"minRevision\":1}],"
 #elif MODE == 13
@@ -34,6 +36,11 @@ static const char description[] =
     "{";
 #elif MODE == 8
     "\x0a\x0c" "acme/v3-demo" "\x12\x05" "1.0.0" "\x22\x01\x01";
+#elif MODE == 18
+    DESCRIPTION_PREFIX
+    REQUIREMENTS
+    "\"encodings\":[\"ENCODING_PROTOJSON\"],\"concurrency\":\"CONCURRENCY_CONCURRENT\","
+    "\"registrations\":[{\"handle\":\"46\",\"tool\":{\"schema\":{\"name\":\"v3_probe\",\"description\":\"Batch probe\"},\"conduitCompletions\":true,\"bundleParallelism\":128}}]}";
 #elif MODE == 17
     DESCRIPTION_PREFIX
     "\"encodings\":[\"ENCODING_PROTOJSON\"],"
@@ -317,6 +324,8 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
         if (MODE == 11) return;
 #if MODE == 8
         if (header->request.len == 0) status.code = HYA_V3_STATUS_INVALID_ARGUMENT;
+#elif MODE == 18
+        reply = (hya_v3_bytes_t){(const uint8_t *)"{}", 2};
 #elif MODE == 17
         if (!contains(header->request, "\"encoding\":\"ENCODING_PROTOJSON\"") ||
             !contains(header->request, "\"granted\""))
@@ -343,6 +352,9 @@ static void call(void *ctx, const hya_v3_call_header_t *header,
 
 #if MODE == 17
 #include "v3_extensions.c"
+#elif MODE == 18
+#include "v3_extensions.c"
+#include "v3_tool_fixture.c"
 #endif
 
 struct future_host_table {
@@ -413,6 +425,19 @@ hya_v3_status_code_t hya_v3_entry(const hya_v3_host_table_t *host,
     bundle->struct_size = sizeof(*bundle);
     bundle->ctx = peer;
     bundle->finish = extensions_finish;
+#elif MODE == 18
+    if (!HYA_V3_HAS_FIELD(host, hya_v3_host_table_t, conduit_push_batch) || !host->conduit_push_batch)
+        return HYA_V3_STATUS_FAILED_PRECONDITION;
+    struct tool_peer *peer = calloc(1, sizeof(*peer));
+    if (!peer) return HYA_V3_STATUS_RESOURCE_EXHAUSTED;
+    peer->host = host;
+    pthread_mutex_init(&peer->mutex, NULL);
+    pthread_mutex_init(&peer->cancelling, NULL);
+    pthread_cond_init(&peer->changed, NULL);
+    bundle->struct_size = sizeof(*bundle);
+    bundle->ctx = peer;
+    bundle->conduit_notify = tool_conduit_notify;
+    bundle->finish = tool_finish;
 #elif MODE == 6
     bundle->struct_size -= 1;
 #elif MODE == 9
@@ -422,6 +447,8 @@ hya_v3_status_code_t hya_v3_entry(const hya_v3_host_table_t *host,
     bundle->bootstrap_encoding = MODE == 8 ? HYA_V3_ENCODING_PROTOBUF : HYA_V3_ENCODING_PROTOJSON;
 #if MODE == 17
     bundle->call = extensions_call;
+#elif MODE == 18
+    bundle->call = tool_call;
 #else
     bundle->call = call;
 #endif

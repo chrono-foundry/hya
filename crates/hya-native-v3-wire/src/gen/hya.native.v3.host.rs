@@ -1072,6 +1072,73 @@ pub struct ConfigureRequest {
     #[prost(uint32, tag = "2")]
     pub total_capacity: u32,
 }
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompactRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct MeasureRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MeasureResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: ::prost::alloc::vec::Vec<RewriteMessageSize>,
+    #[prost(uint64, tag = "2")]
+    pub projection_revision: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RewriteMessageSize {
+    #[prost(string, tag = "1")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "super::MessageRole", tag = "2")]
+    pub role: i32,
+    #[prost(uint64, tag = "3")]
+    pub tokens: u64,
+    #[prost(message, repeated, tag = "4")]
+    pub parts: ::prost::alloc::vec::Vec<RewritePartSize>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RewritePartSize {
+    #[prost(string, tag = "1")]
+    pub part_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+    #[prost(string, tag = "3")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub tool: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpillRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub part_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpillResponse {
+    #[prost(string, tag = "1")]
+    pub uri: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppendRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub events: ::prost::alloc::vec::Vec<super::Event>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompleteRewriteRequest {
+    #[prost(uint64, tag = "1")]
+    pub rewrite_token: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadTranscriptRequest {
     #[prost(string, tag = "1")]
@@ -1197,10 +1264,17 @@ pub struct Answers {
     pub answers: ::prost::alloc::vec::Vec<QuestionAnswer>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReserveTargets {
+    #[prost(string, repeated, tag = "1")]
+    pub targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "2")]
+    pub write: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolEffect {
     #[prost(uint64, tag = "1")]
     pub effect_id: u64,
-    #[prost(oneof = "tool_effect::Effect", tags = "2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "tool_effect::Effect", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub effect: ::core::option::Option<tool_effect::Effect>,
 }
 /// Nested message and enum types in `ToolEffect`.
@@ -1223,6 +1297,8 @@ pub mod tool_effect {
         ReadUri(::prost::alloc::string::String),
         #[prost(message, tag = "9")]
         WriteUri(super::UriWriteEffect),
+        #[prost(message, tag = "10")]
+        ReserveTargets(super::ReserveTargets),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1242,10 +1318,18 @@ pub struct UriContent {
     pub metadata: ::core::option::Option<super::AttachmentRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReservedTargets {
+    #[prost(string, repeated, tag = "1")]
+    pub targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EffectCompletion {
     #[prost(uint64, tag = "1")]
     pub effect_id: u64,
-    #[prost(oneof = "effect_completion::Outcome", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "effect_completion::Outcome",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub outcome: ::core::option::Option<effect_completion::Outcome>,
 }
 /// Nested message and enum types in `EffectCompletion`.
@@ -1270,6 +1354,8 @@ pub mod effect_completion {
         UriResult(super::super::AttachmentRef),
         #[prost(message, tag = "10")]
         Released(super::super::Empty),
+        #[prost(message, tag = "11")]
+        TargetsReserved(super::ReservedTargets),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

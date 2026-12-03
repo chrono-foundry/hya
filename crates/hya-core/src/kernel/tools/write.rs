@@ -161,7 +161,11 @@ impl Tool for Write {
         if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
             && !plane.is_empty()
         {
-            let outcome = plane.normalize(&ctx.workdir, &resolved).await;
+            let outcome = hya_tool::tool_host::with_post_write_cancel(
+                &ctx.cancel,
+                plane.normalize(&ctx.workdir, &resolved),
+            )
+            .await;
             check_cancel(ctx)?;
             post_write_warnings = outcome.warnings;
             post_write_normalized = true;

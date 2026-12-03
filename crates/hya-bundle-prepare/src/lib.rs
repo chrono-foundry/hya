@@ -293,8 +293,12 @@ fn prepare_bundle(
             description: mode.description,
         })
         .collect();
-    let permission_modes =
-        validate_permission_modes(&bundle_id, &raw_modes, process.as_ref(), &hooks)?;
+    let permission_modes = validate_permission_modes(
+        &bundle_id,
+        &raw_modes,
+        process.is_some() || hya_bundle::validation::native_v3_hooks(runtime.as_ref()),
+        &hooks,
+    )?;
     validate_cli(
         &bundle_id,
         &manifest.cli,

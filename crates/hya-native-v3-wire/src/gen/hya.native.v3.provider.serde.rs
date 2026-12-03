@@ -120,6 +120,121 @@ impl<'de> serde::Deserialize<'de> for AdvanceRequest {
         deserializer.deserialize_struct("hya.native.v3.provider.AdvanceRequest", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for BodySlice {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.source.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.BodySlice", len)?;
+        if let Some(v) = self.source.as_ref() {
+            match v {
+                body_slice::Source::Bytes(v) => {
+                    struct_ser.serialize_field("bytes", v)?;
+                }
+                body_slice::Source::PreviousIndex(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("previousIndex", ToString::to_string(&v).as_str())?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for BodySlice {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "bytes",
+            "previous_index",
+            "previousIndex",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Bytes,
+            PreviousIndex,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "bytes" => Ok(GeneratedField::Bytes),
+                            "previousIndex" | "previous_index" => Ok(GeneratedField::PreviousIndex),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = BodySlice;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.provider.BodySlice")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<BodySlice, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut source__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Bytes => {
+                            if source__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bytes"));
+                            }
+                            source__ = map_.next_value::<::std::option::Option<_>>()?.map(body_slice::Source::Bytes)
+;
+                        }
+                        GeneratedField::PreviousIndex => {
+                            if source__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("previousIndex"));
+                            }
+                            source__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| body_slice::Source::PreviousIndex(x.0));
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(BodySlice {
+                    source: source__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.provider.BodySlice", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for CatalogPageRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -629,6 +744,9 @@ impl serde::Serialize for CompactEncodeRequest {
         if !self.messages.is_empty() {
             len += 1;
         }
+        if self.system_body.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.CompactEncodeRequest", len)?;
         if let Some(v) = self.input.as_ref() {
             struct_ser.serialize_field("input", v)?;
@@ -638,6 +756,9 @@ impl serde::Serialize for CompactEncodeRequest {
         }
         if !self.messages.is_empty() {
             struct_ser.serialize_field("messages", &self.messages)?;
+        }
+        if let Some(v) = self.system_body.as_ref() {
+            struct_ser.serialize_field("systemBody", v)?;
         }
         struct_ser.end()
     }
@@ -652,6 +773,8 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
             "input",
             "system",
             "messages",
+            "system_body",
+            "systemBody",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -659,6 +782,7 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
             Input,
             System,
             Messages,
+            SystemBody,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -684,6 +808,7 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
                             "input" => Ok(GeneratedField::Input),
                             "system" => Ok(GeneratedField::System),
                             "messages" => Ok(GeneratedField::Messages),
+                            "systemBody" | "system_body" => Ok(GeneratedField::SystemBody),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -706,6 +831,7 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
                 let mut input__ = None;
                 let mut system__ = None;
                 let mut messages__ = None;
+                let mut system_body__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Input => {
@@ -726,6 +852,12 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
                             }
                             messages__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SystemBody => {
+                            if system_body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("systemBody"));
+                            }
+                            system_body__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -735,6 +867,7 @@ impl<'de> serde::Deserialize<'de> for CompactEncodeRequest {
                     input: input__,
                     system: system__,
                     messages: messages__.unwrap_or_default(),
+                    system_body: system_body__,
                 })
             }
         }
@@ -1047,6 +1180,124 @@ impl<'de> serde::Deserialize<'de> for CompactReplyResponse {
         deserializer.deserialize_struct("hya.native.v3.provider.CompactReplyResponse", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for DecodeAttachment {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.media != 0 {
+            len += 1;
+        }
+        if !self.data.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.DecodeAttachment", len)?;
+        if self.media != 0 {
+            struct_ser.serialize_field("media", &self.media)?;
+        }
+        if !self.data.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("data", pbjson::private::base64::encode(&self.data).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for DecodeAttachment {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "media",
+            "data",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Media,
+            Data,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "media" => Ok(GeneratedField::Media),
+                            "data" => Ok(GeneratedField::Data),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = DecodeAttachment;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.provider.DecodeAttachment")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<DecodeAttachment, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut media__ = None;
+                let mut data__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Media => {
+                            if media__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("media"));
+                            }
+                            media__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Data => {
+                            if data__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("data"));
+                            }
+                            data__ =
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DecodeAttachment {
+                    media: media__.unwrap_or_default(),
+                    data: data__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.provider.DecodeAttachment", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for DecodeReadRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -1068,6 +1319,12 @@ impl serde::Serialize for DecodeReadRequest {
             len += 1;
         }
         if self.live_conduit.is_some() {
+            len += 1;
+        }
+        if self.data.is_some() {
+            len += 1;
+        }
+        if self.frame_offsets.is_some() {
             len += 1;
         }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.DecodeReadRequest", len)?;
@@ -1092,6 +1349,12 @@ impl serde::Serialize for DecodeReadRequest {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("liveConduit", ToString::to_string(&v).as_str())?;
         }
+        if let Some(v) = self.data.as_ref() {
+            struct_ser.serialize_field("data", v)?;
+        }
+        if let Some(v) = self.frame_offsets.as_ref() {
+            struct_ser.serialize_field("frameOffsets", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -1109,6 +1372,9 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
             "durableConduit",
             "live_conduit",
             "liveConduit",
+            "data",
+            "frame_offsets",
+            "frameOffsets",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1118,6 +1384,8 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
             Eof,
             DurableConduit,
             LiveConduit,
+            Data,
+            FrameOffsets,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -1145,6 +1413,8 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
                             "eof" => Ok(GeneratedField::Eof),
                             "durableConduit" | "durable_conduit" => Ok(GeneratedField::DurableConduit),
                             "liveConduit" | "live_conduit" => Ok(GeneratedField::LiveConduit),
+                            "data" => Ok(GeneratedField::Data),
+                            "frameOffsets" | "frame_offsets" => Ok(GeneratedField::FrameOffsets),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -1169,6 +1439,8 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
                 let mut eof__ = None;
                 let mut durable_conduit__ = None;
                 let mut live_conduit__ = None;
+                let mut data__ = None;
+                let mut frame_offsets__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Decoder => {
@@ -1207,6 +1479,18 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::Data => {
+                            if data__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("data"));
+                            }
+                            data__ = map_.next_value()?;
+                        }
+                        GeneratedField::FrameOffsets => {
+                            if frame_offsets__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("frameOffsets"));
+                            }
+                            frame_offsets__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -1218,6 +1502,8 @@ impl<'de> serde::Deserialize<'de> for DecodeReadRequest {
                     eof: eof__.unwrap_or_default(),
                     durable_conduit: durable_conduit__.unwrap_or_default(),
                     live_conduit: live_conduit__,
+                    data: data__,
+                    frame_offsets: frame_offsets__,
                 })
             }
         }
@@ -1322,6 +1608,118 @@ impl<'de> serde::Deserialize<'de> for DecodeReadResponse {
             }
         }
         deserializer.deserialize_struct("hya.native.v3.provider.DecodeReadResponse", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for DecodeRecord {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.event.is_some() {
+            len += 1;
+        }
+        if !self.attachments.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.DecodeRecord", len)?;
+        if let Some(v) = self.event.as_ref() {
+            struct_ser.serialize_field("event", v)?;
+        }
+        if !self.attachments.is_empty() {
+            struct_ser.serialize_field("attachments", &self.attachments)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for DecodeRecord {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "event",
+            "attachments",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Event,
+            Attachments,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "event" => Ok(GeneratedField::Event),
+                            "attachments" => Ok(GeneratedField::Attachments),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = DecodeRecord;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.provider.DecodeRecord")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<DecodeRecord, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut event__ = None;
+                let mut attachments__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Event => {
+                            if event__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("event"));
+                            }
+                            event__ = map_.next_value()?;
+                        }
+                        GeneratedField::Attachments => {
+                            if attachments__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("attachments"));
+                            }
+                            attachments__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DecodeRecord {
+                    event: event__,
+                    attachments: attachments__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.provider.DecodeRecord", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for EncodeInput {
@@ -2198,6 +2596,9 @@ impl serde::Serialize for EncodedRequest {
         if self.json_body.is_some() {
             len += 1;
         }
+        if !self.body_slices.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.EncodedRequest", len)?;
         if !self.url.is_empty() {
             struct_ser.serialize_field("url", &self.url)?;
@@ -2210,6 +2611,9 @@ impl serde::Serialize for EncodedRequest {
         }
         if let Some(v) = self.json_body.as_ref() {
             struct_ser.serialize_field("jsonBody", v)?;
+        }
+        if !self.body_slices.is_empty() {
+            struct_ser.serialize_field("bodySlices", &self.body_slices)?;
         }
         struct_ser.end()
     }
@@ -2227,6 +2631,8 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
             "authHeaders",
             "json_body",
             "jsonBody",
+            "body_slices",
+            "bodySlices",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2235,6 +2641,7 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
             Headers,
             AuthHeaders,
             JsonBody,
+            BodySlices,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -2261,6 +2668,7 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
                             "headers" => Ok(GeneratedField::Headers),
                             "authHeaders" | "auth_headers" => Ok(GeneratedField::AuthHeaders),
                             "jsonBody" | "json_body" => Ok(GeneratedField::JsonBody),
+                            "bodySlices" | "body_slices" => Ok(GeneratedField::BodySlices),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -2284,6 +2692,7 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
                 let mut headers__ = None;
                 let mut auth_headers__ = None;
                 let mut json_body__ = None;
+                let mut body_slices__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Url => {
@@ -2310,6 +2719,12 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
                             }
                             json_body__ = map_.next_value()?;
                         }
+                        GeneratedField::BodySlices => {
+                            if body_slices__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bodySlices"));
+                            }
+                            body_slices__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -2320,6 +2735,7 @@ impl<'de> serde::Deserialize<'de> for EncodedRequest {
                     headers: headers__.unwrap_or_default(),
                     auth_headers: auth_headers__.unwrap_or_default(),
                     json_body: json_body__,
+                    body_slices: body_slices__.unwrap_or_default(),
                 })
             }
         }
@@ -3650,6 +4066,9 @@ impl serde::Serialize for OAuthPrompt {
         if self.loopback {
             len += 1;
         }
+        if self.callback_state.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OAuthPrompt", len)?;
         if !self.url.is_empty() {
             struct_ser.serialize_field("url", &self.url)?;
@@ -3659,6 +4078,9 @@ impl serde::Serialize for OAuthPrompt {
         }
         if self.loopback {
             struct_ser.serialize_field("loopback", &self.loopback)?;
+        }
+        if let Some(v) = self.callback_state.as_ref() {
+            struct_ser.serialize_field("callbackState", v)?;
         }
         struct_ser.end()
     }
@@ -3674,6 +4096,8 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
             "verification_code",
             "verificationCode",
             "loopback",
+            "callback_state",
+            "callbackState",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -3681,6 +4105,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
             Url,
             VerificationCode,
             Loopback,
+            CallbackState,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -3706,6 +4131,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                             "url" => Ok(GeneratedField::Url),
                             "verificationCode" | "verification_code" => Ok(GeneratedField::VerificationCode),
                             "loopback" => Ok(GeneratedField::Loopback),
+                            "callbackState" | "callback_state" => Ok(GeneratedField::CallbackState),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -3728,6 +4154,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                 let mut url__ = None;
                 let mut verification_code__ = None;
                 let mut loopback__ = None;
+                let mut callback_state__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Url => {
@@ -3748,6 +4175,12 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                             }
                             loopback__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::CallbackState => {
+                            if callback_state__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("callbackState"));
+                            }
+                            callback_state__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -3757,6 +4190,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                     url: url__.unwrap_or_default(),
                     verification_code: verification_code__,
                     loopback: loopback__.unwrap_or_default(),
+                    callback_state: callback_state__,
                 })
             }
         }
@@ -3783,6 +4217,12 @@ impl serde::Serialize for OAuthRegistration {
         if self.supports_loopback {
             len += 1;
         }
+        if self.protocol_handle != 0 {
+            len += 1;
+        }
+        if !self.http_origins.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OAuthRegistration", len)?;
         if !self.oauth_type.is_empty() {
             struct_ser.serialize_field("oauthType", &self.oauth_type)?;
@@ -3795,6 +4235,14 @@ impl serde::Serialize for OAuthRegistration {
         }
         if self.supports_loopback {
             struct_ser.serialize_field("supportsLoopback", &self.supports_loopback)?;
+        }
+        if self.protocol_handle != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("protocolHandle", ToString::to_string(&self.protocol_handle).as_str())?;
+        }
+        if !self.http_origins.is_empty() {
+            struct_ser.serialize_field("httpOrigins", &self.http_origins)?;
         }
         struct_ser.end()
     }
@@ -3814,6 +4262,10 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             "defaultModel",
             "supports_loopback",
             "supportsLoopback",
+            "protocol_handle",
+            "protocolHandle",
+            "http_origins",
+            "httpOrigins",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -3822,6 +4274,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             DefaultBaseUrl,
             DefaultModel,
             SupportsLoopback,
+            ProtocolHandle,
+            HttpOrigins,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -3848,6 +4302,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             "defaultBaseUrl" | "default_base_url" => Ok(GeneratedField::DefaultBaseUrl),
                             "defaultModel" | "default_model" => Ok(GeneratedField::DefaultModel),
                             "supportsLoopback" | "supports_loopback" => Ok(GeneratedField::SupportsLoopback),
+                            "protocolHandle" | "protocol_handle" => Ok(GeneratedField::ProtocolHandle),
+                            "httpOrigins" | "http_origins" => Ok(GeneratedField::HttpOrigins),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -3871,6 +4327,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                 let mut default_base_url__ = None;
                 let mut default_model__ = None;
                 let mut supports_loopback__ = None;
+                let mut protocol_handle__ = None;
+                let mut http_origins__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::OauthType => {
@@ -3897,6 +4355,20 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             }
                             supports_loopback__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ProtocolHandle => {
+                            if protocol_handle__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("protocolHandle"));
+                            }
+                            protocol_handle__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::HttpOrigins => {
+                            if http_origins__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("httpOrigins"));
+                            }
+                            http_origins__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -3907,6 +4379,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                     default_base_url: default_base_url__.unwrap_or_default(),
                     default_model: default_model__.unwrap_or_default(),
                     supports_loopback: supports_loopback__.unwrap_or_default(),
+                    protocol_handle: protocol_handle__.unwrap_or_default(),
+                    http_origins: http_origins__.unwrap_or_default(),
                 })
             }
         }
@@ -4225,11 +4699,19 @@ impl serde::Serialize for OpenDecoderResponse {
         if self.decoder != 0 {
             len += 1;
         }
+        if self.durable_conduit != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OpenDecoderResponse", len)?;
         if self.decoder != 0 {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("decoder", ToString::to_string(&self.decoder).as_str())?;
+        }
+        if self.durable_conduit != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("durableConduit", ToString::to_string(&self.durable_conduit).as_str())?;
         }
         struct_ser.end()
     }
@@ -4242,11 +4724,14 @@ impl<'de> serde::Deserialize<'de> for OpenDecoderResponse {
     {
         const FIELDS: &[&str] = &[
             "decoder",
+            "durable_conduit",
+            "durableConduit",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Decoder,
+            DurableConduit,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4270,6 +4755,7 @@ impl<'de> serde::Deserialize<'de> for OpenDecoderResponse {
                     {
                         match value {
                             "decoder" => Ok(GeneratedField::Decoder),
+                            "durableConduit" | "durable_conduit" => Ok(GeneratedField::DurableConduit),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4290,6 +4776,7 @@ impl<'de> serde::Deserialize<'de> for OpenDecoderResponse {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut decoder__ = None;
+                let mut durable_conduit__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Decoder => {
@@ -4300,6 +4787,14 @@ impl<'de> serde::Deserialize<'de> for OpenDecoderResponse {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::DurableConduit => {
+                            if durable_conduit__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("durableConduit"));
+                            }
+                            durable_conduit__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4307,6 +4802,7 @@ impl<'de> serde::Deserialize<'de> for OpenDecoderResponse {
                 }
                 Ok(OpenDecoderResponse {
                     decoder: decoder__.unwrap_or_default(),
+                    durable_conduit: durable_conduit__.unwrap_or_default(),
                 })
             }
         }
@@ -5962,6 +6458,9 @@ impl serde::Serialize for StartRequest {
         if self.credential_token.is_some() {
             len += 1;
         }
+        if self.redirect_uri.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.StartRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -5981,6 +6480,9 @@ impl serde::Serialize for StartRequest {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("credentialToken", ToString::to_string(&v).as_str())?;
         }
+        if let Some(v) = self.redirect_uri.as_ref() {
+            struct_ser.serialize_field("redirectUri", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -5996,6 +6498,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             "loopback",
             "credential_token",
             "credentialToken",
+            "redirect_uri",
+            "redirectUri",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -6004,6 +6508,7 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             Operation,
             Loopback,
             CredentialToken,
+            RedirectUri,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6030,6 +6535,7 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                             "operation" => Ok(GeneratedField::Operation),
                             "loopback" => Ok(GeneratedField::Loopback),
                             "credentialToken" | "credential_token" => Ok(GeneratedField::CredentialToken),
+                            "redirectUri" | "redirect_uri" => Ok(GeneratedField::RedirectUri),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6053,6 +6559,7 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                 let mut operation__ = None;
                 let mut loopback__ = None;
                 let mut credential_token__ = None;
+                let mut redirect_uri__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -6083,6 +6590,12 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::RedirectUri => {
+                            if redirect_uri__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("redirectUri"));
+                            }
+                            redirect_uri__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6093,6 +6606,7 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                     operation: operation__.unwrap_or_default(),
                     loopback: loopback__.unwrap_or_default(),
                     credential_token: credential_token__,
+                    redirect_uri: redirect_uri__,
                 })
             }
         }
@@ -6110,9 +6624,15 @@ impl serde::Serialize for SystemSegment {
         if self.instructions.is_some() {
             len += 1;
         }
+        if self.body.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.SystemSegment", len)?;
         if let Some(v) = self.instructions.as_ref() {
             struct_ser.serialize_field("instructions", v)?;
+        }
+        if let Some(v) = self.body.as_ref() {
+            struct_ser.serialize_field("body", v)?;
         }
         struct_ser.end()
     }
@@ -6125,11 +6645,13 @@ impl<'de> serde::Deserialize<'de> for SystemSegment {
     {
         const FIELDS: &[&str] = &[
             "instructions",
+            "body",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Instructions,
+            Body,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6153,6 +6675,7 @@ impl<'de> serde::Deserialize<'de> for SystemSegment {
                     {
                         match value {
                             "instructions" => Ok(GeneratedField::Instructions),
+                            "body" => Ok(GeneratedField::Body),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6173,6 +6696,7 @@ impl<'de> serde::Deserialize<'de> for SystemSegment {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut instructions__ = None;
+                let mut body__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Instructions => {
@@ -6181,6 +6705,12 @@ impl<'de> serde::Deserialize<'de> for SystemSegment {
                             }
                             instructions__ = map_.next_value()?;
                         }
+                        GeneratedField::Body => {
+                            if body__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("body"));
+                            }
+                            body__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6188,6 +6718,7 @@ impl<'de> serde::Deserialize<'de> for SystemSegment {
                 }
                 Ok(SystemSegment {
                     instructions: instructions__,
+                    body: body__,
                 })
             }
         }

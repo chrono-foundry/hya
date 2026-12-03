@@ -95,6 +95,12 @@ impl Slab {
     }
 }
 
+impl AsRef<[u8]> for Slab {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
 pub(super) fn bytes(slice: &[u8]) -> ffi::Bytes {
     ffi::Bytes {
         ptr: slice.as_ptr(),

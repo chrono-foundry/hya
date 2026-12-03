@@ -53,6 +53,7 @@ tracing = { workspace = true }
 libc = { workspace = true }
 sqlx = { workspace = true }
 futures = { workspace = true }
+bytes = "1"
 semver = "1"
 
 [dev-dependencies]
@@ -74,4 +75,9 @@ features = ["bundle-runtime"]
 [[example]]
 name = "test_v3_host_peer"
 path = "tests/fixtures/test_v3_host_peer.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "test_v3_provider_peer"
+path = "tests/fixtures/test_v3_provider_peer.rs"
 crate-type = ["cdylib"]

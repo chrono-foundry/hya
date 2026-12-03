@@ -18,22 +18,30 @@ mod host_services;
 #[cfg(unix)]
 mod payload;
 #[cfg(unix)]
+mod reducer;
+#[cfg(unix)]
 mod rpc;
 #[cfg(unix)]
 mod tool;
 #[cfg(unix)]
-pub use tool::{register_v3_tools, wire_actor_claim};
+pub use tool::{ToolBatchMetrics, register_v3_tools, wire_actor_claim};
 
 #[cfg(unix)]
 pub use conduit::{Conduit, ConduitItem};
 #[cfg(unix)]
 pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]
-pub use host_services::{HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, runtime_host_rpc};
+pub use host_services::{
+    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, decode_v3_event, decode_v3_message,
+    encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
+};
 #[cfg(unix)]
 pub use payload::{Attachment, Payload, Slab};
 #[cfg(unix)]
-pub use rpc::{Call, CallOptions, EventStager, Frame, HostDispatch, HostRpc, Incoming, Reply};
+pub use rpc::{
+    Call, CallOptions, EventStager, Frame, HostDispatch, HostRpc, Incoming, Reply,
+    reserve_v3_scope_token,
+};
 
 /// The native ABI major used by the C loader.
 pub const ABI_VERSION_V3: u32 = ffi::ABI_MAJOR;
@@ -46,8 +54,20 @@ pub struct LoadedV3 {
     pub encoding: hya_native_v3_wire::wire::Encoding,
     /// Negotiated interface and handle pairs, in declaration order.
     pub registrations: Vec<(u32, u64)>,
+    /// Host-to-bundle conduits granted during negotiation.
+    pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
+    #[cfg(unix)]
+    grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
     #[cfg(unix)]
     lifecycle: std::sync::Arc<generation::Lifecycle>,
+}
+
+#[cfg(unix)]
+impl LoadedV3 {
+    /// Whether the bundle negotiated a reverse interface.
+    pub fn granted(&self, id: u32) -> bool {
+        self.grants.iter().any(|grant| grant.interface_id == id)
+    }
 }
 
 impl std::fmt::Debug for LoadedV3 {

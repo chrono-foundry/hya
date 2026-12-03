@@ -54,6 +54,17 @@ impl ObserverChains {
         }
     }
 
+    fn enqueue_scoped_events(&mut self, envelope: &Envelope) {
+        for chain in &mut self.chains {
+            if chain
+                .as_ref()
+                .is_some_and(|chain| !chain.enqueue_scoped_events(envelope))
+            {
+                *chain = None;
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.chains.iter().all(Option::is_none)
     }
@@ -111,7 +122,7 @@ impl EventObserverDispatcher {
                                 let callback = tokio::task::spawn_blocking(move || {
                                     let _pin = chains.scope_pin;
                                     for chain in chains.chains.into_iter().flatten() {
-                                        chain.dispatch_event(&envelope);
+                                        chain.dispatch_legacy_event(&envelope);
                                     }
                                 });
                                 if let Err(error) = callback.await {
@@ -369,7 +380,8 @@ impl SessionEngine {
                         Some(mode.as_str()),
                     );
                 }
-                let chains = self.observer_chains(envelope.event.session(), false);
+                let mut chains = self.observer_chains(envelope.event.session(), false);
+                chains.enqueue_scoped_events(&envelope);
                 if chains.is_empty() {
                     self.bus.publish(envelope);
                     None
@@ -515,7 +527,8 @@ impl SessionEngine {
         self.publish_to_observers(envelope, chains);
     }
 
-    fn publish_to_observers(&self, envelope: Envelope, chains: ObserverChains) {
+    fn publish_to_observers(&self, envelope: Envelope, mut chains: ObserverChains) {
+        chains.enqueue_scoped_events(&envelope);
         let live = envelope.seq == EventSeq(0);
         if chains.filtered_live {
             self.event_observers.dropped(true);

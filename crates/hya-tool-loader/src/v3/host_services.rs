@@ -16,6 +16,11 @@ use super::{Attachment, HostRpc, Incoming, Reply, Slab};
 
 mod catalog;
 mod codec;
+mod events;
+pub use codec::{
+    decode_event as decode_v3_event, decode_message as decode_v3_message,
+    encode_message as encode_v3_message, model as wire_model_ref,
+};
 mod model;
 mod session;
 mod storage;
@@ -23,6 +28,7 @@ mod tool;
 mod turn;
 
 use codec::*;
+pub(super) use session::bounded_envelope;
 
 /// Maximum encoded control message or counted frame, excluding attachments.
 pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
@@ -46,12 +52,24 @@ pub trait PreparedApi: Send + Sync {
     ) -> std::result::Result<PreparedApiReply, abi::HostError>;
 }
 
+/// Receive only live events selected by the subscriber's host-side predicate.
+pub type EventSource = dyn Fn(
+        Arc<EventInterest>,
+    )
+        -> std::result::Result<tokio::sync::broadcast::Receiver<hya_proto::Envelope>, abi::HostError>
+    + Send
+    + Sync;
+
+/// Predicate evaluated before the native subscriber buffers an event.
+pub type EventInterest = dyn Fn(&hya_proto::Envelope) -> bool + Send + Sync;
+
 struct Services {
     bundle: String,
     host: Arc<dyn abi::HostRuntime>,
     scoped: abi::ScopedHostRuntime,
     prepared_api: Option<Arc<dyn PreparedApi>>,
     prepared_commit: std::sync::Mutex<()>,
+    events: Option<Arc<EventSource>>,
 }
 
 /// Offer the runtime and tool interfaces to a bundle. Build one dispatcher per
@@ -61,12 +79,23 @@ pub fn runtime_host_rpc(
     host: Arc<dyn abi::HostRuntime>,
     prepared_api: Option<Arc<dyn PreparedApi>>,
 ) -> HostRpc {
+    runtime_host_rpc_with_events(bundle, host, prepared_api, None)
+}
+
+/// Build the runtime dispatcher with pre-buffer event selection.
+pub fn runtime_host_rpc_with_events(
+    bundle: &str,
+    host: Arc<dyn abi::HostRuntime>,
+    prepared_api: Option<Arc<dyn PreparedApi>>,
+    events: Option<Arc<EventSource>>,
+) -> HostRpc {
     let services = Arc::new(Services {
         bundle: bundle.to_owned(),
         scoped: abi::ScopedHostRuntime::new(bundle, Arc::clone(&host)),
         host,
         prepared_api,
         prepared_commit: std::sync::Mutex::new(()),
+        events,
     });
     macro_rules! route {
         ($($name:ident => $module:ident),+ $(,)?) => {
@@ -176,7 +205,7 @@ fn decode_body<M, T: DeserializeOwned>(
         .transpose()
 }
 
-fn attachment<'a, M>(
+pub(super) fn attachment<'a, M>(
     packet: &'a Request<M>,
     reference: &w::AttachmentRef,
 ) -> Result<(u32, &'a [u8])> {

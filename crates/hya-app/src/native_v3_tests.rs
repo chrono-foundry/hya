@@ -47,13 +47,18 @@ runtime:
   kind: native
   abi_version: 3
   library: native/libhost-peer.so
-  capabilities: [apis]
+  capabilities: [apis, hooks, services]
+resources:
+  hooks: [{ id: permission.approve, path: approve.json }]
+permission_modes:
+  - { id: careful, title: Careful, description: Approves reads }
 default_agent: build
 agents:
   - path: agents/build.md
   - path: agents/worker.md
 "#.as_slice()),
             SourceFile::new("native/libhost-peer.so", library),
+            SourceFile::new("approve.json", "{}"),
             SourceFile::new("agents/build.md", b"---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse the tools available.\n".as_slice()),
             SourceFile::new("agents/worker.md", b"---\nid: worker\nrole: subagent\n---\nHandle the delegated task.\n".as_slice()),
         ])).unwrap()
@@ -78,6 +83,15 @@ impl Fixture {
         scripts: Vec<Vec<FakeStep>>,
         hook: Option<Arc<StageHook>>,
         sidecars: Option<Arc<SidecarCounts>>,
+    ) -> Self {
+        Self::build(scripts, hook, sidecars, false).await
+    }
+
+    async fn build(
+        scripts: Vec<Vec<FakeStep>>,
+        hook: Option<Arc<StageHook>>,
+        sidecars: Option<Arc<SidecarCounts>>,
+        install_hooks: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
@@ -126,7 +140,15 @@ impl Fixture {
             engine = engine.with_sidecar_environment(Arc::new(CounterEnvironment(sidecars)));
         }
         let hook = hook.unwrap_or_default();
-        engine = engine.with_hooks(hook.clone());
+        let bundle = &prepared().bundles()[0];
+        let (loaded, _, _) = super::load(bundle, &host).unwrap();
+        engine = if install_hooks {
+            engine.with_hook_chain(hya_engine::HookChain::new(
+                super::hooks::entries(bundle, &loaded, &host, false).unwrap(),
+            ))
+        } else {
+            engine.with_hooks(hook.clone())
+        };
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
         let root = engine
@@ -140,8 +162,6 @@ impl Fixture {
             })
             .await
             .unwrap();
-        let bundle = &prepared().bundles()[0];
-        let (loaded, _, _) = super::load(bundle, &host).unwrap();
         let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
         engine
             .runtime_registry()
@@ -1253,6 +1273,7 @@ async fn catalogs_hooks_and_event_observation_round_trip() {
         2,
         Packet::new(h::SubscribeRequest {
             after_seq: Some(0),
+            delivery_class: w::DeliveryClass::LosslessOrdered as i32,
             filter: Some(stream::EventFilter {
                 sessions: vec![f.session()],
                 owner_bundles: vec![ID.into()],
@@ -1830,5 +1851,1373 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         .await?;
     assert_eq!(stale.status, 204);
     assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
+    Ok(())
+}
+
+fn reducer_event(session: SessionId, kind: &str, payload: Value) -> Event {
+    Event::Extension {
+        session,
+        bundle: ID.to_owned(),
+        kind: kind.to_owned(),
+        payload,
+    }
+}
+
+async fn reducer_stats(peer: &V3Client) -> [usize; 6] {
+    let call = peer
+        .invoke(
+            options(702, 10, ENCODING_PROTOBUF),
+            Packet::new(Vec::new()),
+            None,
+        )
+        .unwrap();
+    let reply = call.wait().await;
+    assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+    serde_json::from_slice(&reply.payload.message).unwrap()
+}
+
+async fn await_resident(peer: &V3Client, handles: usize, bytes: usize) -> [usize; 6] {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = reducer_stats(peer).await;
+            if (stats[0], stats[1]) == (handles, bytes) {
+                return stats;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction() {
+    use std::num::NonZeroUsize;
+    use std::time::Instant;
+
+    let loaded = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let peer = loaded.client();
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("reducers.db");
+    // Keep slow commits from degrading the store during reducer assertions.
+    let store = SessionStore::connect_with_write_timeout(
+        database.to_str().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+    .with_projection_snapshot_interval(u64::MAX);
+    store
+        .set_stateful_reducers(vec![loaded.stateful_reducer().unwrap().unwrap()])
+        .unwrap();
+    let mut timings = [Vec::new(), Vec::new()];
+    let mut warm_ns = [Vec::new(), Vec::new()];
+    for round in 0..5 {
+        for index in [round % 2, 1 - round % 2] {
+            let size = [1024, 1024 * 1024][index];
+            let session = SessionId::new();
+            let batch = (0..2300)
+                .map(|i| {
+                    reducer_event(
+                        session,
+                        "tick",
+                        if i == 0 { json!(size) } else { Value::Null },
+                    )
+                })
+                .collect();
+            let written = store.append_events(session, batch).await.unwrap();
+            let before = reducer_stats(&peer).await;
+
+            let start = Instant::now();
+            let core = store.read_projection_core(session).await.unwrap();
+            timings[index].push(start.elapsed().as_micros());
+            assert_eq!(core.last_seq, written.last().unwrap().seq.0);
+            let after = reducer_stats(&peer).await;
+            assert_eq!(after[2] - before[2], 2300usize.div_ceil(32));
+            assert_eq!(
+                after[3], before[3],
+                "replay never serializes the bundle state"
+            );
+            let resident = size + size_of::<(usize, Arc<[u8]>)>();
+            await_resident(&peer, 1, resident).await;
+            assert!(store.projection_cache_bytes() >= resident);
+
+            let confirmed = store.read_projection_shared(session).await.unwrap();
+            assert_eq!(confirmed.extensions[ID]["count"], 2300);
+            assert_eq!(
+                confirmed.extensions[ID]["padding"].as_str().unwrap().len(),
+                size
+            );
+            let read_count = reducer_stats(&peer).await[3];
+            let start = Instant::now();
+            for _ in 0..2_000 {
+                assert!(Arc::ptr_eq(
+                    &confirmed,
+                    &store.read_projection_shared(session).await.unwrap()
+                ));
+            }
+            warm_ns[index].push(start.elapsed().as_nanos() / 2_000);
+            store
+                .append_event(session, &reducer_event(session, "clean", Value::Null))
+                .await
+                .unwrap();
+            let clean = store.read_projection_shared(session).await.unwrap();
+            assert!(clean.last_seq > confirmed.last_seq);
+            assert_eq!(clean.extensions, confirmed.extensions);
+            assert_eq!(reducer_stats(&peer).await[3], read_count);
+            drop((core, clean, confirmed));
+
+            if round == 0 {
+                let historical = store
+                    .read_projection_at(session, written[31].seq)
+                    .await
+                    .unwrap();
+                assert_eq!(historical.extensions[ID]["count"], 32);
+                let stable = store.read_projection_shared(session).await.unwrap();
+                assert_eq!(stable.extensions[ID]["count"], 2300);
+
+                let mut tx = store.begin_transaction().await.unwrap();
+                let pending = hya_store::append_event_in_transaction(
+                    &mut tx,
+                    session,
+                    reducer_event(session, "tick", Value::Null),
+                )
+                .await
+                .unwrap();
+                let inside = store
+                    .replay_projection_in_transaction(&mut tx, session)
+                    .await
+                    .unwrap();
+                assert_eq!(inside.last_seq, pending.seq.0);
+                assert_eq!(inside.extensions[ID]["count"], 2301);
+                tx.rollback().await.unwrap();
+                await_resident(&peer, 1, resident).await;
+                assert_eq!(store.read_projection_shared(session).await.unwrap(), stable);
+            }
+
+            if index == 1 {
+                // Keep the session's log intact and force eviction on heap size.
+                let _ = store
+                    .clone()
+                    .with_projection_cache_budget(NonZeroUsize::new(512 * 1024).unwrap());
+                await_resident(&peer, 0, 0).await;
+                assert_eq!(store.replay(session).await.unwrap().len(), 2301);
+                let _ = store.clone().with_projection_cache_budget(
+                    NonZeroUsize::new(hya_store::DEFAULT_PROJECTION_CACHE_BYTES).unwrap(),
+                );
+                store.read_projection_core(session).await.unwrap();
+                await_resident(&peer, 1, resident).await;
+            }
+            assert!(store.delete_session(session).await.unwrap());
+            await_resident(&peer, 0, 0).await;
+        }
+    }
+    for (index, size) in ["1 KiB", "1 MiB"].into_iter().enumerate() {
+        timings[index].sort_unstable();
+        warm_ns[index].sort_unstable();
+        eprintln!(
+            "2300-event SQLite + C ABI replay at {size}: samples_us={:?}, median_us={}",
+            timings[index], timings[index][2]
+        );
+        eprintln!(
+            "warm shared projection at {size}: samples_ns={:?}, median_ns={}",
+            warm_ns[index], warm_ns[index][2]
+        );
+    }
+    loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use hya_proto::{MessageId, PartId, PartProjection, Role, ToolCallId};
+    use tower::ServiceExt;
+
+    let fixture = Fixture::new(vec![], None).await;
+    let store = fixture.engine.store();
+    let session = fixture.root;
+    let part = PartId::new();
+    let message = MessageId::new();
+    let call = ToolCallId::new();
+    store
+        .append_events(
+            session,
+            vec![
+                Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: "read".into(),
+                    input: Value::Null,
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: json!("original"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+                reducer_event(session, "tick", json!(1024)),
+            ],
+        )
+        .await
+        .unwrap();
+
+    struct Legacy;
+    impl hya_proto::ProjectionReducer for Legacy {
+        fn bundle_id(&self) -> &str {
+            ID
+        }
+        fn fold_extension(
+            &self,
+            projection: &mut hya_proto::Projection,
+            _: SessionId,
+            kind: &str,
+            _: &Value,
+        ) {
+            if kind == "tick" {
+                projection
+                    .extensions
+                    .insert(ID.into(), json!({"count": 1, "padding": "x".repeat(1024)}));
+            }
+        }
+    }
+    store.register_projection_reducer(Arc::new(Legacy));
+    let app = hya_server::router(hya_server::AppState::new(
+        fixture.engine.clone(),
+        Arc::new(AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: fixture._dir.path().into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        }),
+    ));
+    let get = || async {
+        let reply = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v2/sessions/{session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(reply.status().is_success());
+        serde_json::from_slice::<Value>(&reply.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+    };
+    let legacy = get().await;
+
+    store.set_projection_reducers(hya_proto::ProjectionReducerRegistry::new());
+    let native = || fixture.loaded.stateful_reducer().unwrap().unwrap();
+    store.set_stateful_reducers(vec![native()]).unwrap();
+    let _ = store.clone().with_projection_snapshot_interval(1);
+    assert_eq!(get().await["extensions"], legacy["extensions"]);
+    let before = store.read_projection_core(session).await.unwrap();
+    let mut transcript = store.track_transcript(session);
+    store
+        .append_event(
+            session,
+            &reducer_event(
+                session,
+                "override",
+                json!({"part": part.to_string(), "text": "compacted"}),
+            ),
+        )
+        .await
+        .unwrap();
+    let current = store.read_projection_core(session).await.unwrap();
+    assert!(
+        matches!(&current.session.messages[0].parts[0], PartProjection::Tool { eviction_notice: Some(text), .. } if text == "compacted")
+    );
+    assert!(matches!(
+        &before.session.messages[0].parts[0],
+        PartProjection::Tool {
+            eviction_notice: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        transcript
+            .take(before.last_seq, current.last_seq)
+            .unwrap()
+            .as_slice(),
+        [hya_store::TranscriptChange::Extension]
+    ));
+    let before_restore = reducer_stats(&fixture.loaded.client()).await[4];
+    store.set_stateful_reducers(vec![native()]).unwrap();
+    let restored = get().await;
+    assert_eq!(restored["extensions"], legacy["extensions"]);
+    assert_eq!(
+        reducer_stats(&fixture.loaded.client()).await[4],
+        before_restore + 1
+    );
+    store.delete_session(session).await.unwrap();
+    await_resident(&fixture.loaded.client(), 0, 0).await;
+    fixture.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn unary_event_subscription_filters_replay_and_live_before_crossing_c_abi() {
+    let fixture = Fixture::new(vec![], None).await;
+    let client = fixture.loaded.client();
+    let store = fixture.engine.store();
+    store
+        .append_events(
+            fixture.root,
+            vec![
+                Event::SessionTitled {
+                    session: fixture.root,
+                    title: "filtered history".into(),
+                },
+                reducer_event(fixture.root, "replayed", json!("from history")),
+            ],
+        )
+        .await
+        .unwrap();
+    let subscription = fixture
+        .rpc(
+            event_bus::SUBSCRIBE,
+            h::SubscribeRequest {
+                after_seq: Some(0),
+                delivery_class: w::DeliveryClass::LosslessOrdered as i32,
+                filter: Some(stream::EventFilter {
+                    sessions: vec![fixture.session()],
+                    event_kinds: vec!["extension".into()],
+                    owner_bundles: vec![ID.into()],
+                }),
+                session_byte_cap: 4096,
+            },
+        )
+        .await
+        .message;
+    let read = || {
+        relay::<_, stream::ObserverRecord>(
+            &client,
+            702,
+            8,
+            Packet::new(subscription),
+            ENCODING_PROTOBUF,
+        )
+    };
+    let observe = |record: stream::ObserverRecord| {
+        let envelope = record.event.unwrap().envelope.unwrap();
+        let Some(w::event::Payload::Extension(event)) = envelope.event.unwrap().payload else {
+            panic!("expected extension");
+        };
+        let attachment = &record.attachments[event.payload.unwrap().index as usize];
+        assert_eq!(attachment.media, MEDIA_JSON);
+        (
+            event.kind,
+            serde_json::from_slice::<Value>(&attachment.data).unwrap(),
+        )
+    };
+    assert_eq!(
+        observe(read().await.unwrap().message),
+        ("replayed".into(), json!("from history"))
+    );
+    let bus = fixture.engine.bus();
+    let other = SessionId::new();
+    for event in [
+        reducer_event(other, "filtered session", Value::Null),
+        Event::SessionTitled {
+            session: fixture.root,
+            title: "filtered kind".into(),
+        },
+        Event::Extension {
+            session: fixture.root,
+            bundle: "test/other".into(),
+            kind: "filtered owner".into(),
+            payload: Value::Null,
+        },
+        reducer_event(fixture.root, "live", json!("from live bus")),
+    ] {
+        bus.publish(hya_proto::Envelope {
+            seq: EventSeq(0),
+            ts_millis: 0,
+            event,
+        });
+    }
+    assert_eq!(
+        observe(read().await.unwrap().message),
+        ("live".into(), json!("from live bus"))
+    );
+    relay::<_, w::Empty>(
+        &client,
+        702,
+        9,
+        Packet::new(subscription),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await.unwrap_err().code, STATUS_CLOSED);
+    fixture.loaded.shutdown().await;
+}
+
+async fn hook_probe<O: WireMessage>(f: &Fixture, method: u32, session: String) -> O {
+    relay(
+        &f.loaded.client(),
+        703,
+        method,
+        Packet::new(w::SessionRef { session }),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap()
+    .message
+}
+
+#[tokio::test]
+async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
+    use hya_engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    for point in HookPoint::ALL {
+        assert_eq!(
+            chain.handles(point),
+            point != HookPoint::ModelStreamPermit,
+            "{}",
+            point.name()
+        );
+    }
+    assert_eq!(
+        chain.entries()[0].hook().permission_identity(),
+        Some([3; 32])
+    );
+    assert_eq!(
+        chain
+            .invoke_declared("test/host-peer:custom", json!({"test": 5}))
+            .await,
+        Some(json!({"test": 5}))
+    );
+
+    let command = chain
+        .command_execute_before(hya_engine::hooks::NativeCommandBeforeInput {
+            session: f.root,
+            command: "!".into(),
+            arguments: "printf test".into(),
+            text: "!printf test".into(),
+        })
+        .await;
+    assert_eq!(
+        command,
+        hya_engine::hooks::NativeCommandBeforeOutcome::ExecuteUserTool {
+            tool: "bash".into(),
+            input: json!({"command": "printf test"}),
+        }
+    );
+
+    let nonmatch = chain
+        .tool_visibility(ToolVisibilityInput {
+            session: f.root,
+            agent: Some(AgentName::new("other")),
+            candidate_tools: vec!["read".into()],
+            interactive: false,
+            depth: 0,
+        })
+        .await;
+    assert!(matches!(nonmatch, ToolVisibilityOutcome::Preserve));
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(counts.handle, 0, "nonmatching agent crossed FFI");
+
+    for seq in 1..=2560 {
+        chain.dispatch_event(&hya_proto::Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event: Event::SessionTitled {
+                session: f.root,
+                title: "no match".into(),
+            },
+        });
+    }
+    let edges: b::AwaitReadinessRequest = hook_probe(&f, 5, f.session()).await;
+    assert_eq!(
+        edges.readiness_handle, 0,
+        "nonmatching events signalled the peer"
+    );
+
+    for seq in 2561..=2624 {
+        chain.dispatch_event(&hya_proto::Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event: Event::TodosUpdated {
+                session: f.root,
+                todos: vec![],
+            },
+        });
+    }
+    let edges: b::AwaitReadinessRequest = hook_probe(&f, 6, f.session()).await;
+    assert_eq!(edges.handle, 64, "only matching events reached the peer");
+    assert!((1..=64).contains(&edges.readiness_handle));
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let resource = hya_tool::Resource::Path("/project/file".into());
+    let first = f.engine.try_begin_turn(f.root).unwrap();
+    for _ in 0..2560 {
+        assert_eq!(
+            chain
+                .permission_ask(Some(f.root), Action::Read, &resource)
+                .await,
+            Some(hya_tool::Decision::AllowOnce)
+        );
+    }
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 1,
+        "2560 turn-scoped matches must make one peer call"
+    );
+
+    chain
+        .permission_ask(Some(f.root), Action::Edit, &resource)
+        .await
+        .unwrap();
+    drop(first);
+    let _second = f.engine.try_begin_turn(f.root).unwrap();
+    chain
+        .permission_ask(Some(f.root), Action::Edit, &resource)
+        .await
+        .unwrap();
+    chain
+        .permission_ask(Some(f.root), Action::Read, &resource)
+        .await
+        .unwrap();
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 3,
+        "session decision survived, turn decision expired"
+    );
+    chain.session_end(f.root).await;
+    assert_eq!(
+        chain
+            .permission_ask(Some(f.root), Action::Edit, &resource)
+            .await,
+        Some(hya_tool::Decision::AllowOnce),
+    );
+    let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
+    assert_eq!(
+        counts.readiness_handle, 4,
+        "session end evicted the session decision"
+    );
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_deferred_admission_wakes_and_headless_intercept_cancels() {
+    use hya_engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput};
+    use hya_runtime_abi::NativeTurnAdmitInput;
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    {
+        let mut admission = std::pin::pin!(chain.turn_admit(NativeTurnAdmitInput {
+            session,
+            root: session,
+            agent: None,
+            actor_claim: None,
+        }));
+        tokio::select! {
+            result = &mut admission => panic!("admitted before readiness {result:?}"),
+            _ = hook_probe::<w::Empty>(&f, 2, f.session()) => {}
+        }
+        let _: w::Empty = hook_probe(&f, 9, f.session()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let headless = tokio::spawn(async move {
+        chain
+            .headless_run(NativeHeadlessRunInput {
+                session,
+                phase: HeadlessRunPhase::Start,
+            })
+            .await
+    });
+    let _: w::Empty = hook_probe(&f, 7, f.session()).await;
+    headless.abort();
+    assert!(headless.await.unwrap_err().is_cancelled());
+    let _: w::Empty = hook_probe(&f, 8, f.session()).await;
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_chat_params_projects_and_applies_compact_patch() {
+    use hya_engine::hooks::ChatParamsContext;
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let message = hya_proto::MessageId::new();
+    let mut request = hya_core::kernel::request::request_with_messages(
+        "original",
+        vec![],
+        &ModelRef::new("fake"),
+        vec![hya_proto::Message::System {
+            id: message,
+            content: "x".repeat(2_000_000),
+        }],
+        None,
+    );
+    let original = request.messages.as_ptr();
+    chain
+        .chat_params(
+            ChatParamsContext {
+                session: f.root,
+                root_session: f.root,
+                agent: None,
+                message,
+            },
+            &mut request,
+        )
+        .await;
+    assert_eq!(request.system.as_deref(), Some("from v3"));
+    assert_eq!(request.messages.as_ptr(), original);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
+    let f = Fixture::build(
+        vec![vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "hello.txt"}),
+            },
+            FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+        ]],
+        None,
+        None,
+        true,
+    )
+    .await;
+    let target = f
+        .engine
+        .create(CreateSession {
+            parent: Some(f.root),
+            agent: "worker".into(),
+            model: "fake".into(),
+            workdir: f._dir.path().to_str().unwrap().into(),
+            project: Some(f.project),
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let _: w::Empty = hook_probe(&f, 3, format!("{}/{target}", f.root)).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("read hello.txt".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _: w::Empty = hook_probe(&f, 4, f.session()).await;
+    let tool_result = f
+        .engine
+        .replay(f.root)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| matches!(&entry.event, Event::ToolResult { .. }))
+        .unwrap();
+    let event = f.engine.replay(target).await.unwrap().into_iter()
+        .find(|entry| matches!(&entry.event, Event::Extension { session, kind, .. } if session == &target && kind == "hook-stage")).unwrap();
+    assert!(event.seq.0 > tool_result.seq.0);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
+    let f = Fixture::new(vec![], None).await;
+    let bundle = &prepared().bundles()[0];
+    let request = h::ConfigureRequest {
+        tiers: [1, 2, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(depth, capacity)| h::StreamTier {
+                min_depth: depth as u32,
+                max_depth: (depth < 2).then_some(depth as u32),
+                capacity,
+                reserved: capacity,
+            })
+            .collect(),
+        total_capacity: 6,
+    };
+    let rejected = unary(
+        &f.loaded.client(),
+        stream_governor::CONFIGURE,
+        Packet::new(request.clone()),
+        ENCODING_PROTOBUF,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.code, STATUS_UNIMPLEMENTED);
+
+    for host_override in [false, true] {
+        let mut policy = hya_engine::StreamGovernorPolicy::default();
+        policy.depths[1].streams = 1000;
+        policy.queue_capacity = 0;
+        let control = Arc::new(super::governor::Control::new(policy, host_override));
+        control.attach(&f.engine).unwrap();
+        let peer = control.load(bundle, &f.host).unwrap();
+        super::governor::start_governor_services(&peer)
+            .await
+            .unwrap();
+        let err = unary(
+            &peer.client(),
+            stream_governor::CONFIGURE,
+            Packet::new(request.clone()),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, STATUS_ALREADY_EXISTS);
+        let count = if host_override { 1000 } else { 2 };
+        let mut permits = Vec::with_capacity(count);
+        for _ in 0..count {
+            permits.push(
+                f.engine
+                    .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            f.engine.stream_governor_metrics()[1].streams.active,
+            count as u32
+        );
+        assert!(matches!(
+            f.engine
+                .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                .await,
+            Err(hya_tool::ToolError::Overloaded(_))
+        ));
+        drop(permits);
+        assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
+        peer.shutdown().await;
+    }
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_remaining_interceptors_round_trip_over_ffi() {
+    use hya_engine::hooks::*;
+    use hya_proto::{FinishCause, MessageId, PartId, ToolCallId};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    let message = MessageId::new();
+    let agent = Some(AgentName::new("eligible"));
+    let before = |path| NativeToolBeforeInput {
+        session,
+        message,
+        call: ToolCallId::new(),
+        tool: "read".into(),
+        input: json!({"path": path}),
+    };
+    assert_eq!(
+        chain.tool_execute_before(before("fixture-rewrite")).await,
+        NativeToolBeforeOutcome::Continue {
+            input: json!({"path":"rewritten"})
+        },
+    );
+    assert_eq!(
+        chain.tool_execute_before(before("fixture-veto")).await,
+        NativeToolBeforeOutcome::Veto {
+            reason: "blocked by v3".into()
+        },
+    );
+    assert_eq!(
+        chain
+            .compaction_before(NativeCompactionBeforeInput {
+                session,
+                trigger: NativeCompactionTrigger::Proactive,
+                messages_token_estimate: 123,
+            })
+            .await,
+        NativeCompactionDecision::Replace {
+            instructions: "summarize v3".into()
+        },
+    );
+    assert_eq!(
+        chain
+            .message_user_before(NativeMessageUserBeforeInput {
+                session,
+                text: "user".into(),
+            })
+            .await,
+        "user from v3"
+    );
+    assert_eq!(
+        chain
+            .text_complete(NativeTextCompleteInput {
+                session,
+                message,
+                part: PartId::new(),
+                text: "assistant".into(),
+            })
+            .await,
+        "assistant from v3"
+    );
+    assert_eq!(
+        chain
+            .model_fallback(NativeModelFallbackInput {
+                session,
+                root_session: session,
+                agent: agent.clone(),
+                message,
+                model: ModelRef::new("fixture/original"),
+                error_class: "retryable".into(),
+                error_message: "fixture failure".into(),
+                attempt: 2,
+                tried: vec![ModelRef::new("fixture/prior")],
+            })
+            .await,
+        Some(ModelRef::new("fixture/fallback"))
+    );
+    assert_eq!(
+        chain
+            .permission_approve(NativePermissionApproveInput {
+                session,
+                root_session: session,
+                agent: agent.clone(),
+                mode: "careful".into(),
+                action: Action::Read,
+                resource: hya_tool::Resource::Path("/fixture".into()),
+            })
+            .await,
+        Some(hya_tool::Decision::Reject {
+            feedback: Some("rejected by v3".into())
+        })
+    );
+    assert!(matches!(chain.tool_visibility(ToolVisibilityInput {
+        session, agent, candidate_tools: vec!["read".into(), "grep".into()],
+        interactive: true, depth: 1,
+    }).await, ToolVisibilityOutcome::Hide { tools } if tools == ["read", "grep"]));
+    assert!(
+        chain
+            .turn_stop(NativeTurnStopInput {
+                session,
+                cause: FinishCause::UserCancel
+            })
+            .await
+    );
+    chain
+        .session_close(NativeSessionCloseInput { session })
+        .await
+        .unwrap();
+    assert_eq!(chain.session_restore(session).await, ["restore v3"]);
+    chain.runtime_restored().await.unwrap();
+    let calls: b::AwaitReadinessRequest = hook_probe(&f, 13, f.session()).await;
+    assert_eq!((calls.handle, calls.readiness_handle), (1, 1));
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
+    let f = Fixture::build(
+        vec![vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "grant-scope/a"}),
+            },
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "grant-scope/b"}),
+            },
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "hello.txt"}),
+            },
+            FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+        ]],
+        None,
+        None,
+        true,
+    )
+    .await;
+    let directory = f._dir.path().join("grant-scope");
+    std::fs::create_dir(&directory).unwrap();
+    for file in ["a", "b"] {
+        std::fs::write(directory.join(file), "granted").unwrap();
+    }
+    let _: w::Empty = hook_probe(&f, 9, f.session()).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("read files".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let calls: b::AwaitReadinessRequest = hook_probe(&f, 14, f.session()).await;
+    assert_eq!(calls.handle, 2);
+    let results = f.engine.replay(f.root).await.unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::ToolResult { .. }))
+            .count(),
+        3
+    );
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_observes_every_lifecycle_point_over_the_conduit() {
+    use hya_engine::hooks::*;
+    use hya_proto::{FinishReason, MessageId, Role};
+    let f = Fixture::new(vec![], None).await;
+    let chain = HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let session = f.root;
+    chain.session_start(session).await;
+    for (seq, event) in [
+        Event::MessageFinished {
+            session,
+            message: MessageId::new(),
+            role: Role::Assistant,
+            finish: FinishReason::Stop,
+            tokens: None,
+            cause: None,
+        },
+        Event::Error {
+            session: Some(session),
+            code: "fixture".into(),
+            message: "fixture error".into(),
+            failed_message: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chain.dispatch_event(&hya_proto::Envelope {
+            event,
+            seq: EventSeq(seq as u64 + 1),
+            ts_millis: 0,
+        });
+    }
+    chain
+        .compaction_after(NativeCompactionAfterInput {
+            session,
+            summary_tokens: 17,
+        })
+        .await;
+    chain.session_end(session).await;
+    let reply: stream::HookObservation = hook_probe(&f, 12, "5".into()).await;
+    let observations: Vec<stream::HookObservation> =
+        serde_json::from_slice(&reply.payload_json).unwrap();
+    let mut observed = std::collections::BTreeMap::new();
+    for observation in observations {
+        assert_eq!(observation.session.as_deref(), Some(f.session().as_str()));
+        observed.insert(
+            observation.hook_point_id,
+            serde_json::from_slice::<Value>(&observation.payload_json).unwrap(),
+        );
+    }
+    assert_eq!(observed.len(), 5);
+    assert_eq!(observed["session.start"]["session"], json!(session));
+    assert_eq!(observed["session.end"]["session"], json!(session));
+    assert_eq!(
+        observed["session.idle"]["event"]["type"],
+        "message_finished"
+    );
+    assert_eq!(observed["session.error"]["event"]["code"], "fixture");
+    assert_eq!(observed["compaction.after"]["summary_tokens"], 17);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_different_permission_keys_in_one_session_can_enter_the_peer_concurrently() {
+    let f = Fixture::new(vec![], None).await;
+    let chain = hya_engine::HookChain::new(
+        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+    );
+    let resources = [
+        hya_tool::Resource::Tool("parallel-first".into()),
+        hya_tool::Resource::Tool("parallel-second".into()),
+    ];
+    let decisions = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            chain.permission_ask(Some(f.root), Action::Tool, &resources[0]),
+            chain.permission_ask(Some(f.root), Action::Tool, &resources[1]),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        decisions,
+        (
+            Some(hya_tool::Decision::AllowOnce),
+            Some(hya_tool::Decision::AllowOnce)
+        )
+    );
+    f.loaded.shutdown().await;
+}
+
+async fn stalled_observations(name: &str, count: usize) -> (Vec<stream::HookObservation>, u64) {
+    use super::hooks::observe::ObservationSink;
+    let f = Fixture::new(vec![], None).await;
+    let id = f
+        .loaded
+        .conduits
+        .iter()
+        .find(|grant| grant.name == name)
+        .unwrap()
+        .conduit
+        .as_ref()
+        .unwrap()
+        .id;
+    let sink = ObservationSink::new(
+        f.loaded.client().take_conduit(id).unwrap(),
+        ENCODING_PROTOBUF,
+    );
+    let _: w::Empty = hook_probe(&f, 10, f.session()).await;
+    for seq in 0..count {
+        sink.send(1, 45, "event", Some(f.root), &seq);
+    }
+    let reply: stream::HookObservation = hook_probe(&f, 11, id.to_string()).await;
+    let records = serde_json::from_slice(&reply.payload_json).unwrap();
+    let dropped = sink.dropped();
+    f.loaded.shutdown().await;
+    (records, dropped)
+}
+
+#[tokio::test]
+async fn v3_stalled_lossless_observer_keeps_bounded_fifo_and_counts_overflow() {
+    let (records, dropped) = stalled_observations("hooks", 4096).await;
+    assert_eq!(records.len(), 256);
+    assert_eq!(dropped, 4096 - 256);
+    for (seq, item) in records.iter().enumerate() {
+        assert_eq!(
+            serde_json::from_slice::<usize>(&item.payload_json).unwrap(),
+            seq
+        );
+    }
+}
+
+#[tokio::test]
+async fn v3_stalled_conflatable_observer_keeps_only_the_latest_pending_record() {
+    let (records, dropped) = stalled_observations("latest", 4096).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        serde_json::from_slice::<usize>(&records[0].payload_json).unwrap(),
+        4095
+    );
+}
+
+#[tokio::test]
+async fn installed_permission_mode_reuses_the_startup_hook_dispatcher() {
+    use crate::bundle_config::BundleConfigResolver;
+    use crate::installed_bundle_refresh::{InstalledBundleRefresh, compose};
+    let f = Fixture::new(vec![], None).await;
+    let bundle = &prepared().bundles()[0];
+    let startup = super::hooks::entries(bundle, &f.loaded, &f.host, true).unwrap();
+    let refresh = InstalledBundleRefresh::new(f._dir.path().join("registry.sqlite3"))
+        .with_startup_native_hooks(BTreeMap::from([(
+            bundle.digest().to_owned(),
+            startup.clone(),
+        )]));
+    let resolver = BundleConfigResolver::new(f._dir.path().join("config.toml"), BTreeMap::new());
+    let composition = compose(
+        &[],
+        &[prepared()],
+        &Default::default(),
+        &resolver,
+        refresh.source_cache(),
+        None,
+        Some(&f.host),
+    )
+    .await
+    .unwrap();
+    let registry = f.engine.runtime_registry();
+    registry
+        .refresh(|candidate| candidate.upsert_sources(composition.runtime_sources()))
+        .unwrap();
+    let binding = registry.bind_turn(f._dir.path()).unwrap();
+    let approver = binding.permission_mode_hooks(ID, "careful").unwrap();
+    assert_eq!(approver.entries().len(), 1);
+    assert!(Arc::ptr_eq(approver.entries()[0].hook(), startup[0].hook()));
+    assert!(approver.handles(HookPoint::PermissionApprove));
+    assert!(!approver.handles(HookPoint::EventObserve));
+    f.loaded.shutdown().await;
+}
+
+async fn tool_batch_fixture(
+    prepared: &PreparedCatalog,
+    inputs: Vec<Value>,
+) -> anyhow::Result<(
+    LoadedV3,
+    Arc<SessionEngine>,
+    AgentSpec,
+    SessionId,
+    tempfile::TempDir,
+)> {
+    let mut step = inputs
+        .into_iter()
+        .map(|input| FakeStep::ToolCall {
+            name: "v3_probe".into(),
+            input,
+        })
+        .collect::<Vec<_>>();
+    step.push(FakeStep::Finish(hya_proto::FinishReason::ToolCalls));
+    let providers = Arc::new(
+        ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
+            step,
+            vec![FakeStep::Finish(hya_proto::FinishReason::Stop)],
+        ]))),
+    );
+    let dir = tempfile::tempdir()?;
+    let store = SessionStore::connect_memory().await?;
+    let agent = AgentSpec {
+        name: "build".into(),
+        model: "fake".into(),
+        workdir: dir.path().into(),
+        system_prompt: String::new(),
+        reasoning: None,
+    };
+    let host = Arc::new(AppHostRuntime::new(
+        store.clone(),
+        OwnerRunId::new(),
+        dir.path().join("config.toml"),
+        providers.clone(),
+        agent.clone(),
+        Default::default(),
+    ));
+    let bundle = &prepared.bundles()[0];
+    let (loaded, _, _) = super::load(bundle, &host)?;
+    let tools = hya_core::kernel::tools::standard_registry();
+    hya_tool_loader::register_v3_tools(&tools, bundle, &loaded).map_err(anyhow::Error::msg)?;
+    let catalog = BundleCatalog::from_verified_catalogs(&[prepared])?;
+    let runtime = Arc::new(RuntimeRegistry::new(
+        tools,
+        Arc::new(AgentCatalog::new(Arc::new(catalog))?),
+    ));
+    let permission = PermissionPlane::new(PermissionRules::new(vec![
+        Rule::new(Action::Tool, "*", Mode::Allow),
+        Rule::new(Action::Edit, "*", Mode::Allow),
+    ]))
+    .0;
+    let engine = Arc::new(SessionEngine::new(
+        store,
+        providers,
+        runtime,
+        permission,
+        EventBus::default(),
+    ));
+    host.attach_engine(&engine);
+    let mut policy = hya_engine::StreamGovernorPolicy {
+        session_tools: 128,
+        ..Default::default()
+    };
+    policy.depths[0].tools = 128;
+    engine.configure_stream_governor(policy)?;
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await?;
+    engine
+        .admit_user_prompt(session, "Run the tool step".into())
+        .await?;
+    Ok((loaded, engine, agent, session, dir))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_step_batches_2560_calls() -> anyhow::Result<()> {
+    const CALLS: usize = 2560;
+    let prepared = super::conformance::prepare_tool_batch();
+    let repetitions = if cfg!(debug_assertions) { 3 } else { 5 };
+    for repetition in 1..=repetitions {
+        let inputs = (0..CALLS).map(|index| json!({"n": index})).collect();
+        let (loaded, engine, agent, session, _dir) = tool_batch_fixture(&prepared, inputs).await?;
+        let started = std::time::Instant::now();
+        let finish = tokio::time::timeout(
+            Duration::from_secs(15),
+            engine.run_turn(session, &agent, CancellationToken::new()),
+        )
+        .await??;
+        let wall = started.elapsed();
+        assert_eq!(finish, hya_proto::FinishReason::Stop);
+        let events = engine.replay(session).await?;
+        let dispatch = events
+            .iter()
+            .rev()
+            .find(|row| matches!(row.event, hya_proto::Event::ToolCallRequested { .. }))
+            .unwrap()
+            .ts_millis;
+        let mut seen = vec![false; CALLS];
+        let mut last = dispatch;
+        for row in &events {
+            if let hya_proto::Event::ToolResult { output, .. } = &row.event {
+                let index = output["arg"]["n"].as_u64().unwrap() as usize;
+                assert!(!std::mem::replace(&mut seen[index], true));
+                last = row.ts_millis;
+            }
+        }
+        assert!(seen.into_iter().all(|done| done));
+        let metrics = loaded.client().tool_batch_metrics();
+        println!(
+            "v3_tool_step repetition={repetition} calls={CALLS} dispatch_to_last_ms={} wall_ms={} {metrics:?}",
+            last - dispatch,
+            wall.as_millis()
+        );
+        assert_eq!(metrics.effects, 20);
+        // A 2,560-call step should use fewer crossings than one native
+        // submission per default eight-call host scheduler wave.
+        assert!(metrics.submits <= (CALLS / 8) as u64, "{metrics:?}");
+        assert_eq!(metrics.submits, metrics.drains);
+        assert_eq!(metrics.argument_encodes, 0);
+        loaded.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
+    let prepared = super::conformance::prepare_tool_batch();
+    let (loaded, engine, agent, session, _dir) =
+        tool_batch_fixture(&prepared, vec![json!({"park": true}); 256]).await?;
+    let client = loaded.client();
+    let cancel = CancellationToken::new();
+    let run = engine.run_turn(session, &agent, cancel.clone());
+    let stop = async {
+        while client.tool_batch_metrics().submits == 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, stop) }).await?;
+    assert!(matches!(
+        result,
+        Ok(hya_proto::FinishReason::Cancelled) | Err(hya_engine::CoreError::Cancelled)
+    ));
+    let metrics = client.tool_batch_metrics();
+    assert!(metrics.submits > 0, "no batches submitted");
+    assert!(metrics.cancels > 0, "no batches cancelled");
+    assert!(metrics.drains > 0, "no terminal records drained");
+    let events = engine.replay(session).await?;
+    let mut pending = std::collections::HashSet::new();
+    let mut errors = 0;
+    for row in &events {
+        match &row.event {
+            hya_proto::Event::ToolCallRequested { call, .. } => assert!(pending.insert(*call)),
+            hya_proto::Event::ToolError { call, .. } => {
+                assert!(pending.remove(call), "unexpected terminal error for {call}");
+                errors += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(errors, 256);
+    assert!(pending.is_empty());
+    assert_eq!(engine.stream_governor_metrics()[0].tools.active, 0);
+    assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Result<()> {
+    let prepared = super::conformance::prepare_tool_batch();
+    let (loaded, engine, agent, session, dir) = tool_batch_fixture(
+        &prepared,
+        vec![
+            json!({"static": true, "n": 0}),
+            json!({"static": true, "n": 1}),
+        ],
+    )
+    .await?;
+    std::fs::write(dir.path().join("real.txt"), "original")?;
+    std::os::unix::fs::symlink("real.txt", dir.path().join("alias.txt"))?;
+    let finish = tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await??;
+    assert_eq!(finish, hya_proto::FinishReason::Stop);
+    let events = engine.replay(session).await?;
+    let conduits: Vec<_> = events
+        .iter()
+        .filter_map(|row| match &row.event {
+            hya_proto::Event::ToolResult { output, .. } => output["conduit"].as_u64(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conduits.len(), 2);
+    assert_ne!(conduits[0], conduits[1]);
+    loaded.shutdown().await;
+
+    let (loaded, engine, agent, session, dir) =
+        tool_batch_fixture(&prepared, vec![json!({"late": true})]).await?;
+    std::fs::write(dir.path().join("real.txt"), "original")?;
+    std::os::unix::fs::symlink("real.txt", dir.path().join("alias.txt"))?;
+    let finish = tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await??;
+    assert_eq!(finish, hya_proto::FinishReason::Stop);
+    let events = engine.replay(session).await?;
+    assert!(
+        events
+            .iter()
+            .any(|row| matches!(row.event, hya_proto::Event::FilesChanged { .. })),
+        "{:?}",
+        events
+            .iter()
+            .filter_map(|row| match &row.event {
+                hya_proto::Event::ToolError { message_text, .. } => Some(message_text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("real.txt"))?,
+        "written through secondary reservation"
+    );
+    assert_eq!(engine.stream_governor_metrics()[0].tools.active, 0);
+    loaded.shutdown().await;
     Ok(())
 }

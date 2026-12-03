@@ -9,13 +9,13 @@
 //! async mutex serializes mutations and the startup background refresh so
 //! concurrent rebuilds never lose each other's routes.
 
+use crate::provider_kinds::ProviderKinds;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use hya_engine::SessionEngine;
-use hya_provider::ProviderKinds;
 use hya_server::{
     PROVIDER_CONTROL_FAILURE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
     ProviderControl, ProviderControlError, ProviderControlFuture, ProviderDiscoveryReport,

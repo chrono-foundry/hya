@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     Bundle, BundleError, ExportKind, PreparedAgent, PreparedCatalog, PreparedResource,
-    prepared::validate_hook_local_id,
+    prepared::validate_bundle_hook_local_id,
 };
 
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
@@ -118,7 +118,7 @@ impl BundleCatalog {
                 }
             }
             for hook in bundle.hooks() {
-                validate_hook_local_id(&bundle.identity().id, &hook.local_id)?;
+                validate_bundle_hook_local_id(bundle, &hook.local_id)?;
             }
         }
         Ok(catalog)

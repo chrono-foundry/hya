@@ -894,44 +894,8 @@ impl hya_proto::ProjectionExtensionState for FullExtensionState<'_> {
         self.heap.update_bundle(self.projection, bundle, update);
     }
 
-    fn replace_tool_outputs(&mut self, mut outputs: Vec<(hya_proto::PartId, String)>) {
-        if outputs.len() == 1 {
-            if let Some((part, output)) = outputs.pop()
-                && let Some(hya_proto::PartProjection::Tool {
-                    eviction_notice, ..
-                }) = self
-                    .projection
-                    .session
-                    .messages
-                    .iter_mut()
-                    .rev()
-                    .flat_map(|row| row.parts.iter_mut())
-                    .find(|item| item.id() == part)
-            {
-                self.heap.replace_eviction_notice(eviction_notice, output);
-            }
-            return;
-        }
-        if outputs.is_empty() {
-            return;
-        }
-        let mut by_part: HashMap<_, _> = outputs.into_iter().collect();
-        for row in self.projection.session.messages.iter_mut().rev() {
-            for part in &mut row.parts {
-                if let hya_proto::PartProjection::Tool {
-                    id,
-                    eviction_notice,
-                    ..
-                } = part
-                    && let Some(output) = by_part.remove(id)
-                {
-                    self.heap.replace_eviction_notice(eviction_notice, output);
-                    if by_part.is_empty() {
-                        return;
-                    }
-                }
-            }
-        }
+    fn replace_tool_outputs(&mut self, outputs: Vec<(hya_proto::PartId, String)>) {
+        hya_store::replace_tool_outputs(self.projection, self.heap, outputs);
     }
 }
 

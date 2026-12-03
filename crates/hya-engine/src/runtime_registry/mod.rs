@@ -1145,7 +1145,7 @@ impl RuntimeRegistry {
             .sources
             .values()
             .filter(|source| source.id.kind() == RuntimeSourceKind::Plugin)
-            .filter_map(|source| source.hooks.clone())
+            .flat_map(|source| source.hooks.iter().cloned())
             .collect();
         let mut published = candidate.into_snapshot(
             allocate_generation(last_generation)?,

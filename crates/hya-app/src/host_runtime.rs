@@ -108,6 +108,14 @@ impl AppHostRuntime {
         declared.extend(points.iter().map(|point| format!("{bundle_id}:{point}")));
     }
 
+    #[cfg(unix)]
+    pub(crate) fn declare_native_v3_hook_points(&self, points: &[String]) {
+        self.declared_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(points.iter().cloned());
+    }
+
     fn is_declared_hook(&self, point: &str) -> bool {
         self.declared_hooks
             .read()
@@ -121,11 +129,6 @@ impl AppHostRuntime {
         session: Option<SessionId>,
         point: &str,
     ) -> Result<HookChain, HostError> {
-        if !self.is_declared_hook(point) {
-            return Err(HostError::InvalidInput(format!(
-                "no loaded bundle declares hook point `{point}`"
-            )));
-        }
         self.on_host(async move {
             let engine = self.engine()?;
             let (workdir, agent) = self.resolve_session_scope(session).await?;
@@ -134,7 +137,13 @@ impl AppHostRuntime {
                 None => engine.bind_root_runtime(&workdir).await,
             }
             .map_err(map_core_error)?;
-            Ok(declared_hook_chain(&engine, &binding, &agent, point))
+            let hooks = declared_hook_chain(&engine, &binding, &agent, point);
+            if !hooks.declares(point) && !self.is_declared_hook(point) {
+                return Err(HostError::InvalidInput(format!(
+                    "no loaded bundle declares hook point `{point}`"
+                )));
+            }
+            Ok(hooks)
         })
         .await
     }
@@ -166,6 +175,14 @@ impl AppHostRuntime {
             .ok()
             .filter(|engine| engine.has_active_service_work(session))
             .map(|engine| engine.store().pin_projection(session))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn subscribe_native_events(
+        &self,
+        interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
+    ) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        Ok(self.engine()?.bus().subscribe_filtered(interest))
     }
 
     /// Attach the constructed [`SessionEngine`] via a weak reference (avoiding
@@ -670,7 +687,12 @@ fn declared_hook_chain(
         .bundles()
         .iter()
         .filter(|bundle| bundle.agents().is_empty() && Some(bundle.identity().id.as_str()) != owner)
-        .filter_map(|bundle| binding.bundle_hooks(&bundle.identity().id))
+        .flat_map(|bundle| {
+            binding
+                .bundle_hook_entries(&bundle.identity().id)
+                .iter()
+                .cloned()
+        })
         .collect::<Vec<_>>();
     let mut entries = engine.process_hooks().entries().to_vec();
     for entry in binding
@@ -678,7 +700,11 @@ fn declared_hook_chain(
         .into_iter()
         .chain(agentless)
         .chain(selected)
-        .chain(owner.and_then(|owner| binding.bundle_hooks(owner)))
+        .chain(
+            owner
+                .into_iter()
+                .flat_map(|owner| binding.bundle_hook_entries(owner).iter().cloned()),
+        )
     {
         if !entries
             .iter()
@@ -2055,7 +2081,7 @@ impl HostExtensionRegistry for AppHostRuntime {
             Ok(self
                 .declared_hook_chain(session, point)
                 .await?
-                .invoke_declared(point, input)
+                .invoke_declared_in(session, point, input)
                 .await)
         })
         .await
