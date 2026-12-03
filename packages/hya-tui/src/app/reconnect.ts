@@ -101,6 +101,7 @@ export function createReconnector({
   probes = 2, gapMs = 500, restartWaitMs = 60_000, pollMs = 500,
 }: ReconnectorOptions) {
   let running: Promise<void> | undefined
+  let switching = false
   /** The last `serverStopping` reason, URL, and generation that sent it. */
   let told: { url: string; reason: string; generation?: string } | undefined
   /** Generation observed before a restart; stale discovery must not reattach it. */
@@ -132,6 +133,7 @@ export function createReconnector({
   }
 
   async function switchBackend(next: ServerSwitch): Promise<boolean> {
+    switching = true
     attachmentRejected = await switchTo(next) === false
     return !attachmentRejected
   }
@@ -183,6 +185,7 @@ export function createReconnector({
       status(stoppedNotice(reason))
       return
     }
+    switching = true
     status("Server stopped · reconnecting…")
     let next: ServerSwitch
     try {
@@ -198,7 +201,9 @@ export function createReconnector({
   }
 
   /** `/reconnect`: find or start the database's server now. */
-  async function runNow(): Promise<void> {
+  async function runNow(pending: Promise<void> | undefined): Promise<void> {
+    await pending?.catch(() => undefined)
+    interrupted = false
     status("Reconnecting…")
     let next: ServerSwitch
     try {
@@ -218,11 +223,20 @@ export function createReconnector({
     status(switchNotice(next))
   }
 
+  function track(work: Promise<void>): Promise<void> {
+    const attempt = work.finally(() => {
+      if (running !== attempt) return
+      running = undefined
+      switching = false
+    })
+    running = attempt
+    return attempt
+  }
+
   return {
     /** A live stream failed or ended: check the server, and replace it when it is gone. */
     lost(): Promise<void> {
-      running ??= run().finally(() => { running = undefined })
-      return running
+      return running ?? track(run())
     },
     /** A `serverStopping {reason}` frame arrived from the server at `from`. */
     stopping(from: string, reason: string): void {
@@ -232,16 +246,14 @@ export function createReconnector({
       // Restart must not probe the old healthy URL, which remains available
       // while the successor is queued.
       if (reason === "restart" && !running) {
-        running = run().finally(() => { running = undefined })
+        void track(run())
       }
     },
     /** `/reconnect`: interrupt a restart wait, then find or start a server. */
-    async reconnectNow(): Promise<void> {
+    reconnectNow(): Promise<void> {
       interrupted = true
-      await running?.catch(() => undefined)
-      interrupted = false
-      running = runNow().finally(() => { running = undefined })
-      return running
+      switching = true
+      return track(runNow(running))
     },
     /** Forget a stop reason and leave the stopped state (the TUI moved to another server by itself: `/disconnect-remote`). */
     reset(): void {
@@ -251,6 +263,8 @@ export function createReconnector({
     },
     /** A check or switch is in progress. */
     busy: (): boolean => running !== undefined,
+    /** A reconnect or attachment is underway. Passive health checks and daemon lookups do not count. */
+    switching: (): boolean => switching,
     /** Stopped on purpose (`hya serve stop`): prompts are refused and nothing is started until `/reconnect`. */
     stopped: (): boolean => stopped,
   }

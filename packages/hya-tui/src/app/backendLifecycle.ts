@@ -487,6 +487,7 @@ export function createBackendLifecycle({
     get remote() { return remote },
     get bridgeDown() { return bridgeDown },
     reconnectBusy: () => reconnector?.busy(),
+    reconnectSwitching: () => !viaBridge() && reconnector?.switching() === true,
     reconnectStopped: () => reconnector?.stopped(),
     viaBridge,
   }

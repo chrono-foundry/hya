@@ -910,6 +910,7 @@ export interface RenderAppOptions {
   bridge?: ControllerOptions["bridge"]
   home?: ControllerOptions["home"]
   reconnect?: ControllerOptions["reconnect"]
+  probe?: ControllerOptions["probe"]
   copyAccepts?: boolean
   /** Skip `controller.start()` when testing pre-connect states. */
   skipStart?: boolean
@@ -1025,6 +1026,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     ...(options.bridge ? { bridge: options.bridge } : {}),
     ...(options.home ? { home: options.home } : {}),
     ...(options.reconnect ? { reconnect: options.reconnect } : {}),
+    ...(options.probe ? { probe: options.probe } : {}),
     ...(refreshExtensions ? { refreshExtensions, onScopeChanged: refreshExtensions } : {}),
     structure,
   })
