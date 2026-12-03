@@ -206,6 +206,8 @@ test.describe("daemon stop, restart hot-update, and multi-client crash recovery"
   test.use({ model: { steps: [textStep("Before the stop."), textStep("After the new server."), textStep("Reply seen by both."), textStep("Spare.")] } })
 
   test("`hya serve stop` keeps the TUI stopped until `/reconnect` starts a successor daemon", async ({ tui, workspace }) => {
+    await writeFile(join(workspace.env.XDG_CONFIG_HOME!, "hya", "tui.toml"),
+      'version = 2\n[statusline]\nsegments = ["model", "connection"]\n')
     const term = await tui(...selfLaunch(workspace))
     await term.waitForText("Message, !shell, or @file · / commands", 30_000)
     const before = await statusPid(term)
@@ -231,6 +233,9 @@ test.describe("daemon stop, restart hot-update, and multi-client crash recovery"
       return after
     }, { timeout: 30_000 }).not.toBe(before)
     expect(await statusPid(term, after)).toBe(after)
+    // The PID is visible before /reconnect finishes restoring the Project.
+    await expectStatus(term, "Directory", workspace.dir)
+    await expect.poll(async () => (await term.lines()).at(-1)?.trim()).toBe("model")
     await prompt(term, "second prompt")
     await term.waitForText("After the new server.", 20_000)
   })

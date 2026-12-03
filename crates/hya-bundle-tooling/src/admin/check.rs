@@ -189,14 +189,28 @@ async fn read_bounded_tail(
 /// copy of its source files, before anything is installed.
 ///
 /// # Errors
-/// The package holds more than one bundle, or the check fails, times out, or
-/// cannot run.
+/// The package holds more than one bundle, its ABI v3 handshake fails, or
+/// its declared check fails, times out, or cannot run.
 pub async fn run_self_check(
     public: &PublicPackageInspection,
 ) -> Result<SelfCheck, BundleControlError> {
+    run_install_check(public)
+        .await
+        .map_err(|error| match error.downcast::<BundleControlError>() {
+            Ok(error) => error,
+            Err(error) => invalid(error.to_string()),
+        })
+}
+
+pub(crate) async fn run_install_check(
+    public: &PublicPackageInspection,
+) -> anyhow::Result<SelfCheck> {
     let [bundle] = public.prepared.bundles() else {
-        return Err(invalid("a public package must contain exactly one bundle"));
+        return Err(invalid("a public package must contain exactly one bundle").into());
     };
+    if hya_tool_loader::is_v3_bundle(bundle) {
+        hya_tool_loader::load_bundle_v3(bundle)?;
+    }
     if bundle.check().is_none() {
         return Ok(SelfCheck::None);
     }
@@ -209,7 +223,7 @@ pub async fn run_self_check(
     }
     .await;
     let _ = fs::remove_dir_all(&root);
-    result
+    Ok(result?)
 }
 
 /// Run `bundle`'s declared self-check (`check.command`) in `root`, which holds

@@ -20,6 +20,8 @@ struct Descriptors {
 
 #[derive(Message)]
 struct File {
+    #[prost(string, tag = "2")]
+    package: String,
     #[prost(message, repeated, tag = "6")]
     services: Vec<Service>,
 }
@@ -86,11 +88,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut services: Vec<_> = Descriptors::decode(descriptors.as_slice())?
         .files
         .into_iter()
-        .flat_map(|file| file.services)
+        .flat_map(|file| {
+            file.services
+                .into_iter()
+                .map(move |service| (file.package.clone(), service))
+        })
         .collect();
-    services.sort_by_key(|service| service.options.as_ref().map(|option| option.id));
+    services.sort_by_key(|(_, service)| service.options.as_ref().map(|option| option.id));
     let mut interface_ids = BTreeSet::new();
-    for mut service in services {
+    let mut interface_names = String::from(
+        "/// Fully qualified protobuf service names and their dispatch IDs.\npub const INTERFACES: &[(&str, u32)] = &[\n",
+    );
+    for (package, mut service) in services {
         let id = service.options.map_or(0, |option| option.id);
         if id == 0 || !interface_ids.insert(id) {
             return Err(format!(
@@ -99,6 +108,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .into());
         }
+        writeln!(
+            interface_names,
+            "    (\"{package}.{}\", {id}),",
+            service.name
+        )?;
         let name = service
             .name
             .replace("OAuth", "Oauth")
@@ -131,6 +145,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
         }
     }
+    interface_names.push_str("];\n");
+    rust_ids.push_str(&interface_names);
     fs::write(out.join("dispatch.rs"), rust_ids)?;
 
     let checked_in = fs::read_to_string(&header)?;

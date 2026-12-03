@@ -1,6 +1,11 @@
 //! Native ABI v3 wire types and C layouts for host and bundle implementations.
 
+/// Rust shim for bundle-owned workers and C entry points.
+#[cfg(feature = "bundle-runtime")]
+pub mod bundle_runtime;
 pub mod ffi;
+pub mod handles;
+pub mod panic;
 
 /// Assignments from the protobuf service and method options.
 pub mod dispatch {

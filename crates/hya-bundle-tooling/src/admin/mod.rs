@@ -141,3 +141,5 @@ async fn connect(path: &Path) -> Result<BundleRegistry, BundleControlError> {
         .await
         .map_err(|error| failure(format!("open bundle registry: {error}")))
 }
+
+pub(crate) use check::run_install_check;

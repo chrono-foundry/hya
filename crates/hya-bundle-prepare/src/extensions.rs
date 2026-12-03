@@ -214,9 +214,9 @@ pub(super) fn resolve_runtime(
                 ));
             }
             let abi_version = runtime.abi_version.unwrap_or(1);
-            if abi_version != 1 && abi_version != 2 {
+            if !matches!(abi_version, 1..=3) {
                 return Err(invalid(format!(
-                    "runtime.abi_version must be 1 or 2 (got {abi_version})"
+                    "runtime.abi_version must be 1, 2, or 3 (got {abi_version})"
                 )));
             }
             let crate_dir = runtime

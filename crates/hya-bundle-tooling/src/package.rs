@@ -314,10 +314,14 @@ pub(crate) fn write_public_package_for_abi(
     let [bundle] = prepared.bundles() else {
         return Err(BundleError::NonCanonicalPreparedCatalog);
     };
-    let prepared = if let Some(library) = bundle
-        .runtime()
-        .and_then(|runtime| runtime.library.as_deref())
+    let prepared = if let Some(runtime) = bundle.runtime()
+        && let Some(library) = runtime.library.as_deref()
     {
+        let (abi_version, abi_digest) = if hya_tool_loader::is_v3_bundle(bundle) {
+            (hya_tool_loader::ABI_VERSION_V3, "")
+        } else {
+            (abi_version, abi_digest)
+        };
         let bytes = library_bytes(library, &closure)?;
         validate_native_library_bytes(bytes, target)
             .map_err(|error| io_error(Path::new(library), error))?;

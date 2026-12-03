@@ -200,6 +200,9 @@
     "finalMonoNs": "18446744073709551615",
     "overMonoNs": "18446744073709551615"
   },
+  "hya.native.v3.host.JobRef": {
+    "job": "18446744073709551615"
+  },
   "hya.native.v3.host.PostWriteEffect": {
     "reservationToken": "18446744073709551615"
   },
@@ -234,6 +237,9 @@
   },
   "hya.native.v3.host.ReadTranscriptResponse": {
     "projectionRevision": "18446744073709551615"
+  },
+  "hya.native.v3.host.RegisterJobResponse": {
+    "job": "18446744073709551615"
   },
   "hya.native.v3.host.ReleaseRequest": {
     "lease": "18446744073709551615"

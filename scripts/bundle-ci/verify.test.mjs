@@ -12,6 +12,7 @@ import {
   runProtocolSmoke,
   validateBundleStatic,
   verifyBundle,
+  verifyNativeAbi,
 } from "./lib.mjs";
 
 function withTempDir(fn) {
@@ -412,6 +413,25 @@ tonic = "0.13"
       expect(res.errors.some((e) => e.includes("forbidden native cdylib dependency `hya-engine`"))).toBe(true);
       expect(res.errors.some((e) => e.includes("forbidden native cdylib dependency `tonic`"))).toBe(true);
       expect(res.errors.some((e) => e.includes("removed ABI v1 symbol `hya_tool_bundle_abi_v1`"))).toBe(true);
+    });
+  });
+
+  test("accepts ABI v3 source with its own entry symbol", async () => {
+    await withTempDirAsync(async (dir) => {
+      writeFiles(dir, {
+        "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity: { id: acme/native-v3, version: 1.0.0, publisher: acme }
+runtime: { kind: native, abi_version: 3, crate_dir: native }
+`,
+        "native/Cargo.toml": '[package]\nname = "native-v3"\nversion = "1.0.0"\n',
+        "native/src/lib.rs": 'pub extern "C" fn hya_v3_entry() {}\n',
+      });
+      const result = validateBundleStatic(dir);
+      expect(result.errors).toEqual([]);
+      const abi = await verifyNativeAbi(dir, result.manifest, { strict: true });
+      expect(abi.ok).toBe(true);
+      expect(abi.symbols).toEqual(["hya_v3_entry"]);
     });
   });
 

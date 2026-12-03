@@ -49,6 +49,12 @@ fn write_json(path: &Path, json: &Value) {
     write(path, serde_json::to_vec(json).unwrap());
 }
 
+#[cfg(unix)]
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+));
+
 fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bool) -> Value {
     let mut manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: {version} }}\n"
@@ -145,6 +151,49 @@ async fn serve_file(
         Ok(bytes) => bytes.into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+#[cfg(unix)]
+async fn check_native_fallback(root: &Path, target: &ArtifactTarget) {
+    let fixture = tempfile::tempdir().unwrap();
+    let v3 = crate::write_public_package(&BundleSource::new("v3-demo", vec![
+        SourceFile::new(
+            "bundle.yaml",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+        ),
+        SourceFile::new("libfixture.so", compile_v3_fixture(fixture.path(), 3)),
+    ])).unwrap();
+    let path = "v1/artifacts/v3-demo-abi3.hyabundle";
+    write(&root.join(path), &v3);
+    let mut dual = release(root, "v3-demo", "1.0.0", &[], true);
+    let fallback_sha = dual["artifacts"][0]["sha256"].as_str().unwrap().to_owned();
+    dual["artifacts"].as_array_mut().unwrap().push(json!({
+        "target": target.target, "abi_version": 3, "filename": "v3-demo-abi3.hyabundle",
+        "download_url": path, "sha256": hex::encode(Sha256::digest(&v3)), "size_bytes": v3.len()
+    }));
+    dual["artifacts"][0]["abi_digest"] = json!("0".repeat(64));
+    bundle(root, "v3-demo", std::slice::from_ref(&dual), "local");
+    let rejected = cli(&["install", "acme/v3-demo", "-y"]).await.unwrap_err();
+    assert!(
+        rejected.to_string().contains("SessionStore revision 1"),
+        "{rejected}"
+    );
+    assert!(
+        !records()
+            .await
+            .iter()
+            .any(|row| row.bundle_id == "acme/v3-demo")
+    );
+    dual["artifacts"][0]["abi_digest"] = json!(target.abi_digest);
+    bundle(root, "v3-demo", &[dual], "local");
+    cli(&["install", "acme/v3-demo", "-y"]).await.unwrap();
+    let installed = records()
+        .await
+        .into_iter()
+        .find(|row| row.bundle_id == "acme/v3-demo")
+        .unwrap();
+    assert_eq!(installed.version, "1.0.0");
+    assert_eq!(hex::encode(installed.source_digest), fallback_sha);
 }
 
 #[tokio::test]
@@ -320,6 +369,9 @@ async fn remote_registry_cli_lifecycle() {
     ));
     bundle(&root, "native", &[matching], "local");
     cli(&["install", "acme/native", "-y"]).await.unwrap();
+
+    #[cfg(unix)]
+    Box::pin(check_native_fallback(&root, &target)).await;
 
     let mut cyclic = release(&root, "cyclic", "1.0.0", &[], false);
     cyclic["requires"] = json!(["acme/cyclic"]);

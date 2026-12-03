@@ -48,6 +48,8 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+hya-tool-loader = { workspace = true }
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }
 sqlx = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 sevenz-rust2 = { workspace = true, features = ["compress"] }

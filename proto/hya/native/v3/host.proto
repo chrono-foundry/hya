@@ -933,6 +933,22 @@ service DeadlineService {
   rpc GetWatermarks(Empty) returns (GetWatermarksResponse) {
     option (hya.native.v3.method_id) = 1;
   }
+
+  rpc TakeNotice(Empty) returns (TakeNoticeResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+
+  rpc MarkNotified(MarkNotifiedRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 3;
+  }
+}
+
+message TakeNoticeResponse {
+  DeadlineStage stage = 1;
+}
+
+message MarkNotifiedRequest {
+  DeadlineStage stage = 1;
 }
 
 message GetWatermarksResponse {
@@ -957,6 +973,33 @@ service BackgroundJobs {
   rpc Drain(Empty) returns (DrainResponse) {
     option (hya.native.v3.method_id) = 3;
   }
+
+  // Atomically admit and start a host-supervised direct child.
+  rpc Register(RegisterJobRequest) returns (RegisterJobResponse) {
+    option (hya.native.v3.method_id) = 4;
+  }
+
+  rpc WaitForCancellation(JobRef) returns (Empty) {
+    option (hya.native.v3.method_id) = 5;
+  }
+
+  rpc Complete(JobRef) returns (Empty) {
+    option (hya.native.v3.method_id) = 6;
+  }
+}
+
+message RegisterJobRequest {
+  string program = 1;
+  repeated string args = 2;
+}
+
+message RegisterJobResponse {
+  uint64 job = 1;
+  uint32 pid = 2;
+}
+
+message JobRef {
+  uint64 job = 1;
 }
 
 message AdmitRequest {

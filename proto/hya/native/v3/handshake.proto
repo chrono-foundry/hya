@@ -12,6 +12,8 @@ import "hya/native/v3/provider.proto";
 message InterfaceRequirement {
   string interface = 1;
   uint32 min_revision = 2;
+  // First host release with this revision, when known to the bundle author.
+  optional string min_host_release = 3;
 }
 
 message Export {
@@ -20,10 +22,13 @@ message Export {
   uint64 handle = 3;
   string name = 4;
   repeated bundle.HookPoint hook_points = 5;
+  uint32 interface_id = 6;
 }
 
 message Registration {
   uint64 handle = 1;
+  // An opaque registration kind may use this ID without a known descriptor.
+  uint32 interface_id = 9;
   oneof descriptor {
     bundle.HookRegistration hook = 2;
     bundle.ApiRegistration api = 3;
@@ -88,6 +93,12 @@ service Handshake {
   }
 }
 
+enum Concurrency {
+  CONCURRENCY_UNSPECIFIED = 0;
+  CONCURRENCY_SERIAL = 1;
+  CONCURRENCY_CONCURRENT = 2;
+}
+
 message DescribeResponse {
   string bundle_id = 1;
   string bundle_version = 2;
@@ -99,6 +110,7 @@ message DescribeResponse {
   repeated ConduitDeclaration conduits = 8;
   repeated Registration registrations = 9;
   repeated string declared_points = 10;
+  Concurrency concurrency = 11;
 }
 
 message NegotiateRequest {

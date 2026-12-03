@@ -271,3 +271,100 @@ test("a replacement backend rechecks trust before restoring the directory scope"
     await app.dispose()
   }
 })
+
+test("Enter during reconnect preserves the draft until the Project is restored", async () => {
+  const bootstrapStarted = Promise.withResolvers<void>()
+  const resumeBootstrap = Promise.withResolvers<void>()
+  let replacing = false
+  const app = await renderApp({
+    reconnect: async () => {
+      replacing = true
+      return { url: "http://127.0.0.1:9998", pid: 2, started: true }
+    },
+    seed: {
+      autoReply: "Successor reply",
+      onRequest: async (method, path) => {
+        if (replacing && method === "GET" && path === "/v2/bootstrap") {
+          bootstrapStarted.resolve()
+          await resumeBootstrap.promise
+        }
+        return undefined
+      },
+    },
+  })
+  const switching = app.controller.submit("/reconnect", "command")
+  try {
+    await bootstrapStarted.promise
+    expect(app.client.directory).toBe("")
+    await app.type("second prompt")
+    await app.press("RETURN")
+    expect(app.controller.ui.composerInput?.text).toBe("second prompt")
+    expect(app.backend.calls.filter((call) => call.method === "POST" && call.path.endsWith("/turns"))).toEqual([])
+
+    resumeBootstrap.resolve()
+    await switching
+    expect(app.controller.ui.composerInput?.text).toBe("second prompt")
+    await app.press("RETURN")
+    await app.waitForText("Successor reply")
+    expect(app.controller.ui.composerInput?.text).toBe("")
+    expect(app.backend.calls.filter((call) => call.method === "POST" && call.path.endsWith("/turns"))
+      .map((call) => call.body)).toEqual([expect.objectContaining({ prompt: { text: "second prompt" } })])
+  } finally {
+    resumeBootstrap.resolve()
+    await switching
+    await app.dispose()
+  }
+})
+
+test("Enter during reconnect from a stopped backend preserves the draft after the directory returns", async () => {
+  const modelsRequested = Promise.withResolvers<void>()
+  const resumeModels = Promise.withResolvers<void>()
+  let replacing = false
+  const app = await renderApp({
+    tuiToml: 'version = 2\n[statusline]\nsegments = ["model", "connection"]\n',
+    probe: async () => false,
+    reconnect: async () => {
+      replacing = true
+      return { url: "http://127.0.0.1:9998", pid: 2, started: true }
+    },
+    seed: {
+      autoReply: "Successor reply",
+      onRequest: async (method, path) => {
+        if (replacing && method === "GET" && path.startsWith("/v2/models?")) {
+          modelsRequested.resolve()
+          await resumeModels.promise
+        }
+        return undefined
+      },
+    },
+  })
+  let switching: Promise<void> | undefined
+  try {
+    await app.waitFor(() => app.store.state.connected, "session stream connected")
+    app.backend.emitGlobal({ session: "", serverStopping: { reason: "stop" } })
+    app.backend.closeAllStreams()
+    await app.waitForText("backend stopped")
+
+    switching = app.controller.submit("/reconnect", "command")
+    await modelsRequested.promise
+    expect(app.client.directory).toBe("/workspace")
+    expect(app.store.state.backendStopped).toBe(true)
+    await app.type("second prompt")
+    await app.press("RETURN")
+    expect(app.controller.ui.composerInput?.text).toBe("second prompt")
+    expect(app.backend.calls.filter((call) => call.method === "POST" && call.path.endsWith("/turns"))).toEqual([])
+
+    resumeModels.resolve()
+    await switching
+    expect(app.controller.ui.composerInput?.text).toBe("second prompt")
+    await app.press("RETURN")
+    await app.waitForText("Successor reply")
+    expect(app.controller.ui.composerInput?.text).toBe("")
+    expect(app.backend.calls.filter((call) => call.method === "POST" && call.path.endsWith("/turns"))
+      .map((call) => call.body)).toEqual([expect.objectContaining({ prompt: { text: "second prompt" } })])
+  } finally {
+    resumeModels.resolve()
+    await switching
+    await app.dispose()
+  }
+})

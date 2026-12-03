@@ -684,6 +684,7 @@ pub struct BuiltSessionEngine {
     host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
     pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
     native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]>,
+    _native_v3: Vec<hya_tool_loader::LoadedV3>,
     bundle_commands: Vec<hya_server::BundleCommandTemplate>,
     lifecycle: RuntimeTaskOwner,
     runtime_owner: Option<OwnerRunId>,
@@ -970,13 +971,16 @@ fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, 
     fallbacks
 }
 
-/// Whether `bundle` runs a native ABI v2 library at engine time. Provider-only
+/// Whether `bundle` runs a native library at engine time. Provider-only
 /// bundles are left out: their kinds register once at config time
 /// ([`crate::provider_kinds`]).
 fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
     bundle.runtime().is_some_and(|runtime| {
         runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-            && runtime.abi_version == Some(2)
+            && matches!(
+                runtime.abi_version,
+                Some(2 | hya_tool_loader::ABI_VERSION_V3)
+            )
             && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
     })
 }
@@ -1062,12 +1066,17 @@ async fn build_session_engine_with_mcp_defer(
         crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed);
     let registry = hya_core::kernel::tools::standard_registry();
     let mut native = crate::native_bundles::NativeInstall::default();
+    let mut native_v3 = Vec::new();
     for catalog in &active.installed {
         for bundle in catalog
             .bundles()
             .iter()
             .filter(|bundle| is_engine_native_bundle(bundle))
         {
+            if hya_tool_loader::is_v3_bundle(bundle) {
+                native_v3.push(hya_tool_loader::load_bundle_v3(bundle)?);
+                continue;
+            }
             let bundle_id = bundle.identity().id.clone();
             let regs = hya_tool_loader::load_installed_native_bundle(
                 &registry,
@@ -1308,6 +1317,7 @@ async fn build_session_engine_with_mcp_defer(
         host_runtime,
         app_host_runtime,
         native_services,
+        _native_v3: native_v3,
         bundle_commands,
         lifecycle,
         agent_model_control,

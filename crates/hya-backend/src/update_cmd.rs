@@ -145,6 +145,7 @@ async fn prepare_native(
     let target = ArtifactTarget {
         target: info.target,
         abi_version: info.abi_version,
+        allow_v3: false,
         abi_digest: info.abi_digest,
         hya_version: info
             .hya_version

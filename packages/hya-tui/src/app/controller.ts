@@ -1314,6 +1314,10 @@ export function createController({ client, store, directory, remote: startedRemo
     },
     registry,
     submit,
+    get promptSubmissionBlocked() {
+      // At startup, submit can wait for the initial session.
+      return !backend.starting && (backend.projectOpeningBlocked || backend.reconnectSwitching())
+    },
     returnToParent: () => void returnToParent().catch((error: unknown) => status(`Open failed: ${String(error)}`)),
     reviewPending: () => void reviewPending().catch((error: unknown) => status(`Review failed: ${String(error)}`)),
     cancelTurn,

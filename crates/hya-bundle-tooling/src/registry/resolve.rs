@@ -42,9 +42,11 @@ impl FromStr for BundleSpec {
 pub struct ArtifactTarget {
     /// Rust target triple.
     pub target: String,
-    /// Native ABI version.
+    /// Lockstep native ABI version for v2 artifacts and source builds.
     pub abi_version: u32,
-    /// ABI SHA-256 in hexadecimal.
+    /// Whether this target can load ABI v3 artifacts.
+    pub allow_v3: bool,
+    /// Lockstep ABI SHA-256 in hexadecimal.
     pub abi_digest: String,
     /// Hya host release used to evaluate version requirements.
     pub hya_version: Version,
@@ -59,6 +61,7 @@ impl ArtifactTarget {
         Ok(Self {
             target: hya_runtime_abi::TARGET_TRIPLE.into(),
             abi_version: hya_runtime_abi::ABI_VERSION_V2,
+            allow_v3: cfg!(unix),
             abi_digest: hya_runtime_abi::abi_digest_v2_hex(),
             hya_version: hya_version::VERSION.parse()?,
         })
@@ -136,6 +139,26 @@ impl ResolvedBundle {
         self.check_bundle_identity(bundle)
     }
 
+    pub(crate) fn fallback_v2(&self, target: &ArtifactTarget) -> anyhow::Result<Option<Self>> {
+        if self.artifact.abi_version != Some(hya_tool_loader::ABI_VERSION_V3) {
+            return Ok(None);
+        }
+        let target = ArtifactTarget {
+            allow_v3: false,
+            ..target.clone()
+        };
+        Ok(select_artifact(
+            &self.manifest,
+            &self.version,
+            &target,
+            digest(&target.abi_digest)?,
+        )?
+        .map(|artifact| Self {
+            artifact: artifact.clone(),
+            ..self.clone()
+        }))
+    }
+
     pub(crate) fn check_bundle_identity(&self, bundle: &hya_bundle::Bundle) -> anyhow::Result<()> {
         let identity = bundle.identity();
         anyhow::ensure!(
@@ -165,11 +188,12 @@ impl ResolvedBundle {
             anyhow::ensure!(
                 native.target == self.artifact.target
                     && Some(native.abi_version) == self.artifact.abi_version
-                    && self
-                        .artifact
-                        .abi_digest
-                        .as_deref()
-                        .is_some_and(|digest| native.abi_digest.eq_ignore_ascii_case(digest)),
+                    && match self.artifact.abi_digest.as_deref() {
+                        Some(digest) => native.abi_digest.eq_ignore_ascii_case(digest),
+                        None =>
+                            native.abi_version == hya_tool_loader::ABI_VERSION_V3
+                                && native.abi_digest.is_empty(),
+                    },
                 "archive native build identity does not match the registry artifact for {}",
                 identity.id
             );
@@ -216,6 +240,45 @@ pub async fn find_profile(
     anyhow::bail!("profile {name:?} was not found in the selected registries")
 }
 
+fn select_artifact<'a>(
+    manifest: &RegistryBundleManifest,
+    release: &'a RegistryBundleVersion,
+    target: &ArtifactTarget,
+    expected_digest: [u8; 32],
+) -> anyhow::Result<Option<&'a RegistryArtifact>> {
+    let mut matching = BTreeMap::new();
+    for artifact in &release.artifacts {
+        let preference = match release.runtime_kind.as_str() {
+            "native" if artifact.target != target.target => None,
+            "native"
+                if target.allow_v3
+                    && artifact.abi_version == Some(hya_tool_loader::ABI_VERSION_V3) =>
+            {
+                Some(hya_tool_loader::ABI_VERSION_V3)
+            }
+            "native"
+                if artifact.abi_version == Some(target.abi_version)
+                    && artifact.abi_digest.as_deref().map(digest).transpose()?
+                        == Some(expected_digest) =>
+            {
+                Some(target.abi_version)
+            }
+            "native" => None,
+            "static" | "js" | "process" | "tui" | "bun" => (artifact.target == "any").then_some(0),
+            kind => anyhow::bail!("unsupported runtime kind {kind:?} in {}", manifest.id),
+        };
+        if let Some(preference) = preference {
+            anyhow::ensure!(
+                matching.insert(preference, artifact).is_none(),
+                "duplicate matching artifacts for {}@{}",
+                manifest.id,
+                release.version
+            );
+        }
+    }
+    Ok(matching.last_key_value().map(|(_, artifact)| *artifact))
+}
+
 /// Select a version and archive from a manifest without fetching its dependencies.
 ///
 /// # Errors
@@ -250,30 +313,8 @@ pub fn select(
         .with_context(|| format!("no compatible release of {}", manifest.id))?
         .1;
     for release in compatible.values().rev() {
-        let mut matching = Vec::new();
-        for artifact in &release.artifacts {
-            let selected = match release.runtime_kind.as_str() {
-                "native" => {
-                    artifact.target == target.target
-                        && artifact.abi_version == Some(target.abi_version)
-                        && artifact.abi_digest.as_deref().map(digest).transpose()?
-                            == Some(expected_digest)
-                }
-                "static" | "js" | "process" | "tui" | "bun" => artifact.target == "any",
-                kind => anyhow::bail!("unsupported runtime kind {kind:?} in {}", manifest.id),
-            };
-            if selected {
-                matching.push(artifact);
-            }
-        }
-        anyhow::ensure!(
-            matching.len() <= 1,
-            "duplicate matching artifacts for {}@{}",
-            manifest.id,
-            release.version
-        );
-        if let Some(artifact) = matching.first() {
-            return Ok(((*release).clone(), (*artifact).clone()));
+        if let Some(artifact) = select_artifact(manifest, release, target, expected_digest)? {
+            return Ok(((*release).clone(), artifact.clone()));
         }
     }
     if newest.runtime_kind == "native" {
@@ -450,5 +491,74 @@ impl Resolver<'_> {
             });
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn prefers_v3_on_the_same_release_and_falls_back_to_matching_v2() {
+        let mut target = ArtifactTarget::current().unwrap();
+        target.allow_v3 = true;
+        let v2 = RegistryArtifact {
+            target: target.target.clone(),
+            abi_version: Some(2),
+            abi_digest: Some(target.abi_digest.clone()),
+            filename: "v2.hyabundle".into(),
+            download_url: "v2.hyabundle".into(),
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            sigstore_bundle_url: None,
+        };
+        let v3 = RegistryArtifact {
+            abi_version: Some(3),
+            abi_digest: None,
+            filename: "v3.hyabundle".into(),
+            ..v2.clone()
+        };
+        let mut manifest = RegistryBundleManifest {
+            schema_version: 1,
+            id: "acme/native".into(),
+            publisher: "acme".into(),
+            trust_tier: "local".into(),
+            homepage: None,
+            overview_url: None,
+            versions: vec![RegistryBundleVersion {
+                version: "1.0.0".into(),
+                published_at: String::new(),
+                hya_version_req: None,
+                requires: Vec::new(),
+                runtime_kind: "native".into(),
+                artifacts: vec![v2, v3],
+                source: None,
+            }],
+        };
+
+        assert_eq!(
+            select(&manifest, None, &target).unwrap().1.abi_version,
+            Some(3)
+        );
+        manifest.versions[0].artifacts.reverse();
+        assert_eq!(
+            select(&manifest, None, &target).unwrap().1.abi_version,
+            Some(3)
+        );
+        target.allow_v3 = false;
+        assert_eq!(
+            select(&manifest, None, &target).unwrap().1.abi_version,
+            Some(2)
+        );
+        target.allow_v3 = true;
+        manifest.versions[0].artifacts[0].target = "other-target".into();
+        assert_eq!(
+            select(&manifest, None, &target).unwrap().1.abi_version,
+            Some(2)
+        );
+        manifest.versions[0].artifacts[1].abi_digest = Some("f".repeat(64));
+        assert!(select(&manifest, None, &target).is_err());
     }
 }

@@ -70,10 +70,15 @@ extern "C" {
 #define HYA_V3_EXTENSION_REGISTRY_INVOKE_HOOK 4
 #define HYA_V3_INTERFACE_DEADLINE_SERVICE 8
 #define HYA_V3_DEADLINE_SERVICE_GET_WATERMARKS 1
+#define HYA_V3_DEADLINE_SERVICE_TAKE_NOTICE 2
+#define HYA_V3_DEADLINE_SERVICE_MARK_NOTIFIED 3
 #define HYA_V3_INTERFACE_BACKGROUND_JOBS 9
 #define HYA_V3_BACKGROUND_JOBS_ADMIT 1
 #define HYA_V3_BACKGROUND_JOBS_CANCEL 2
 #define HYA_V3_BACKGROUND_JOBS_DRAIN 3
+#define HYA_V3_BACKGROUND_JOBS_REGISTER 4
+#define HYA_V3_BACKGROUND_JOBS_WAIT_FOR_CANCELLATION 5
+#define HYA_V3_BACKGROUND_JOBS_COMPLETE 6
 #define HYA_V3_INTERFACE_BUSY_LEASES 10
 #define HYA_V3_BUSY_LEASES_ACQUIRE 1
 #define HYA_V3_BUSY_LEASES_RELEASE 2
@@ -225,6 +230,8 @@ typedef struct hya_v3_call_header {
 /* Callbacks can run inline or on any thread. All frame callbacks return
  * before the single terminal callback starts. Response slices last through
  * the receiving callback. Request slices and token last through completion.
+ * Callbacks enqueue work and return without waiting for I/O or an executor.
+ * Rust entry points catch unwinds and C++ entry points catch exceptions.
  * A caught panic or exception completes INTERNAL with bundle identity. */
 typedef void (*hya_v3_frame_fn)(void *user, uint64_t call_id,
     hya_v3_bytes_t frame, const hya_v3_attachments_t *attachments);
@@ -237,11 +244,33 @@ typedef void (*hya_v3_complete_fn)(void *user, uint64_t call_id,
 typedef void (*hya_v3_call_fn)(void *ctx, const hya_v3_call_header_t *header,
     hya_v3_complete_fn complete, void *user, hya_v3_frame_fn frame,
     hya_v3_cancel_t *out_cancel);
-/* Advisory, idempotent, and never calls complete itself. */
+/* Advisory and idempotent. Pass the opaque token returned by call.
+ * Zero is not a token. Cancellation never calls complete itself. */
 typedef void (*hya_v3_cancel_fn)(void *ctx, hya_v3_cancel_t cancel);
 typedef hya_v3_status_code_t (*hya_v3_alloc_batch_buf_fn)(void *ctx, size_t size,
     hya_v3_handle_t *out_slab_id, uint8_t **out_ptr);
 typedef void (*hya_v3_release_batch_buf_fn)(void *ctx, hya_v3_handle_t slab_id);
+
+/* Invoke schedules work and returns without waiting. Reject through complete.
+ * A stream starts with zero item credits. Its nonempty batches consume
+ * item_count credits before delivery and are serialized per call. */
+typedef void (*hya_v3_frame_batch_fn)(void *user, uint64_t call_id,
+    hya_v3_bytes_t frame, const hya_v3_attachments_t *attachments, uint64_t item_count);
+typedef void (*hya_v3_invoke_fn)(void *ctx, const hya_v3_call_header_t *header,
+    hya_v3_complete_fn complete, void *user, hya_v3_frame_batch_fn frame);
+/* Advisory and idempotent. Uses header->call_id, independently of legacy tokens. */
+typedef void (*hya_v3_cancel_call_fn)(void *ctx, uint64_t call_id);
+
+/* Add credits without invoking callbacks inline. A finished or missing call
+ * returns NOT_FOUND. Overflow returns OUT_OF_RANGE without changing credit. */
+typedef hya_v3_status_code_t (*hya_v3_grant_fn)(void *ctx, uint64_t call_id, uint64_t credits);
+/* Borrow handles through return. len=1 releases a single handle. Unknown or
+ * already released handles are ignored. Release never invokes callbacks. */
+typedef void (*hya_v3_release_handles_fn)(void *ctx, const hya_v3_handle_t *handles, size_t len);
+/* Called after Service.Stop and terminal callbacks. OK acknowledges that no
+ * bundle thread will use the host table or ctx again and disposes of bundle
+ * ctx. A non-OK result leaves both contexts valid. Never call back into host. */
+typedef hya_v3_status_code_t (*hya_v3_finish_fn)(void *ctx);
 
 enum {
     HYA_V3_HOST_TO_BUNDLE = 1,
@@ -359,6 +388,11 @@ typedef struct hya_v3_host_table {
     hya_v3_conduit_drain_fn conduit_drain;
     hya_v3_conduit_close_fn conduit_close;
     hya_v3_log_fn log;
+    hya_v3_grant_fn grant;
+    hya_v3_release_handles_fn release_handles;
+    hya_v3_release_handles_fn release_batch_bufs;
+    hya_v3_invoke_fn invoke;
+    hya_v3_cancel_call_fn cancel_call;
 } hya_v3_host_table_t;
 
 typedef struct hya_v3_bundle_table {
@@ -369,6 +403,11 @@ typedef struct hya_v3_bundle_table {
     hya_v3_call_fn call;
     hya_v3_cancel_fn cancel;
     hya_v3_conduit_notify_fn conduit_notify;
+    hya_v3_grant_fn grant;
+    hya_v3_release_handles_fn release_handles;
+    hya_v3_finish_fn finish;
+    hya_v3_invoke_fn invoke;
+    hya_v3_cancel_call_fn cancel_call;
 } hya_v3_bundle_table_t;
 
 /* Fixed v3.0 prefixes. Future fields append after these prefixes. */
@@ -378,6 +417,10 @@ typedef struct hya_v3_bundle_table {
     (offsetof(hya_v3_bundle_table_t, conduit_notify) + sizeof(hya_v3_conduit_notify_fn))
 #define HYA_V3_CALL_HEADER_V3_0_SIZE \
     (offsetof(hya_v3_call_header_t, attachments) + sizeof(hya_v3_attachments_t))
+
+/* Check the advertised size before reading an optional function. */
+#define HYA_V3_HAS_FIELD(table, type, field) \
+    ((table)->struct_size >= offsetof(type, field) + sizeof((table)->field))
 
 typedef hya_v3_status_code_t (*hya_v3_entry_fn)(
     const hya_v3_host_table_t *host, hya_v3_bundle_table_t *bundle);

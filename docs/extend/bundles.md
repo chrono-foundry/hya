@@ -17,6 +17,7 @@ Bundles run on one of three archetypes:
 
 For deeper references, see:
 - **[`hyabundle` Specification](hyabundle-spec.md)** — Normative manifest, descriptor schemas, CLI mounting, and archive bounds.
+- **[Native ABI v3 loading and handshake](../architecture/native-abi-v3.md#21-loading)** for compiled libraries that declare `runtime.abi_version: 3`.
 - **[Native Bundle Runtime ABI v2](native-abi.md)** — `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, and native extension traits.
 - **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** — JS/TS JSON-RPC 2.0 protocol and all hook points.
 - **[TUI Extensions (`@hya/tui-sdk` v2)](tui-extensions.md)** — Dynamic panes, tool cards, slash commands, and sandbox permissions.

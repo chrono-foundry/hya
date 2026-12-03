@@ -151,6 +151,9 @@ async fn verify_directory(
     };
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
+    if hya_tool_loader::is_v3_bundle(bundle) {
+        hya_tool_loader::load_bundle_v3(bundle)?;
+    }
     report_self_check(bundle_admin::run_check(dir, bundle).await?);
     if strict {
         let archive_b = write_public_package(&source)
@@ -230,10 +233,23 @@ fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
         artifact.target,
     );
     anyhow::ensure!(
-        artifact.abi_version == ABI_VERSION_V2,
-        "native artifact ABI version mismatch: package {}, host {ABI_VERSION_V2}",
+        matches!(
+            artifact.abi_version,
+            ABI_VERSION_V2 | hya_tool_loader::ABI_VERSION_V3
+        ),
+        "native artifact ABI version mismatch: package {}, host supports {ABI_VERSION_V2} and 3",
         artifact.abi_version,
     );
+    let is_v3 = artifact.abi_version == hya_tool_loader::ABI_VERSION_V3;
+    anyhow::ensure!(
+        is_v3 == hya_tool_loader::is_v3_bundle(bundle),
+        "native artifact ABI version mismatch: package {}, runtime {:?}",
+        artifact.abi_version,
+        bundle.runtime().and_then(|runtime| runtime.abi_version),
+    );
+    if is_v3 {
+        return Ok(());
+    }
     let digest = abi_digest_v2_hex();
     anyhow::ensure!(
         artifact.abi_digest == digest,

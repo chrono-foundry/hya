@@ -309,6 +309,16 @@ pub struct HostTable {
     pub conduit_close: Option<ConduitCloseFn>,
     /// C field `log`.
     pub log: Option<LogFn>,
+    /// Add RPC stream item credits by call ID.
+    pub grant: Option<GrantFn>,
+    /// Release host-owned instance handles.
+    pub release_handles: Option<ReleaseHandlesFn>,
+    /// Release multiple host slab buffers.
+    pub release_batch_bufs: Option<ReleaseHandlesFn>,
+    /// Start an invocation with counted frame batches.
+    pub invoke: Option<InvokeFn>,
+    /// Request advisory cancellation by call ID.
+    pub cancel_call: Option<CancelCallFn>,
 }
 
 /// C layout `hya_v3_bundle_table_t`.
@@ -329,6 +339,16 @@ pub struct BundleTable {
     pub cancel: Option<CancelFn>,
     /// C field `conduit_notify`.
     pub conduit_notify: Option<ConduitNotifyFn>,
+    /// Add RPC stream item credits by call ID.
+    pub grant: Option<GrantFn>,
+    /// Release bundle-owned instance handles.
+    pub release_handles: Option<ReleaseHandlesFn>,
+    /// Acknowledge quiescence and dispose of the bundle table context.
+    pub finish: Option<FinishFn>,
+    /// Start an invocation with counted frame batches.
+    pub invoke: Option<InvokeFn>,
+    /// Request advisory cancellation by call ID.
+    pub cancel_call: Option<CancelCallFn>,
 }
 
 /// C function pointer `hya_v3_frame_fn`.
@@ -337,6 +357,15 @@ pub type FrameFn = unsafe extern "C" fn(
     call_id: u64,
     frame: Bytes,
     attachments: *const Attachments,
+);
+
+/// C function pointer `hya_v3_frame_batch_fn`.
+pub type FrameBatchFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    call_id: u64,
+    frame: Bytes,
+    attachments: *const Attachments,
+    item_count: u64,
 );
 
 /// C function pointer `hya_v3_complete_fn`.
@@ -360,6 +389,28 @@ pub type CallFn = unsafe extern "C" fn(
 
 /// C function pointer `hya_v3_cancel_fn`.
 pub type CancelFn = unsafe extern "C" fn(ctx: *mut c_void, cancel: Cancel);
+
+/// C function pointer `hya_v3_invoke_fn`.
+pub type InvokeFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    header: *const CallHeader,
+    complete: CompleteFn,
+    user: *mut c_void,
+    frame: Option<FrameBatchFn>,
+);
+
+/// C function pointer `hya_v3_cancel_call_fn`.
+pub type CancelCallFn = unsafe extern "C" fn(ctx: *mut c_void, call_id: u64);
+
+/// C function pointer `hya_v3_grant_fn`.
+pub type GrantFn = unsafe extern "C" fn(ctx: *mut c_void, call_id: u64, credits: u64) -> StatusCode;
+
+/// C function pointer `hya_v3_release_handles_fn`.
+pub type ReleaseHandlesFn =
+    unsafe extern "C" fn(ctx: *mut c_void, handles: *const Handle, len: usize);
+
+/// C function pointer `hya_v3_finish_fn`.
+pub type FinishFn = unsafe extern "C" fn(ctx: *mut c_void) -> StatusCode;
 
 /// C function pointer `hya_v3_alloc_batch_buf_fn`.
 pub type AllocBatchBufFn = unsafe extern "C" fn(

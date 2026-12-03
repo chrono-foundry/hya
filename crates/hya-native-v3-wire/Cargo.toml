@@ -30,3 +30,14 @@ hya-runtime-abi.workspace = true
 libc.workspace = true
 prost-types.workspace = true
 serde_json.workspace = true
+
+[features]
+bundle-runtime = ["dep:tokio", "dep:tokio-util"]
+
+[dependencies.tokio]
+workspace = true
+optional = true
+
+[dependencies.tokio-util]
+workspace = true
+optional = true

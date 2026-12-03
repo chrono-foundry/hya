@@ -269,7 +269,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
       return
     }
     const text = editor.plainText
-    if (!text.trim()) return
+    if (!text.trim() || controller.promptSubmissionBlocked) return
     if (readOnly()) {
       // Keep the text: it can be sent once back in the parent.
       store.setStatus(readOnlyStatus)

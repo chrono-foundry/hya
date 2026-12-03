@@ -1338,7 +1338,7 @@ fn validate_prepared_runtime(bundle: &Bundle) -> bool {
             if runtime.mode.is_some()
                 || runtime.entry.is_some()
                 || bundle.process.is_some()
-                || !matches!(runtime.abi_version, Some(1 | 2))
+                || !matches!(runtime.abi_version, Some(1..=3))
             {
                 return false;
             }

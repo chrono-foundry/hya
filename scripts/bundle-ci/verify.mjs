@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Verify one or more Hya bundle source directories:
-//   1. Static v2-only manifest, descriptor, path-safety, secret-hygiene, and ABI v2 red-line checks
-//   2. Native ABI v2 exported symbol checks when compiled cdylibs exist or in `--strict` mode
+//   1. Static v2-only manifest, descriptor, path-safety, secret-hygiene, and native dependency checks
+//   2. Native ABI v2 and v3 exported symbol checks when compiled cdylibs exist or in `--strict` mode
 //   3. Declared `check.command` self-check execution
 //   4. Black-box JSON-RPC 2.0 protocol smoke test for JS process bundles
 //   5. Optional deterministic `.hyabundle` packaging & verification (`--pack-cmd`)
@@ -133,7 +133,7 @@ async function main() {
             ? `cdylib=${report.native.library}`
             : `mode=${report.native.mode}`;
           console.log(
-            `  native ABI v2: passed (${modeDetail}, symbols=[${report.native.symbols.join(",")}])`,
+            `  native ABI: passed (${modeDetail}, symbols=[${report.native.symbols.join(",")}])`,
           );
         } else {
           for (const err of report.native.errors ?? [report.native.error].filter(Boolean)) {

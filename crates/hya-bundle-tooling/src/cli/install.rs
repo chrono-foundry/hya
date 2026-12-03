@@ -285,7 +285,7 @@ async fn confirm_and_run_self_check(
     writer: impl std::io::Write,
 ) -> anyhow::Result<SelfCheck> {
     confirm_from(summary, "install", yes, reader, writer)?;
-    Ok(bundle_admin::run_self_check(public).await?)
+    bundle_admin::run_install_check(public).await
 }
 
 async fn install(
@@ -332,6 +332,9 @@ pub(super) async fn install_inspected(
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
+        if hya_tool_loader::is_v3_bundle(bundle) {
+            hya_tool_loader::load_bundle_v3(bundle)?;
+        }
         let trust_tier = match &registry {
             Some(registry) => registry
                 .snapshot_with_catalogs()

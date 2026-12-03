@@ -39,8 +39,8 @@ fn c_and_cpp_match_rust_layout() {
     layout!(ConduitBatch, hya_v3_conduit_batch_t; ptr, len);
     layout!(ConduitPushResult, hya_v3_conduit_push_result_t; accepted, dropped, conflated, credit_bytes);
     layout!(ConduitCloseResult, hya_v3_conduit_close_result_t; undelivered_lossless);
-    layout!(HostTable, hya_v3_host_table_t; abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log);
-    layout!(BundleTable, hya_v3_bundle_table_t; abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify);
+    layout!(HostTable, hya_v3_host_table_t; abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log, grant, release_handles, release_batch_bufs, invoke, cancel_call);
+    layout!(BundleTable, hya_v3_bundle_table_t; abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify, grant, release_handles, finish, invoke, cancel_call);
 
     for (name, expected) in [
         ("HOST_TABLE_V3_0_SIZE", HOST_TABLE_V3_0_SIZE),

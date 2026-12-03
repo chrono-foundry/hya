@@ -254,7 +254,7 @@ and is authoritative for HT-13 to HT-18.
 | Four exported symbols, `NativePluginContext`, `NativeRegistrations` vectors and the 32-byte lockstep digest (`crates/hya-runtime-abi/src/abi.rs:41`, `:290`) | `hya_v3_entry` and two growable function tables (D1). Registrations are descriptor entries with opaque handles. The v2 digest and `ABI_SOURCES` stay frozen apart from the HT-7 `2.1.0` bump (R1). | Bundle identity, release version, registration order | HT-12.2, HT-13, HT-18 |
 | `ExtensionPlanes`, keyed by the closed three-variant `ExtensionPlaneId` (`ParentSession`, `AgentRoster`, `PostWrite`) (`crates/hya-tool/src/tool.rs:68`) | Per-call `context_token` with typed context fields: parent lineage and agent roster as request data on tool calls; `PostWrite` as a reservation-scoped capability the tool calls while it holds the file reservation. No production bundle reads `ParentSession` today, so it ships as a field, not a service. | Engine supplies lineage and roster through the tool gate; multi-agent reads `AgentRoster` in task dispatch and listing; hashline calls `PostWrite` inside the file lock and coding-extras supplies the formatter | HT-14.3, HT-15.2, HT-15.5 |
 | `hya_native_with_runtime_v2`: the bundle enters a private one-worker Tokio runtime, falling back to the host `Handle` (`crates/hya-runtime-abi/src/abi.rs:367`). Session-title captures the handle at service start to launch title jobs; workflow captures it to release root activity from `Drop`, including cancellation (`bundles/builtin/workflow/native/core/src/dag.rs:161`) | Private executors per side (D7). The SDK owns the bundle runtime; nothing enters the host's. Title jobs become bundle-owned tasks under the service drain contract. Workflow root-activity release becomes explicit tracked teardown driven by cancel and terminal completion, not a destructor. | Title jobs run off the turn path; root activity is released on success, failure and cancellation | HT-13.3, HT-14.3, HT-17.2 |
-| `hya_native_share_deadline_v2` and the shared `ProcessDeadline` cell with `BackgroundJobs` (`crates/hya-runtime-abi/src/abi.rs:405`, `crates/hya-tool/src/deadline.rs:45`) | Every call header carries `deadline_mono_ns` and `budget_ns`. Bundles ask a host `DeadlineService` for stage watermarks (normal, wrap-up, final, over). Background job admission, cancellation and the CLI-exit drain (`crates/hya-tool/src/deadline.rs:227`) stay host-owned: direct-shell returns a declarative `bash` call and the host runs and registers it. | Multi-agent's two `deadline::current()` reads (headless wrap-up, supervisor wait budget); host stage windows; exit drain of yielded jobs | HT-12.2, HT-13.3, HT-17.4 |
+| `hya_native_share_deadline_v2` and the shared `ProcessDeadline` cell with `BackgroundJobs` (`crates/hya-runtime-abi/src/abi.rs:405`, `crates/hya-tool/src/deadline.rs:45`) | Every call header carries `deadline_mono_ns` and `budget_ns`. The host owns session notice watermarks and job admission. Bundles request supervised subprocesses over `BackgroundJobs`. The host owns and reaps each registered child before the CLI exits. The host also owns the drain for declarative shell operations. | Multi-agent's two `deadline::current()` reads (headless wrap-up, supervisor wait budget); host stage windows; exit drain of yielded jobs | HT-12.2, HT-13.3, HT-17.4 |
 | `NativeStreamPermit` RAII guard returned by `NativeHook::model_stream_permit`; multi-agent's governor uses 28 reserved and up to 100 general permits (`bundles/builtin/multi-agent/native/core/src/governor.rs:15`) | Host-native configurable depth-tiered stream governor (R4), built in HT-1.5 and wired in HT-15.3. `hya/multi-agent` sets the tiers over the control plane in HT-17.4. Admission, release on retry, finish or cancellation, and depth accounting run in the host with zero boundary crossings per stream. | Depth-zero reservation isolated from the subagent pool; release on every terminal path; scales to ≥ 1,000 concurrent streams (HT-0.2 post-fix, HT-19.1) | HT-1.5, HT-15.3, HT-17.4 |
 | `TurnAdmission` callback passed to `run_turn_with_admission` and invoked under the turn lease (`crates/hya-app/src/host_runtime.rs:321`) | Bundle-exported admission service. The bundle passes its service handle in the `RunTurnWithAdmission` request; the host calls `Admit` under the lease after fenced readiness. | Callback outcome, re-entry into scoped storage during admission, cancellation, sidecar loss | HT-14.2 |
 | `StagedEventsGuard` and post-commit `FnOnce` (`crates/hya-engine/src/engine.rs:669`, `crates/hya-runtime-abi/src/host.rs:171`) | Per-call staging token minted by the host for the ordered result transaction, plus an explicit post-commit receipt delivered as data. | Failed, abandoned or superseded results leave uncommitted mailbox effects unapplied | HT-6.6, HT-14.2, HT-15.2 |
@@ -313,10 +313,52 @@ The library is never closed, even when a later step fails (D8): the entry
 has already run bundle code that may have registered thread-locals or
 `atexit` handlers.
 
+HT-13 implements loading, handshake and bidirectional RPC. Handshake is a
+bundle-provided service. The loader offers `DeadlineService` and
+`BackgroundJobs` at revision 2. It can also negotiate application-provided
+interfaces configured through `HostRpc`. Service startup and the engine's
+typed tool, hook, provider and BundleApi adapters are later milestones.
+The loader retains the manifest and opaque registrations for those adapters.
+
+After each bootstrap call returns to the host, the loader waits up to five
+seconds for its terminal callback. It reports `Describe` or `Negotiate` on
+timeout and keeps the request alive for a late completion. Native code
+executes in-process, so the timeout covers the callback wait. After other
+handshake failures with a validated table, the host attempts `finish` on
+a separate thread. It reclaims the host table only if the bundle acknowledges
+quiescence.
+
+For a compiled library that implements the handshake, declare its ABI
+major and relative library path in `bundle.yaml`:
+
+```yaml
+runtime:
+  kind: native
+  abi_version: 3
+  library: lib/example.so
+```
+
+With a complete bundle source directory, run the same handshake checked at
+activation before publishing the package:
+
+```sh
+hya bundle pack ./example ./example.hyabundle
+hya bundle verify ./example.hyabundle
+hya bundle install ./example.hyabundle
+```
+
+Use `--scope project` to install under the project's `.hya/bundles`.
+Project bundles are activated on trusted project roots with the
+`InternalPublic` tool plane. A failed handshake is reported during catalog
+refresh and an existing publication is retained. Read-only CLI commands
+validate trust for the working directory and Project roots before opening
+a native library.
+
 ### 2.2 Handshake example
 
 The bundle describes itself; the host answers with what it grants. Both
-messages are in `hya.native.v3.handshake`. In protojson:
+messages are in `hya.native.v3.handshake`. This protojson example shows
+service revisions a later host could offer.
 
 ```json
 // Bundle -> host: Describe response
@@ -326,19 +368,19 @@ messages are in `hya.native.v3.handshake`. In protojson:
   "sdk": "hya-bundle-sdk-rust 0.1.0",
   "encodings": ["ENCODING_PROTOBUF", "ENCODING_PROTOJSON"],
   "requires": [
-    { "interface": "hya.native.v3.SessionStore", "minRevision": 1 },
-    { "interface": "hya.native.v3.ModelCaller", "minRevision": 1 }
+    { "interface": "hya.native.v3.host.SessionStore", "minRevision": 1 },
+    { "interface": "hya.native.v3.host.ModelCaller", "minRevision": 1 }
   ],
   "optional": [
-    { "interface": "hya.native.v3.CatalogReader", "minRevision": 2 }
+    { "interface": "hya.native.v3.host.CatalogReader", "minRevision": 2 }
   ],
   "exports": [
-    { "interface": "hya.native.v3.Service", "revision": 1 },
-    { "interface": "hya.native.v3.Hook", "revision": 1,
+    { "interface": "hya.native.v3.bundle.Service", "interfaceId": 101, "revision": 1, "handle": "1" },
+    { "interface": "hya.native.v3.bundle.Hook", "interfaceId": 102, "revision": 1, "handle": "2",
       "hookPoints": ["HOOK_POINT_SESSION_END", "HOOK_POINT_SESSION_RESTORE"] }
   ],
   "conduits": [
-    { "name": "events", "direction": "HOST_TO_BUNDLE",
+    { "name": "events", "direction": "DIRECTION_HOST_TO_BUNDLE",
       "class": "DELIVERY_CLASS_LOSSLESS_ORDERED", "filter": { "eventKinds": ["MESSAGE_COMPLETED"] } }
   ]
 }
@@ -350,14 +392,14 @@ messages are in `hya.native.v3.handshake`. In protojson:
   "hostVersion": "0.56.0",
   "encoding": "ENCODING_PROTOBUF",
   "granted": [
-    { "interface": "hya.native.v3.SessionStore", "interfaceId": 1, "revision": 3 },
-    { "interface": "hya.native.v3.ModelCaller", "interfaceId": 4, "revision": 1 }
+    { "interface": "hya.native.v3.host.SessionStore", "interfaceId": 1, "revision": 3 },
+    { "interface": "hya.native.v3.host.ModelCaller", "interfaceId": 4, "revision": 1 }
   ],
   "unavailable": [
-    { "interface": "hya.native.v3.CatalogReader", "reason": "REVISION_TOO_LOW", "hostRevision": 1 }
+    { "interface": "hya.native.v3.host.CatalogReader", "reason": "UNAVAILABLE_REASON_REVISION_TOO_LOW", "hostRevision": 1 }
   ],
   "deprecations": [
-    { "interface": "hya.native.v3.SessionStore", "methodId": 7, "removedAfter": "0.59.0" }
+    { "interface": "hya.native.v3.host.SessionStore", "methodId": 7, "removedAfter": "0.59.0" }
   ]
 }
 ```
@@ -373,6 +415,15 @@ Rules:
   so a bundle without a protobuf encoder can answer `Describe` in protojson.
   After `Negotiate`, the host picks one encoding from the bundle's list for
   host-originated calls. A call header may still name any encoding both sides listed.
+- `InterfaceRequirement.interface` is the fully qualified protobuf service
+  name. `min_revision` is a positive `uint32` and optional
+  `min_host_release` gives the first supporting host release, when known.
+- `DescribeResponse.concurrency` describes bundle dispatch as unspecified,
+  serial or concurrent. `Export.interface_id` and
+  `Registration.interface_id` are `uint32` dispatch IDs; their `uint64`
+  handles must be nonzero. For existing exports and descriptors the host
+  can derive a missing ID from the schema. An explicit ID lets a later
+  bundle announce a registration kind the loader has never seen.
 - Deprecation notices are logged once per load and exposed to `hya bundle
   info`.
 
@@ -384,17 +435,17 @@ A bundle reads the last 20 messages of a session with a field mask, then the
 host completes the call. In C:
 
 ```c
-static void on_done(void *user, uint64_t call_id, const hya_v3_status *st,
-                    hya_v3_bytes response, const hya_v3_attachments *att) {
+static void on_done(void *user, uint64_t call_id, const hya_v3_status_t *st,
+                    hya_v3_bytes_t response, const hya_v3_attachments_t *att) {
     /* Runs exactly once. `response` and `att` are valid until return;
        copy what must outlive this callback. */
     struct reader *r = user;
-    if (st->code == HYA_V3_OK) decode_messages(r, response);
+    if (st->code == HYA_V3_STATUS_OK) decode_messages(r, response);
     else log_status(r, st);              /* st->message names the callee */
     signal_done(r);
 }
 
-hya_v3_call_header h = {
+hya_v3_call_header_t h = {
     .struct_size      = sizeof h,
     .call_id          = next_call_id(),
     .interface_id     = r->ids.session_store,   /* from Negotiate */
@@ -408,14 +459,16 @@ hya_v3_call_header h = {
                                                    range { tail: 20 } */
     .attachments      = { NULL, 0 },
 };
-hya_v3_cancel cancel;
-host->call(host->ctx, &h, on_done, r, &cancel);
+host->invoke(host->ctx, &h, on_done, r, NULL);
 /* req_buf stays valid until on_done returns (D9). */
 ```
 
+This example uses the sized invocation tail. A bundle that only has the
+v3.0 prefix uses `call` and saves the opaque cancel token it returns.
+
 The call completes with one of: `OK` and a `ReadProjectionResponse` with the
 projection revision; `DEADLINE_EXCEEDED` when `deadline_mono_ns` passes;
-`CANCELLED` after `host->cancel(host->ctx, cancel)`; `PERMISSION_DENIED`
+`CANCELLED` after `host->cancel_call(host->ctx, h.call_id)`; `PERMISSION_DENIED`
 when the context token's scope does not cover the session; `UNIMPLEMENTED`
 when the method is unknown to this host revision.
 
@@ -492,15 +545,106 @@ Disabling or reloading a v3 bundle runs, in order:
 
 1. Stop admitting new calls to the bundle; new calls complete with
    `UNAVAILABLE`.
-2. Cancel the bundle's in-flight calls in both directions and wait for
-   every terminal completion.
+2. Cancel the bundle's outbound work and signal its registered subprocesses.
+   Close job registration and wait for the host supervisors to reap the children.
+   Then close reverse RPC admission,
+   cancel outstanding reverse calls and wait for terminal completion in both
+   directions. Logging and release of existing host resources remain available
+   to the bundle's stop methods.
 3. Call `Service.Stop` on each exported service and wait for completion.
+   Stop is idempotent and also accepts a service that never started.
 4. Close every conduit the bundle owns or reads. Pending lossless items are
    reported in the close status.
-5. Release every slab buffer and `StateHandle` the bundle owns; release its
-   busy leases.
-6. Drop the bundle table. The library stays mapped (D8). A reload loads the
-   new build from its own content-addressed path.
+5. Release known bundle exports in a batch and call the optional
+   `finish(ctx)`. The bundle returns `OK` after disposing of its context and
+   quiescing all threads that might use the host table. The host counts and
+   reclaims outstanding host handles and slabs. When a peer cannot
+   acknowledge quiescence, the host drops its RPC dispatcher and retains
+   the C table anchor, outstanding handles, and any still-borrowed slab
+   storage, so the peer can release them later.
+6. The library stays mapped (D8). A reload gets a new generation ID and a
+   separate table context. A new build loads from its own content-addressed path.
+
+### 2.8 C11 conformance kit
+
+The conformance kit exercises the ABI from a compiled shared library.
+It checks table sizes, negotiation, service lifecycle, cancellation,
+reverse calls, overload, stream credit, and slab ownership. The fixture
+uses plain C11 and POSIX threads. Workspace CI builds it with the system
+C compiler and runs the same harness used for author-supplied libraries.
+
+From the repository root, build and check the reference fixture on Linux:
+
+```sh
+mkdir -p target
+cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread \
+  -I crates/hya-native-v3-wire/include \
+  crates/hya-tool-loader/tests/fixtures/conformance.c \
+  -o target/conformance.so
+HYA_V3_CONFORMANCE_LIBRARY="$PWD/target/conformance.so" \
+  CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-tool-loader \
+  --test v3_conformance -- compiled_library --ignored --exact
+```
+
+Set `HYA_V3_CONFORMANCE_LIBRARY` to the path of any shared library that
+implements the profile below. The harness resolves `hya_v3_entry` from
+the library directly in a supervised child process. Individual callback
+waits have a five-second deadline. The parent kills and reaps the child
+if the full run exceeds 15 seconds, including entry, invocation and
+cleanup. Run the bundled fixture and fault cases with the following command.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-tool-loader --test v3_conformance
+```
+
+The fault cases check the callback stream before any runtime filtering
+can hide duplicate or out-of-order callbacks. They also check slab releases
+and reject reverse calls outside the negotiated interface set. The raw
+foreign-`free()` case runs in a separate process and requires a crash
+after the fixture reports that it reached the invalid operation.
+
+#### Conformance profile
+
+- Export the v3 entry symbol and support protojson bootstrap via `call`.
+  The current table includes `invoke`, `cancel_call`, `grant`,
+  `release_handles`, and `finish`. Accept a shorter output table through
+  `invoke` and populate only whole fields in its advertised capacity.
+  Return `FAILED_PRECONDITION` for the wrong host ABI major or an
+  undersized v3.0 input or output prefix.
+- In `Describe`, require revision 1 of `hya.native.v3.host.SessionStore`
+  and export revision 1 of `hya.native.v3.bundle.Service` (ID 101) and
+  `hya.conformance.Stream` (ID 4096).
+  Register a tool with schema name `conformance`. Use nonzero handles.
+  `Negotiate` accepts a protojson grant for SessionStore revision 1 and
+  rejects a request missing that required grant.
+- `Service.Start`, `Service.Health`, and `Service.Stop` use the
+  messages in `bundle.proto`. Health returns `healthy: true` after Start
+  and `healthy: false` after Stop. After `release_handles`, Health,
+  tool submission, and stream invocation with the released handles
+  return `NOT_FOUND`.
+- `Tool.SubmitBatch` uses the messages in `bundle.proto` with one item.
+  For `operationId: "check"`, call `SessionStore.SessionExists` with
+  `{"session":"conformance"}` and forward the tool call's context token.
+  The host reenters the bundle's Health method before completing the
+  reverse call. Return one tool completion with operation ID `check` and
+  an output reference to attachment zero. Allocate that attachment through
+  the host's `alloc_batch_buf`, write `{"exists":true}` into it, and
+  transfer it as a slab attachment so the host owns its release.
+  For `operationId: "reverse-error"`, request session `conformance-error`
+  through the same reverse RPC and propagate its `ABORTED` status to the
+  outer tool call.
+  For `operationId: "wait"`, stay pending until cancelled. While that call
+  is pending, reject another tool submission with `RESOURCE_EXHAUSTED`.
+- The test stream uses interface ID 4096 and method ID 1. It takes a
+  `bundle.ExportRef`, returns an empty terminal message (zero bytes or
+  `{}`) with zero attachments, and emits two
+  frames of shape `{ "items": [uint32, ...] }`. The first frame contains
+  `[1,2]`, and the second contains `[3,4]`. Each frame consumes two item
+  credits. The runner also cancels a fresh stream after the first frame,
+  without granting credits for the second.
+- Both cancelled calls complete exactly once with `CANCELLED`. The
+  runner retains borrowed request storage until the library finishes,
+  and checks for later frame or completion callbacks through `finish`.
 
 ## 3. Interface contract overview
 
@@ -558,9 +702,11 @@ Host table functions:
 
 | Function | Purpose |
 | --- | --- |
-| `call` | Start a control call to a host interface (D2) |
-| `cancel` | Request cancellation of a call this side started |
-| `alloc_batch_buf` / `release_batch_buf` | Host slab buffers by handle ID (D9) |
+| `call`, `cancel` | v3.0 prefix call and advisory cancellation by opaque token |
+| `invoke`, `cancel_call(ctx, call_id)` | Start or cancel a counted bundle-to-host call |
+| `grant(ctx, call_id, credits) -> status` | Add item credits to a bundle-to-host stream |
+| `release_handles(ctx, ids, len)` | Release host-owned instance handles |
+| `alloc_batch_buf` / `release_batch_buf` / `release_batch_bufs` | Host slab allocation and single or batched release by ID (D9) |
 | `conduit_open`, `conduit_push`, `conduit_drain`, `conduit_close` | Conduit operations (D3) |
 | `log` | Structured log line with bundle identity; callable from any thread |
 
@@ -568,11 +714,16 @@ Bundle table functions:
 
 | Function | Purpose |
 | --- | --- |
-| `call` | Dispatch a host-originated call to a bundle interface; `Describe`, `Negotiate`, services, hooks, drivers, BundleApi, URI handlers and `StateHandle` operations are all methods |
-| `cancel` | Request cancellation of a host-originated call |
+| `call`, `cancel` | v3.0 prefix call and advisory cancellation by opaque token. Bootstrap uses `call` |
+| `invoke`, `cancel_call(ctx, call_id)` | Start or cancel a counted host-to-bundle call |
+| `grant(ctx, call_id, credits) -> status` | Add item credits to a host-to-bundle stream |
+| `release_handles(ctx, ids, len)` | Release bundle-owned instance handles |
+| `finish(ctx) -> status` | Acknowledge generation quiescence and dispose of bundle context |
 | `conduit_notify` | Edge notification for a conduit the bundle reads or writes |
 
-Adding a function appends a field; it never changes `abi_major`.
+Adding a function appends a field. Before reading an optional tail field in
+C, use `HYA_V3_HAS_FIELD(table, table_type, field)` and check that its function
+pointer is present.
 
 ### 3.3 Call header and completion
 
@@ -589,18 +740,65 @@ Adding a function appends a field; it never changes `abi_major`.
 | `request` | `hya_v3_bytes` | Encoded request message, borrowed until terminal completion |
 | `attachments` | `hya_v3_attachments` | Borrowed byte slices or slab IDs, valid until terminal completion |
 
-The call function also takes `complete_cb`, its `user` pointer, an optional
-`frame_cb` for streaming responses, and an out-parameter for the cancel
-handle. Completion rules (D9):
+The sized tail supplies `invoke(ctx, header, complete_cb, user, frame_cb)`
+and `cancel_call(ctx, call_id)` in either direction. The v3.0 prefix keeps
+`call(ctx, header, complete_cb, user, frame_cb, out_cancel)`, the four-argument
+uncounted frame callback, and `cancel(ctx, token)`. A caller saves the
+opaque token returned by `call` for cancellation. Zero means the call
+cannot be cancelled through that slot. The Rust client uses the sized
+tail for credited streams.
 
-- `complete_cb` runs exactly once per accepted call, on any thread.
-- For a streaming call, every `frame_cb` returns before `complete_cb` runs.
-  No frame is delivered after `complete_cb`.
-- Response bytes and attachments passed to a callback are valid only until
-  it returns. Data to keep is copied or held via a slab ID.
-- A call that cannot be accepted (bad header, unknown `interface_id`)
-  still completes through `complete_cb`, never through a return value
-  plus a callback.
+The header itself is borrowed through dispatch. The request and its
+attachment table, `user`, and context token remain live through terminal
+completion. Dispatch schedules work without waiting for a response. A reverse RPC can invoke the bundle
+again and asynchronously await that result. Each side runs its own executor.
+
+- Rejection completes through `complete_cb`. Every accepted call also
+  completes exactly once, including when the caller drops its waiter.
+- `cancel_call(ctx, call_id)` and prefix `cancel(ctx, token)` are idempotent
+  advisory signals. If cancellation
+  wins the race with terminal status selection, completion reports
+  `CANCELLED` after the handler stops using the request. A frame already
+  admitted before cancellation may finish. A late cancel has no effect.
+- Counted streams start with zero credits. `frame_cb(user, call_id, bytes,
+  attachments, item_count)` delivers a nonempty batch and consumes
+  `item_count` credits. Grants are additive. A grant for a missing or
+  terminal call returns `NOT_FOUND`, a cancelled call returns
+  `CANCELLED`, a unary call returns `FAILED_PRECONDITION`, and arithmetic
+  overflow returns `OUT_OF_RANGE` without changing credits.
+- Frame delivery is sequential per call ID. Every frame callback returns
+  before the terminal callback starts. Terminal status `OK` signals clean
+  end-of-stream. A non-OK status delivers the application or transport
+  error, including any detail. Neither terminal outcome consumes credit
+  or waits for more credit. Response slices and attachment descriptors last
+  through the receiving callback. Copy borrowed data or accept a transferred
+  slab to retain it.
+- A frame callback may grant more credit or schedule another RPC. It must
+  return promptly. Cancel, grant and release must never invoke a callback
+  inline. Finish may join the bundle's workers on a blocking thread and must
+  never call back into the host. Work already running elsewhere may complete
+  concurrently.
+
+For example, a Rust host installs a `HostRpc` with its offered interfaces
+and async dispatcher using `load_bundle_v3_with_host`. The dispatcher
+receives `Incoming` with the full call options and the encoded `Payload`.
+It returns a `Reply`, can await `Incoming::cancelled()`, and uses
+`Incoming::send_frame(count, payload).await` for a stream. A caller obtains
+a `V3Client` from `loaded.client()`:
+
+```rust,ignore
+let call = client.invoke(options, payload, Some(Box::new(consume_batch)))?;
+client.grant(call.id(), 16);
+let reply = call.wait().await;
+let report = loaded.shutdown().await;
+```
+
+Re-entry does not grant additional authority. A callback with a file
+reservation may use only effects scoped to that reservation and must avoid
+operations that reacquire it. The PostWrite adapter defines those effects
+in HT-14.3 and HT-15.5. A callback under a turn lease may use scoped storage
+within that lease. It must avoid operations that acquire or await the same
+turn lease. The admission adapter defines those routes in HT-14.2.
 
 ### 3.4 Status
 
@@ -612,9 +810,108 @@ Status codes use the gRPC numbering so protobuf tooling maps them directly:
 `UNAVAILABLE` 14, `DATA_LOSS` 15, `UNAUTHENTICATED` 16.
 
 `hya_v3_status` carries the code, a UTF-8 message and optional encoded
-`hya.native.v3.ErrorDetail` bytes. A caught panic or C++ exception
-completes with `INTERNAL`, message `panic in bundle <bundle_id>: <payload>`.
-`HostError` and `ToolError` variants map onto these codes in HT-14.
+`hya.native.v3.ErrorDetail` bytes. Every Rust C entry point uses
+`std::panic::catch_unwind` and every C++ C entry point uses `try` /
+`catch (...)`. Rust shims also catch unwinds during future construction and
+polling. A failed call completes once with `INTERNAL` and message
+`panic in bundle <bundle_id>: <payload>`. Status-code-only slots return
+`INTERNAL` with the bundle identity in host diagnostics. Void housekeeping
+slots log `INTERNAL` with the identity. A frame receiver that panics records
+the error on the call, requests cancellation and consumes the C terminal
+callback before delivering the error to its waiter. Terminal callbacks also contain
+unwinds from application wakers during delivery.
+
+A rejected or failed call releases received slabs and request storage.
+Host instance handles exported from a reverse call are provisional until
+successful completion. Failure reclaims them, and frame payloads cannot
+publish them. Each call has its own unwind and resource ownership boundary.
+Rust bundles must build with unwinding enabled. Process crashes and aborts
+have the behavior in §1.7. `HostError` and `ToolError` variants map onto
+these codes in HT-14.
+
+#### Threading
+
+Each generation using the Rust bundle shim owns a Tokio executor with one
+worker for `CONCURRENCY_UNSPECIFIED` or `CONCURRENCY_SERIAL` and two for
+`CONCURRENCY_CONCURRENT`. The shim uses the same number as its blocking
+worker limit. One worker still allows independent calls to interleave when
+they await. The host's v3 executor has two async workers and a separate
+blocking pool capped at 16. The host never polls a bundle future, and the
+bundle never enters or schedules onto a host runtime. C and C++ bundles
+select their own executor and follow the same isolation and callback rules.
+
+The C callbacks may run on any thread. They may do bounded bookkeeping, copy
+borrowed bytes, transfer ownership or wake work. They must return without
+waiting for RPCs, I/O, jobs, another callback, or an async executor. The
+Rust transport queues host stream consumers in delivery order and runs
+them on the host blocking pool. The caller controls the number of queued
+items through granted credits. The host returns the terminal reply to its
+Rust caller after earlier consumers finish. Rust bundle dispatch and its
+reverse RPC awaiters run only on the bundle executor.
+
+To use the Rust shim, enable `hya-native-v3-wire`'s `bundle-runtime` feature
+and call `bundle_runtime::enter(bundle_id, host, output, || Config { ... })`
+from the symbol shim, with application initialization inside the closure.
+Use the chosen `Config.concurrency` in `Describe` as well. Dispatch receives
+a call-scoped `Request` and returns a `Response`. Use `Request::frame` for
+credited delivery and `Request::call_host` for a unary reverse call.
+
+#### Deadlines and session notices
+
+The host stamps an active run's absolute deadline on `CLOCK_MONOTONIC` and
+its original, whole budget in nanoseconds. Tool, hook, driver, service and
+other application invocations share the same header path. A caller that
+already has an explicit pair can forward it via `CallOptions`. The first
+handshake requests have no run scope. For an unbudgeted call both fields
+are zero. A bundle forwards both fields unchanged when issuing a reverse
+call on behalf of the request. The Rust shim does this in
+`Request::call_host`. Subprocess cleanup remains available after the run's
+deadline.
+
+The host exposes `hya.native.v3.host.DeadlineService` (interface 8, revision 2).
+Use a live token from `V3Client::invoke_for_session` to identify the owning
+session. A missing, expired or foreign token returns `PERMISSION_DENIED`.
+The host keeps the stage watermark on its run object across turns and
+across bundle generations. It derives the stage from the whole run budget
+using the existing wrap-up, final and grace windows. Both encodings use
+the definitions in `host.proto`.
+
+| Method | Request → response | Semantics |
+| --- | --- | --- |
+| `GetWatermarks` (1) | `Empty` → `GetWatermarksResponse` | Returns the current stage and the absolute window start times as `uint64` fields `wrap_up_mono_ns`, `final_mono_ns` and `over_mono_ns`. Stage precedence is over, final, wrap-up, normal. Unbudgeted calls return the default message. |
+| `TakeNotice` (2) | `Empty` → `TakeNoticeResponse { DeadlineStage stage }` | Atomically takes the newly reached wrap-up or final notice, or returns `UNSPECIFIED` if no notice is due. Over is announced as final and skipped stages are not replayed. |
+| `MarkNotified` (3) | `MarkNotifiedRequest { DeadlineStage stage }` → `Empty` | Advances the session watermark without delivering a notice. Accepts wrap-up, final and over (recorded as final). Other values return `INVALID_ARGUMENT`. |
+
+For example, a headless hook calls `TakeNotice` with the token from its
+`Intercept` request. If it takes wrap-up, the next tool for that session
+receives `UNSPECIFIED` until final. Another session has its own watermark.
+
+#### Subprocess registration and drain
+
+The host offers `hya.native.v3.host.BackgroundJobs` (interface 9, revision 2).
+A bundle calls `Register` to start a supervised direct child. The host
+takes ownership before it returns the job ID, so dropping the reply or
+panicking in the bundle leaves the child under host supervision. The
+command receives an argument vector, inherits the host working directory
+and environment, and uses the null device for its standard streams. Executables used here must supervise their own
+descendants. Jobs are scoped to the bundle generation and survive the
+originating call. Job RPCs accept a zero context token.
+
+On CLI exit, SIGINT, SIGTERM or generation shutdown, the host closes the
+corresponding admission gate, cancels each supervised child and waits to
+reap it. The drain requires no acknowledgement from the bundle.
+
+| Method | Request → response | Semantics |
+| --- | --- | --- |
+| `Register` (4) | `RegisterJobRequest { string program, repeated string args }` → `RegisterJobResponse { uint64 job, uint32 pid }` | Admits and launches one direct child. Closed admission returns `UNAVAILABLE`. An empty program returns `INVALID_ARGUMENT`. |
+| `WaitForCancellation` (5) | `JobRef { uint64 job }` → `Empty` | Waits for a stop request or natural completion. An unknown job returns `NOT_FOUND`. Cancelling the wait leaves the supervisor running. |
+| `Complete` (6) | `JobRef` → `Empty` | Waits for the host to reap the child. An already absent job completes immediately. |
+| `Cancel` (2) | `CancelRequest { uint64 job }` → `CancelResponse { bool signalled }` | Signals a known child and returns whether it existed. The host still waits to reap it. |
+
+For example, register `program = "sleep"` with `args = ["30"]`, then send
+`Cancel` with the returned job ID followed by `Complete` to wait for reaping.
+`Admit` (1) and `Drain` (3) remain reserved for the declarative host-run path
+and currently return `UNIMPLEMENTED`.
 
 ### 3.5 Bytes, attachments and slabs
 
@@ -622,7 +919,9 @@ completes with `INTERNAL`, message `panic in bundle <bundle_id>: <payload>`.
 | --- | --- |
 | `hya_v3_bytes { const uint8_t *ptr; size_t len; }` | Borrowed from the side that passed it, for the documented lifetime |
 | `hya_v3_attachment { uint32_t kind; hya_v3_bytes bytes; uint64_t slab_id; uint32_t media; }` | `kind` is borrowed bytes or slab; `media` tags raw UTF-8 JSON, UTF-8 text or opaque bytes |
-| Slab buffer | Allocated by `alloc_batch_buf(size, &slab_id, &ptr)`; owned by the allocating side until passed in a call, after which the receiver owns its release; released once by `release_batch_buf(slab_id)` |
+| Slab buffer | Allocated by `alloc_batch_buf(ctx, size, &slab_id, &ptr) -> status`. The allocating side owns it until it hands it off in a call, frame, or reply. The receiver owns release even on rejection. `bytes` names the initialized range within the allocation. |
+| Slab release | `release_batch_buf(ctx, slab_id)` releases one. `release_batch_bufs(ctx, ids, len)` releases a batch. An ID must appear at most once in a transfer. Rust receivers take ownership of the allocation and release it when the returned `Slab` drops. |
+| Instance handle | Each exporting side assigns 64-bit IDs without reuse within a generation. A proxy uses `(bundle_generation, handle_id)` as its identity within the exporting side's registry. Call `release_handles(ctx, ids, len)` in the exporting table, using `len = 1` for a single release. Unknown or previously released IDs have no effect. The Rust client reserves registered service handles for `Service.Stop` and rejects a direct release batch containing any of them. The Rust host reports outstanding host-owned handles and slabs through `ShutdownReport`. |
 
 No pointer obtained from the other side is ever passed to `free`.
 
