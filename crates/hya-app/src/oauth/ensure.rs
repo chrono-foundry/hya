@@ -321,6 +321,7 @@ mod tests {
             }
             let credential = OAuthCredential {
                 oauth_type: "openai-codex".into(),
+                client_id: None,
                 access_token: "x".repeat(512),
                 refresh_token: "r".repeat(128),
                 expires_at: (time::OffsetDateTime::now_utc() + time::Duration::hours(2))
@@ -398,6 +399,7 @@ mod tests {
             }
             Ok(OAuthCredential {
                 oauth_type: credential.oauth_type.clone(),
+                client_id: None,
                 access_token: format!(
                     "{}-refreshed-by-{}",
                     credential.access_token, self.oauth_type
@@ -478,6 +480,7 @@ mod tests {
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "openai-codex".into(),
+                client_id: None,
                 access_token: "fresh-access".into(),
                 refresh_token: "rt".into(),
                 expires_at: expires,
@@ -505,6 +508,7 @@ mod tests {
             "grok",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "grok-build".into(),
+                client_id: None,
                 access_token: "a".into(),
                 refresh_token: "r".into(),
                 expires_at: expires.clone(),
@@ -538,6 +542,7 @@ mod tests {
             "shared",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "grok-build".into(),
+                client_id: None,
                 access_token: "grok-access".into(),
                 refresh_token: "grok-secret-refresh".into(),
                 expires_at: expired.clone(),
@@ -579,6 +584,7 @@ mod tests {
             "shared",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "grok-build".into(),
+                client_id: None,
                 access_token: "grok-fresh-access".into(),
                 refresh_token: "grok-secret-refresh".into(),
                 expires_at: fresh,
@@ -600,6 +606,7 @@ mod tests {
             "shared",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "openai-codex".into(),
+                client_id: None,
                 access_token: "codex-stale".into(),
                 refresh_token: "codex-rt".into(),
                 expires_at: expired.clone(),
@@ -626,6 +633,7 @@ mod tests {
             "shared",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "grok-build".into(),
+                client_id: None,
                 access_token: "grok-after-lock".into(),
                 refresh_token: "grok-rt-after-lock".into(),
                 expires_at: expired,
@@ -653,6 +661,7 @@ mod tests {
                 provider,
                 &AuthCredential::OAuth(OAuthCredential {
                     oauth_type: "flow".into(),
+                    client_id: None,
                     access_token: provider.into(),
                     refresh_token: "refresh".into(),
                     expires_at: "2020-01-01T00:00:00Z".into(),
@@ -753,6 +762,7 @@ mod tests {
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "openai-codex".into(),
+                client_id: None,
                 access_token: "stale".into(),
                 refresh_token: "rt".into(),
                 expires_at: "2020-01-01T00:00:00Z".into(),
@@ -782,6 +792,7 @@ mod tests {
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
                 oauth_type: "openai-codex".into(),
+                client_id: None,
                 access_token: "stale-t0".into(),
                 refresh_token: "rt-0".into(),
                 expires_at: expires,
@@ -820,6 +831,7 @@ mod tests {
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                             Ok::<_, OAuthError>(OAuthCredential {
                                 oauth_type: latest.oauth_type,
+                                client_id: None,
                                 access_token: format!("rotated-{}", latest.access_token),
                                 refresh_token: format!("rt-next-{}", latest.refresh_token),
                                 expires_at: (time::OffsetDateTime::now_utc()

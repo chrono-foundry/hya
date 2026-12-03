@@ -97,6 +97,8 @@ enum StoredCredential {
 #[serde(remote = "OAuthCredential")]
 struct StoredOAuth {
     oauth_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
     access_token: String,
     refresh_token: String,
     expires_at: String,
@@ -117,6 +119,7 @@ impl StoredCredential {
                 oauth.access_token = required_field(oauth.access_token, "access_token")?;
                 oauth.refresh_token = required_field(oauth.refresh_token, "refresh_token")?;
                 oauth.expires_at = required_field(oauth.expires_at, "expires_at")?;
+                oauth.client_id = oauth.client_id.filter(|id| !id.is_empty());
                 oauth.account_id = oauth.account_id.and_then(nonempty);
                 oauth.id_token = oauth.id_token.and_then(nonempty);
                 Ok(AuthCredential::OAuth(oauth))
@@ -655,6 +658,7 @@ mod tests {
 
         let oauth = AuthCredential::OAuth(OAuthCredential {
             oauth_type: "openai-codex".into(),
+            client_id: Some("issued-client".into()),
             access_token: "access-abc".into(),
             refresh_token: "refresh-xyz".into(),
             expires_at: "2026-07-22T12:00:00Z".into(),
@@ -662,6 +666,9 @@ mod tests {
             id_token: Some("id.jwt".into()),
         });
         save_credential_in(&dir, "codex", &oauth).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(auth_file_in(&dir)).unwrap()).unwrap();
+        assert_eq!(stored["codex"]["client_id"], "issued-client");
         assert_eq!(
             load_token_in(&dir, "codex").unwrap().as_deref(),
             Some("access-abc")
@@ -690,7 +697,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             load_credential_in(&dir, "unknown").unwrap(),
-            Some(AuthCredential::OAuth(ref oauth)) if oauth.oauth_type == "other"
+            Some(AuthCredential::OAuth(ref oauth))
+                if oauth.oauth_type == "other" && oauth.client_id.is_none()
         ));
         fs::write(
             &path,
@@ -776,6 +784,7 @@ mod tests {
 
         let oauth = AuthCredential::OAuth(OAuthCredential {
             oauth_type: "openai-codex".into(),
+            client_id: None,
             access_token: "at-secret".into(),
             refresh_token: "rt-secret".into(),
             expires_at: "2030-01-01T00:00:00Z".into(),

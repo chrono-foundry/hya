@@ -1,5 +1,8 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, Write as _},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -171,6 +174,9 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
                     if extracted_exp_secs.is_none() {
                         extracted_exp_secs = extract_jwt_exp_secs(&claims);
                     }
+                    if token_field == "id_token" && claims.is_object() {
+                        object.insert("id_token_claims".into(), claims);
+                    }
                 }
             }
             let mut data = self
@@ -249,6 +255,7 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
                 .map_err(|_| STATUS_INVALID_ARGUMENT)?;
         let credential = OAuthCredential {
             oauth_type: self.oauth_type.clone(),
+            client_id: request.client_id.filter(|id| !id.is_empty()),
             access_token,
             refresh_token: request
                 .refresh_token
@@ -287,6 +294,10 @@ impl Flow {
         anyhow::ensure!(
             !facts.oauth_type.is_empty() && !facts.http_origins.is_empty(),
             "native OAuth registration requires a type and HTTP origins"
+        );
+        anyhow::ensure!(
+            !facts.loopback_only || facts.supports_loopback,
+            "native OAuth loopback_only requires supports_loopback"
         );
         let origins = facts
             .http_origins
@@ -327,7 +338,12 @@ impl Flow {
         http: Arc<dyn OAuthHttpClient>,
     ) -> Result<OAuthCredential, OAuthError> {
         let context = scope_token();
-        let loopback = login.is_some_and(|login| login.loopback);
+        let loopback = login
+            .as_ref()
+            .is_some_and(|login| login.loopback || self.facts.loopback_only);
+        let data_dir = hya_paths::data_dir()
+            .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
+        let host_id = load_host_id(&data_dir)?;
         let mut listener = if loopback {
             Some(TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455)).await?)
         } else {
@@ -367,8 +383,11 @@ impl Flow {
                     credential_token,
                     redirect_uri: loopback
                         .then(|| "http://localhost:1455/auth/callback".to_owned()),
-                    client_id: None,
-                    host_id: None,
+                    client_id: match credential {
+                        Some(credential) => credential.client_id.clone(),
+                        None => login.as_ref().and_then(|login| login.client_id.clone()),
+                    },
+                    host_id: Some(host_id),
                 }),
                 None,
                 context,
@@ -417,8 +436,9 @@ impl Flow {
                     tokio::time::sleep(Duration::from_millis(delay.max(1))).await
                 }
                 Outcome::Prompt(prompt) => {
-                    let login =
-                        login.ok_or_else(|| protocol_error("refresh tried to prompt for login"))?;
+                    let login = login
+                        .as_ref()
+                        .ok_or_else(|| protocol_error("refresh tried to prompt for login"))?;
                     let url = reqwest::Url::parse(&prompt.url).map_err(protocol_error)?;
                     if url.scheme() != "https"
                         || !self.origins.contains(&url.origin().ascii_serialization())
@@ -442,7 +462,8 @@ impl Flow {
                             .callback_state
                             .filter(|state| !state.is_empty())
                             .ok_or_else(|| protocol_error("missing OAuth callback state"))?;
-                        let code = callback(listener, &state).await?;
+                        let (code, params) = callback(listener, &state).await?;
+                        advance.redirect_params = params;
                         advance.redirect_token = Some(
                             operation
                                 .data
@@ -544,12 +565,57 @@ impl ProviderAuthFlow for Flow {
         if refreshed.account_id.is_none() {
             refreshed.account_id.clone_from(&credential.account_id);
         }
+        if refreshed.client_id.is_none() {
+            refreshed.client_id.clone_from(&credential.client_id);
+        }
         Ok(refreshed)
     }
 }
 
 fn protocol_error(error: impl std::fmt::Display) -> OAuthError {
     OAuthError::Protocol(error.to_string())
+}
+
+fn load_host_id(data_dir: &Path) -> Result<String, OAuthError> {
+    let path = data_dir.join("oauth-host-id");
+    let io_error =
+        |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
+    let value = match fs::read_to_string(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(data_dir).map_err(io_error)?;
+            let mut file = tempfile::NamedTempFile::new_in(data_dir).map_err(io_error)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(io_error)?;
+            }
+            let value = uuid::Uuid::new_v4().urn().to_string();
+            file.write_all(value.as_bytes()).map_err(io_error)?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => return Ok(value),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::read_to_string(&path).map_err(io_error)?
+                }
+                Err(error) => return Err(io_error(error.error).into()),
+            }
+        }
+        Err(error) => return Err(io_error(error).into()),
+    };
+    if !uuid::Uuid::parse_str(&value).is_ok_and(|id| {
+        id.get_version() == Some(uuid::Version::Random)
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.urn().to_string() == value
+    }) {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid OAuth host id",
+        ))
+        .into());
+    }
+    Ok(value)
 }
 
 fn open_browser(url: &str) {
@@ -567,7 +633,10 @@ fn open_browser(url: &str) {
     });
 }
 
-async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthError> {
+async fn callback(
+    listener: TcpListener,
+    state: &str,
+) -> Result<(String, BTreeMap<String, String>), OAuthError> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut bytes = Vec::new();
@@ -586,12 +655,12 @@ async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthErr
         let url = target
             .filter(|target| target.starts_with("/auth/callback?"))
             .and_then(|target| reqwest::Url::parse(&format!("http://localhost{target}")).ok());
-        let params: HashMap<_, _> = url
+        let mut params: BTreeMap<_, _> = url
             .as_ref()
             .map(|url| url.query_pairs().into_owned().collect())
             .unwrap_or_default();
         let valid = params
-            .get("state")
+            .remove("state")
             .is_some_and(|received| received == state);
         let status = if valid { "200 OK" } else { "400 Bad Request" };
         let body = if valid {
@@ -605,11 +674,16 @@ async fn callback(listener: TcpListener, state: &str) -> Result<String, OAuthErr
         );
         let _ = stream.write_all(response.as_bytes()).await;
         if valid {
-            return params
-                .get("code")
+            let code = params
+                .remove("code")
                 .filter(|code| !code.is_empty())
-                .cloned()
-                .ok_or_else(|| protocol_error("OAuth callback did not grant authorization"));
+                .ok_or_else(|| match params.get("error") {
+                    Some(error) => protocol_error(format!(
+                        "OAuth callback did not grant authorization: {error}"
+                    )),
+                    None => protocol_error("OAuth callback did not grant authorization"),
+                })?;
+            return Ok((code, params));
         }
     }
 }
@@ -652,9 +726,50 @@ fn jwt_exp_millis(token: Option<&str>) -> Option<i64> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn oauth_host_id_is_stable_private_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = load_host_id(dir.path()).unwrap();
+        assert_eq!(load_host_id(dir.path()).unwrap(), id);
+        let uuid = uuid::Uuid::parse_str(&id).unwrap();
+        assert_eq!(uuid.get_version(), Some(uuid::Version::Random));
+        assert_eq!(uuid.urn().to_string(), id);
+
+        let path = dir.path().join("oauth-host-id");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::write(&path, "invalid-id").unwrap();
+        let error = load_host_id(dir.path()).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid-id");
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_reports_provider_error() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /auth/callback?state=known&error=access_denied HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let error = callback(listener, "known").await.unwrap_err().to_string();
+        assert!(error.contains("access_denied"), "{error}");
+    }
 
     fn make_jwt(claims: &Value) -> String {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD

@@ -157,7 +157,8 @@ impl State {
                                     default_model: "fixture".into(),
                                     protocol_handle: 1,
                                     http_origins: vec!["https://example.invalid".into()],
-                                    supports_loopback: false,
+                                    supports_loopback: true,
+                                    loopback_only: true,
                                 },
                             )),
                         },
@@ -403,50 +404,70 @@ impl State {
                     .unwrap()
                     .message;
                 assert_eq!(start.handle, 2);
-                let post = req
-                    .call_host_typed(
-                        oauth_host::POST,
-                        Packet::new(p::PostRequest {
-                            flow: 7,
-                            url: "https://example.invalid/token".into(),
-                            form: start
-                                .credential_token
-                                .into_iter()
-                                .map(|token| p::FormField {
-                                    name: "refresh_token".into(),
-                                    value: Some(p::form_field::Value::SecretToken(token)),
-                                })
-                                .collect(),
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                let public = bytes(&post, post.message.public_body.as_ref().unwrap());
-                assert!(!String::from_utf8_lossy(&public).contains("access_token"));
-                let receipt = req
-                    .call_host_typed(
-                        oauth_host::SAVE_CREDENTIAL,
-                        Packet::new(p::SaveCredentialRequest {
-                            flow: 7,
-                            access_token: post.message.secret_tokens["access_token"],
-                            refresh_token: post.message.secret_tokens.get("refresh_token").copied(),
-                            expires_at_millis: Some(2_000_000_000_000),
-                            account_id: Some("fixture".into()),
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
+                let form = vec![
+                    oauth_text("client_id", start.client_id.unwrap()),
+                    oauth_text("host_id", start.host_id.unwrap()),
+                ];
+                if let Some(token) = start.credential_token {
+                    assert_eq!(
+                        start.operation,
+                        p::OAuthOperation::OauthOperationRefresh as i32
+                    );
+                    assert!(!start.loopback);
+                    assert!(start.redirect_uri.is_none());
+                    let mut form = form;
+                    form.push(oauth_token("refresh_token", token));
+                    return oauth_exchange(&req, form, String::new()).await;
+                }
+
+                assert_eq!(
+                    start.operation,
+                    p::OAuthOperation::OauthOperationLogin as i32
+                );
+                assert!(start.loopback);
+                assert_eq!(
+                    start.redirect_uri.as_deref(),
+                    Some("http://localhost:1455/auth/callback")
+                );
+                req.call_host_typed(
+                    oauth_host::POST,
+                    Packet::new(p::PostRequest {
+                        flow: 7,
+                        url: "https://example.invalid/probe".into(),
+                        form,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
                 response(
                     encoding,
                     p::OAuthStepResponse {
                         flow: 7,
-                        outcome: Some(p::o_auth_step_response::Outcome::Credential(
-                            receipt.message,
-                        )),
+                        outcome: Some(p::o_auth_step_response::Outcome::Prompt(p::OAuthPrompt {
+                            url: "https://example.invalid/authorize".into(),
+                            loopback: true,
+                            callback_state: Some("fixture-state".into()),
+                            ..Default::default()
+                        })),
                     },
                 )
+            }
+            (oauth::ID, method) if method == oauth::ADVANCE.id.method => {
+                let advance = req
+                    .take_packet()
+                    .decode::<p::AdvanceRequest>(encoding)
+                    .unwrap()
+                    .message;
+                assert_eq!(advance.flow, 7);
+                assert_eq!(advance.redirect_params.len(), 2);
+                assert_eq!(advance.redirect_params["scope"], "openid email");
+                oauth_exchange(
+                    &req,
+                    vec![oauth_token("code", advance.redirect_token.unwrap())],
+                    advance.redirect_params["client_id"].clone(),
+                )
+                .await
             }
             (oauth::ID, method) if method == oauth::RELEASE.id.method => Response::ok(Vec::new()),
             _ => Response::status(STATUS_UNIMPLEMENTED),
@@ -839,6 +860,69 @@ fn signed_thinking_body(request: &CompletionRequest, prompt_cache: bool) -> Valu
         messages.push(json!({"role":role, "content":content}));
     }
     json!({"model":request.model.as_str(), "messages":messages, "stream":true, "max_tokens":4096})
+}
+
+fn oauth_text(name: &str, value: String) -> p::FormField {
+    p::FormField {
+        name: name.into(),
+        value: Some(p::form_field::Value::Text(value)),
+    }
+}
+
+fn oauth_token(name: &str, token: u64) -> p::FormField {
+    p::FormField {
+        name: name.into(),
+        value: Some(p::form_field::Value::SecretToken(token)),
+    }
+}
+
+async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: String) -> Response {
+    let post = req
+        .call_host_typed(
+            oauth_host::POST,
+            Packet::new(p::PostRequest {
+                flow: 7,
+                url: "https://example.invalid/token".into(),
+                form,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let public: Value =
+        serde_json::from_slice(&bytes(&post, post.message.public_body.as_ref().unwrap())).unwrap();
+    assert!(public.get("access_token").is_none());
+    assert!(public.get("id_token").is_none());
+    if client_id.is_empty() {
+        assert!(public.get("id_token_claims").is_none());
+    } else {
+        assert_eq!(public["id_token_claims"], json!({"sub": "fixture"}));
+        assert!(post.message.secret_tokens.contains_key("id_token"));
+    }
+    let receipt = req
+        .call_host_typed(
+            oauth_host::SAVE_CREDENTIAL,
+            Packet::new(p::SaveCredentialRequest {
+                flow: 7,
+                access_token: post.message.secret_tokens["access_token"],
+                refresh_token: post.message.secret_tokens.get("refresh_token").copied(),
+                expires_at_millis: Some(2_000_000_000_000),
+                account_id: Some("fixture".into()),
+                client_id: Some(client_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    response(
+        req.context.encoding,
+        p::OAuthStepResponse {
+            flow: 7,
+            outcome: Some(p::o_auth_step_response::Outcome::Credential(
+                receipt.message,
+            )),
+        },
+    )
 }
 
 async fn rewrite(req: &Request<'_>, context: b::RewriteContext) -> bool {
