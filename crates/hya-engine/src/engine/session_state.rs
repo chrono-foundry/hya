@@ -70,6 +70,11 @@ impl SessionEngine {
             .await
     }
 
+    /// Release idle workspace reader state during daemon maintenance.
+    pub async fn sweep_idle_workspace_readers(&self) {
+        self.workspace_watches.sweep_idle_readers().await;
+    }
+
     /// Archive a root session: hide it from default session lists.
     ///
     /// Appends `SessionArchived` stamped with the current time and returns
@@ -86,6 +91,7 @@ impl SessionEngine {
         if !self.set_session_archived(session, true).await? {
             return Ok(false);
         }
+        self.workspace_watches.remove_sessions(&[session]).await;
         self.session_permissions.grants.remove(&[session]);
         self.fenced_sidecars.close_session(session).await;
         if self.turn_active(session) {
@@ -396,7 +402,9 @@ impl SessionEngine {
             self.fenced_sidecars.close_session(removed).await;
         }
         self.forget_deleted_session_scopes(&removed_sessions);
-        self.workspace_watches.remove_sessions(&removed_sessions);
+        self.workspace_watches
+            .remove_sessions(&removed_sessions)
+            .await;
         self.session_permissions.remove(&removed_sessions);
         super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
         super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);

@@ -14,15 +14,18 @@ use crate::error::CoreError;
 mod native;
 #[cfg(target_os = "linux")]
 use {
-    native::{Cut, Filter, Monitor, Snapshot, lock},
+    native::{Cut, Filter, Journal, Monitor, Snapshot, lock},
     std::{
         collections::VecDeque,
         fs, io,
         path::PathBuf,
-        sync::Mutex,
+        sync::{Mutex, Weak},
         time::{Duration, Instant},
     },
 };
+
+#[cfg(target_os = "linux")]
+static WATCH_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
 /// Shared by the sessions of an engine. Dropping the last handle releases its watches.
 ///
@@ -45,6 +48,7 @@ struct Root {
     path: PathBuf,
     filter: Arc<Filter>,
     monitor: Mutex<WatchState>,
+    readers: Mutex<Weak<Mutex<Journal>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -123,6 +127,7 @@ impl WorkspaceWatches {
             match monitor.path_revision(&root.path, &root.filter, path) {
                 Ok(revision) => revision,
                 Err(_) => {
+                    *lock(&root.readers) = Weak::new();
                     state.active = None;
                     None
                 }
@@ -188,9 +193,11 @@ impl WorkspaceWatches {
             let view = projection.clone();
             let overlay = pending.clone();
             let collect_initial = inventory && view.session.files.is_empty() && overlay.is_empty();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = watch_io(move || {
                 let path = path.canonicalize()?;
-                let root = watches.root(path, db.as_ref(), false);
+                let Some(root) = watches.root(path, db.as_ref(), false) else {
+                    return Ok(None);
+                };
                 let Some(snapshot) = root.snapshot(session, collect_initial)? else {
                     return Ok(None);
                 };
@@ -228,7 +235,7 @@ impl WorkspaceWatches {
         {
             let watches = self.clone();
             let dir = dir.to_owned();
-            let cut = tokio::task::spawn_blocking(move || {
+            let cut = watch_io(move || {
                 let path = dir.canonicalize().ok()?;
                 let root = lock(&watches.roots)
                     .iter()
@@ -254,19 +261,43 @@ impl WorkspaceWatches {
         }
     }
 
-    /// Release cursors when the owning sessions are deleted.
-    pub fn remove_sessions(&self, sessions: &[SessionId]) {
+    /// Release cursors when the owning sessions are archived or deleted.
+    pub async fn remove_sessions(&self, sessions: &[SessionId]) {
+        if sessions.is_empty() {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
-            let roots = lock(&self.roots).clone();
+            let sessions = sessions.to_vec();
+            self.visit_readers(move |journal| journal.remove_readers(&sessions))
+                .await;
+        }
+    }
+
+    /// Expire idle cursors while leaving each shared root watch warm.
+    pub async fn sweep_idle_readers(&self) {
+        #[cfg(target_os = "linux")]
+        self.visit_readers(|journal| journal.expire_readers(Instant::now()))
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn visit_readers(&self, visit: impl Fn(&mut Journal) + Send + 'static) {
+        let roots = self.roots.clone();
+        // Neither the inventory budget nor a root's monitor lock protects cursors.
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            let roots = lock(&roots).clone();
             for root in roots {
-                if let Some(monitor) = lock(&root.monitor).active.as_ref() {
-                    monitor.remove_readers(sessions);
+                let journal = lock(&root.readers).upgrade();
+                if let Some(journal) = journal {
+                    visit(&mut lock(&journal));
                 }
             }
+        })
+        .await
+        {
+            tracing::warn!(%error, "workspace reader cleanup failed");
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = sessions;
     }
 
     /// A repo-wide revision for Git capture, independent of session readers.
@@ -275,8 +306,8 @@ impl WorkspaceWatches {
         {
             let watches = self.clone();
             let path = path.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let root = watches.root(path, None, true);
+            watch_io(move || {
+                let root = watches.root(path, None, true)?;
                 root.with_monitor(false, |monitor| monitor.revision(&root.path, &root.filter))
                     .ok()
                     .flatten()
@@ -293,33 +324,57 @@ impl WorkspaceWatches {
     }
 
     #[cfg(target_os = "linux")]
-    fn root(&self, path: PathBuf, db: Option<&hya_store::DatabasePaths>, git: bool) -> Arc<Root> {
-        // Bound inotify instances in a long-lived daemon. Evicted readers
-        // reconcile with their durable W on their next visit.
-        const MAX_ROOTS: usize = 16;
+    fn root(
+        &self,
+        path: PathBuf,
+        db: Option<&hya_store::DatabasePaths>,
+        git: bool,
+    ) -> Option<Arc<Root>> {
+        const MAX_ROOTS: usize = 1024;
+        const MAX_GIT_ROOTS: usize = 16;
         let mut roots = lock(if git { &self.git_roots } else { &self.roots });
-        let root = roots
-            .iter()
-            .position(|r| r.path == path)
-            .and_then(|i| roots.remove(i))
-            .unwrap_or_else(|| {
-                Arc::new(Root {
-                    filter: Arc::new(Filter::new(path.clone(), db, git)),
-                    path,
-                    monitor: Mutex::default(),
-                })
-            });
-        roots.push_front(root.clone());
-        // A concurrent reader holds its root through reconciliation. Retain
-        // in-use roots so another session cannot start a second watcher there.
-        while roots.len() > MAX_ROOTS {
-            let Some(index) = roots.iter().rposition(|r| Arc::strong_count(r) == 1) else {
-                break;
-            };
-            roots.remove(index);
+        if let Some(index) = roots.iter().position(|r| r.path == path) {
+            let root = roots
+                .remove(index)
+                .unwrap_or_else(|| unreachable!("cached workspace root"));
+            roots.push_front(root.clone());
+            return Some(root);
         }
-        root
+
+        // An in-use root must stay discoverable throughout reconciliation.
+        let limit = if git { MAX_GIT_ROOTS } else { MAX_ROOTS };
+        let evicted = if roots.len() == limit {
+            let index = roots.iter().rposition(|r| Arc::strong_count(r) == 1)?;
+            roots.remove(index)
+        } else {
+            None
+        };
+        let root = Arc::new(Root {
+            filter: Arc::new(Filter::new(path.clone(), db, git)),
+            path,
+            monitor: Mutex::default(),
+            readers: Mutex::default(),
+        });
+        roots.push_front(root.clone());
+        drop(roots);
+        drop(evicted);
+        Some(root)
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let slot = WATCH_IO
+        .acquire()
+        .await
+        .unwrap_or_else(|_| unreachable!("watch budget is never closed"));
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
@@ -346,10 +401,12 @@ impl Root {
                     tracing::warn!(path=%self.path.display(),%error,"restarting workspace watch")
                 }
             }
+            *lock(&self.readers) = Weak::new();
             slot.active = None;
         }
         slot.retry_after = Some(Instant::now() + Duration::from_secs(30));
         let mut monitor = Monitor::new(&self.path, self.filter.clone(), collect_initial)?;
+        *lock(&self.readers) = monitor.reader_journal();
         let result = read(&mut monitor)?;
         slot.active = Some(monitor);
         slot.retry_after = None;
@@ -532,7 +589,7 @@ mod tests {
         }
         for sample in 0..5 {
             let watch = WorkspaceWatches::default();
-            let root = watch.root(dir.clone(), None, false);
+            let root = watch.root(dir.clone(), None, false).expect("root budget");
             let session = SessionId::new();
             let t = Instant::now();
             let snapshot = root.snapshot(session, true)?.expect("watch is supported");
@@ -565,10 +622,107 @@ mod tests {
     }
 
     #[test]
+    fn one_thousand_sessions_share_inotify_across_160_roots() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let watches = WorkspaceWatches::default();
+        let mut readers = Vec::new();
+        for i in 0..160 {
+            let path = temp.path().join(i.to_string());
+            fs::create_dir(&path)?;
+            let root = watches
+                .root(path, None, false)
+                .ok_or_else(|| io::Error::other("root budget"))?;
+            readers.push((root, Vec::new()));
+        }
+        for i in 0..1000 {
+            let (root, sessions) = &mut readers[i % 160];
+            let session = SessionId::new();
+            root.snapshot(session, false)?
+                .ok_or_else(|| io::Error::other("missing checkpoint"))?
+                .cut
+                .acknowledge();
+            sessions.push(session);
+        }
+        // Every monitor is live before any of these events are drained.
+        for (root, _) in &readers {
+            fs::write(root.path.join("edited"), "new")?;
+        }
+        let mut instances = std::collections::BTreeSet::new();
+        for (root, sessions) in readers {
+            instances.insert(
+                lock(&root.monitor)
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing monitor"))?
+                    .instance_fd(),
+            );
+            for session in sessions {
+                let snapshot = root
+                    .snapshot(session, false)?
+                    .ok_or_else(|| io::Error::other("missing checkpoint"))?;
+                let paths = snapshot
+                    .paths
+                    .ok_or_else(|| io::Error::other("lost cursor"))?;
+                assert_eq!(
+                    paths.keys().collect::<Vec<_>>(),
+                    [&root.path.join("edited")]
+                );
+            }
+        }
+        assert_eq!(instances.len(), 4);
+        eprintln!(
+            "sessions=1000 roots=160 inotify_instances={} EMFILE=0",
+            instances.len()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cursor_cleanup_bypasses_inventory_budget_and_monitor_lock() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let watches = WorkspaceWatches::default();
+        let root = watches
+            .root(temp.path().canonicalize()?, None, false)
+            .ok_or_else(|| io::Error::other("root budget"))?;
+        let session = SessionId::new();
+        root.snapshot(session, false)?
+            .ok_or_else(|| io::Error::other("missing checkpoint"))?
+            .cut
+            .acknowledge();
+
+        let budget = WATCH_IO.acquire_many(16).await.map_err(io::Error::other)?;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let holder = tokio::task::spawn_blocking({
+            let root = Arc::clone(&root);
+            move || {
+                let _monitor = lock(&root.monitor);
+                let _ = locked.send(());
+                let _ = released.blocking_recv();
+            }
+        });
+        ready.await.map_err(io::Error::other)?;
+        let cleanup =
+            tokio::time::timeout(Duration::from_secs(2), watches.remove_sessions(&[session])).await;
+        let _ = release.send(());
+        drop(budget);
+        holder.await.map_err(io::Error::other)?;
+        cleanup.map_err(io::Error::other)?;
+
+        let snapshot = root
+            .snapshot(session, false)?
+            .ok_or_else(|| io::Error::other("missing checkpoint"))?;
+        assert!(snapshot.paths.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn collects_source_changes_and_polls_known_files_in_pruned_trees() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?;
-        let root = WorkspaceWatches::default().root(path.clone(), None, false);
+        let root = WorkspaceWatches::default()
+            .root(path.clone(), None, false)
+            .ok_or_else(|| io::Error::other("root budget"))?;
         let session = SessionId::new();
         let source = path.join("src");
         let target = path.join("target/debug");

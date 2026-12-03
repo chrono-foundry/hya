@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -16,10 +16,13 @@ use reqwest::header::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::{sleep, timeout};
 
 #[cfg(test)]
 mod output_limit_tests;
+#[cfg(test)]
+mod shard_tests;
 mod stream;
 
 use crate::{
@@ -82,6 +85,50 @@ struct RouteCore {
     auth_refresher: Option<AuthRefresher>,
     response_header_timeout: Duration,
     retry: RetryConfig,
+    clients: [ClientShard; CLIENT_SHARDS],
+    route_slots: Arc<Semaphore>,
+    assign_shard: Mutex<()>,
+}
+
+const CLIENT_SHARDS: usize = 16;
+const STREAMS_PER_SHARD: usize = 80;
+const ROUTE_REQUESTS: usize = CLIENT_SHARDS * STREAMS_PER_SHARD;
+static UPSTREAM_REQUESTS: Semaphore = Semaphore::const_new(2048);
+
+struct ClientShard {
+    client: OnceLock<Result<reqwest::Client, String>>,
+    slots: Arc<Semaphore>,
+}
+
+impl ClientShard {
+    fn builder() -> reqwest::ClientBuilder {
+        // Reqwest keys connections by origin and applies the client's proxy
+        // policy. Redirects could forward custom authentication headers.
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            // Until ALPN completes, the pool cannot tell that requests can
+            // share a connection. Avoid racing a shard's cold TLS dials.
+            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(1))
+            .pool_max_idle_per_host(1)
+            .http2_adaptive_window(true)
+    }
+}
+
+impl Default for ClientShard {
+    fn default() -> Self {
+        Self {
+            client: OnceLock::new(),
+            slots: Arc::new(Semaphore::new(STREAMS_PER_SHARD)),
+        }
+    }
+}
+
+struct RequestSlot {
+    // Release the shard before letting the next route waiter choose a shard.
+    _shard: OwnedSemaphorePermit,
+    _route: OwnedSemaphorePermit,
+    _process: SemaphorePermit<'static>,
 }
 
 /// Bounded response-header wait for streaming completions and native compaction.
@@ -280,7 +327,7 @@ impl HttpProvider {
             body,
         } = prepared;
         let url = self.protocol.endpoint_url(&self.base_url, model.as_str());
-        let resp = self
+        let (resp, slot) = self
             .core
             .send_request(
                 &url,
@@ -295,7 +342,7 @@ impl HttpProvider {
         } else {
             Box::new(self.protocol.decoder(session, message, reasoning))
         };
-        Ok(stream::start(resp, decoder, self.stream_idle_timeout))
+        Ok(stream::start(resp, slot, decoder, self.stream_idle_timeout))
     }
 
     /// Build a route using the built-in OpenAI Chat encoder and batched decoder.
@@ -345,6 +392,9 @@ impl HttpProvider {
                 auth_refresher: None,
                 response_header_timeout: RESPONSE_HEADER_TIMEOUT,
                 retry: RetryConfig::default(),
+                clients: std::array::from_fn(|_| ClientShard::default()),
+                route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
+                assign_shard: Mutex::new(()),
             },
             base_url: base.to_owned(),
             models: models
@@ -646,6 +696,55 @@ impl RouteCore {
         Ok((headers, refresh_credential))
     }
 
+    async fn request_slot(&self) -> Result<(&ClientShard, RequestSlot), ProviderError> {
+        let (route, process) = timeout(self.response_header_timeout, async {
+            let route = self
+                .route_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap_or_else(|_| unreachable!("route request budget is never closed"));
+            let process = UPSTREAM_REQUESTS
+                .acquire()
+                .await
+                .unwrap_or_else(|_| unreachable!("process request budget is never closed"));
+            (route, process)
+        })
+        .await
+        .map_err(|_| {
+            ProviderError::Transport(format!(
+                "upstream HTTP slot wait exceeded {:#?}",
+                self.response_header_timeout
+            ))
+        })?;
+
+        // Prefer the least busy shard so concurrent HTTP/1.1 requests can
+        // dial in parallel. Ties favor the first shard for sequential reuse.
+        let _assignment = self
+            .assign_shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shard = self
+            .clients
+            .iter()
+            .rev()
+            .max_by_key(|shard| shard.slots.available_permits())
+            .unwrap_or_else(|| unreachable!("nonempty HTTP client pool"));
+        let permit = shard
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .unwrap_or_else(|_| unreachable!("route permit reserves a shard slot"));
+        Ok((
+            shard,
+            RequestSlot {
+                _shard: permit,
+                _route: route,
+                _process: process,
+            },
+        ))
+    }
+
     /// Send a JSON POST with a bounded response-header wait on each attempt.
     /// `max_attempts` includes the initial request and any retries.
     async fn send_request(
@@ -655,7 +754,17 @@ impl RouteCore {
         extra_headers: &BTreeMap<String, String>,
         model: Option<&str>,
         max_attempts: usize,
-    ) -> Result<reqwest::Response, ProviderError> {
+    ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
+        let (shard, slot) = self.request_slot().await?;
+        let client = shard
+            .client
+            .get_or_init(|| {
+                ClientShard::builder()
+                    .build()
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| ProviderError::Http(error.clone()))?;
         let max_attempts = max_attempts.max(1);
         let started = Instant::now();
         // Auth-recovery level: the forced-refresh retry fires at most once per
@@ -670,19 +779,6 @@ impl RouteCore {
             // rotates storage before this response is handled.
             let (headers, attempted_credential) =
                 self.request_headers(extra_headers, model).await?;
-            static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-            let client = CLIENT
-                .get_or_init(|| {
-                    // Redirects can leak custom auth headers. A connect-only timeout
-                    // allows long SSE streams to use their own idle timeout.
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .connect_timeout(Duration::from_secs(10))
-                        .build()
-                        .map_err(|error| error.to_string())
-                })
-                .as_ref()
-                .map_err(|error| ProviderError::Http(error.clone()))?;
             let result = timeout(
                 self.response_header_timeout,
                 client
@@ -695,7 +791,7 @@ impl RouteCore {
             .await;
             let error = match result {
                 Ok(Ok(response)) if response.status().is_success() => {
-                    return Ok(response);
+                    return Ok((response, slot));
                 }
                 Ok(Ok(response)) => {
                     let status = response.status().as_u16();
@@ -1171,7 +1267,7 @@ impl Provider for HttpProvider {
             .is_some_and(|caps| self.sends_tool_images(&caps));
         let body = wire.encode(messages, system, &model_id, images)?;
         let body = Bytes::from(serde_json::to_vec(&body).map_err(json_error)?);
-        let resp = self
+        let (resp, slot) = self
             .core
             .send_request(
                 &wire.endpoint(&self.base_url),
@@ -1185,6 +1281,7 @@ impl Provider for HttpProvider {
             .json()
             .await
             .map_err(|e| ProviderError::Http(e.to_string()))?;
+        drop(slot);
         Ok(Some(CompactedWindow {
             items: wire.parse(&payload)?,
         }))

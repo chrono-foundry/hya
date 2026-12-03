@@ -1,5 +1,5 @@
-//! Linux orders a private marker on the same inotify instance as the root.
-//! The runtime drains the native queue at checkpoints and bounds the journal by dirty names.
+//! Roots share inotify queues. A marker fences each drain, which routes events
+//! to the other monitors on that queue before returning the caller’s changes.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use hashlink::LinkedHashMap;
@@ -19,6 +19,11 @@ use hya_store::DatabasePaths;
 
 const MAX_DIRTY: usize = 8192;
 const MAX_READERS: usize = 4096;
+const READER_IDLE: Duration = Duration::from_secs(30 * 60);
+const SHARDS: usize = 4;
+const MAX_MONITORS_PER_SHARD: usize = 512;
+const MAX_WATCHES_PER_SHARD: usize = 65_536;
+const MAX_PENDING_PER_SHARD: usize = 65_536;
 const SELF_EVENTS: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 const TOPOLOGY_EVENTS: u32 =
     libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
@@ -30,7 +35,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[derive(Default)]
-struct Journal {
+pub(super) struct Journal {
     rev: u64,
     floor: u64,
     paths: LinkedHashMap<PathBuf, u64>,
@@ -38,16 +43,32 @@ struct Journal {
     next_reader: u64,
 }
 
-#[derive(Default)]
 struct Reader {
     generation: u64,
+    last_used: Instant,
     polled: BTreeSet<String>,
     cut: Option<u64>,
     own: HashMap<String, (u64, FileStamp)>,
 }
 
 impl Journal {
+    pub(super) fn expire_readers(&mut self, now: Instant) {
+        while self.readers.front().is_some_and(|(_, reader)| {
+            now.saturating_duration_since(reader.last_used) >= READER_IDLE
+        }) {
+            self.readers.pop_front();
+        }
+    }
+
+    pub(super) fn remove_readers(&mut self, sessions: &[SessionId]) {
+        for session in sessions {
+            self.readers.remove(session);
+        }
+    }
+
     fn reader(&mut self, session: SessionId) -> &Reader {
+        let now = Instant::now();
+        self.expire_readers(now);
         if !self.readers.contains_key(&session) {
             if self.readers.len() == MAX_READERS {
                 self.readers.pop_front();
@@ -57,24 +78,25 @@ impl Journal {
                 session,
                 Reader {
                     generation: self.next_reader,
-                    ..Reader::default()
+                    last_used: now,
+                    polled: BTreeSet::new(),
+                    cut: None,
+                    own: HashMap::new(),
                 },
             );
         }
-        &*self
+        let reader = self
             .readers
             .to_back(&session)
-            .unwrap_or_else(|| unreachable!("reader registered"))
+            .unwrap_or_else(|| unreachable!("reader registered"));
+        reader.last_used = now;
+        reader
     }
 }
 
 pub(super) struct Monitor {
-    inotify: fs::File,
-    root: fs::File,
+    shard: Arc<Mutex<Shard>>,
     directories: BTreeMap<PathBuf, i32>,
-    names: HashMap<i32, PathBuf>,
-    marker: fs::File,
-    marker_watch: i32,
     root_id: (u64, u64),
     watch_id: u64,
     initial_files: Option<Vec<FileStamp>>,
@@ -241,10 +263,24 @@ fn watch(inotify: &fs::File, path: &Path, mask: u32) -> io::Result<i32> {
     Ok(id)
 }
 
-impl Monitor {
-    pub fn new(path: &Path, filter: Arc<Filter>, collect_initial: bool) -> io::Result<Self> {
-        let root = open_directory(None, path.as_os_str())?.ok_or(io::ErrorKind::NotADirectory)?;
-        let meta = root.metadata()?;
+struct Pending {
+    filter: Arc<Filter>,
+    changes: Option<HashMap<PathBuf, u32>>,
+}
+
+struct Shard {
+    inotify: fs::File,
+    marker: fs::File,
+    marker_watch: i32,
+    watches: HashMap<i32, Vec<(u64, PathBuf)>>,
+    subscriptions: usize,
+    pending: HashMap<u64, Pending>,
+    pending_count: usize,
+    unfinished_fence: bool,
+}
+
+impl Shard {
+    fn new() -> io::Result<Self> {
         // SAFETY: inotify_init1 takes only flags and returns a new owned fd.
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         if fd < 0 {
@@ -252,19 +288,236 @@ impl Monitor {
         }
         // SAFETY: fd is valid and uniquely owned following a successful init.
         let inotify = unsafe { fs::File::from_raw_fd(fd) };
-        // A private inode provides a checkpoint in the same event queue.
         let marker = tempfile::tempfile()?;
         let marker_watch = watch(&inotify, &fd_path(&marker), libc::IN_MODIFY)?;
-        static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
-        let mut monitor = Self {
+        Ok(Self {
             inotify,
-            root,
-            directories: BTreeMap::new(),
-            names: HashMap::new(),
             marker,
             marker_watch,
+            watches: HashMap::new(),
+            subscriptions: 0,
+            pending: HashMap::new(),
+            pending_count: 0,
+            unfinished_fence: false,
+        })
+    }
+
+    fn attach(&mut self, monitor: u64, path: &Path, file_path: &Path) -> io::Result<i32> {
+        if self.subscriptions == MAX_WATCHES_PER_SHARD {
+            return Err(io::Error::other(
+                "workspace directory watch budget exhausted",
+            ));
+        }
+        let wd = watch(&self.inotify, file_path, DIRECTORY_EVENTS)?;
+        self.watches
+            .entry(wd)
+            .or_default()
+            .push((monitor, path.to_owned()));
+        self.subscriptions += 1;
+        Ok(wd)
+    }
+
+    fn detach(&mut self, monitor: u64, path: &Path, wd: i32) -> io::Result<()> {
+        let users = self
+            .watches
+            .get_mut(&wd)
+            .unwrap_or_else(|| unreachable!("registered watch"));
+        let index = users
+            .iter()
+            .position(|(owner, dir)| *owner == monitor && dir == path)
+            .unwrap_or_else(|| unreachable!("registered watch subscriber"));
+        users.swap_remove(index);
+        self.subscriptions -= 1;
+        if users.is_empty() {
+            self.watches.remove(&wd);
+            // SAFETY: the shard owns the inotify instance.
+            if unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), wd) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, monitor: u64) -> io::Result<HashMap<PathBuf, u32>> {
+        let result = self.fence();
+        if result.is_err() {
+            self.invalidate();
+        }
+        result?;
+        let changes = self
+            .pending
+            .get_mut(&monitor)
+            .and_then(|pending| pending.changes.as_mut())
+            .map(std::mem::take)
+            .ok_or_else(|| io::Error::other("workspace notification stream interrupted"))?;
+        self.pending_count -= changes.len();
+        Ok(changes)
+    }
+
+    fn invalidate(&mut self) {
+        for pending in self.pending.values_mut() {
+            pending.changes = None;
+        }
+        self.pending_count = 0;
+    }
+
+    fn fence(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // If an earlier drain timed out, consume its marker before writing
+        // the next one. WouldBlock means the old marker was lost to overflow.
+        if self.unfinished_fence {
+            self.drain(deadline)?;
+        }
+        self.marker.write_all_at(&[1], 0)?;
+        self.unfinished_fence = true;
+        let seen = self.drain(deadline)?;
+        self.unfinished_fence = false;
+        if !seen {
+            return Err(io::Error::other("workspace checkpoint marker was lost"));
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, deadline: Instant) -> io::Result<bool> {
+        let mut buffer = [0u8; 4096];
+        let mut marker_seen = false;
+        while !marker_seen {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "workspace event checkpoint timed out",
+                ));
+            }
+            let count = match (&self.inotify).read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                other => other?,
+            };
+            let mut events = &buffer[..count];
+            while !events.is_empty() {
+                // Linux read(2) returns only complete inotify events.
+                // SAFETY: events contains a complete initialized header.
+                let event = unsafe {
+                    events
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let header = std::mem::size_of::<libc::inotify_event>();
+                let (name, rest) = events[header..].split_at(event.len as usize);
+                events = rest;
+                if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                    self.invalidate();
+                } else if event.wd == self.marker_watch {
+                    marker_seen = true;
+                } else if event.mask & libc::IN_IGNORED == 0 {
+                    let name = name
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .map(|end| OsStr::from_bytes(&name[..end]));
+                    self.dispatch(event.wd, name, event.mask);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn dispatch(&mut self, wd: i32, name: Option<&OsStr>, mask: u32) {
+        let Some(users) = self.watches.get(&wd) else {
+            return;
+        };
+        for (owner, dir) in users {
+            let pending = self
+                .pending
+                .get_mut(owner)
+                .unwrap_or_else(|| unreachable!("registered monitor"));
+            let Some(changes) = pending.changes.as_mut() else {
+                continue;
+            };
+            let path = name.map_or_else(|| dir.clone(), |name| dir.join(name));
+            if !pending.filter.contains(&path) {
+                continue;
+            }
+            if mask & libc::IN_UNMOUNT != 0
+                || (path == pending.filter.root && mask & SELF_EVENTS != 0)
+            {
+                self.pending_count -= changes.len();
+                pending.changes = None;
+                continue;
+            }
+            if let Some(old) = changes.get_mut(&path) {
+                *old |= mask;
+            } else if changes.len() == MAX_DIRTY || self.pending_count == MAX_PENDING_PER_SHARD {
+                self.pending_count -= changes.len();
+                pending.changes = None;
+            } else {
+                changes.insert(path, mask);
+                self.pending_count += 1;
+            }
+        }
+    }
+}
+
+impl Monitor {
+    pub fn new(path: &Path, filter: Arc<Filter>, collect_initial: bool) -> io::Result<Self> {
+        static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
+        static POOL: Mutex<[Weak<Mutex<Shard>>; SHARDS]> =
+            Mutex::new([const { Weak::new() }; SHARDS]);
+        let watch_id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
+        let shard = {
+            // Each monitor owns one strong reference, including during setup.
+            // Reserve it under the pool lock before starting the inventory.
+            let mut pool = lock(&POOL);
+            let slot = pool
+                .iter_mut()
+                .min_by_key(|slot| slot.strong_count())
+                .unwrap_or_else(|| unreachable!("nonempty watch pool"));
+            if slot.strong_count() >= MAX_MONITORS_PER_SHARD {
+                return Err(io::Error::other("workspace root watch budget exhausted"));
+            }
+            if let Some(shard) = slot.upgrade() {
+                shard
+            } else {
+                let shard = Arc::new(Mutex::new(Shard::new()?));
+                *slot = Arc::downgrade(&shard);
+                shard
+            }
+        };
+        Self::on_shard(path, filter, collect_initial, watch_id, shard)
+    }
+
+    fn on_shard(
+        path: &Path,
+        filter: Arc<Filter>,
+        collect_initial: bool,
+        watch_id: u64,
+        shard: Arc<Mutex<Shard>>,
+    ) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        {
+            let mut state = lock(&shard);
+            if state.pending.len() == MAX_MONITORS_PER_SHARD {
+                return Err(io::Error::other("workspace root watch budget exhausted"));
+            }
+            state.pending.insert(
+                watch_id,
+                Pending {
+                    filter: filter.clone(),
+                    changes: Some(HashMap::new()),
+                },
+            );
+        }
+        let mut monitor = Self {
+            shard,
+            directories: BTreeMap::new(),
             root_id: (meta.dev(), meta.ino()),
-            watch_id: NEXT_WATCH.fetch_add(1, Ordering::Relaxed),
+            watch_id,
             initial_files: None,
             journal: Arc::new(Mutex::new(Journal::default())),
             #[cfg(test)]
@@ -289,7 +542,13 @@ impl Monitor {
             return Ok(());
         }
         let relative = path.strip_prefix(&filter.root).map_err(io::Error::other)?;
-        let mut dir = self.root.try_clone()?;
+        let Some(mut dir) = open_directory(None, filter.root.as_os_str())? else {
+            return Err(io::Error::other("workspace root replaced"));
+        };
+        let meta = dir.metadata()?;
+        if self.root_id != (meta.dev(), meta.ino()) {
+            return Err(io::Error::other("workspace root replaced"));
+        }
         // Open each component relative to its parent fd. Even a concurrent
         // symlink replacement cannot redirect the walk or the watch.
         for component in relative.components() {
@@ -316,8 +575,7 @@ impl Monitor {
                 parent
             };
             let file_path = fd_path(&file);
-            let id = watch(&self.inotify, &file_path, DIRECTORY_EVENTS)?;
-            self.names.insert(id, dir.clone());
+            let id = lock(&self.shard).attach(self.watch_id, &dir, &file_path)?;
             self.directories.insert(dir.clone(), id);
             for entry in fs::read_dir(file_path)? {
                 let entry = entry?;
@@ -363,104 +621,14 @@ impl Monitor {
                 .map(|(path, id)| (path.clone(), *id))
                 .collect();
             for (old, id) in stale {
-                // SAFETY: the monitor owns the inotify instance.
-                if unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), id) } < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::EINVAL) {
-                        return Err(error);
-                    }
-                }
-                self.names.remove(&id);
                 self.directories.remove(&old);
+                lock(&self.shard).detach(self.watch_id, &old, id)?;
             }
         }
         for path in paths {
             self.attach(&path, filter, None)?;
         }
         Ok(())
-    }
-
-    fn read_changes(
-        &self,
-        filter: &Filter,
-        journal: &mut Journal,
-    ) -> io::Result<BTreeSet<PathBuf>> {
-        self.marker.write_all_at(&[1], 0)?;
-        let mut topology = BTreeSet::new();
-        let mut inotify = &self.inotify;
-        let mut buffer = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut marker_seen = false;
-        while !marker_seen {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "workspace event checkpoint timed out",
-                ));
-            }
-            let count = match inotify.read(&mut buffer) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                other => other?,
-            };
-            let mut events = &buffer[..count];
-            while !events.is_empty() {
-                // Linux read(2) returns only complete inotify events. The
-                // buffer can have any alignment.
-                // SAFETY: events contains a complete initialized header.
-                let event = unsafe {
-                    events
-                        .as_ptr()
-                        .cast::<libc::inotify_event>()
-                        .read_unaligned()
-                };
-                let header = std::mem::size_of::<libc::inotify_event>();
-                let (name, rest) = events[header..].split_at(event.len as usize);
-                events = rest;
-
-                if event.mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT) != 0 {
-                    return Err(io::Error::other(
-                        "workspace notification stream interrupted",
-                    ));
-                }
-                if event.wd == self.marker_watch {
-                    marker_seen = true;
-                    continue;
-                }
-                if event.mask & libc::IN_IGNORED != 0 {
-                    continue;
-                }
-                let Some(dir) = self.names.get(&event.wd) else {
-                    continue;
-                };
-                if dir == &filter.root && event.mask & SELF_EVENTS != 0 {
-                    return Err(io::Error::other("workspace root replaced"));
-                }
-                let path = if let Some(end) = name.iter().position(|&byte| byte == 0) {
-                    dir.join(OsStr::from_bytes(&name[..end]))
-                } else {
-                    dir.clone()
-                };
-                if path == filter.root || !filter.contains(&path) {
-                    continue;
-                }
-                if event.mask & SELF_EVENTS != 0
-                    || (event.mask & libc::IN_ISDIR != 0 && event.mask & TOPOLOGY_EVENTS != 0)
-                {
-                    if topology.len() >= MAX_DIRTY {
-                        return Err(io::Error::other("workspace directory events overflowed"));
-                    }
-                    topology.insert(path.clone());
-                }
-                journal.rev += 1;
-                let rev = journal.rev;
-                if journal.paths.len() >= MAX_DIRTY && !journal.paths.contains_key(&path) {
-                    journal.paths.clear();
-                    journal.floor = rev;
-                }
-                journal.paths.insert(path, rev);
-            }
-        }
-        Ok(topology)
     }
 
     pub(super) fn path_revision(
@@ -481,10 +649,28 @@ impl Monitor {
         if self.root_id != (meta.dev(), meta.ino()) {
             return Err(io::Error::other("workspace root replaced"));
         }
+        let changes = lock(&self.shard).checkpoint(self.watch_id)?;
+        let mut topology = BTreeSet::new();
         let mut journal = lock(&self.journal);
         #[cfg(test)]
         let acquired = Instant::now();
-        let topology = self.read_changes(filter, &mut journal)?;
+        for (path, mask) in changes {
+            if path == root {
+                continue;
+            }
+            if mask & SELF_EVENTS != 0
+                || (mask & libc::IN_ISDIR != 0 && mask & TOPOLOGY_EVENTS != 0)
+            {
+                topology.insert(path.clone());
+            }
+            journal.rev += 1;
+            let rev = journal.rev;
+            if journal.paths.len() >= MAX_DIRTY && !journal.paths.contains_key(&path) {
+                journal.paths.clear();
+                journal.floor = rev;
+            }
+            journal.paths.insert(path, rev);
+        }
         let revision = journal.rev;
         #[cfg(test)]
         {
@@ -521,11 +707,13 @@ impl Monitor {
         })
     }
 
-    pub(super) fn remove_readers(&self, sessions: &[SessionId]) {
-        let mut journal = lock(&self.journal);
-        for session in sessions {
-            journal.readers.remove(session);
-        }
+    #[cfg(test)]
+    pub(super) fn instance_fd(&self) -> i32 {
+        lock(&self.shard).inotify.as_raw_fd()
+    }
+
+    pub(super) fn reader_journal(&self) -> Weak<Mutex<Journal>> {
+        Arc::downgrade(&self.journal)
     }
 
     pub fn snapshot(
@@ -576,6 +764,20 @@ impl Monitor {
             self.measurement.lock_held += acquired.elapsed();
         }
         Ok(snapshot)
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let mut shard = lock(&self.shard);
+        for (path, &wd) in &self.directories {
+            if let Err(error) = shard.detach(self.watch_id, path, wd) {
+                tracing::warn!(path=%path.display(), %error, "could not remove workspace watch");
+            }
+        }
+        if let Some(changes) = shard.pending.remove(&self.watch_id).and_then(|p| p.changes) {
+            shard.pending_count -= changes.len();
+        }
     }
 }
 
@@ -692,7 +894,7 @@ mod tests {
         assert_eq!(lock(&monitor.journal).readers.len(), MAX_READERS);
         assert!(lock(&monitor.journal).readers.contains_key(&oldest));
         assert!(!lock(&monitor.journal).readers.contains_key(&evicted));
-        monitor.remove_readers(&[oldest]);
+        lock(&monitor.journal).remove_readers(&[oldest]);
         oldest_cut.acknowledge();
         assert!(!lock(&monitor.journal).readers.contains_key(&oldest));
 
@@ -700,6 +902,58 @@ mod tests {
         monitor.tool_cut(&root, &filter, evicted)?;
         evicted_cut.acknowledge();
         assert!(monitor.snapshot(&root, &filter, evicted)?.paths.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_readers_expire_and_late_cuts_cannot_restore_them() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
+        let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+        let session = SessionId::new();
+        let cut = monitor.snapshot(&root, &filter, session)?.cut;
+        {
+            let mut journal = lock(&monitor.journal);
+            let now = Instant::now();
+            let last_used = now - Duration::from_secs(30 * 60);
+            journal.readers.get_mut(&session).unwrap().last_used = last_used;
+            journal.expire_readers(last_used + Duration::from_secs(29 * 60));
+            assert!(journal.readers.contains_key(&session));
+            journal.expire_readers(now);
+            assert!(journal.readers.is_empty());
+        }
+        cut.acknowledge();
+        assert!(monitor.snapshot(&root, &filter, session)?.paths.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_an_overlapping_monitor_keeps_the_directory_watched() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let nested = root.join("nested");
+        fs::create_dir(&nested)?;
+        let filter = Arc::new(Filter::new(root.clone(), None, false));
+        let nested_filter = Arc::new(Filter::new(nested.clone(), None, false));
+        let shard = Arc::new(Mutex::new(Shard::new()?));
+        let parent = Monitor::on_shard(&root, filter, false, 1, shard.clone())?;
+        let mut child = Monitor::on_shard(&nested, nested_filter.clone(), false, 2, shard)?;
+        let session = SessionId::new();
+        child
+            .snapshot(&nested, &nested_filter, session)?
+            .cut
+            .acknowledge();
+        drop(parent);
+        let changed = nested.join("changed");
+        fs::write(&changed, "new")?;
+        assert!(
+            child
+                .snapshot(&nested, &nested_filter, session)?
+                .paths
+                .unwrap()
+                .contains_key(&changed)
+        );
         Ok(())
     }
 
@@ -771,7 +1025,7 @@ mod tests {
         // A stale topology event can name a real directory below a symlink.
         monitor.update_directories(BTreeSet::from([link.join("nested")]), &filter)?;
         assert_eq!(
-            monitor.directories.into_keys().collect::<BTreeSet<_>>(),
+            monitor.directories.keys().cloned().collect::<BTreeSet<_>>(),
             BTreeSet::from([root, source])
         );
         Ok(())
