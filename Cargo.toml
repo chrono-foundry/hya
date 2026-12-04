@@ -102,7 +102,6 @@ reqwest = { version = "0.12", default-features = false, features = ["http2", "js
 eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
-schemars = "1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
 # Sigstore's canonical JSON also enables float_roundtrip in the host.
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }

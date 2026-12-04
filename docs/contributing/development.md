@@ -91,7 +91,7 @@ For multi-step work, run `python3 scripts/new-plan.py` from the repository root 
 Every new or changed user- or developer-facing feature ships with updated documentation in the same atomic change, covering an introduction, usage (with a short worked example), and exact interface definitions:
 
 - **User-facing behavior & workflows:** Update the matching short guide under [`docs/guide/`](../guide/interactive-mode.md) and exact flags/fields/keys in [`docs/reference/`](../reference/cli.md).
-- **Bundle, Native ABI, Hook, TUI SDK, or `/v2` API changes:** Update [`docs/extend/`](../extend/overview.md) or [`docs/protocol/`](../protocol/README.md) (run `cargo run -p xtask -- gen-api` if `proto/hya/v2/` changed, `gen-schemas` if Config v3 schemas changed, or `gen-plugin` if plugin hook wire types changed).
+- **Bundle, Native ABI, Hook, TUI SDK, or `/v2` API changes:** Update [`docs/extend/`](../extend/overview.md) or [`docs/protocol/`](../protocol/README.md) (run `cargo run -p xtask -- gen-api` if `proto/hya/v2/` changed, or `gen-plugin` if plugin hook wire types changed). A new or changed config key also needs an edit of the hand-maintained schema in `public/schema/v3/`; `cargo test -p hya-app` checks the documented samples against it.
 - **Internal engine, storage, or crate boundary changes:** Update [`docs/architecture/`](../architecture/overview.md) (and [`docs/architecture/codebase-map.md`](../architecture/codebase-map.md) if crate roles or rings changed).
 
 Keep user guides short, plain-spoken, and focused on tasks; put exhaustive schemas and flag tables in `docs/reference/`, `docs/extend/`, or `docs/protocol/`.

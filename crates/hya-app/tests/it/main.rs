@@ -5,6 +5,7 @@ mod support;
 mod agent_model_control;
 mod bundle_registry;
 mod config_minimal_edit;
+mod config_schema;
 mod host_turns;
 mod installed_bundle_refresh;
 mod plugin_adapter;

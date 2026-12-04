@@ -9,7 +9,7 @@ use super::provider::ProviderConfig;
 pub(super) const DEFAULT_MODELS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/models.json\nschema_version = 1\n";
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelsFile {
     schema_version: u32,
@@ -19,7 +19,7 @@ pub(super) struct ModelsFile {
     pub(super) providers: BTreeMap<String, ProviderConfig>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct CatalogFile {
     pub(super) models_dev: bool,
