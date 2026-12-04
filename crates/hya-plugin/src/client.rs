@@ -861,7 +861,8 @@ where
                     let limit = id.map_or(MAX_LINE_BYTES, |id| pending.reply_limit(id));
                     if size > limit {
                         fail_oversized_reply(&pending, id, limit);
-                        buf = Vec::new();
+                        buf.clear();
+                        buf.shrink_to_fit();
                         continue;
                     }
                 }
@@ -907,7 +908,8 @@ where
             }
             let frame = Frame::parse(line);
             if buf.capacity() > MAX_LINE_BYTES {
-                buf = Vec::new();
+                buf.clear();
+                buf.shrink_to_fit();
             }
             match frame {
                 Ok(Frame::Response(resp)) => {

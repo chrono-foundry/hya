@@ -1245,7 +1245,7 @@ async fn example_mini_agents_works_with_code_mode_agent_call() {
     assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
     let tools = offered_tools(&requests[0]);
     assert!(
-        tools.contains(&"code-mode__run".to_string()) && tools.contains(&"task".to_string()),
+        tools.iter().any(|i| i == "code-mode__run") && tools.iter().any(|i| i == "task"),
         "bare+code-mode+mini-agents tools: {tools:?}"
     );
     let child_messages = requests[1]["messages"].as_array().unwrap();

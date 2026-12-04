@@ -242,9 +242,9 @@ async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
         .into_iter()
         .map(|b| b.bundle_id)
         .collect();
-    assert!(ids.contains(&"hya/rival".to_string()));
-    assert!(ids.contains(&"hya/two".to_string()));
-    assert!(!ids.contains(&"hya/acme-tools".to_string()));
+    assert!(ids.iter().any(|i: &String| i == "hya/rival"));
+    assert!(ids.iter().any(|i: &String| i == "hya/two"));
+    assert!(!ids.iter().any(|i: &String| i == "hya/acme-tools"));
 }
 
 #[tokio::test]

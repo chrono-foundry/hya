@@ -380,6 +380,17 @@ uuid_id!(
     "Pending user-question request id (`q_` + UUIDv7)."
 );
 
+/// Globally monotonic `event_log` AUTOINCREMENT rowid (not per-session).
+///
+/// Gaps within one session are normal. `0` is reserved for live-only publishes
+/// that are never persisted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EventSeq(
+    /// Raw sequence number (`0` = live-only sentinel).
+    pub u64,
+);
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -433,14 +444,3 @@ mod tests {
         assert_ne!(operation.as_uuid(), source.as_uuid());
     }
 }
-
-/// Globally monotonic `event_log` AUTOINCREMENT rowid (not per-session).
-///
-/// Gaps within one session are normal. `0` is reserved for live-only publishes
-/// that are never persisted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EventSeq(
-    /// Raw sequence number (`0` = live-only sentinel).
-    pub u64,
-);

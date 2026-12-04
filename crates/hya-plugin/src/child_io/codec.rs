@@ -63,7 +63,8 @@ pub async fn read_line_with_limit<R: AsyncRead + Unpin>(
             let mut scan = ResponseId::default();
             scan.feed(buf);
             scan.feed(&available[..take]);
-            *buf = Vec::new();
+            buf.clear();
+            buf.shrink_to_fit();
             oversized = Some(scan);
         } else {
             buf.extend_from_slice(&available[..take]);

@@ -131,6 +131,8 @@ missing_docs = "deny"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+# Fires on clap-derive output in unoptimized builds; the frames are not ours to shape.
+large_unopt_stack_frames = "allow"
 
 [profile.dev]
 # No debuginfo: about 12% smaller target/ than line tables, and faster links.

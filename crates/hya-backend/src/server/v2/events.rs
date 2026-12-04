@@ -674,7 +674,7 @@ pub(crate) mod fanout_tests {
             let app = state().await;
             let router = crate::server::router(app.clone());
             let st = app.server_state();
-            let _existing = Box::pin(frame_stream(
+            let _existing = std::pin::pin!(frame_stream(
                 st.clone(),
                 StreamScope::Global {
                     interactions_only: false,

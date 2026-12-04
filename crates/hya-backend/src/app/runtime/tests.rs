@@ -1376,8 +1376,8 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
         .into_iter()
         .map(|s| s.name.to_string())
         .collect();
-    assert!(names.contains(&"mcp__mixed__ping".to_string()));
-    assert!(names.contains(&"mixed-plugin__plugin_ping".to_string()));
+    assert!(names.iter().any(|n| n == "mcp__mixed__ping"));
+    assert!(names.iter().any(|n| n == "mixed-plugin__plugin_ping"));
 
     // Dynamic MCP control upsert + disable preserves prior turn bindings.
     let workdir = tempdir();

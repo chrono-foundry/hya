@@ -1,4 +1,5 @@
 //! Integration tests for `hya-backend`, built as one binary; each module covers one area.
+#![recursion_limit = "256"]
 
 mod bare_launch;
 mod bare_runtime;

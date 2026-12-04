@@ -1102,7 +1102,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     assert_eq!(first.len(), 3);
     let t0 = req_tools(&first[0]);
     for forbidden in ["bash", "grep", "dynamic_marker", "skill"] {
-        assert!(!t0.contains(&forbidden.to_string()));
+        assert!(!t0.iter().any(|i| i == forbidden));
     }
     assert!(
         first[0]

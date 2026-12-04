@@ -5,6 +5,9 @@
 //! headless, server, relay, auth, provider, model, session, agent, bundle,
 //! doctor, update, completions, and bundle-contributed areas.
 
+// hyper's upgradeable connection futures exceed the default trait-solver depth on nightly.
+#![recursion_limit = "256"]
+
 // Lets code shared between the library and its integration tests name `hya_backend::`.
 extern crate self as hya_backend;
 
