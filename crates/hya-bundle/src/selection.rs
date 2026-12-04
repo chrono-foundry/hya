@@ -209,39 +209,6 @@ impl BuiltinBundleSelection {
         Ok(selection)
     }
 
-    /// Format this selection as a canonical `--bundles <SPEC>` string that
-    /// round-trips through [`Self::parse_spec`].
-    #[must_use]
-    pub fn to_spec(&self) -> String {
-        fn short(id: &str) -> &str {
-            id.strip_prefix("hya/").unwrap_or(id)
-        }
-        match self.profile {
-            BuiltinBundleProfile::Full => {
-                if self.disable.is_empty() {
-                    "full".to_string()
-                } else {
-                    let mut parts = vec!["full".to_string()];
-                    parts.extend(self.disable.iter().map(|id| format!("-{}", short(id))));
-                    parts.join(",")
-                }
-            }
-            BuiltinBundleProfile::Bare => {
-                let enabled = self
-                    .enable
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|id| self.is_enabled(id))
-                    .collect::<Vec<_>>();
-                if enabled.is_empty() {
-                    "bare".to_string()
-                } else {
-                    enabled.into_iter().map(short).collect::<Vec<_>>().join(",")
-                }
-            }
-        }
-    }
-
     /// Whether registry bundle `identity` is enabled under this selection.
     ///
     /// `disable` takes precedence over both `profile` and `enable`.
@@ -262,14 +229,4 @@ impl BuiltinBundleSelection {
         self.profile == BuiltinBundleProfile::Bare && self.enable.is_empty()
     }
 
-    /// Entries that are not valid bundle IDs.
-    #[must_use]
-    pub fn unknown_identities(&self) -> Vec<String> {
-        self.enable
-            .iter()
-            .chain(&self.disable)
-            .filter(|id| !crate::validation::is_bundle_identity(id))
-            .cloned()
-            .collect()
-    }
 }

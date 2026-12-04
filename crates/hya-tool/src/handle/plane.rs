@@ -63,13 +63,6 @@ impl UriSchemaPlane {
         Ok(self)
     }
 
-    /// Remove all registered dynamic URI scheme handlers from this plane.
-    #[must_use]
-    pub fn clear_uri_handlers(mut self) -> Self {
-        self.uri_handlers = Arc::default();
-        self
-    }
-
     /// Whether no dynamic URI scheme handlers are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {

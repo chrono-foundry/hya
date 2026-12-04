@@ -10,10 +10,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::{ActorClaim, SessionId};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::HandleError;
-use super::artifact::{ArtifactId, ArtifactStore, write_atomic};
+use super::artifact::{ArtifactId, ArtifactStore};
 use super::plane::ARTIFACT_DIR;
 use super::reference::{HandleRef, HandleScheme, Projection};
 use super::registry::{SchemeRegistry, SchemeRegistryError};
@@ -21,9 +20,6 @@ use crate::SkillPlane;
 
 /// Workspace-relative directory holding agent scratch payloads.
 const LOCAL_DIR: &str = ".hya/local";
-
-/// Subdirectory of the artifact root holding materialized projections.
-const VIEW_DIR: &str = ".views";
 
 /// Context passed to a [`DynamicUriHandler`] invoked through [`HandleRouter`].
 pub struct DynamicUriCtx<'a> {
@@ -345,69 +341,6 @@ impl HandleRouter {
             scheme: reference.scheme(),
             media_type,
         })
-    }
-
-    /// Resolve `reference` to a file holding the body a reader should present.
-    ///
-    /// A handle needing no transformation resolves to the stored bytes
-    /// themselves. A projection produces *different* bytes, so
-    /// those are materialized once into a content-addressed view beside the
-    /// store and reused on the next identical request.
-    ///
-    /// Returning a path rather than a string is the point of the method: a
-    /// caller that already knows how to present a file — line numbering, paging,
-    /// truncation notices — presents a handle with that same code, instead of
-    /// growing a second implementation of those rules that can drift from the
-    /// first.
-    ///
-    /// # Errors
-    /// As [`HandleRouter::resolve`], plus [`HandleError::Io`] when a view cannot
-    /// be written.
-    pub fn resolve_to_path(&self, reference: &HandleRef) -> Result<PathBuf, HandleError> {
-        if let Some(path) = self.untransformed_body_path(reference) {
-            return Ok(path);
-        }
-        let body = self.resolve(reference)?.body;
-        self.materialize(reference, &body)
-    }
-
-    /// The stored file behind `reference`, when opening it gives exactly what
-    /// [`HandleRouter::resolve`] would have returned.
-    ///
-    /// `None` for anything the router would transform, and for `skill://`, whose
-    /// bodies come from a catalog rather than from a path this router knows.
-    fn untransformed_body_path(&self, reference: &HandleRef) -> Option<PathBuf> {
-        if reference.projection() != &Projection::Whole {
-            return None;
-        }
-        match reference.scheme() {
-            HandleScheme::Artifact => {
-                let id = ArtifactId::parse(reference.path()).ok()?;
-                let path = self.artifacts.body_path_of(&id);
-                path.exists().then_some(path)
-            }
-            HandleScheme::Local => self.local_path(reference.path()).ok(),
-            HandleScheme::Skill => None,
-        }
-    }
-
-    /// Write `body` to a content-addressed view and return its path.
-    ///
-    /// Keyed by both the handle text and the body digest, so an identical
-    /// request reuses the file while changed projected content never reads a
-    /// stale one.
-    fn materialize(&self, reference: &HandleRef, body: &str) -> Result<PathBuf, HandleError> {
-        let mut digest = Sha256::new();
-        digest.update(reference.to_string().as_bytes());
-        digest.update([0]);
-        digest.update(body.as_bytes());
-        let name = format!("{:x}", digest.finalize());
-        // An ArtifactId cannot begin with `.`, so a view can never shadow one.
-        let path = self.artifacts.root().join(VIEW_DIR).join(&name[..32]);
-        if !path.exists() {
-            write_atomic(&path, body.as_bytes())?;
-        }
-        Ok(path)
     }
 
     /// Read a scratch payload, refusing anything that escapes the local root.

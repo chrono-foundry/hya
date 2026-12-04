@@ -208,13 +208,6 @@ impl HookPoint {
     }
 }
 
-/// Whether `name` is a bundle-declared hook point (`<bundle-id>:<point>`).
-#[must_use]
-pub fn is_declared_hook_point(name: &str) -> bool {
-    name.split_once(':')
-        .is_some_and(|(bundle, point)| !bundle.is_empty() && !point.is_empty())
-}
-
 /// Input passed to `tool.execute.before` native hooks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeToolBeforeInput {
