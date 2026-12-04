@@ -509,21 +509,6 @@ pub struct NativeTurnAdmitInput {
     pub actor_claim: Option<ActorClaim>,
 }
 
-/// Input passed to `model.stream.permit` native hooks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeStreamPermitInput {
-    /// Session opening the stream.
-    pub session: SessionId,
-    /// Root of the session's tree.
-    pub root: SessionId,
-    /// Number of parent links between `session` and `root`.
-    pub depth: u32,
-}
-
-/// Guard a `model.stream.permit` hook returns. The host drops it when the
-/// round's stream is collected or before it waits to retry the round.
-pub struct NativeStreamPermit(pub Box<dyn Send + Sync>);
-
 /// Input passed to `turn.stop` native hooks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeTurnStopInput {
@@ -742,15 +727,6 @@ pub trait NativeHook: Send + Sync {
     /// Called synchronously in publish order; implementors must not block.
     fn on_event(&self, envelope: &Envelope) {
         let _ = envelope;
-    }
-
-    /// Wait for capacity to open a model stream (`model.stream.permit`).
-    /// `Ok(None)` grants it without a guard.
-    async fn model_stream_permit(
-        &self,
-        _input: NativeStreamPermitInput,
-    ) -> Result<Option<NativeStreamPermit>, HostError> {
-        Ok(None)
     }
 
     /// Notified before the host cancels a user-stopped turn (`turn.stop`).
