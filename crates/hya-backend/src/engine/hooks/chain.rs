@@ -115,13 +115,6 @@ impl HookEntry {
         }
     }
 
-    /// Select the history visible to a native chat-params hook.
-    #[must_use]
-    pub(crate) fn with_chat_params_scope(mut self, scope: ChatParamsScope) -> Self {
-        self.chat_params_scope = scope;
-        self
-    }
-
     /// Use host-side dispatch for a process hook that negotiates its own scope.
     #[must_use]
     pub(crate) fn with_chat_params_hook(mut self, hook: Arc<dyn ChatParamsHook>) -> Self {

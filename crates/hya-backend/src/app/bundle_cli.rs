@@ -36,18 +36,8 @@ pub(crate) struct CliContribution {
     pub command: CliCommand,
 }
 
-/// The CLI commands contributed by selected user-installed bundles.
-///
-/// # Errors
-/// The registry fails to load or the runtime selection is invalid.
-pub(crate) async fn cli_contributions(
-    bare: bool,
-    pure: bool,
-) -> anyhow::Result<Vec<CliContribution>> {
-    cli_contributions_for(bare, None, pure).await
-}
-
-/// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
+/// The CLI commands contributed by selected user-installed bundles, with an
+/// optional explicit `--bundles <SPEC>` override.
 ///
 /// Precedence matches [`crate::app::builtin_selection_for`], except malformed
 /// `config.toml` falls back to the default selection so `hya --help` and read-only

@@ -384,16 +384,6 @@ impl CodeMode {
     pub(crate) const TOOL: &'static str = hya_code_mode::TOOL_NAME;
 }
 
-/// `tools.code.mode` of the active config file, for surfaces that run
-/// without a composed runtime (bundle listings). An unreadable or invalid
-/// file reads as [`CodeMode::Normal`]; starting a runtime reports it.
-#[must_use]
-pub(crate) fn configured_code_mode() -> CodeMode {
-    EngineSettings::load_at(&active_config_path())
-        .map(|settings| settings.code_mode())
-        .unwrap_or_default()
-}
-
 /// Installed bundle selection from the active `config.toml`, after applying
 /// the active profile. Defaults to [`BuiltinBundleSelection::full`] when
 /// neither layer selects bundles.
@@ -741,20 +731,6 @@ pub(crate) fn parse_plugin_config(
             .filter(|spec| !resolved.contains(&spec.id)),
     );
     Ok(specs)
-}
-
-pub(crate) fn configured_plugins(path: &Path) -> anyhow::Result<BTreeMap<String, PluginEntry>> {
-    Ok(EngineSettings::load_existing_at(path)?.file.plugins)
-}
-
-/// IDs of plugins with a launch declaration in base config.
-#[must_use]
-pub(crate) fn load_configured_plugin_ids() -> Vec<String> {
-    configured_plugins(&active_config_path())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(id, entry)| entry.declares_process().then_some(id))
-        .collect()
 }
 
 /// `config.toml`'s `context.token_accounting`, then `HYA_TOKEN_ACCOUNTING`

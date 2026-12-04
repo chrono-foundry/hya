@@ -46,20 +46,6 @@ pub(crate) struct OAuthStatus {
     pub email: Option<String>,
 }
 
-/// Ensure a valid access token for `provider` in the user data directory,
-/// refreshing through `flow` if needed.
-///
-/// Runs asynchronously so dropping/cancelling the calling stream future
-/// aborts the refresh immediately without blocking a Tokio worker.
-pub(crate) async fn ensure_access_token(
-    provider: &str,
-    flow: &dyn ProviderAuthFlow,
-) -> Result<SecretString, OAuthError> {
-    let dir = crate::app::auth::auth_dir()
-        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
-    ensure_access_token_in(&dir, provider, flow).await
-}
-
 /// Ensure a valid access token under an explicit data directory.
 pub(crate) async fn ensure_access_token_in(
     dir: &Path,
@@ -100,21 +86,6 @@ pub(crate) async fn ensure_access_token_cached(
             .await
         }
     }
-}
-
-/// Force-refresh `provider`'s access token, bypassing the expiry skew check.
-///
-/// Entry point for the 401/403 auth-recovery level: the upstream just rejected
-/// the credential we resolved, so freshness by local clock no longer matters.
-/// Concurrent refreshes of the same provider share one request.
-pub(crate) async fn force_refresh_access_token(
-    provider: &str,
-    stale_access_token: &str,
-    flow: &dyn ProviderAuthFlow,
-) -> Result<SecretString, OAuthError> {
-    let dir = crate::app::auth::auth_dir()
-        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
-    force_refresh_access_token_in(&dir, provider, stale_access_token, flow).await
 }
 
 /// [`force_refresh_access_token`] under an explicit data directory.

@@ -334,12 +334,6 @@ fn leader_exited(pgid: u32) -> io::Result<bool> {
     Ok(info.si_signo == libc::SIGCHLD)
 }
 
-/// Terminate a group on a blocking worker while its leader still reserves its PGID.
-/// A descendant can fork concurrently with SIGKILL.
-pub(crate) fn finish_group_termination(pgid: u32) -> io::Result<()> {
-    terminate_group(pgid, true)
-}
-
 fn terminate_group(pgid: u32, _leader_waitable: bool) -> io::Result<()> {
     let until = std::time::Instant::now() + Duration::from_secs(2);
     #[cfg(target_os = "linux")]

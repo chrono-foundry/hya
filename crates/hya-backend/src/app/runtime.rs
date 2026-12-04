@@ -236,11 +236,6 @@ impl OfflineNotice {
              hya:   and/or save a provider token with `hya auth login <provider>`."
         )
     }
-
-    /// Print the notice to stderr so it never corrupts machine-readable stdout.
-    pub(crate) fn emit(&self) {
-        eprintln!("{}", self.render());
-    }
 }
 
 /// Resolved provider/MCP/plugin/permission inputs ready to build a session engine.
@@ -393,16 +388,6 @@ pub(crate) fn builtin_selection_for(
             .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
     }
     config::configured_builtin_bundles()
-}
-
-/// The built-in bundle selection of a CLI invocation without an explicit
-/// `--bundles` flag: `--bare`, else `HYA_BUILTIN_BUNDLES`, else `config.toml`
-/// `bundles.builtin`.
-///
-/// # Errors
-/// Same as [`builtin_selection_for`].
-pub(crate) fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
-    builtin_selection_for(bare, None)
 }
 
 /// The offline-provider runtime, built without reading `config.toml`: no
@@ -807,30 +792,6 @@ impl BuiltSessionEngine {
     }
 }
 
-/// Dispatch `runtime.restored`, run a body, and always attempt shutdown.
-/// Server embedders admit restore prompts with `resume_interrupted` instead.
-pub(crate) async fn with_built_session_engine<T, E, F, Fut>(
-    mut built: BuiltSessionEngine,
-    body: F,
-) -> Result<T, E>
-where
-    F: FnOnce(&mut BuiltSessionEngine) -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-    E: From<CoreError>,
-{
-    if let Err(error) = built.engine.notify_runtime_restored().await {
-        built.shutdown().await?;
-        return Err(error.into());
-    }
-    let body_result = body(&mut built).await;
-    let shutdown_result = built.shutdown().await.map_err(E::from);
-    match (body_result, shutdown_result) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
-}
-
 /// When true (default), MCP connect runs after the engine is built so HTTP can
 /// listen without waiting on child process handshakes. Set `HYA_DEFER_SIDEPLANES=0`
 /// to restore the classic await-before-listen path.
@@ -860,8 +821,7 @@ struct EngineBuildOptions {
 /// Build a fully wired [`SessionEngine`] plus plugin host, MCP, and ask/question channels.
 ///
 /// MCP connect deferral follows process policy (`defer_sideplanes`). Callers must
-/// eventually shut down the returned [`BuiltSessionEngine`] (or use
-/// [`with_built_session_engine`]).
+/// eventually shut down the returned [`BuiltSessionEngine`].
 pub async fn build_session_engine(
     store: SessionStore,
     router: ProviderRouter,

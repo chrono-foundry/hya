@@ -988,26 +988,6 @@ pub(crate) fn list_permission_rules(
     Ok(rules)
 }
 
-/// Set the fallback mode for the user or one Project root.
-pub(crate) fn set_default_permission_mode(
-    config_path: &Path,
-    project_dir: Option<&Path>,
-    mode: PermissionModel,
-) -> anyhow::Result<()> {
-    let key = project_dir.map(project_key).transpose()?;
-    edit(config_path, |doc| {
-        let table = scope_table(doc, key.as_deref())?;
-        let mode = if mode == PermissionModel::Danger {
-            PermissionModel::Bypass
-        } else {
-            mode
-        };
-        set_value(table, "default_mode", mode.as_str());
-        Ok(true)
-    })
-    .map(|_| ())
-}
-
 /// List recorded trust decisions in canonical path order.
 pub(crate) fn list_project_trusts(
     config_path: &Path,

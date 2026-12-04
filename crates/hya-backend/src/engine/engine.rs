@@ -568,13 +568,6 @@ impl SessionEngine {
         self
     }
 
-    /// Environment used to resolve per-agent bound sidecar factories, mirroring
-    /// the task-tool spawn path; `None` outside application-owned engines.
-    #[must_use]
-    pub(crate) fn sidecar_environment(&self) -> Option<Arc<dyn SidecarEnvironment>> {
-        self.sidecar_environment.clone()
-    }
-
     /// Install optional catalog refresh before root runtime binds.
     #[must_use]
     pub fn with_catalog_refresh(mut self, refresh: Arc<dyn RuntimeCatalogRefresh>) -> Self {

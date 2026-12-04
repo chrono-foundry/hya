@@ -19,17 +19,6 @@ pub fn discover(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
     })
 }
 
-/// Discover filesystem skills and diagnostics for a workdir and its Project
-/// roots without merging the built-in `hya/core-skills` bundle (bare mode).
-#[must_use]
-pub(crate) fn discover_native(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    let dirs = match workdir {
-        Some(workdir) => skill_dirs_for(workdir, roots),
-        None => user_skill_dirs(),
-    };
-    discover_skills_from_dirs_with_diagnostics(&dirs)
-}
-
 /// YAML frontmatter shape for a `SKILL.md`. Every field beyond name/description is
 /// optional so existing minimal skills keep parsing.
 #[derive(Debug, Default, Deserialize)]
@@ -118,8 +107,8 @@ pub(crate) fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> 
 pub fn discover_skills(workdir: &Path) -> Vec<SkillCatalogEntry> {
     discover_skill_dirs(&skill_dirs_for_workdir(workdir), &[workdir]).skills
 }
-/// [`discover_skills_for_roots_with_builtins`] with the diagnostics of the
-/// files it skipped or warns about.
+/// Discover skills for `workdir` and its Project `roots`, merged with the
+/// built-in skills, with the diagnostics of the files it skipped or warns about.
 #[must_use]
 pub(crate) fn discover_skills_for_roots_with_diagnostics(
     workdir: &Path,
@@ -131,8 +120,8 @@ pub(crate) fn discover_skills_for_roots_with_diagnostics(
     discovery
 }
 
-/// [`discover_user_skills_with_builtins`] with the diagnostics of the files
-/// it skipped or warns about.
+/// Discover user (non-project) skills merged with the built-in skills, with
+/// the diagnostics of the files it skipped or warns about.
 #[must_use]
 pub(crate) fn discover_user_skills_with_diagnostics() -> SkillDiscovery {
     let mut discovery = discover_skills_from_dirs_with_diagnostics(&user_skill_dirs());
@@ -145,37 +134,6 @@ pub(crate) fn discover_user_skills_with_diagnostics() -> SkillDiscovery {
 #[must_use]
 pub fn discover_skills_with_builtins(workdir: &Path) -> Vec<SkillCatalogEntry> {
     merge_skill_catalog(discover_skills(workdir))
-}
-
-/// [`discover_skills_with_builtins`] without a project: user skills plus
-/// bundled builtins.
-#[must_use]
-pub(crate) fn discover_user_skills_with_builtins() -> Vec<SkillCatalogEntry> {
-    merge_skill_catalog(discover_skills_from_dirs(&user_skill_dirs()))
-}
-
-/// [`discover_skills_with_builtins`] across a Project's roots: native
-/// discovery over [`skill_dirs_for`] (workdir + roots, first-found-wins by
-/// name), then bundled builtins appended for names not already present.
-#[must_use]
-pub(crate) fn discover_skills_for_roots_with_builtins(
-    workdir: &Path,
-    roots: &[PathBuf],
-) -> Vec<SkillCatalogEntry> {
-    discover_skills_for_roots_with_diagnostics(workdir, roots).skills
-}
-
-/// Discover project, user, and supplied bundle skills with diagnostics for
-/// skipped skill files.
-#[must_use]
-pub(crate) fn discover_with_builtins(
-    workdir: Option<&Path>,
-    roots: &[PathBuf],
-    builtins: &[SkillCatalogEntry],
-) -> SkillDiscovery {
-    let mut discovery = discover_native(workdir, roots);
-    discovery.skills = merge_skills(discovery.skills, builtins.iter().cloned());
-    discovery
 }
 
 /// Merge additional bundle-provided skills after native entries (first name wins).

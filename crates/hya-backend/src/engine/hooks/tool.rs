@@ -11,8 +11,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::{
-    HookMatcher, HookMode, HookPoint, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
+    HookMatcher, HookMode, HookPoint, NativeToolAfterInput, NativeToolBeforeInput, NativeToolResult,
 };
 
 /// A host tool-hook callback receiving an immutable shared payload.
@@ -102,16 +101,6 @@ impl HostToolHook {
             cache_grants: false,
             observations: OnceLock::new(),
         }))
-    }
-
-    /// Adapt ABI v2 hooks, which can stage session changes during completion.
-    pub(crate) fn native(
-        point: HookPoint,
-        matcher: HookMatcher,
-        mode: HookMode,
-        callback: Arc<dyn NativeHook>,
-    ) -> Self {
-        Self::new(point, matcher, mode, Arc::new(NativeToolHook(callback))).ordered_completion()
     }
 
     /// Run an interceptor in the session's ordered completion phase.
@@ -287,38 +276,6 @@ fn warn(hook: &dyn HostHook, point: HookPoint, error: &HostError) {
 enum Observation {
     Before(Arc<NativeToolBeforeInput>),
     After(Arc<NativeToolAfterInput>),
-}
-
-pub(super) struct NativeToolHook(pub(super) Arc<dyn NativeHook>);
-
-#[async_trait]
-impl HostHook for NativeToolHook {
-    fn id(&self) -> &str {
-        self.0.id()
-    }
-
-    async fn before(
-        &self,
-        input: Arc<NativeToolBeforeInput>,
-    ) -> Result<BeforeHookOutcome, HostError> {
-        let outcome = self.0.tool_execute_before((*input).clone()).await?;
-        Ok(match outcome {
-            NativeToolBeforeOutcome::Continue { input: next } if next == input.input => {
-                BeforeHookOutcome::Continue
-            }
-            NativeToolBeforeOutcome::Continue { input } => BeforeHookOutcome::Rewrite(input),
-            NativeToolBeforeOutcome::Veto { reason } => BeforeHookOutcome::Veto(reason),
-        })
-    }
-
-    async fn after(
-        &self,
-        input: Arc<NativeToolAfterInput>,
-    ) -> Result<Option<NativeToolResult>, HostError> {
-        let NativeToolAfterOutcome::Continue { result } =
-            self.0.tool_execute_after((*input).clone()).await?;
-        Ok((result != input.result).then_some(result))
-    }
 }
 
 #[derive(Clone, Default)]

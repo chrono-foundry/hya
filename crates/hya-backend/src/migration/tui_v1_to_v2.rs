@@ -88,16 +88,10 @@ pub struct TuiMigrationReport {
 /// The v1-to-v2 `tui.toml`/`tui.json` rewrites the config v3 plan builds on.
 #[derive(Clone, Debug)]
 pub(crate) struct TuiMigrationPlan {
-    /// Path to `tui.toml`.
-    pub tui_toml_path: PathBuf,
     /// New `tui.toml` contents when migration is needed.
     pub new_tui_toml: Option<String>,
-    /// Path to `tui.json`.
-    pub tui_json_path: PathBuf,
     /// New `tui.json` contents when migration is needed.
     pub new_tui_json: Option<String>,
-    /// Diagnostics and conversion notes.
-    pub notes: Vec<String>,
 }
 
 /// Map a legacy hardcoded domain pane kind to its v2 dynamic bundle panel key.
@@ -130,15 +124,9 @@ pub(crate) fn plan_tui_migration(
     tui_toml_path: &Path,
     tui_json_path: &Path,
 ) -> Result<TuiMigrationPlan> {
-    let mut notes = Vec::new();
-    let new_tui_toml = build_migrated_tui_toml(tui_toml_path, &mut notes)?;
-    let new_tui_json = build_migrated_tui_json(tui_json_path, &mut notes)?;
     Ok(TuiMigrationPlan {
-        tui_toml_path: tui_toml_path.to_path_buf(),
-        new_tui_toml,
-        tui_json_path: tui_json_path.to_path_buf(),
-        new_tui_json,
-        notes,
+        new_tui_toml: build_migrated_tui_toml(tui_toml_path)?,
+        new_tui_json: build_migrated_tui_json(tui_json_path)?,
     })
 }
 
@@ -166,7 +154,7 @@ fn inspect_tui_toml(path: &Path) -> Result<(TuiCheckStatus, Vec<String>)> {
     Ok((status, reasons))
 }
 
-fn build_migrated_tui_toml(path: &Path, notes: &mut Vec<String>) -> Result<Option<String>> {
+fn build_migrated_tui_toml(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -189,9 +177,6 @@ fn build_migrated_tui_toml(path: &Path, notes: &mut Vec<String>) -> Result<Optio
     let mut changes = Vec::new();
     if !transform_tui_toml_table(&mut table, &mut changes) {
         return Ok(None);
-    }
-    for change in changes {
-        notes.push(format!("tui.toml: {change}"));
     }
     let serialized = toml::to_string_pretty(&table).map_err(|source| MigrationError::TomlSer {
         path: path.to_path_buf(),
@@ -335,7 +320,7 @@ fn inspect_tui_json(path: &Path) -> Result<(TuiCheckStatus, Vec<String>)> {
     Ok((status, reasons))
 }
 
-fn build_migrated_tui_json(path: &Path, notes: &mut Vec<String>) -> Result<Option<String>> {
+fn build_migrated_tui_json(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -354,9 +339,6 @@ fn build_migrated_tui_json(path: &Path, notes: &mut Vec<String>) -> Result<Optio
     let mut changes = Vec::new();
     if !transform_tui_json_object(obj, path, &mut changes)? {
         return Ok(None);
-    }
-    for change in changes {
-        notes.push(format!("tui.json: {change}"));
     }
     let mut serialized =
         serde_json::to_string_pretty(&val).map_err(|source| MigrationError::Json {

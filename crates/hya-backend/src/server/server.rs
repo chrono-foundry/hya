@@ -63,10 +63,6 @@ fn is_grpc<B>(request: &Request<B>) -> bool {
 }
 
 impl Server {
-    /// The HTTP router (without the gRPC services).
-    pub(crate) fn router(&self) -> Router {
-        self.router.clone()
-    }
     /// Answer one request: gRPC to the table-driven [`V2Grpc`] service,
     /// anything else to the router.
     pub(crate) async fn handle(&self, request: Request<Incoming>) -> Response<Body> {

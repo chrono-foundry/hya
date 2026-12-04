@@ -50,18 +50,6 @@ impl AgentModelIdentity {
         }
     }
 
-    /// Borrow the provider route id.
-    #[must_use]
-    pub(crate) fn provider(&self) -> &str {
-        &self.provider_id
-    }
-
-    /// Borrow the provider-local model id.
-    #[must_use]
-    pub(crate) fn model(&self) -> &str {
-        &self.model_id
-    }
-
     /// Build the canonical `provider/model` reference without reparsing the
     /// provider-local model id.
     #[must_use]

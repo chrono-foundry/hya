@@ -246,13 +246,6 @@ impl AppState {
         self.reconfigured()
     }
 
-    /// The relay host connector shared by every router built from this
-    /// state.
-    #[must_use]
-    pub(crate) fn relay_host(&self) -> RelayHost {
-        self.relay.clone()
-    }
-
     /// Directory under which temporary sessions get their scratch
     /// directory (`<root>/<session id>`, ADR-0024). Defaults to
     /// `$XDG_CACHE_HOME/hya/scratch` (fallback `$HOME/.cache/hya/scratch`);
@@ -261,12 +254,6 @@ impl AppState {
     pub fn with_scratch_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.scratch_root = Some(root.into());
         self.reconfigured()
-    }
-
-    /// Publish a Project-list change: the v2 global event stream (SSE and
-    /// gRPC) delivers it as a live `projectsUpdated` frame.
-    pub(crate) fn notify_projects_updated(&self) {
-        let _ = self.projects_updates.send(());
     }
 
     /// How long the server waits before it drops an unused ephemeral

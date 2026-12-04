@@ -200,18 +200,7 @@ pub enum RelayState {
     Backoff,
 }
 
-impl RelayState {
-    /// `disconnected`, `connecting`, `connected`, or `backoff`.
-    #[must_use]
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            RelayState::Disconnected => "disconnected",
-            RelayState::Connecting => "connecting",
-            RelayState::Connected => "connected",
-            RelayState::Backoff => "backoff",
-        }
-    }
-}
+impl RelayState {}
 
 /// A snapshot of the connector. Never holds key material.
 #[derive(Clone, Debug)]
@@ -360,12 +349,6 @@ impl RelayHost {
     /// it.
     pub fn set_service(&self, server: impl Into<crate::server::Server>) {
         *lock(&self.inner.service) = Some(server.into());
-    }
-
-    /// The current settings, while connected (or reconnecting).
-    #[must_use]
-    pub(crate) fn settings(&self) -> Option<RelaySettings> {
-        lock(&self.inner.shared).settings.clone()
     }
 
     /// Join the relay of `settings`, replacing any current connection, and

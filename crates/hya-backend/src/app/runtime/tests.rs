@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use hya_tool::ToolRegistry;
 
-use crate::app::bundle_runtime::sidecar::{
-    bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources, validate_bundle_sidecar_hooks,
-};
 use super::*;
 use crate::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
 };
 use crate::app::bundle_runtime::sidecar::environment::validate_bundle_sidecar_skills;
+use crate::app::bundle_runtime::sidecar::{
+    bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources, validate_bundle_sidecar_hooks,
+};
 use crate::app::test_env::{EnvGuard, StableEnvGuard};
 use crate::engine::CategoryEntry;
 use crate::engine::CreateSession;

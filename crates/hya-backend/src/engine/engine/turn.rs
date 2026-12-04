@@ -47,7 +47,6 @@ pub(crate) use driven::DrivenTurnAdmission;
 pub use driven::DrivenTurnEnd;
 pub use driven::FencedSidecars;
 pub(super) use hooks::UserCall;
-pub(crate) use messages::advertise_tool;
 use messages::{AttachmentData, attachment_blobs, filtered_tool_schemas};
 pub use route::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 use route::{core_route_failure_class, provider_route_failure_class};
@@ -547,23 +546,6 @@ impl SessionEngine {
             .await
     }
 
-    /// Run a turn with temporary ExternalDirectory allow rules for `external_dirs`.
-    pub(crate) async fn run_turn_with_external_dirs(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-        cancel: CancellationToken,
-        external_dirs: &[PathBuf],
-    ) -> Result<FinishReason, CoreError> {
-        self.ensure_external_turn_allowed(session).await?;
-        self.run_turn_with_external_dirs_and_claim(
-            session,
-            agent,
-            TurnActivation::Root,
-            TurnRequestContext::new(cancel, external_dirs, None, None, None),
-        )
-        .await
-    }
     /// Run a turn with optional external directories and request-scoped guidance.
     ///
     /// `guidance` is pre-rendered by the caller and composed once after Bundle
@@ -1133,23 +1115,6 @@ impl SessionEngine {
             }
         }
         Ok(())
-    }
-
-    /// Model a Root turn of `session` would request first, before
-    /// `chat.params`, fallback, or routing (the same resolution the turn
-    /// uses: session and configured agent model preferences, the agent's
-    /// authored model, then the session binding).
-    ///
-    /// # Errors
-    /// Projection read or runtime binding failures.
-    pub(crate) async fn root_turn_model(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-    ) -> Result<ModelRef, CoreError> {
-        let router = self.provider_router();
-        self.root_turn_model_with_router(session, agent, &router)
-            .await
     }
 
     /// Resolve the first model and its capabilities from one provider publication.

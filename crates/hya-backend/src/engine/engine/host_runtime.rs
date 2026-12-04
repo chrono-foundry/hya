@@ -202,12 +202,6 @@ impl StoreHostAdapter {
         }
     }
 
-    /// Underlying [`SessionStore`].
-    #[must_use]
-    pub(crate) fn store(&self) -> &SessionStore {
-        &self.store
-    }
-
     /// Stable process-instance owner id.
     #[must_use]
     pub(crate) fn runtime_owner(&self) -> OwnerRunId {

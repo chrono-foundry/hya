@@ -26,13 +26,7 @@ pub struct ExplicitModelRoute {
     pub selected_index: usize,
 }
 
-impl ExplicitModelRoute {
-    /// Return the candidate selected at admission time.
-    #[must_use]
-    pub(crate) fn selected(&self) -> Option<&ExplicitModelRouteCandidate> {
-        self.candidates.get(self.selected_index)
-    }
-}
+impl ExplicitModelRoute {}
 
 #[derive(Default)]
 struct ExplicitRouteState {

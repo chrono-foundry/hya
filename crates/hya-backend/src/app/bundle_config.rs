@@ -219,18 +219,6 @@ impl BundleConfigResolver {
         self
     }
 
-    /// Active Hya `config.toml` path this resolver is rooted at.
-    #[must_use]
-    pub(crate) fn config_file(&self) -> &Path {
-        &self.config_file
-    }
-
-    /// Project-scoped bundle ids and their source directories.
-    #[must_use]
-    pub(crate) fn project_dirs(&self) -> &BTreeMap<String, PathBuf> {
-        &self.project
-    }
-
     pub(crate) fn read(&self, bundle_id: &str) -> anyhow::Result<serde_json::Value> {
         let (table, _) = self.location(bundle_id)?.effective()?;
         Ok(serde_json::to_value(table)?)

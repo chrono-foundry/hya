@@ -43,14 +43,6 @@ impl AgentModelConfigFiles {
         &self.global_file
     }
 
-    /// Load configured agent models.
-    ///
-    /// # Errors
-    /// The config is unreadable or invalid.
-    pub(crate) fn load(&self) -> anyhow::Result<AgentModelConfiguration> {
-        Ok(self.load_with_efforts(|_| true)?.0)
-    }
-
     pub(crate) fn load_with_efforts(
         &self,
         is_servable: impl Fn(&ModelRef) -> bool,

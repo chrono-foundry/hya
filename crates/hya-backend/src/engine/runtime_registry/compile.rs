@@ -300,23 +300,6 @@ impl TurnBinding {
         }
     }
 
-    /// Handoff policy declared by `stable_id`; `hya-bare` uses the default.
-    pub(crate) fn handoff_policy(&self, stable_id: &str) -> Result<HandoffPolicy, BundleError> {
-        let definition = self.snapshot.catalog.require(stable_id)?;
-        match definition.origin.bundle_id() {
-            None => Ok(HandoffPolicy::default()),
-            Some(id) => self
-                .snapshot
-                .catalog
-                .bundles()
-                .resolve_agent_entry(stable_id)
-                .map(|(_, agent)| agent.handoff)
-                .ok_or_else(|| BundleError::UnknownAgentId {
-                    agent_id: format!("{id}/{stable_id}"),
-                }),
-        }
-    }
-
     #[must_use]
     /// Model-facing tool schemas from this snapshot or view.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
@@ -342,18 +325,6 @@ impl TurnBinding {
             .skills
             .get(&self.place.workdir)
             .map_or(&[], |skills| skills.as_slice())
-    }
-
-    #[must_use]
-    /// Build a skill plane over this view's skill snapshot.
-    pub(crate) fn skill_plane(&self) -> SkillPlane {
-        let skills = self
-            .snapshot
-            .skills
-            .get(&self.place.workdir)
-            .cloned()
-            .unwrap_or_default();
-        SkillPlane::from_snapshot(skills)
     }
 }
 

@@ -684,12 +684,6 @@ impl RuntimeSource {
     pub(crate) fn id(&self) -> &RuntimeSourceId {
         &self.id
     }
-
-    #[must_use]
-    /// The external URI-scheme claims this source makes.
-    pub(crate) fn schemas(&self) -> &[SourceSchema] {
-        &self.schemas
-    }
 }
 
 fn sources_match(

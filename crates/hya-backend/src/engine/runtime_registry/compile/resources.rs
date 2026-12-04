@@ -70,12 +70,6 @@ impl AgentResourcePolicy {
         self.canonical_hook_ids.as_ref()
     }
 
-    /// Harness resource plane this agent is bound to.
-    #[must_use]
-    pub(crate) fn plane(&self) -> AgentToolPlane {
-        self.plane
-    }
-
     /// Owning bundle id, or `None` for a built-in agent.
     #[must_use]
     pub(crate) fn bundle_id(&self) -> Option<&str> {

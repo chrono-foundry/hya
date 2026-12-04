@@ -141,8 +141,6 @@ pub(crate) struct PlannedManifestWrite {
     pub manifest_path: PathBuf,
     /// Upgraded file text.
     pub new_content: String,
-    /// Diagnostics emitted during upgrade.
-    pub diagnostics: Vec<BundleDiagnostic>,
 }
 
 /// Full plan for upgrading user bundle manifests and `registry.sqlite3`.
@@ -161,14 +159,6 @@ pub(crate) struct BundlesMigrationPlan {
 }
 
 impl BundlesMigrationPlan {
-    /// Whether any manifest, legacy file removal, or registry migration is planned.
-    #[must_use]
-    pub(crate) fn needs_migration(&self) -> bool {
-        self.migrate_registry
-            || !self.manifest_writes.is_empty()
-            || !self.files_to_remove.is_empty()
-    }
-
     /// All files that will be modified or removed by this plan.
     #[must_use]
     pub(crate) fn backup_targets(&self) -> Vec<BackupTarget> {
@@ -605,12 +595,11 @@ fn analyze_manifest(
         status: BundleCheckStatus::NeedsMigration,
         schema_version,
         reasons,
-        diagnostics: diagnostics.clone(),
+        diagnostics,
     };
     let planned = PlannedManifestWrite {
         manifest_path: manifest_path.to_path_buf(),
         new_content,
-        diagnostics,
     };
     Ok((Some(planned), check))
 }

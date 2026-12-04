@@ -208,16 +208,6 @@ impl SessionEngine {
             .await
     }
 
-    /// Append a completed assistant message for a user-visible control-plane result.
-    pub(crate) async fn inject_assistant_message(
-        &self,
-        session: SessionId,
-        content: String,
-    ) -> Result<MessageId, CoreError> {
-        self.inject_completed_text_message(session, content, Role::Assistant)
-            .await
-    }
-
     /// Append one completed text message with `role` and return its generated message id.
     ///
     /// `session` selects the event log and `content` supplies the only text part. The returned id

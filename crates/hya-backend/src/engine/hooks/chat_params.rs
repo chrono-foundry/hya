@@ -153,12 +153,6 @@ impl<'a> ChatParamsState<'a> {
         }
     }
 
-    /// Borrow the whole request mutably and invalidate transcript reuse.
-    pub(crate) fn request_mut(&mut self) -> &mut CompletionRequest {
-        self.edits.untracked = true;
-        self.request
-    }
-
     /// Project the allowed fields without serializing unrequested history.
     pub(crate) fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
         let mut params = self.scalar_params();

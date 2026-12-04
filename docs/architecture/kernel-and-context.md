@@ -162,8 +162,7 @@ and apply scalar edits through `patch_scalars(ChatParamsScalarPatch)`. For
 example, a plugin changing only `max_output_tokens` keeps the transcript
 subtotals and SHA-256 checkpoint in use across rounds. The adapter uses
 `replace_messages(scope, Vec<Message>)` and `replace_tools(Vec<ToolSchema>)`
-for scoped replacements. Unrestricted `request_mut` access invalidates
-transcript reuse. Scoped changes apply to
+for scoped replacements. Scoped changes apply to
 the current round and retries. The next round uses the original buffers and
 updates them from the projection. For the current round, a last-message
 replacement can reuse earlier token subtotals and hash state. Entire history
@@ -187,7 +186,7 @@ are counted for the composed request.
 
 - **CLI usage:** `hya --bare` (interactive TUI/WebUI + auto-started `--bare` daemon), `hya serve --bare` / `hya serve start --bare` (HTTP/gRPC server), `hya exec --bare "<prompt>"`, `hya exec --bare --pure "<prompt>"`, `hya --bare agent list`. "Bare plus A" is `profile = "bare"` with `enable = ["A"]` in `config.toml`.
 - **Rust / config interfaces:**
-  - `hya_backend::app::builtin_selection(bare: bool) -> BuiltinBundleSelection` is the one selection a CLI invocation resolves: `BuiltinBundleSelection::bare()` under `--bare`, else `config.toml` `bundles.builtin`. `hya_backend::app::resolve_runtime(model, RuntimeFlags { bare, pure })` applies it: the selection decides the registered provider kinds (`hya_backend::app::provider_kinds::load`) before the providers resolve, and `RuntimeConfig::with_flags` carries it into the engine settings.
+  - `hya_backend::app::builtin_selection_for(bare: bool, bundles: Option<&str>) -> anyhow::Result<BuiltinBundleSelection>` is the one selection a CLI invocation resolves: `BuiltinBundleSelection::bare()` under `--bare`, else `--bundles <SPEC>`, else `HYA_BUILTIN_BUNDLES`, else `config.toml` `bundles.builtin`. `hya_backend::app::resolve_runtime(model, RuntimeFlags { bare, pure })` applies it: the selection decides the registered provider kinds (`hya_backend::app::provider_kinds::load`) before the providers resolve, and `RuntimeConfig::with_flags` carries it into the engine settings.
   - **One roster.** `hya_backend::engine::AgentCatalog::new(bundles)` builds the agent roster from the enabled bundles alone. The default agent is the `default_agent` an enabled bundle declares (at most one may); when none does, the compiled-in `hya-bare` is part of the roster and is the default. `hya/core-agents` is an ordinary catalog bundle that declares `default_agent: hya-main`, so with it enabled `hya-bare` is not listed. All profiles construct the engine with `SessionEngine::new`; the application passes enabled native registrations through `with_rewriters` and the other extension builders.
   - The server's prompt-template commands come only from enabled bundles (`hya_backend::server::commands_from_bundles` into `AppState::with_bundle_commands`), so bare servers load no `hya/core-commands` (`GET /v2/commands` returns only workspace/skill/bundle commands; `GET /v2/agents` returns `hya-bare`; `GET /v2/bundles` reports zero built-in bundles). Session titles come from the `hya/session-title` bundle, not the server.
 

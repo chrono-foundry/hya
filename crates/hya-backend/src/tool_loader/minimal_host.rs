@@ -22,17 +22,6 @@ impl MinimalHostRuntime {
             bundle_config: Arc::new(|_| Value::Null),
         }
     }
-
-    /// Create a runtime backed by a custom per-bundle config reader callback.
-    #[must_use]
-    pub(crate) fn with_bundle_config<F>(reader: F) -> Self
-    where
-        F: Fn(&str) -> Value + Send + Sync + 'static,
-    {
-        Self {
-            bundle_config: Arc::new(reader),
-        }
-    }
 }
 
 #[async_trait]

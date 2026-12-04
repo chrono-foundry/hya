@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use hya_bundle::{BundleCatalog, BundleError, ExportKind, HandoffPolicy, ResourceView};
+use hya_bundle::{BundleCatalog, BundleError, ExportKind, ResourceView};
 
 use crate::engine::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
 use crate::engine::catalog_scope::{
@@ -322,19 +322,6 @@ impl RuntimeRegistry {
     ) -> Self {
         self.discover_skills = Arc::new(discover);
         self.builtin_skills = Arc::new(builtin_skills);
-        self
-    }
-
-    /// Supply static bundle-discovered skills merged after native filesystem
-    /// skill discovery (and used alone in `--pure` mode).
-    #[must_use]
-    pub(crate) fn with_bundle_skills(mut self, bundle_skills: Vec<SkillCatalogEntry>) -> Self {
-        let skills: Arc<[SkillCatalogEntry]> = Arc::from(bundle_skills);
-        let for_discover = Arc::clone(&skills);
-        self.discover_skills = Arc::new(move |workdir, roots| {
-            crate::engine::skill_catalog::discover_with_builtins(workdir, roots, &for_discover)
-        });
-        self.builtin_skills = Arc::new(move || skills.to_vec());
         self
     }
 

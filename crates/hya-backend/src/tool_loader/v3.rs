@@ -223,20 +223,7 @@ pub(crate) enum V3Failure {
     },
 }
 
-impl V3Failure {
-    /// Whether negotiation explicitly rejected the host's capabilities.
-    pub(crate) fn rejects_host(&self) -> bool {
-        matches!(
-            self,
-            Self::RequiredInterface { .. }
-                | Self::Status {
-                    method: "Negotiate",
-                    code: ffi::STATUS_FAILED_PRECONDITION,
-                    ..
-                }
-        )
-    }
-}
+impl V3Failure {}
 
 /// Whether a prepared bundle selects the v3 loader.
 pub(crate) fn is_v3_bundle(bundle: &Bundle) -> bool {

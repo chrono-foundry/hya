@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use hya_native_v3_wire::domain::{ModelRef, SessionId};
-use hya_provider::{ProviderCatalogSnapshot, ProviderModel, ProviderRouter, ReasoningEffort};
+use hya_provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use hya_tool::AgentDef;
 
 use super::SessionEngine;
@@ -19,12 +19,6 @@ pub struct ProviderSnapshot {
 }
 
 impl ProviderSnapshot {
-    /// Process-local version, starting at zero and incrementing on publication.
-    #[must_use]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// Router for requests in this generation.
     #[must_use]
     pub fn router(&self) -> &ProviderRouter {
@@ -335,12 +329,6 @@ impl SessionEngine {
     /// first), or `None` when no chain is configured for it.
     pub(crate) fn model_fallback_chain(&self, preferred: &ModelRef) -> Option<&[ModelRef]> {
         Some(self.model_fallbacks.get(preferred)?.as_slice())
-    }
-
-    /// Provider catalog models exposed to the UI/API.
-    #[must_use]
-    pub(crate) fn provider_catalog(&self) -> Vec<ProviderModel> {
-        self.provider_catalog_snapshot().models().to_vec()
     }
 
     /// Current provider publication. Retain it for operations using both fields.

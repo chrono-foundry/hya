@@ -504,16 +504,6 @@ impl SessionEngine {
         }
     }
 
-    /// The mode inherited from the process-wide permission plane.
-    #[must_use]
-    pub(crate) fn default_permission_mode(
-        &self,
-    ) -> crate::engine::permission_mode::SessionPermissionMode {
-        crate::engine::permission_mode::SessionPermissionMode::process_default(
-            self.permission.invocation_model(),
-        )
-    }
-
     /// The lineage root of `session` and the permission mode it records
     /// (`None` when the tree uses the process default).
     async fn recorded_permission_mode(

@@ -159,75 +159,10 @@ pub(crate) fn bundle_manifests_are_local(dir: &Path) -> bool {
     })
 }
 
-/// Load the project bundles of every Project root, in root order.
-///
-/// Each root contributes `<root>/.hya/bundles` (see [`load_project_bundles`]).
-/// The first root wins: a later bundle whose identity id **or** namespace an
-/// earlier kept bundle already claims is skipped with a `tracing::warn!`, so
-/// the result never carries two bundles with one id or one namespace. The
-/// fingerprint changes whenever any root's bundle content or the root list
-/// changes.
-/// # Errors
-/// An invalid or unreadable source rejects the replacement catalog.
-pub(crate) fn load_project_bundles_for_roots(
-    roots: &[PathBuf],
-) -> Result<(Vec<PreparedCatalog>, u64), ProjectBundleError> {
-    let (loaded, fingerprint) = load_project_bundle_dirs_for_roots(roots)?;
-    Ok((
-        loaded.into_iter().map(|(prepared, _)| prepared).collect(),
-        fingerprint,
-    ))
-}
-
-/// [`load_project_bundles_for_roots`] that also returns each bundle's source
-/// directory.
-pub(crate) fn load_project_bundle_dirs_for_roots(
-    roots: &[PathBuf],
-) -> Result<(Vec<(PreparedCatalog, PathBuf)>, u64), ProjectBundleError> {
-    let mut kept: Vec<(PreparedCatalog, PathBuf)> = Vec::new();
-    let mut ids = std::collections::BTreeSet::new();
-    let mut namespaces = std::collections::BTreeSet::new();
-    let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-    for root in roots {
-        root.hash(&mut fingerprint);
-        let Some(bundle_root) =
-            contained_bundle_root(root).map_err(|error| ProjectBundleError::io(root, &error))?
-        else {
-            continue;
-        };
-        let (loaded, root_fingerprint) = load_project_bundle_dirs(&bundle_root)?;
-        root_fingerprint.hash(&mut fingerprint);
-        for (prepared, dir) in loaded {
-            let [bundle] = prepared.bundles() else {
-                continue;
-            };
-            let id = bundle.identity().id.clone();
-            let namespace = bundle.namespace().to_string();
-            if ids.contains(&id) || namespaces.contains(&namespace) {
-                tracing::warn!(
-                    bundle_id = %id,
-                    namespace = %namespace,
-                    dir = %dir.display(),
-                    "an earlier Project root already provides this project bundle id or namespace; skipped"
-                );
-                continue;
-            }
-            ids.insert(id);
-            namespaces.insert(namespace);
-            kept.push((prepared, dir));
-        }
-    }
-    let mut fingerprint = fingerprint.finish();
-    if fingerprint == 0 {
-        fingerprint = 1;
-    }
-    Ok((kept, fingerprint))
-}
-
 /// Explicit refresh change detector for the project bundles of `roots`: the root list,
 /// every bundle directory's content digest, and every bundle `config.toml`
 /// digest (configuration changes models and restarts spawning bundles).
-/// Nothing is prepared; equal digests mean [`load_project_bundle_dirs_for_roots`]
+/// Nothing is prepared; equal digests mean the project bundle directories
 /// and the bundles' configuration would load the same.
 ///
 /// Fold the source inputs into `hasher`.

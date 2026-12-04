@@ -4,7 +4,9 @@ use hya_native_v3_wire::wire::bundle::ExportRef;
 use prost::Message as _;
 use tokio::sync::{Notify, OnceCell, oneshot};
 
-use crate::tool_loader::v3::{Attachment, CallOptions, HostDispatch, Payload, Reply, Slab, V3Client};
+use crate::tool_loader::v3::{
+    Attachment, CallOptions, HostDispatch, Payload, Reply, Slab, V3Client,
+};
 
 use super::*;
 

@@ -360,11 +360,6 @@ impl<O: WireMessage> CountedCall<O> {
         }
     }
 
-    /// Signal advisory cancellation for this call.
-    pub(crate) fn cancel(&self) {
-        self.client.cancel(self.call.id());
-    }
-
     /// Wait for all frame callbacks and decode the terminal reply.
     pub(crate) async fn wait(self) -> Result<Packet<O, Attachment>, CallError> {
         Result::<Payload, CallError>::from(self.call.wait().await)?.decode(self.encoding)
