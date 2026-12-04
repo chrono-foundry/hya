@@ -23,7 +23,7 @@ hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
 hya-bundle = { path = "crates/hya-bundle" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
-hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
+hya-provider = { path = "crates/hya-provider", version = "=0.0.0" }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
 hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
 hya-store = { path = "crates/hya-store" }
