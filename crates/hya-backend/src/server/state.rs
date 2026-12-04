@@ -9,11 +9,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::server::agent_model_control::{AgentModelControl, EmptyAgentModelControl};
-use crate::server::bundle_control::{BundleControl, EmptyBundleControl};
 use crate::server::host::HostPolicy;
 use crate::server::mcp_control::{EmptyMcpControl, McpControl};
-use crate::server::provider_control::{EmptyProviderControl, ProviderControl};
 use crate::server::relay_host::RelayHost;
 use crate::server::session_list::{BusyUpdate, SessionListHub};
 use crate::server::streams::StreamShutdown;
@@ -23,50 +20,24 @@ use crate::server::{pending, runs};
 #[cfg(test)]
 mod restart_tests;
 
-/// Holds the session engine, process agent base, permission/question queues,
-/// MCP control handles, and workspace adapters.
-/// Every router and gRPC binding built from one `AppState` shares its
-/// internal `ServerState` and live indexes.
+/// The public handle of one server: its state plus the owner of its
+/// background services. Every router, gRPC binding, and [`crate::server::Server`]
+/// built from one `AppState` (or a clone) shares its [`ServerState`], whose
+/// background drivers start once, on first use. Dereferences to the state.
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) handlers: Arc<ServerHandlers>,
-    /// Shared session engine for all routes.
-    pub engine: Arc<SessionEngine>,
-    /// Process-level agent base used by native turns.
-    pub agent: Arc<AgentSpec>,
-    permission_requests: pending::PermissionRequests,
-    question_requests: pending::QuestionRequests,
-    mcp_control: Arc<dyn McpControl>,
-    agent_model_control: Arc<dyn AgentModelControl>,
-    permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
-    provider_control: Arc<dyn ProviderControl>,
-    bundle_control: Arc<dyn BundleControl>,
-    default_agent: Option<String>,
-    catalog_updates: broadcast::Sender<Value>,
-    projects_updates: broadcast::Sender<()>,
-    scratch_root: Option<PathBuf>,
-    streams: StreamShutdown,
-    pure_guidance: bool,
-    bundle_commands: Option<Arc<[crate::server::BundleCommandTemplate]>>,
-    runs: runs::RunRegistry,
-    #[cfg(test)]
-    turn_spawn_barrier: Option<(
-        hya_native_v3_wire::domain::SessionId,
-        Arc<tokio::sync::Barrier>,
-    )>,
-    relay: RelayHost,
-    hosts: Arc<HostPolicy>,
-    ephemeral_grace: crate::server::EphemeralGrace,
-    watchers: crate::server::ephemeral::SessionWatchers,
-    /// The one server state of this configuration: built by the first
-    /// router or gRPC binding made from this state (or any clone of it),
-    /// shared by every later one, so the background drivers start once. A
-    /// builder call (`with_*`) starts a new, unbuilt configuration.
-    server: Arc<std::sync::OnceLock<ServerState>>,
-    /// How many server states (each with its own background drivers) were
-    /// built from this state's lineage.
-    #[cfg(test)]
-    server_builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Taken by the first router or binding, which starts the drivers.
+    drivers: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<BusyUpdate>>>>,
+    state: ServerState,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = ServerState;
+
+    fn deref(&self) -> &ServerState {
+        &self.state
+    }
 }
 
 /// Routers retain the owner. A running handler only retains its tracking and
@@ -137,88 +108,78 @@ impl AppState {
         session: hya_native_v3_wire::domain::SessionId,
         barrier: Arc<tokio::sync::Barrier>,
     ) -> Self {
-        self.turn_spawn_barrier = Some((session, barrier));
-        self.reconfigured()
+        self.state.turn_spawn_barrier = Some((session, barrier));
+        self
     }
 
-    /// Create state with empty pending queues and no-op MCP and Agent-model controls.
+    /// Create state with empty pending queues and no application controls.
     #[must_use]
     pub fn new(engine: Arc<SessionEngine>, agent: Arc<AgentSpec>) -> Self {
+        let handlers = Arc::<ServerHandlers>::default();
+        let (busy_updates, updates) = mpsc::unbounded_channel();
         let store = engine.store().clone();
-        let permission_requests = pending::PermissionRequests::new(store.clone());
-        let (catalog_updates, _) = broadcast::channel(16);
-        let (projects_updates, _) = broadcast::channel(16);
-        Self {
-            handlers: Arc::default(),
-            engine,
-            agent,
-            permission_requests,
+        let state = ServerState {
+            #[cfg(test)]
+            admission_reply_hook: None,
+            tasks: handlers.tasks.clone(),
+            stop: handlers.stop.clone(),
+            #[cfg(test)]
+            stream_conversions: Arc::default(),
+            frames: crate::server::v2::events::FrameHub::new(engine.bus().capacity()),
+            runs: runs::RunRegistry::default(),
+            interactive: Arc::new(tokio::sync::Semaphore::new(32)),
+            #[cfg(test)]
+            turn_spawn_barrier: None,
+            permission_requests: pending::PermissionRequests::new(store),
             question_requests: pending::QuestionRequests::new(),
+            global: support::global_state::GlobalState::new(),
             mcp_control: Arc::new(EmptyMcpControl),
-            agent_model_control: Arc::new(EmptyAgentModelControl),
+            agent_model_control: None,
             permissions_control: None,
-            provider_control: Arc::new(EmptyProviderControl),
-            bundle_control: Arc::new(EmptyBundleControl),
+            provider_control: None,
+            bundle_control: None,
+            pty: support::pty_state::PtyState::new(),
             default_agent: None,
-            catalog_updates,
-            projects_updates,
+            catalog_updates: broadcast::channel(16).0,
+            projects_updates: broadcast::channel(16).0,
             scratch_root: hya_store::user_cache_dir().map(|dir| dir.join("scratch")),
             streams: StreamShutdown::default(),
             pure_guidance: false,
-            bundle_commands: None,
-            runs: runs::RunRegistry::default(),
-            #[cfg(test)]
-            turn_spawn_barrier: None,
+            session_list: SessionListHub::default(),
+            busy_updates,
             relay: RelayHost::default(),
             hosts: Arc::new(HostPolicy::loopback()),
             ephemeral_grace: crate::server::EphemeralGrace::default(),
             watchers: crate::server::ephemeral::SessionWatchers::default(),
-            server: Arc::default(),
-            #[cfg(test)]
-            server_builds: Arc::default(),
+            engine,
+            agent,
+        };
+        Self {
+            handlers,
+            drivers: Arc::new(std::sync::Mutex::new(Some(updates))),
+            state,
         }
     }
 
-    /// The server state of this configuration, built (and its background
-    /// drivers started) on first use. Every router, gRPC binding, and
-    /// combined [`crate::server::Server`] made from this state or a clone of it
-    /// shares the result.
+    /// The server state, with its background drivers started on first use.
+    /// Configure the state (`with_*`) before building a router or binding.
     pub(crate) fn server_state(&self) -> ServerState {
-        self.server
-            .get_or_init(|| {
-                #[cfg(test)]
-                self.server_builds
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (state, updates) = ServerState::new(self.clone());
-                crate::server::spawn_background_drivers(&state, updates);
-                state
-            })
-            .clone()
+        let updates = self
+            .drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(updates) = updates {
+            crate::server::spawn_background_drivers(&self.state, updates);
+        }
+        self.state.clone()
     }
 
     /// Number of resync frames emitted to SSE and gRPC clients after lag.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn gap_fill_requests(&self) -> u64 {
-        self.server
-            .get()
-            .map_or(0, |state| state.frames.gap_fill_requests())
-    }
-
-    /// How many server states — each with its own background drivers
-    /// (reclaim driver, session and Project busy tracker,
-    /// ephemeral reaper) — were built from this state and its clones. A
-    /// server that serves HTTP and gRPC from one state reports 1.
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) fn server_builds(&self) -> usize {
-        self.server_builds.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Detach a reconfigured state from an already built server state.
-    fn reconfigured(mut self) -> Self {
-        self.server = Arc::default();
-        self
+        self.frames.gap_fill_requests()
     }
 
     /// The Host names the router accepts besides loopback (`--allow-host`,
@@ -227,14 +188,8 @@ impl AppState {
     /// `[::1]`.
     #[must_use]
     pub fn with_allowed_hosts(mut self, hosts: HostPolicy) -> Self {
-        self.hosts = Arc::new(hosts);
-        self.reconfigured()
-    }
-
-    /// The Host allowlist of routers built from this state.
-    #[must_use]
-    pub(crate) fn allowed_hosts(&self) -> HostPolicy {
-        self.hosts.as_ref().clone()
+        self.state.hosts = Arc::new(hosts);
+        self
     }
 
     /// Install the relay host connector (ADR-0025) the `RelayControl` rpcs
@@ -243,8 +198,8 @@ impl AppState {
     /// file.
     #[must_use]
     pub fn with_relay_host(mut self, relay: RelayHost) -> Self {
-        self.relay = relay;
-        self.reconfigured()
+        self.state.relay = relay;
+        self
     }
 
     /// Directory under which temporary sessions get their scratch
@@ -253,36 +208,36 @@ impl AppState {
     /// without either variable temporary sessions are `unavailable`.
     #[must_use]
     pub fn with_scratch_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.scratch_root = Some(root.into());
-        self.reconfigured()
+        self.state.scratch_root = Some(root.into());
+        self
     }
 
     /// How long the server waits before it drops an unused ephemeral
     /// session (tests shorten it).
     #[must_use]
     pub fn with_ephemeral_grace(mut self, grace: crate::server::EphemeralGrace) -> Self {
-        self.ephemeral_grace = grace;
-        self.reconfigured()
+        self.state.ephemeral_grace = grace;
+        self
     }
 
     /// `--pure`: skip optional project reference guidance.
     #[must_use]
     pub(crate) fn with_pure_guidance(mut self, pure: bool) -> Self {
-        self.pure_guidance = pure;
-        self.reconfigured()
+        self.state.pure_guidance = pure;
+        self
     }
 
     /// Set the agent selected by default when a workdir does not configure one.
     #[must_use]
     pub(crate) fn with_default_agent(mut self, agent: Option<String>) -> Self {
-        self.default_agent = agent;
-        self.reconfigured()
+        self.state.default_agent = agent;
+        self
     }
 
     /// Attach the permission-ask receiver and start the pending-request bridge.
     #[must_use]
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
-        self.permission_requests = pending::PermissionRequests::spawn(
+        self.state.permission_requests = pending::PermissionRequests::spawn(
             rx,
             self.engine.store().clone(),
             Some(self.engine.clone()),
@@ -290,7 +245,7 @@ impl AppState {
         );
         self.permission_requests
             .set_permissions_control(self.permissions_control.is_some());
-        self.reconfigured()
+        self
     }
 
     /// Reload saved "allow always" grants from the store into the engine's
@@ -312,22 +267,25 @@ impl AppState {
     /// Attach the user-question receiver and start the pending-question bridge.
     #[must_use]
     pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
-        self.question_requests = pending::QuestionRequests::spawn(rx, &self.handlers);
-        self.reconfigured()
+        self.state.question_requests = pending::QuestionRequests::spawn(rx, &self.handlers);
+        self
     }
 
     /// Install the app-owned MCP control handle for v2 MCP routes.
     #[must_use]
     pub fn with_mcp_control(mut self, control: Arc<dyn McpControl>) -> Self {
-        self.mcp_control = control;
-        self.reconfigured()
+        self.state.mcp_control = control;
+        self
     }
 
     /// Install the app-owned Agent model preference control for TUI routes.
     #[must_use]
-    pub fn with_agent_model_control(mut self, control: Arc<dyn AgentModelControl>) -> Self {
-        self.agent_model_control = control;
-        self.reconfigured()
+    pub fn with_agent_model_control(
+        mut self,
+        control: crate::app::PersistentAgentModelControl,
+    ) -> Self {
+        self.state.agent_model_control = Some(control);
+        self
     }
 
     /// Attach the app-owned user permissions store.
@@ -336,32 +294,28 @@ impl AppState {
         mut self,
         control: Arc<dyn crate::server::PermissionsControl>,
     ) -> Self {
-        self.permissions_control = Some(control);
+        self.state.permissions_control = Some(control);
         self.permission_requests.set_permissions_control(true);
-        self.reconfigured()
+        self
     }
 
     /// Install the app-owned provider control (keys, provider upsert, model
     /// refresh, config model overrides) for the provider routes.
     #[must_use]
-    pub fn with_provider_control(mut self, control: Arc<dyn ProviderControl>) -> Self {
-        self.provider_control = control;
-        self.reconfigured()
+    pub fn with_provider_control(mut self, control: Arc<crate::app::ProviderManager>) -> Self {
+        self.state.provider_control = Some(control);
+        self
     }
 
     /// Install the app-owned bundle control (list, install, uninstall,
     /// enable, disable) for the bundle management routes.
     #[must_use]
-    pub fn with_bundle_control(mut self, control: Arc<dyn BundleControl>) -> Self {
-        self.bundle_control = control;
-        self.reconfigured()
-    }
-
-    /// Publish a provider-catalog change: every v2 event stream (global and
-    /// session, SSE and gRPC) delivers it as a live `catalogUpdated` frame
-    /// with an empty `projectId`.
-    pub fn notify_catalog_updated(&self) {
-        publish_catalog_updated(&self.catalog_updates, None);
+    pub(crate) fn with_bundle_control(
+        mut self,
+        control: crate::bundle_tooling::admin::BundleManager,
+    ) -> Self {
+        self.state.bundle_control = Some(control);
+        self
     }
 
     /// Subscribe to provider-catalog refresh notifications.
@@ -380,8 +334,9 @@ impl AppState {
     }
 }
 
+/// Everything the HTTP and gRPC handlers and the background drivers share.
 #[derive(Clone)]
-pub(crate) struct ServerState {
+pub struct ServerState {
     #[cfg(test)]
     pub(crate) admission_reply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) tasks: TaskTracker,
@@ -389,8 +344,10 @@ pub(crate) struct ServerState {
     #[cfg(test)]
     pub(crate) stream_conversions: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) frames: crate::server::v2::events::FrameHub,
-    pub(crate) engine: Arc<SessionEngine>,
-    pub(crate) agent: Arc<AgentSpec>,
+    /// Shared session engine for all routes.
+    pub engine: Arc<SessionEngine>,
+    /// Process-level agent base used by native turns.
+    pub agent: Arc<AgentSpec>,
     pub(crate) runs: runs::RunRegistry,
     interactive: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -402,10 +359,10 @@ pub(crate) struct ServerState {
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) global: support::global_state::GlobalState,
     pub(crate) mcp_control: Arc<dyn McpControl>,
-    pub(crate) agent_model_control: Arc<dyn AgentModelControl>,
+    pub(crate) agent_model_control: Option<crate::app::PersistentAgentModelControl>,
     pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
-    pub(crate) provider_control: Arc<dyn ProviderControl>,
-    pub(crate) bundle_control: Arc<dyn BundleControl>,
+    pub(crate) provider_control: Option<Arc<crate::app::ProviderManager>>,
+    pub(crate) bundle_control: Option<crate::bundle_tooling::admin::BundleManager>,
     pub(crate) pty: support::pty_state::PtyState,
     pub(crate) default_agent: Option<String>,
     pub(crate) catalog_updates: broadcast::Sender<Value>,
@@ -413,10 +370,10 @@ pub(crate) struct ServerState {
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
-    pub(crate) bundle_commands: Option<Arc<[crate::server::BundleCommandTemplate]>>,
     pub(crate) session_list: SessionListHub,
     pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
     pub(crate) relay: RelayHost,
+    pub(crate) hosts: Arc<HostPolicy>,
     pub(crate) ephemeral_grace: crate::server::EphemeralGrace,
     pub(crate) watchers: crate::server::ephemeral::SessionWatchers,
 }
@@ -433,47 +390,6 @@ impl ServerState {
         self.engine.store().with_interactive_reads(operation).await
     }
 
-    pub fn new(app: AppState) -> (Self, mpsc::UnboundedReceiver<BusyUpdate>) {
-        let (busy_updates, updates) = mpsc::unbounded_channel();
-        let state = Self {
-            #[cfg(test)]
-            admission_reply_hook: None,
-            tasks: app.handlers.tasks.clone(),
-            stop: app.handlers.stop.clone(),
-            #[cfg(test)]
-            stream_conversions: Arc::default(),
-            frames: crate::server::v2::events::FrameHub::new(app.engine.bus().capacity()),
-            engine: app.engine,
-            agent: app.agent,
-            runs: app.runs,
-            interactive: Arc::new(tokio::sync::Semaphore::new(32)),
-            #[cfg(test)]
-            turn_spawn_barrier: app.turn_spawn_barrier,
-            permission_requests: app.permission_requests,
-            question_requests: app.question_requests,
-            global: support::global_state::GlobalState::new(),
-            mcp_control: app.mcp_control,
-            agent_model_control: app.agent_model_control,
-            permissions_control: app.permissions_control,
-            provider_control: app.provider_control,
-            bundle_control: app.bundle_control,
-            pty: support::pty_state::PtyState::new(),
-            default_agent: app.default_agent,
-            catalog_updates: app.catalog_updates,
-            projects_updates: app.projects_updates,
-            scratch_root: app.scratch_root,
-            streams: app.streams,
-            pure_guidance: app.pure_guidance,
-            bundle_commands: app.bundle_commands,
-            session_list: SessionListHub::default(),
-            busy_updates,
-            relay: app.relay,
-            ephemeral_grace: app.ephemeral_grace,
-            watchers: app.watchers,
-        };
-        (state, updates)
-    }
-
     pub(crate) fn spawn_background(
         &self,
         future: impl std::future::Future<Output = ()> + Send + 'static,
@@ -481,7 +397,10 @@ impl ServerState {
         crate::server::runtime_tasks::spawn_cancellable(&self.tasks, &self.stop, future);
     }
 
-    pub(crate) fn notify_catalog_updated(&self) {
+    /// Publish a provider-catalog change: every v2 event stream (global and
+    /// session, SSE and gRPC) delivers it as a live `catalogUpdated` frame
+    /// with an empty `projectId`.
+    pub fn notify_catalog_updated(&self) {
         publish_catalog_updated(&self.catalog_updates, None);
     }
 

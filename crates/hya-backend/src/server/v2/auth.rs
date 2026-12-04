@@ -1,6 +1,6 @@
 //! `/v2` auth domain: provider credential storage.
 //!
-//! Keys are written by the app-owned [`crate::server::ProviderControl`] through
+//! Keys are written by the app-owned [`crate::app::ProviderManager`] through
 //! `crate::app::auth` (atomic, mode 0600, `type: api`), which then rebuilds the
 //! provider's route and the catalog live — no restart. Provider OAuth flows
 //! are performed by the launcher auth command.
@@ -15,7 +15,7 @@ use crate::server::ServerState;
 use hya_api::v2 as pb;
 
 use super::V2Error;
-use super::providers::{check_provider_id, discovery_outcome, map_control_error};
+use super::providers::{check_provider_id, control};
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
@@ -29,11 +29,7 @@ pub(crate) fn router() -> Router<ServerState> {
 async fn list_provider_auth(
     State(st): State<ServerState>,
 ) -> Result<Json<pb::ListProviderAuthResponse>, V2Error> {
-    let provider_ids = st
-        .provider_control
-        .list_saved_keys()
-        .await
-        .map_err(map_control_error)?;
+    let provider_ids = control(&st)?.list_saved_keys()?;
     Ok(Json(pb::ListProviderAuthResponse { provider_ids }))
 }
 
@@ -57,11 +53,7 @@ async fn set_provider_auth(
             "credential payload contains control characters",
         ));
     }
-    let change = st
-        .provider_control
-        .set_key(provider_id.clone(), token)
-        .await
-        .map_err(map_control_error)?;
+    let change = control(&st)?.set_key(&provider_id, &token).await?;
     st.notify_catalog_updated();
     Ok(Json(pb::SetProviderAuthResponse {
         status: pb::AuthStatus::Credentialed as i32,
@@ -70,7 +62,7 @@ async fn set_provider_auth(
         } else {
             None
         },
-        discovery: change.discovery.as_ref().map(discovery_outcome),
+        discovery: change.discovery,
     }))
 }
 
@@ -79,11 +71,7 @@ async fn remove_provider_auth(
     AxumPath(provider_id): AxumPath<String>,
 ) -> Result<Json<pb::RemoveProviderAuthResponse>, V2Error> {
     check_provider_id(&provider_id)?;
-    let (_removed, change) = st
-        .provider_control
-        .remove_key(provider_id.clone())
-        .await
-        .map_err(map_control_error)?;
+    let change = control(&st)?.remove_key(&provider_id).await?;
     st.notify_catalog_updated();
     Ok(Json(pb::RemoveProviderAuthResponse {
         provider: if change.configured {

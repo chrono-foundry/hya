@@ -146,7 +146,8 @@ impl<T: Serialize> IntoResponse for Json<T> {
 
 /// One failed v2 call rendered as `{"error": {"code", "message"}}` with the
 /// canonical HTTP status from the stable error table.
-pub(crate) struct ApiError {
+#[derive(Debug)]
+pub struct ApiError {
     pub(crate) code: Code,
     pub(crate) message: String,
 }
@@ -154,28 +155,6 @@ pub(crate) struct ApiError {
 pub(crate) type V2Error = ApiError;
 
 impl ApiError {
-    pub(crate) fn legacy_control(code: &str, fallback: Code, message: String) -> Self {
-        let code = match code {
-            "SESSION_NOT_FOUND" | "session_not_found" => Code::SessionNotFound,
-            "WORKFLOW_SYNTAX"
-            | "WORKFLOW_INVALID_INPUT"
-            | "WORKFLOW_INVALID_SOURCE"
-            | "invalid_argument" => Code::InvalidArgument,
-            "WORKFLOW_NOT_FOUND" | "WORKFLOW_NOT_SELECTED" | "not_found" => Code::NotFound,
-            "WORKFLOW_UNAUTHORIZED" | "permission_denied" => Code::PermissionDenied,
-            "WORKFLOW_BUSY"
-            | "WORKFLOW_OPERATION_CONFLICT"
-            | "WORKFLOW_STALE_REVISION"
-            | "failed_precondition" => Code::FailedPrecondition,
-            "session_busy" => Code::SessionBusy,
-            "WORKFLOW_RUNTIME_UNAVAILABLE" | "WORKFLOW_OVERLOADED" | "unavailable" => {
-                Code::Unavailable
-            }
-            _ => fallback,
-        };
-        Self::new(code, message)
-    }
-
     pub(crate) fn text(&self) -> &str {
         &self.message
     }
@@ -460,71 +439,46 @@ mod workflow_error_regression {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
-    async fn workflow_failures_use_the_shared_transport_table() {
+    async fn api_errors_use_the_shared_transport_table() {
         use tonic::Code as Grpc;
 
-        for (legacy_code, wire_code, status, grpc) in [
+        for (code, wire_code, status, grpc) in [
             (
-                "WORKFLOW_SYNTAX",
+                Code::InvalidArgument,
                 "invalid_argument",
                 400,
                 Grpc::InvalidArgument,
             ),
+            (Code::NotFound, "not_found", 404, Grpc::NotFound),
             (
-                "WORKFLOW_INVALID_INPUT",
-                "invalid_argument",
-                400,
-                Grpc::InvalidArgument,
-            ),
-            (
-                "WORKFLOW_INVALID_SOURCE",
-                "invalid_argument",
-                400,
-                Grpc::InvalidArgument,
-            ),
-            ("WORKFLOW_NOT_FOUND", "not_found", 404, Grpc::NotFound),
-            ("WORKFLOW_NOT_SELECTED", "not_found", 404, Grpc::NotFound),
-            (
-                "SESSION_NOT_FOUND",
+                Code::SessionNotFound,
                 "session_not_found",
                 404,
                 Grpc::NotFound,
             ),
             (
-                "WORKFLOW_UNAUTHORIZED",
+                Code::PermissionDenied,
                 "permission_denied",
                 403,
                 Grpc::PermissionDenied,
             ),
             (
-                "WORKFLOW_BUSY",
+                Code::FailedPrecondition,
                 "failed_precondition",
                 409,
                 Grpc::FailedPrecondition,
             ),
             (
-                "WORKFLOW_OPERATION_CONFLICT",
-                "failed_precondition",
+                Code::SessionBusy,
+                "session_busy",
                 409,
                 Grpc::FailedPrecondition,
             ),
-            (
-                "WORKFLOW_STALE_REVISION",
-                "failed_precondition",
-                409,
-                Grpc::FailedPrecondition,
-            ),
-            (
-                "WORKFLOW_RUNTIME_UNAVAILABLE",
-                "unavailable",
-                503,
-                Grpc::Unavailable,
-            ),
-            ("WORKFLOW_OVERLOADED", "unavailable", 503, Grpc::Unavailable),
-            ("WORKFLOW_INTERNAL", "internal", 500, Grpc::Internal),
-            ("unknown", "internal", 500, Grpc::Internal),
+            (Code::Unavailable, "unavailable", 503, Grpc::Unavailable),
+            (Code::Internal, "internal", 500, Grpc::Internal),
         ] {
-            let error = ApiError::legacy_control(legacy_code, Code::Internal, "failure".into());
+            let legacy_code = wire_code;
+            let error = ApiError::new(code, "failure");
             let grpc_status = error.grpc_status();
             assert_eq!(grpc_status.code(), grpc, "{legacy_code}");
             assert_eq!(grpc_status.message(), "failure");

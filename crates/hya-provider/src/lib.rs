@@ -33,7 +33,6 @@ pub mod compact;
 /// Offline echo provider for local/dev runs without API keys.
 pub mod dev;
 /// Generic HTTP+SSE driver shared by every protocol.
-#[cfg(feature = "http-client")]
 pub mod http;
 /// Registered provider kinds by config label.
 pub mod kinds;
@@ -59,7 +58,6 @@ pub use catalog::{
     CatalogNotice, ModelCatalogSource, ProviderAuthState, ProviderCatalogResult,
     ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
 };
-#[cfg(feature = "http-client")]
 pub use catalog_discovery::discover_models;
 pub use catalog_discovery::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, DiscoveredModel,
@@ -70,10 +68,8 @@ pub use compact::{
     parse_responses_compact_items,
 };
 pub use dev::DevProvider;
-#[cfg(feature = "http-client")]
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
 pub use kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds};
-#[cfg(feature = "http-client")]
 pub use oauth::ReqwestOAuthHttpClient;
 pub use oauth::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest,

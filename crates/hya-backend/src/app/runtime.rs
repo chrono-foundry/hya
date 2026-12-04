@@ -1221,7 +1221,7 @@ impl ServerEngine {
             .with_provider_control(provider_manager.clone())
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())
-            .with_agent_model_control(Arc::new(self.built.agent_model_control()))
+            .with_agent_model_control(self.built.agent_model_control())
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
             .with_allowed_hosts(hosts)
@@ -1260,10 +1260,10 @@ impl ServerRuntime {
 
     /// Attach the host's bundle management (`ListBundles`, `InstallBundle`,
     /// `UninstallBundle`, `SetBundleEnabled`). Without it those routes answer
-    /// `BUNDLE_CONTROL_UNAVAILABLE`.
+    /// `unavailable`.
     pub(crate) fn with_bundle_control(
         mut self,
-        control: Arc<dyn crate::server::BundleControl>,
+        control: crate::bundle_tooling::admin::BundleManager,
     ) -> Self {
         self.state = self.state.with_bundle_control(control);
         self

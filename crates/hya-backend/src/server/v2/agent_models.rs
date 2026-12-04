@@ -11,8 +11,8 @@ use super::Json;
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
 
+use crate::app::{AgentModelIdentity, PersistentAgentModelControl};
 use crate::server::ServerState;
-use crate::server::agent_model_control::{AgentModelControlError, AgentModelIdentity};
 
 use super::{V2Error, catalog_scope};
 
@@ -34,41 +34,11 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v2/agent-efforts/{agent_id}", put(set_agent_effort))
 }
-fn selection(identity: &AgentModelIdentity) -> pb::AgentModelSelection {
-    pb::AgentModelSelection {
-        provider_id: identity.provider_id.clone(),
-        model_id: identity.model_id.clone(),
-    }
-}
-
-fn source(source: crate::server::agent_model_control::AgentModelSource) -> i32 {
-    use crate::server::agent_model_control::AgentModelSource as S;
-    match source {
-        S::Session => pb::AgentModelSource::Session as i32,
-        S::Configured => pb::AgentModelSource::Configured as i32,
-        S::Remembered => pb::AgentModelSource::Remembered as i32,
-        S::Default => pb::AgentModelSource::Default as i32,
-    }
-}
-
-fn state_row(row: &crate::server::agent_model_control::AgentModelState) -> pb::AgentModelState {
-    pb::AgentModelState {
-        agent_id: row.agent_id.clone(),
-        description: row.description.clone().unwrap_or_default(),
-        mode: row.mode.clone(),
-        hidden: row.hidden,
-        configured: row.configured,
-        settable: row.settable,
-        preference: row.preference.as_ref().map(selection),
-        preference_available: row.preference_available,
-        effective: Some(selection(&row.effective.model)),
-        source: source(row.effective.source),
-        configuration: row.configuration.as_ref().map(selection),
-        session_override: row.session_override.as_ref().map(selection),
-        effort: String::new(),
-        effort_source: pb::AgentEffortSource::None as i32,
-        configuration_path: row.configuration_path.clone().unwrap_or_default(),
-    }
+/// The installed control, or `unavailable` without an application runtime.
+fn control(st: &ServerState) -> Result<&PersistentAgentModelControl, V2Error> {
+    st.agent_model_control
+        .as_ref()
+        .ok_or_else(|| V2Error::unavailable("agent model control is unavailable"))
 }
 
 /// Parse a `SetAgentModel`/`SaveAgentModelConfiguration` PUT body and bind it.
@@ -118,18 +88,14 @@ async fn save_agent_model_configuration(
     AxumPath(agent_id): AxumPath<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<pb::AgentModelState>, V2Error> {
-    ensure_available(&st)?;
+    let control = control(&st)?;
     let body = body.map(|Json(value)| value);
     let (binding, model) = agent_model_body(&st, body.as_ref(), "model", "agent model").await?;
-    let row = st
-        .agent_model_control
-        .save_configuration(binding.clone(), agent_id, model, st.agent.model.clone())
-        .await
-        .map_err(map_control_error)?;
+    let row = control
+        .save_configuration(&binding, &agent_id, model, &st.agent.model)
+        .await?;
     st.notify_catalog_updated();
-    Ok(Json(
-        with_agent_effort(&st, &binding, state_row(&row)).await?,
-    ))
+    Ok(Json(with_agent_effort(&st, &binding, row).await?))
 }
 
 /// Fill the row's default effort with the same Agent layer the turn loop
@@ -157,31 +123,6 @@ async fn with_agent_effort(
         } as i32;
     }
     Ok(row)
-}
-
-fn map_control_error(error: AgentModelControlError) -> V2Error {
-    use crate::server::agent_model_control as codes;
-    match error.code.as_str() {
-        codes::AGENT_MODEL_UNKNOWN_AGENT => {
-            V2Error::new(hya_api::error::Code::NotFound, error.message)
-        }
-        codes::AGENT_MODEL_CONFIGURED => {
-            V2Error::new(hya_api::error::Code::Conflict, error.message)
-        }
-        codes::AGENT_MODEL_CONTROL_UNAVAILABLE | codes::AGENT_MODEL_UNAVAILABLE => {
-            V2Error::unavailable(error.message)
-        }
-        codes::AGENT_MODEL_INVALID_REQUEST => V2Error::invalid_argument(error.message),
-        _ => V2Error::internal(error.message),
-    }
-}
-
-fn ensure_available(st: &ServerState) -> Result<(), V2Error> {
-    if st.agent_model_control.available() {
-        Ok(())
-    } else {
-        Err(V2Error::unavailable("agent model control is unavailable"))
-    }
 }
 
 async fn parse_scope_session(session: &str) -> Result<Option<SessionId>, V2Error> {
@@ -220,18 +161,14 @@ async fn list_agent_models(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListAgentModelsResponse>, V2Error> {
-    ensure_available(&st)?;
+    let control = control(&st)?;
     let request: pb::ListAgentModelsRequest = super::query_request(&[], &query)?;
     let session = parse_scope_session(&request.session).await?;
     let binding = model_binding(&st, &request.directory, session).await?;
-    let rows = st
-        .agent_model_control
-        .list(binding.clone(), st.agent.model.clone())
-        .await
-        .map_err(map_control_error)?;
+    let rows = control.states(&binding, &st.agent.model);
     let mut agents = Vec::with_capacity(rows.len());
-    for row in &rows {
-        agents.push(with_agent_effort(&st, &binding, state_row(row)).await?);
+    for row in rows {
+        agents.push(with_agent_effort(&st, &binding, row).await?);
     }
     Ok(Json(pb::ListAgentModelsResponse { agents }))
 }
@@ -258,45 +195,32 @@ async fn set_agent_model(
     AxumPath(agent_id): AxumPath<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<pb::AgentModelState>, V2Error> {
-    ensure_available(&st)?;
+    let control = control(&st)?;
     let body = body.map(|Json(value)| value);
     let (binding, preference) =
         agent_model_body(&st, body.as_ref(), "preference", "agent model preference").await?;
-    let row = st
-        .agent_model_control
-        .set(
-            binding.clone(),
-            agent_id,
-            preference,
-            st.agent.model.clone(),
-        )
-        .await
-        .map_err(map_control_error)?;
-    Ok(Json(
-        with_agent_effort(&st, &binding, state_row(&row)).await?,
-    ))
+    let row = control
+        .set_state(&binding, &agent_id, preference, &st.agent.model)
+        .await?;
+    Ok(Json(with_agent_effort(&st, &binding, row).await?))
 }
 
 async fn list_model_effort_preferences(
     State(st): State<ServerState>,
 ) -> Result<Json<pb::ListModelEffortPreferencesResponse>, V2Error> {
-    ensure_available(&st)?;
-    let preferences = st
-        .agent_model_control
-        .list_model_effort_preferences()
-        .await
-        .map_err(map_control_error)?;
+    let preferences = control(&st)?.list_model_effort_preferences().await?;
     Ok(Json(pb::ListModelEffortPreferencesResponse {
-        preferences: preferences
-            .into_iter()
-            .map(|row| pb::ModelEffortPreference {
-                provider_id: row.provider_id,
-                model_id: row.model_id,
-                effort: row.effort,
-                updated_at: row.updated_at,
-            })
-            .collect(),
+        preferences: preferences.into_iter().map(effort_preference).collect(),
     }))
+}
+
+fn effort_preference(row: hya_store::ModelEffortPreference) -> pb::ModelEffortPreference {
+    pb::ModelEffortPreference {
+        provider_id: row.provider_id,
+        model_id: row.model_id,
+        effort: row.effort,
+        updated_at: row.updated_at,
+    }
 }
 
 async fn set_model_effort_preference(
@@ -304,39 +228,30 @@ async fn set_model_effort_preference(
     AxumPath((provider_id, model_id)): AxumPath<(String, String)>,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<pb::ModelEffortPreference>, V2Error> {
-    ensure_available(&st)?;
+    let control = control(&st)?;
     let effort = body
         .as_ref()
         .and_then(|Json(value)| value.get("effort"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    st.agent_model_control
-        .set_model_effort_preference(provider_id.clone(), model_id.clone(), effort.to_string())
-        .await
-        .map_err(map_control_error)?;
+    control
+        .set_model_effort_preference(&provider_id, &model_id, effort)
+        .await?;
     // Every session on this model may now resolve another effort: clients
     // re-read their session rows on this live frame.
     st.notify_catalog_updated();
-    let row = st
-        .agent_model_control
+    let row = control
         .list_model_effort_preferences()
-        .await
-        .map_err(map_control_error)?
+        .await?
         .into_iter()
         .find(|row| row.provider_id == provider_id && row.model_id == model_id);
     Ok(Json(row.map_or(
         pb::ModelEffortPreference {
             provider_id,
             model_id,
-            effort: String::new(),
-            updated_at: 0,
+            ..Default::default()
         },
-        |row| pb::ModelEffortPreference {
-            provider_id: row.provider_id,
-            model_id: row.model_id,
-            effort: row.effort,
-            updated_at: row.updated_at,
-        },
+        effort_preference,
     )))
 }
 
@@ -345,7 +260,7 @@ async fn set_agent_effort(
     AxumPath(agent_id): AxumPath<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Json<pb::AgentEffort>, V2Error> {
-    ensure_available(&st)?;
+    let control = control(&st)?;
     let effort = match body.as_ref().and_then(|Json(value)| value.get("effort")) {
         None | Some(serde_json::Value::Null) => String::new(),
         Some(serde_json::Value::String(text)) => text.trim().to_string(),
@@ -372,13 +287,9 @@ async fn set_agent_effort(
             format!("unknown Agent `{agent_id}`"),
         ));
     }
-    st.agent_model_control
-        .set_agent_effort(
-            agent_id.clone(),
-            (!effort.is_empty()).then(|| effort.clone()),
-        )
-        .await
-        .map_err(map_control_error)?;
+    control
+        .set_agent_effort(&agent_id, (!effort.is_empty()).then_some(effort.as_str()))
+        .await?;
     st.notify_catalog_updated();
     Ok(Json(pb::AgentEffort { agent_id, effort }))
 }

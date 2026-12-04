@@ -18,7 +18,6 @@
 use axum::Router;
 use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
-mod agent_model_control;
 mod bundle_control;
 mod ephemeral;
 mod host;
@@ -26,7 +25,6 @@ mod mcp_control;
 mod origin;
 mod pending;
 mod permissions_control;
-mod provider_control;
 pub(crate) use hya_api::v2::RulePermission;
 pub use permissions_control::PermissionsControl;
 pub use permissions_control::ProjectTrustView;
@@ -49,43 +47,18 @@ mod support;
 mod test_support;
 mod v2;
 
-pub use agent_model_control::AGENT_MODEL_CONFIGURED;
-pub use agent_model_control::AGENT_MODEL_CONTROL_FAILURE;
-pub(crate) use agent_model_control::AGENT_MODEL_INVALID_REQUEST;
-pub use agent_model_control::AGENT_MODEL_UNAVAILABLE;
-pub use agent_model_control::AgentModelControl;
-pub use agent_model_control::AgentModelControlError;
-pub use agent_model_control::AgentModelControlFuture;
-pub use agent_model_control::AgentModelEffective;
-pub use agent_model_control::AgentModelIdentity;
-pub use agent_model_control::AgentModelState;
-pub use agent_model_control::{AGENT_MODEL_UNKNOWN_AGENT, AgentModelSource};
 pub(crate) use bundle_control::BUNDLE_CONFLICT;
 pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
-pub(crate) use bundle_control::BUNDLE_CONTROL_UNAVAILABLE;
 pub(crate) use bundle_control::BUNDLE_IMMUTABLE;
 pub(crate) use bundle_control::BUNDLE_INVALID_REQUEST;
 pub(crate) use bundle_control::BUNDLE_NOT_FOUND;
-pub use bundle_control::BundleControl;
 pub use bundle_control::BundleControlError;
-pub use bundle_control::BundleControlFuture;
 pub use bundle_control::BundleListing;
 pub(crate) use bundle_control::BundleListingComponents;
 pub use ephemeral::EphemeralGrace;
 pub use host::HostPolicy;
 pub use mcp_control::McpControl;
 pub use origin::Origin;
-pub(crate) use provider_control::PROVIDER_CONTROL_FAILURE;
-pub(crate) use provider_control::PROVIDER_INVALID_REQUEST;
-pub use provider_control::PROVIDER_NOT_FOUND;
-pub use provider_control::ProviderChange;
-pub use provider_control::ProviderControl;
-pub use provider_control::ProviderControlFuture;
-pub use provider_control::ProviderDiscoveryReport;
-pub use provider_control::ProviderKeySource;
-pub use provider_control::ProviderProtocol;
-pub use provider_control::ProviderUpsert;
-pub use provider_control::{ProviderControlError, ProviderModelOverride, ProviderSettings};
 pub use relay_host::RelayHost;
 pub use relay_host::RelayHostConfig;
 pub use relay_host::RelaySettings;
@@ -97,7 +70,6 @@ pub use state::AppState;
 pub(crate) use state::ServerState;
 pub use streams::ShutdownReason;
 pub use streams::StreamShutdown;
-pub(crate) use support::command_catalog::BundleCommandTemplate;
 pub use support::command_catalog::commands_from_bundles;
 pub use v2::V2Grpc;
 
@@ -122,7 +94,7 @@ pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
 /// one listener use [`build`].
 pub fn router(state: AppState) -> Router {
     let handlers = state.handlers.clone();
-    let hosts = std::sync::Arc::new(state.allowed_hosts());
+    let hosts = state.hosts.clone();
     let state = state.server_state();
     v2::router()
         .with_state(state)
@@ -175,4 +147,4 @@ fn cors() -> CorsLayer {
 }
 
 /// Shared HTTP and gRPC error using the stable v2 code table.
-pub(crate) use v2::ApiError;
+pub use v2::ApiError;

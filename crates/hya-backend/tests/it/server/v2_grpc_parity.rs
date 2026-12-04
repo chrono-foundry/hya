@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,14 +13,8 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
-use hya_backend::engine::TurnBinding;
-use hya_backend::server::{
-    AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelIdentity,
-    AgentModelState, AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange,
-    ProviderControl, ProviderControlError, ProviderControlFuture, ProviderModelOverride,
-    ProviderProtocol, ProviderSettings, ProviderUpsert, V2Grpc, build, router,
-};
-use hya_native_v3_wire::domain::{FinishReason, ModelRef};
+use hya_backend::server::{AppState, V2Grpc, build, router};
+use hya_native_v3_wire::domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -458,11 +451,19 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::pty_client::PtyClient;
     use pb::session_client::SessionClient;
 
-    let state = parity_state()
-        .await
-        .with_agent_model_control(Arc::new(EmptyListControl))
-        .with_provider_control(Arc::new(EmptyListControl))
-        .with_bundle_control(Arc::new(EmptyListControl));
+    let state = parity_state().await;
+    let engine = state.engine.clone();
+    let owner = hya_store::OwnerRunId::new();
+    engine.store().claim_runtime_owner(owner).unwrap();
+    let agent_models = hya_backend::app::PersistentAgentModelControl::load(
+        engine.store().clone(),
+        owner,
+        engine.runtime_registry(),
+        engine.clone(),
+    )
+    .await
+    .unwrap();
+    let state = state.with_agent_model_control(agent_models);
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let dir = std::env::current_dir()
@@ -551,13 +552,21 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/agents",
         dp.clone()
     );
-    check!(
-        AuthClient::list_provider_auth,
-        ListProviderAuthRequest,
-        "Auth.ListProviderAuth",
-        "/v2/auth",
-        json!({})
+    // Without a provider or bundle manager both bindings report the same failure.
+    assert_err(
+        get_json(&app, "/v2/auth").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
     );
+    assert_eq!(
+        grpc_code(
+            AuthClient::new(ch.clone())
+                .list_provider_auth(pb::ListProviderAuthRequest::default())
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Auth.ListProviderAuth");
     check!(
         BundleApiClient::list_bundle_apis,
         ListBundleApisRequest,
@@ -565,13 +574,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/bundle-apis",
         sd.clone()
     );
-    check!(
-        CatalogClient::list_bundles,
-        ListBundlesRequest,
-        "Catalog.ListBundles",
-        "/v2/bundles",
-        d.clone()
+    assert_err(
+        get_json(&app, "/v2/bundles").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
     );
+    assert_eq!(
+        grpc_code(
+            CatalogClient::new(ch.clone())
+                .list_bundles(pb::ListBundlesRequest::default())
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Catalog.ListBundles");
     check!(
         CatalogClient::list_commands,
         ListCommandsRequest,
@@ -935,103 +951,4 @@ async fn one_state_runs_the_background_drivers_once() {
         wait_tcp_notice_and_quiet(&mut global, is_proj, Duration::from_millis(60)).await,
         1
     );
-}
-
-struct EmptyListControl;
-impl AgentModelControl for EmptyListControl {
-    fn available(&self) -> bool {
-        true
-    }
-    fn configuration_available(&self) -> bool {
-        false
-    }
-    fn list(
-        &self,
-        _: TurnBinding,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, Vec<AgentModelState>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn set(
-        &self,
-        _: TurnBinding,
-        _: String,
-        _: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-    fn save_configuration(
-        &self,
-        _: TurnBinding,
-        _: String,
-        _: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-    fn list_model_effort_preferences(
-        &self,
-    ) -> AgentModelControlFuture<'_, Vec<hya_store::ModelEffortPreference>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn set_model_effort_preference(
-        &self,
-        _: String,
-        _: String,
-        _: String,
-    ) -> AgentModelControlFuture<'_, ()> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-}
-impl ProviderControl for EmptyListControl {
-    fn available(&self) -> bool {
-        false
-    }
-    fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn list_protocols(&self) -> Vec<ProviderProtocol> {
-        Vec::new()
-    }
-    fn set_key(&self, _: String, _: String) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-    fn remove_key(&self, _: String) -> ProviderControlFuture<'_, (bool, ProviderChange)> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-    fn upsert_provider(&self, _: ProviderUpsert) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-    fn refresh_provider(&self, _: String) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-    fn set_model(
-        &self,
-        _: String,
-        _: String,
-        _: ProviderModelOverride,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-    fn remove_model(&self, _: String, _: String) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async { Err(ProviderControlError::unavailable()) })
-    }
-}
-impl BundleControl for EmptyListControl {
-    fn list(&self, _: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn install(&self, _: PathBuf, _: Option<PathBuf>, _: bool) -> BundleControlFuture<'_, String> {
-        panic!("unused")
-    }
-    fn uninstall(&self, _: String, _: Option<PathBuf>) -> BundleControlFuture<'_, ()> {
-        panic!("unused")
-    }
-    fn set_enabled(&self, _: String, _: bool) -> BundleControlFuture<'_, ()> {
-        panic!("unused")
-    }
 }

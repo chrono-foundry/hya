@@ -12,7 +12,6 @@ const BARE_PROVIDER: &str = "hya";
 
 use crate::core::CoreError;
 use crate::engine::TurnBinding;
-use hya_api::error::Code;
 use hya_bundle::BundleError;
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 
@@ -76,19 +75,11 @@ async fn resolve_session_model(
     explicit: Option<ModelRef>,
 ) -> Result<ModelRef, ApiError> {
     let Some(explicit) = explicit else {
-        if !st.agent_model_control.available() {
+        let Some(control) = &st.agent_model_control else {
             return Ok(st.agent.model.clone());
-        }
-
-        let states = st
-            .agent_model_control
-            .list(binding, st.agent.model.clone())
-            .await
-            .map_err(|error| {
-                let error = crate::server::AgentModelControlError::new(error.code, error.message);
-                ApiError::legacy_control(&error.code, Code::Unavailable, error.message)
-            })?;
-        let state = states
+        };
+        let state = control
+            .states(&binding, &st.agent.model)
             .into_iter()
             .find(|state| state.agent_id == agent.as_str())
             .ok_or_else(|| {
@@ -96,7 +87,7 @@ async fn resolve_session_model(
                     "Agent model control returned no state for the resolved Agent",
                 )
             })?;
-        let identity = state.effective.model;
+        let identity = state.effective.unwrap_or_default();
         let model = if identity.provider_id == BARE_PROVIDER && identity.model_id != "offline" {
             identity.model_id
         } else {

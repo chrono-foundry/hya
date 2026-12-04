@@ -50,7 +50,7 @@ fn foundation_crates_have_no_feature_splits() {
         ("hya-store", &[]),
         ("hya-bundle", &[]),
         ("hya-tool", &[]),
-        ("hya-provider", &["default", "http-client"]),
+        ("hya-provider", &[]),
     ];
     for (krate, expected) in allowed {
         let manifest = toml_file(&format!("crates/{krate}/Cargo.toml"));

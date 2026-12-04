@@ -313,7 +313,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         &app,
         Method::PUT,
         "/v2/providers/gw",
-        json!({"kind": "openai", "baseUrl": base_url, "apiKey": "sk-first"}),
+        json!({"kind": " openai ", "baseUrl": base_url, "apiKey": " sk-first "}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

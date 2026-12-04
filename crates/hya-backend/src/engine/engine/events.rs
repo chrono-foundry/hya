@@ -21,7 +21,6 @@ use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activa
 use crate::engine::store_bridge::{
     SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
 };
-use crate::engine::{EventBus, SessionActivity};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -93,7 +92,7 @@ pub(super) struct EventObserverDispatcher {
 }
 
 impl EventObserverDispatcher {
-    pub(super) fn new(bus: EventBus) -> Self {
+    pub(super) fn new() -> Self {
         let (sender, mut receiver) = mpsc::channel(OBSERVER_QUEUE_CAP);
         let runtime_id = Arc::new(OnceLock::new());
         let worker_id = Arc::clone(&runtime_id);
@@ -132,24 +131,23 @@ impl EventObserverDispatcher {
                                 if let Err(error) = callback.await {
                                     tracing::warn!(%error, "event observer callback failed");
                                 }
-                                if let Some(session) = probe {
-                                    if let Some(ServiceScope { pin, services }) = service_scope {
-                                        let services = services
-                                            .read()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .clone();
-                                        if services.iter().any(|service| service.is_session_busy(session)) {
-                                            tokio::spawn(async move {
-                                                let _pin = pin;
-                                                for service in services {
-                                                    if let Err(error) = service.wait_session_idle(session).await {
-                                                        tracing::warn!(%session, %error, "could not await scoped service work");
-                                                    }
+                                if let Some(session) = probe
+                                    && let Some(ServiceScope { pin, services }) = service_scope
+                                {
+                                    let services = services
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
+                                    if services.iter().any(|service| service.is_session_busy(session)) {
+                                        tokio::spawn(async move {
+                                            let _pin = pin;
+                                            for service in services {
+                                                if let Err(error) = service.wait_session_idle(session).await {
+                                                    tracing::warn!(%session, %error, "could not await scoped service work");
                                                 }
-                                            });
-                                        }
+                                            }
+                                        });
                                     }
-                                    bus.publish_activity(SessionActivity::ServiceProbe(session));
                                 }
                             }
                             ObserverTask::Flush(done) => {

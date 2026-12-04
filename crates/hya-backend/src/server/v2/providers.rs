@@ -1,7 +1,7 @@
 //! `/v2` provider management: upsert a provider, refresh its remote model
 //! list, write or remove config model overrides, and test a model.
 //!
-//! Mutations go through the app-owned [`crate::server::ProviderControl`], which
+//! Mutations go through the app-owned [`crate::app::ProviderManager`], which
 //! writes `config.yaml` / the auth directory / the model cache, rebuilds the
 //! provider's route and the catalog, and publishes them on the engine before
 //! returning. The handler then answers from the live catalog and emits
@@ -16,11 +16,10 @@ use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{FinishReason, ModelRef};
 use hya_provider::{ProviderError, valid_provider_id};
 
+use crate::app::ProviderManager;
+use crate::app::config::ModelEntryOverride;
+use crate::app::provider_control::ProviderChange;
 use crate::server::ServerState;
-use crate::server::provider_control::{
-    PROVIDER_CONTROL_UNAVAILABLE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
-    ProviderControlError, ProviderDiscoveryReport, ProviderModelOverride, ProviderUpsert,
-};
 
 use super::V2Error;
 
@@ -29,14 +28,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound for one probe error message.
 const PROBE_MESSAGE_LIMIT: usize = 512;
 
-/// Map a control failure onto the stable v1 error model.
-pub(crate) fn map_control_error(error: ProviderControlError) -> V2Error {
-    match error.code.as_str() {
-        PROVIDER_INVALID_REQUEST => V2Error::invalid_argument(error.message),
-        PROVIDER_NOT_FOUND => V2Error::new(hya_api::error::Code::NotFound, error.message),
-        PROVIDER_CONTROL_UNAVAILABLE => V2Error::unavailable(error.message),
-        _ => V2Error::internal(error.message),
-    }
+/// The installed provider manager.
+pub(crate) fn control(st: &ServerState) -> Result<&ProviderManager, V2Error> {
+    st.provider_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("provider control is unavailable"))
 }
 
 /// Reject an id that cannot name a provider.
@@ -60,25 +56,16 @@ fn check_model_id(model_id: &str) -> Result<String, V2Error> {
     Ok(model_id.to_owned())
 }
 
-pub(crate) fn discovery_outcome(report: &ProviderDiscoveryReport) -> pb::DiscoveryOutcome {
-    pb::DiscoveryOutcome {
-        ok: report.ok,
-        result: report.result.clone(),
-        error_message: report.error_message.clone().unwrap_or_default(),
-        model_count: u32::try_from(report.model_count).unwrap_or(u32::MAX),
-    }
-}
-
 /// Answer a mutation from the live catalog and notify catalog subscribers.
 async fn update_response(
     st: &ServerState,
     provider_id: &str,
-    change: &ProviderChange,
+    change: ProviderChange,
 ) -> pb::ProviderUpdate {
     st.notify_catalog_updated();
     pb::ProviderUpdate {
         provider: super::catalog::provider_info(st, provider_id).await,
-        discovery: change.discovery.as_ref().map(discovery_outcome),
+        discovery: change.discovery,
     }
 }
 
@@ -93,20 +80,19 @@ pub(crate) async fn upsert_provider(
             "provider id `hya` is reserved for the offline provider",
         ));
     }
-    let change = st
-        .provider_control
-        .upsert_provider(ProviderUpsert {
-            id: provider_id.clone(),
-            kind: request.kind.trim().to_owned(),
-            base_url: request.base_url.trim().to_owned(),
-            api_key: request
+    let change = control(&st)?
+        .upsert_provider(
+            &provider_id,
+            request.kind.trim(),
+            request.base_url.trim(),
+            request
                 .api_key
-                .map(|key| key.trim().to_owned())
+                .as_deref()
+                .map(str::trim)
                 .filter(|key| !key.is_empty()),
-        })
-        .await
-        .map_err(map_control_error)?;
-    Ok(Json(update_response(&st, &provider_id, &change).await))
+        )
+        .await?;
+    Ok(Json(update_response(&st, &provider_id, change).await))
 }
 
 pub(crate) async fn refresh_provider(
@@ -116,12 +102,8 @@ pub(crate) async fn refresh_provider(
 ) -> Result<Json<pb::ProviderUpdate>, V2Error> {
     let _ = body;
     check_provider_id(&provider_id)?;
-    let change = st
-        .provider_control
-        .refresh_provider(provider_id.clone())
-        .await
-        .map_err(map_control_error)?;
-    Ok(Json(update_response(&st, &provider_id, &change).await))
+    let change = control(&st)?.refresh_provider(&provider_id).await?;
+    Ok(Json(update_response(&st, &provider_id, change).await))
 }
 
 pub(crate) async fn set_provider_model(
@@ -132,7 +114,7 @@ pub(crate) async fn set_provider_model(
     check_provider_id(&provider_id)?;
     let model_id = check_model_id(&request.model_id)?;
     // Patch semantics: absent keeps, `""` / `0` clear (see
-    // `ProviderModelOverride`).
+    // `ModelEntryOverride`).
     let display_name = request.display_name.map(|name| name.trim().to_owned());
     if display_name
         .as_deref()
@@ -152,21 +134,19 @@ pub(crate) async fn set_provider_model(
             "outputLimit {output} exceeds contextLimit {context}"
         )));
     }
-    let change = st
-        .provider_control
+    let change = control(&st)?
         .set_model(
-            provider_id.clone(),
-            model_id,
-            ProviderModelOverride {
+            &provider_id,
+            &model_id,
+            &ModelEntryOverride {
                 display_name,
                 context_limit,
                 output_limit,
                 reasoning: request.reasoning,
             },
         )
-        .await
-        .map_err(map_control_error)?;
-    Ok(Json(update_response(&st, &provider_id, &change).await))
+        .await?;
+    Ok(Json(update_response(&st, &provider_id, change).await))
 }
 
 pub(crate) async fn remove_provider_model(
@@ -178,12 +158,8 @@ pub(crate) async fn remove_provider_model(
         super::query_request(&[("provider_id", provider_id.as_str())], &query)?;
     check_provider_id(&request.provider_id)?;
     let model_id = check_model_id(&request.model_id)?;
-    let change = st
-        .provider_control
-        .remove_model(provider_id.clone(), model_id)
-        .await
-        .map_err(map_control_error)?;
-    Ok(Json(update_response(&st, &provider_id, &change).await))
+    let change = control(&st)?.remove_model(&provider_id, &model_id).await?;
+    Ok(Json(update_response(&st, &provider_id, change).await))
 }
 
 fn finish_label(finish: FinishReason) -> &'static str {

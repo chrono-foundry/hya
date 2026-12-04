@@ -792,7 +792,7 @@ mod admission_tests {
             .claim_runtime_owner(engine.runtime_owner())
             .unwrap();
         let app = crate::server::AppState::new(engine.clone(), agent.clone());
-        let (st, _) = ServerState::new(app.clone());
+        let st = ServerState::clone(&app);
         let session = engine
             .create(CreateSession {
                 parent: None,

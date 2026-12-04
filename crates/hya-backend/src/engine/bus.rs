@@ -13,8 +13,6 @@ pub(crate) const DEFAULT_BUS_CAPACITY: usize = 8192;
 pub(crate) enum SessionActivity {
     /// A turn lease was acquired or released.
     Turn(SessionId, bool),
-    /// A turn boundary or extension may have started native service work.
-    ServiceProbe(SessionId),
     /// First or last push lease for a session.
     ServiceLease(SessionId, bool),
 }
@@ -69,18 +67,6 @@ impl EventBus {
 
     /// Publish to clients and, except for transient deltas, host observers.
     pub fn publish(&self, envelope: Envelope) {
-        let activity = match envelope.event {
-            Event::MessageStarted { session, .. }
-            | Event::MessageFinished { session, .. }
-            | Event::SessionTitled { session, .. }
-            | Event::Extension { session, .. } => SessionActivity::ServiceProbe(session),
-            _ => return self.publish_frame(envelope),
-        };
-        self.publish_activity(activity);
-        self.publish_frame(envelope);
-    }
-
-    fn publish_frame(&self, envelope: Envelope) {
         let live_delta = envelope.seq.0 == 0
             && matches!(
                 envelope.event,

@@ -238,7 +238,6 @@ models = ["fixture"]
     }
 
     fn oauth_available(&self) -> bool {
-        use crate::server::ProviderControl as _;
         self.providers
             .list_protocols()
             .iter()
@@ -276,8 +275,6 @@ fn assert_handshake_failure(result: &crate::engine::BundleRefresh) {
 
 #[tokio::test]
 async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
-    use crate::server::ProviderControl as _;
-
     let harness = ProviderReload::new().await;
     harness.install(catalog(), 1).await;
     harness.bind().await;

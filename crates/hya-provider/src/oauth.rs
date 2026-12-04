@@ -8,13 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-#[cfg(feature = "http-client")]
 use futures::StreamExt as _;
 use thiserror::Error;
 
 /// Maximum OAuth HTTP response body accepted from an upstream authorization
 /// server (1 MiB). Prevents an abusive upstream from exhausting memory.
-#[cfg(feature = "http-client")]
 const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// OAuth credential bundle stored in the host's `auth.json`.
@@ -155,12 +153,10 @@ pub trait OAuthHttpClient: Send + Sync {
 
 /// Host [`OAuthHttpClient`] backed by `reqwest` (30 s timeout, no redirects,
 /// bounded response body).
-#[cfg(feature = "http-client")]
 pub struct ReqwestOAuthHttpClient {
     client: reqwest::Client,
 }
 
-#[cfg(feature = "http-client")]
 impl ReqwestOAuthHttpClient {
     /// Build a new OAuth HTTP client (30 s timeout, redirects disabled).
     ///
@@ -193,7 +189,6 @@ impl ReqwestOAuthHttpClient {
     }
 }
 
-#[cfg(feature = "http-client")]
 #[async_trait]
 impl OAuthHttpClient for ReqwestOAuthHttpClient {
     async fn post_form(

@@ -1,11 +1,9 @@
 //! Offline and synced model registry metadata.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::sync::LazyLock;
 
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 pub use crate::compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField};
@@ -140,230 +138,6 @@ fn sanitize_model_name(name: Option<String>) -> Option<String> {
     Some(name)
 }
 
-// Consume values with the wrong shape so the enclosing map can continue.
-struct ObjectOrIgnored<V>(V);
-
-impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for ObjectOrIgnored<V>
-where
-    V::Value: Default,
-{
-    type Value = V::Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-        de.deserialize_any(self)
-    }
-}
-
-impl<'de, V: Visitor<'de>> Visitor<'de> for ObjectOrIgnored<V>
-where
-    V::Value: Default,
-{
-    type Value = V::Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.expecting(f)
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-        self.0.visit_map(map)
-    }
-
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Self::Value::default())
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-}
-
-struct RegistryVisitor<'a>(Option<&'a BTreeSet<&'a str>>);
-
-impl<'de> Visitor<'de> for RegistryVisitor<'_> {
-    type Value = ModelRegistry;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a model registry object")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut families = HashMap::new();
-        while let Some(id) = map.next_key::<String>()? {
-            if self
-                .0
-                .is_some_and(|families| !families.contains(id.as_str()))
-            {
-                map.next_value::<IgnoredAny>()?;
-                continue;
-            }
-            let models = map.next_value_seed(ObjectOrIgnored(FamilyVisitor))?;
-            if models.is_empty() {
-                families.remove(&id);
-            } else {
-                families.insert(id, Family::from(FamilyRows { models }));
-            }
-        }
-        Ok(ModelRegistry(families))
-    }
-}
-
-struct FamilyVisitor;
-
-impl<'de> Visitor<'de> for FamilyVisitor {
-    type Value = BTreeMap<String, RegistryModel>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a provider family object")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum Field {
-            Models,
-            #[serde(other)]
-            Other,
-        }
-
-        let mut models = BTreeMap::new();
-        while let Some(field) = map.next_key::<Field>()? {
-            match field {
-                Field::Models => models = map.next_value_seed(ObjectOrIgnored(ModelsVisitor))?,
-                Field::Other => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(models)
-    }
-}
-
-struct ModelsVisitor;
-
-impl<'de> Visitor<'de> for ModelsVisitor {
-    type Value = BTreeMap<String, RegistryModel>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map of model IDs to metadata")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut models = BTreeMap::new();
-        while let Some(id) = map.next_key::<String>()? {
-            if let Some(model) = map.next_value_seed(ObjectOrIgnored(ModelVisitor))? {
-                models.insert(id, model);
-            } else {
-                models.remove(&id);
-            }
-        }
-        Ok(models)
-    }
-}
-
-struct ModelVisitor;
-
-impl<'de> Visitor<'de> for ModelVisitor {
-    type Value = Option<RegistryModel>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("model metadata")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum Field {
-            Name,
-            Limit,
-            Cost,
-            Reasoning,
-            Modalities,
-            ToolCall,
-            PromptCaching,
-            Compat,
-            #[serde(other)]
-            Other,
-        }
-
-        let mut model = RegistryModel::default();
-        let RegistryModel {
-            name,
-            limit,
-            cost,
-            reasoning,
-            modalities,
-            tools,
-            prompt_caching,
-            compat,
-        } = &mut model;
-        let mut malformed = false;
-        while let Some(field) = map.next_key::<Field>()? {
-            // Buffer only the recognized field's span. Decode errors drop
-            // this model, while unknown fields are scanned just once.
-            malformed |= match field {
-                Field::Name => !decode_field(&mut map, name)?,
-                Field::Limit => !decode_field(&mut map, limit)?,
-                Field::Cost => {
-                    let raw = map.next_value::<&RawValue>()?.get();
-                    registry_cost(&mut serde_json::Deserializer::from_str(raw))
-                        .map(|value| *cost = value)
-                        .is_err()
-                }
-                Field::Reasoning => !decode_field(&mut map, reasoning)?,
-                Field::Modalities => !decode_field(&mut map, modalities)?,
-                Field::ToolCall => !decode_field(&mut map, tools)?,
-                Field::PromptCaching => !decode_field(&mut map, prompt_caching)?,
-                Field::Compat => !decode_field(&mut map, compat)?,
-                Field::Other => {
-                    map.next_value::<IgnoredAny>()?;
-                    false
-                }
-            };
-        }
-        if malformed {
-            return Ok(None);
-        }
-        model.compat.headers.clear();
-        model.name = sanitize_model_name(model.name);
-        Ok(Some(model))
-    }
-}
-
-fn decode_field<'de, M: MapAccess<'de>, T: Deserialize<'de>>(
-    map: &mut M,
-    field: &mut T,
-) -> Result<bool, M::Error> {
-    let raw = map.next_value::<&RawValue>()?;
-    match serde_json::from_str(raw.get()) {
-        Ok(value) => {
-            *field = value;
-            Ok(true)
-        }
-        Err(_) => Ok(false),
-    }
-}
-
 /// Decode a models.dev registry document.
 ///
 /// Transport `compat.headers` from untrusted third-party registry metadata are
@@ -395,10 +169,43 @@ fn parse_registry(
     raw: &str,
     families: Option<&BTreeSet<&str>>,
 ) -> Result<ModelRegistry, serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    let registry = de.deserialize_map(RegistryVisitor(families))?;
-    de.end()?;
-    Ok(registry)
+    #[derive(Deserialize)]
+    struct RawFamily<'a> {
+        #[serde(borrow)]
+        models: HashMap<String, &'a RawValue>,
+    }
+    // Serde would also accept a struct spelled as an array.
+    fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+        raw.get()
+            .starts_with('{')
+            .then(|| serde_json::from_str(raw.get()).ok())
+            .flatten()
+    }
+    let document: HashMap<String, &RawValue> = serde_json::from_str(raw)?;
+    let mut registry = HashMap::new();
+    for (id, family) in document {
+        if families.is_some_and(|families| !families.contains(id.as_str())) {
+            continue;
+        }
+        // A family or model of the wrong shape is skipped, not fatal.
+        let Some(family) = object::<RawFamily<'_>>(family) else {
+            continue;
+        };
+        let models: BTreeMap<_, _> = family
+            .models
+            .into_iter()
+            .filter_map(|(id, model)| {
+                let mut model = object::<RegistryModel>(model)?;
+                model.compat.headers.clear();
+                model.name = sanitize_model_name(model.name);
+                Some((id, model))
+            })
+            .collect();
+        if !models.is_empty() {
+            registry.insert(id, Family::from(FamilyRows { models }));
+        }
+    }
+    Ok(ModelRegistry(registry))
 }
 
 /// Registry bundled in the binary for offline operation.

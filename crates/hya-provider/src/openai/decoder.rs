@@ -445,10 +445,8 @@ macro_rules! wire_object {
     };
 }
 
-#[cfg(feature = "http-client")]
 wire_object!('de, ErrorFrame { error: Present<()> => present });
 
-#[cfg(feature = "http-client")]
 pub(crate) fn may_have_error_field(data: &str) -> bool {
     // Match HEAD's literal `"error"` gate before running the borrowed structural check.
     data.contains("\"error\"")

@@ -26,7 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-hya-provider = { workspace = true, default-features = false }
+hya-provider = { workspace = true }
 hya-tool.workspace = true
 libc.workspace = true
 prost-types.workspace = true

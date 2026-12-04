@@ -54,7 +54,7 @@ hya-bundle = { workspace = true }
 hya-code-mode = { workspace = true }
 hya-native-v3-wire = { workspace = true }
 hya-plugin = { workspace = true }
-hya-provider = { workspace = true, features = ["http-client"] }
+hya-provider = { workspace = true }
 hya-relay = { workspace = true }
 hya-sdk = { workspace = true }
 hya-store = { workspace = true }
