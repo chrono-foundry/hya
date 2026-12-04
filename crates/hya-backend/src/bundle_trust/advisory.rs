@@ -12,7 +12,7 @@ pub struct AdvisoryList {
     /// Publisher-provided RFC 3339 timestamp.
     pub generated_at: String,
     /// Yanked artifacts.
-    pub advisories: Vec<AdvisoryEntry>,
+    pub(crate) advisories: Vec<AdvisoryEntry>,
 }
 
 /// One yanked artifact identified by bundle ID and SHA-256.

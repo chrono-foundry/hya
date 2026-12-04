@@ -74,7 +74,7 @@ pub struct BundleListing {
     /// Why it is unreadable.
     pub error: String,
     /// What it contributes.
-    pub components: BundleListingComponents,
+    pub(crate) components: BundleListingComponents,
 }
 
 /// Bounded structured failure returned by the bundle control port.

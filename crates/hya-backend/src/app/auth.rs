@@ -29,7 +29,7 @@ pub enum AuthCredential {
 
 /// A saved OAuth registration with no bearer, refresh, or ID token.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct SignedOutAccount {
+pub struct SignedOutAccount {
     /// Type of the flow that issued the registration.
     pub oauth_type: String,
     /// Issued OAuth client id to reuse on sign-in.

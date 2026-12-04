@@ -69,7 +69,7 @@ pub(crate) enum BeforeHookOutcome {
 
 /// A single declared hook, retained across chain and turn bindings.
 #[derive(Clone)]
-pub(crate) struct HostToolHook(Arc<Registration>);
+pub struct HostToolHook(Arc<Registration>);
 
 struct Registration {
     id: u64,
@@ -84,7 +84,7 @@ struct Registration {
 
 impl HostToolHook {
     /// Register a host callback at a tool execution point.
-    pub fn new(
+    pub(crate) fn new(
         point: HookPoint,
         matcher: HookMatcher,
         mode: HookMode,

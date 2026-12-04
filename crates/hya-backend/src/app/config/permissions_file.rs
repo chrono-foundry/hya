@@ -65,7 +65,7 @@ pub struct PermissionsFile {
     pub additional_directories: Vec<PathBuf>,
     /// Named policy additions selected by user configuration.
     #[serde(default)]
-    pub presets: BTreeMap<String, PermissionPresetConfig>,
+    pub(crate) presets: BTreeMap<String, PermissionPresetConfig>,
     /// Policy and trust keyed by canonical Project root.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectPermissionsConfig>,
