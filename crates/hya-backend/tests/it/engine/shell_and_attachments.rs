@@ -1129,7 +1129,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct ReplaceArtifact {
-        host: Arc<dyn hya_tool::host_runtime::HostRuntime>,
+        engine: hya_backend::engine::SessionEngine,
         start: Arc<AtomicU64>,
         callback_ran: Arc<AtomicBool>,
     }
@@ -1152,7 +1152,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
             std::fs::remove_file(artifact).unwrap();
             std::fs::create_dir(artifact).unwrap();
             let callback_ran = self.callback_ran.clone();
-            self.host.stage_extension_event(
+            self.engine.stage_extension_event(
                 input.session,
                 input.session,
                 "test/bash",
@@ -1204,7 +1204,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
     );
     let callback_ran = Arc::new(AtomicBool::new(false));
     let hook = ReplaceArtifact {
-        host: engine.host_runtime(),
+        engine: engine.clone(),
         start: start.clone(),
         callback_ran: callback_ran.clone(),
     };

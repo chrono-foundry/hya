@@ -16,9 +16,9 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role, SessionId,
-    SessionKind, TokenUsage,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
+    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
+    SessionId, SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
@@ -1382,18 +1382,20 @@ impl HostRuntime for AppHostRuntime {
         session: SessionId,
         reason: Option<String>,
     ) -> Result<bool, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .host_runtime()
-                .cancel_turn(session, reason)
-                .await
-        })
-        .await
+        // A wire `FinishCause` name (`archived`, `leader_failed`, …) records that
+        // cause; other text records `other` and no reason `user_cancel`.
+        let cause = reason.map_or(FinishCause::UserCancel, |reason| {
+            serde_json::from_value(Value::String(reason)).unwrap_or(FinishCause::Other)
+        });
+        Ok(self.engine()?.cancel_turn(session, cause))
     }
 
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        self.on_host(async move { self.engine()?.host_runtime().turn_status(session).await })
-            .await
+        Ok(if self.engine()?.turn_active(session) {
+            TurnStatus::Running
+        } else {
+            TurnStatus::Idle
+        })
     }
 
     async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {

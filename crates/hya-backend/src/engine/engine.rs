@@ -427,7 +427,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns `InvalidInput` when the current future has no active call in `during`.
-    pub(crate) fn stage_extension_event(
+    pub fn stage_extension_event(
         &self,
         during: SessionId,
         target: SessionId,
@@ -471,11 +471,11 @@ impl SessionEngine {
         Some(move |event, on_commit| host_runtime::stage_for_call(&staged, key, event, on_commit))
     }
 
-    /// Build a lightweight [`hya_tool::host_runtime::HostRuntime`] backed by this
-    /// engine's store, bus, permission plane, and turn gate.
-    #[must_use]
-    pub fn host_runtime(&self) -> Arc<dyn hya_tool::host_runtime::HostRuntime> {
-        Arc::new(host_runtime::EngineHostRuntime {
+    /// A [`hya_tool::host_runtime::HostRuntime`] backed by this engine's store,
+    /// bus, permission plane, and turn gate.
+    #[cfg(test)]
+    pub(crate) fn host_runtime(&self) -> Arc<dyn hya_tool::host_runtime::HostRuntime> {
+        Arc::new(host_runtime::test_host::EngineHostRuntime {
             engine: self.clone(),
             adapter: StoreHostAdapter::new(self.store.clone(), self.runtime_owner),
             bus: self.bus.clone(),

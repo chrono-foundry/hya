@@ -807,8 +807,7 @@ async fn live_delta_flood_does_not_lag_host_observers() {
         PermissionRules::default(),
     )
     .await;
-    let host = engine.host_runtime();
-    let mut durable = host.subscribe().unwrap();
+    let mut durable = engine.bus().subscribe();
     let mut client = engine.bus().subscribe_stream();
     let session = SessionId::new();
     let message = MessageId::new();
@@ -1532,10 +1531,18 @@ async fn slow_event_observer_does_not_block_append_events() {
     let session = support::create_root_session(&engine, "hya-main", "fake", Path::new(".")).await;
 
     // First append triggers the blocking observer; it must still return promptly.
-    let store = engine.host_runtime();
     tokio::time::timeout(
         Duration::from_secs(2),
-        store.append_extension_event(session, "acme/slow", "first", json!({}), None),
+        engine.emit_for_actor(
+            None,
+            session,
+            Event::Extension {
+                session,
+                bundle: "acme/slow".into(),
+                kind: "first".into(),
+                payload: json!({}),
+            },
+        ),
     )
     .await
     .expect("first append must not wait on slow observer")
@@ -1550,7 +1557,16 @@ async fn slow_event_observer_does_not_block_append_events() {
     // Second append while observer is blocked MUST still complete immediately.
     tokio::time::timeout(
         Duration::from_secs(2),
-        store.append_extension_event(session, "acme/slow", "second", json!({}), None),
+        engine.emit_for_actor(
+            None,
+            session,
+            Event::Extension {
+                session,
+                bundle: "acme/slow".into(),
+                kind: "second".into(),
+                payload: json!({}),
+            },
+        ),
     )
     .await
     .expect("second append must not block behind stuck observer")
