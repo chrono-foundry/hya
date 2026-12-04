@@ -523,13 +523,11 @@ return "finished";"#).await;
 
 #[tokio::test]
 async fn invalid_helper_input_rejects_inside_script_and_is_recorded() {
-    let mut fixture = Fixture::new(true);
-    contains(&failure(fixture.script("try { await agents.run(null as any); } catch (error) { return error.message; }").await), "made no call");
-    fixture.new_call();
+    let fixture = Fixture::new(true);
     contains(
         &output(
             fixture
-                .script("try { await agents.run(null); } catch (error) { return error.message; }")
+                .script("try { await agents.run(null as any); } catch (error) { return (error as Error).message; }")
                 .await,
         ),
         "agents.run requires an argument object",
@@ -1176,7 +1174,7 @@ fn checks_unknown_tools_argument_names_required_arguments_and_agent_gating() {
     assert_eq!(
         messages(r#"await tools.read_file({ path: "x" });"#),
         [
-            "1:12 tools.read_file does not exist; nearest callable tools: tools.read, tools.bash, tools.ext__check_file",
+            "1:12 tools.read_file does not exist; nearest callable tools: tools.read, tools.ext__check_file, tools.bash",
         ]
     );
     assert_eq!(
@@ -1714,4 +1712,222 @@ fn all_seven_host_tools_declare_effects() {
             assert_eq!(effects.exclusivity, Exclusivity::Exclusive, "{name}");
         }
     }
+}
+
+fn javascript(script: &str) -> String {
+    match check::check(script, check_schemas, true) {
+        Ok(checked) => checked.javascript,
+        Err(diagnostics) => panic!("{diagnostics:?}"),
+    }
+}
+
+#[test]
+fn typescript_is_erased_in_place() {
+    let script = r#"interface Hit { path: string; line?: number }
+type Hits = Hit[];
+declare const later: number;
+function first<T>(items: T[], fallback?: T): T | undefined { return items[0] ?? fallback; }
+function pick(this: void, a: string): string;
+function pick(this: void, a: string) { return a; }
+class Box<T> implements Iterable<T> {
+  items!: T[];
+  label?: string;
+  declare tag: string;
+  [key: string]: unknown;
+  *[Symbol.iterator](): Iterator<T> { yield* this.items; }
+}
+const hits = [{ path: "a" }] as Hits satisfies Hit[];
+const n = <number>(hits.length!);
+let total!: number;
+try { total = first<number>([n])!; } catch (error: unknown) {}
+return (x?: string): x is string => x !== undefined;"#;
+    let js = javascript(script);
+    assert_eq!(js.len(), script.len());
+    assert_eq!(js.lines().count(), script.lines().count());
+    for (ts, js) in script.lines().zip(js.lines()) {
+        assert_eq!(ts.len(), js.len(), "{ts}\n{js}");
+    }
+    let lines = js.lines().map(str::trim_end).collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        [
+            ";",
+            ";",
+            ";",
+            "function first   (items     , fallback    )                { return items[0] ?? fallback; }",
+            ";",
+            "function pick(            a        ) { return a; }",
+            "class Box                           {",
+            "  items      ;",
+            "  label         ;",
+            "  ;",
+            "  ;",
+            "  *[Symbol.iterator]()              { yield* this.items; }",
+            "}",
+            "const hits = [{ path: \"a\" }]                        ;",
+            "const n =         (hits.length );",
+            "let total         ;",
+            "try { total = first        ([n]) ; } catch (error         ) {}",
+            "return (x         )              => x !== undefined;",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn typescript_scripts_run_with_exact_call_lines() {
+    let fixture = Fixture::new(false);
+    let report = output(
+        fixture
+            .script(
+                "type Echo = { value: string };\nconst input: Echo = { value: \"ts\" };\n\nconst result = await tools.echo(input) as Echo;\nreturn result.value;",
+            )
+            .await,
+    );
+    contains(&report, "#1 L4 tools.echo");
+    contains(&report, "ts");
+}
+
+#[test]
+fn typescript_with_runtime_meaning_is_refused_with_its_position() {
+    assert_eq!(
+        diagnostics("const a = 1;\nenum Color { Red }", true)
+            .iter()
+            .map(|d| (d.line, d.column))
+            .collect::<Vec<_>>(),
+        [(2, Some(0))]
+    );
+    for (script, expected) in [
+        ("enum Color { Red }", "`enum` creates a runtime object"),
+        (
+            "namespace N { export const a = 1; }",
+            "namespace declaration",
+        ),
+        ("class A { private x = 1 }", "TypeScript class modifiers"),
+        (
+            "class A { constructor(readonly x: number) {} }",
+            "TypeScript class modifiers",
+        ),
+        ("abstract class A {}", "TypeScript class modifiers"),
+        ("class A { @dec m() {} }", "decorators are not supported"),
+        ("import fs from \"node:fs\";", "`import` is not available"),
+    ] {
+        let found = diagnostics(script, true);
+        assert!(
+            found.iter().any(|d| d.message.contains(expected)),
+            "{script}: {found:?}"
+        );
+    }
+}
+
+fn described(name: &str, description: &str, properties: Value) -> ToolSchema {
+    ToolSchema {
+        name: ToolName::new(name),
+        description: description.into(),
+        input_schema: json!({"type": "object", "properties": properties}),
+        output_schema: None,
+    }
+}
+
+fn search_schemas() -> Vec<ToolSchema> {
+    vec![
+        described(
+            "read",
+            "Read a text file or image.",
+            json!({"path": {"type": "string"}}),
+        ),
+        described(
+            "bash",
+            "Run a shell command.",
+            json!({"command": {"type": "string", "description": "Shell command line"}}),
+        ),
+        described(
+            "mcp__github__search_code",
+            "Search code across GitHub repositories.\n\nLong details.",
+            json!({"q": {"type": "string"}}),
+        ),
+        described(
+            "mcp__github__get_issue",
+            "Get one issue.",
+            json!({"issue_number": {"type": "integer"}}),
+        ),
+        described(
+            "mcp__dev-radius__search",
+            "Search radius records.",
+            json!({"query": {"type": "string"}}),
+        ),
+    ]
+}
+
+fn ranked(query: &str, limit: usize, namespace: Option<&str>) -> Vec<String> {
+    let schemas = search_schemas();
+    search::Index::new(&schemas)
+        .search(query, limit, namespace)
+        .into_iter()
+        .map(|at| schemas[at].name.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn search_ranks_by_relevance_with_exact_names_first() {
+    assert_eq!(
+        ranked("search code on github", 3, None)[0],
+        "mcp__github__search_code"
+    );
+    assert_eq!(ranked("shell command", 8, None), ["bash"]);
+    assert_eq!(ranked("issueNumber", 8, None), ["mcp__github__get_issue"]);
+    // An exact name wins over stronger text matches, in every spelling.
+    for name in [
+        "get_issue",
+        "mcp__github__get_issue",
+        "MCP__GITHUB__GET-ISSUE",
+    ] {
+        assert_eq!(
+            ranked(&format!("search code {name}"), 1, None),
+            ["mcp__github__get_issue"]
+        );
+    }
+    assert_eq!(
+        ranked("search", 8, Some("github")),
+        ["mcp__github__search_code"]
+    );
+    assert_eq!(
+        ranked("search", 8, Some("mcp__dev-radius")),
+        ["mcp__dev-radius__search"]
+    );
+    assert_eq!(
+        ranked("search", 8, Some("dev_radius")),
+        ["mcp__dev-radius__search"]
+    );
+    assert!(ranked("unrelated words", 8, None).is_empty());
+}
+
+#[tokio::test]
+async fn scripts_search_and_describe_tools() {
+    let fixture = Fixture::with_host(
+        false,
+        Host {
+            schemas: search_schemas(),
+            ..Host::default()
+        },
+    );
+    let report = output(
+        fixture
+            .script(
+                r#"const hits = searchTools("search github code", { limit: 2 });
+const tool = describeTool(hits[0].name);
+let invalid: string;
+try { searchTools("x", { limit: 0 }); } catch (error) { invalid = (error as Error).message; }
+return { hits, declaration: tool?.declaration, invalid };"#,
+            )
+            .await,
+    );
+    contains(
+        &report,
+        r#""hits":[{"name":"mcp__github__search_code","description":"Search code across GitHub repositories."},"#,
+    );
+    contains(
+        &report,
+        r#""declaration":"mcp__github__search_code(args: {\n  q?: string;\n}): Promise<any>;""#,
+    );
+    contains(&report, "searchTools limit must be a positive integer");
 }

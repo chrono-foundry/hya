@@ -53,7 +53,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-plugin-claude`** | Claude Code plugin importer (`--claude`) and runtime hook adapter (`adapter/`). |
 | **`hya-core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle. |
 | **`hya-engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Depends on no bundle crate; the `resource_view.deny` rule reads the known-bundle set `hya-app` hands it. |
-| **`hya-code-mode`** | Native `code-mode__run` tool, with an `oxc_parser` AST checker and an in-process QuickJS-NG sandbox via `rquickjs`. |
+| **`hya-code-mode`** | Native `code-mode__run` tool, with an `oxc_parser` AST checker that erases TypeScript in place, BM25 `searchTools()`, and an in-process QuickJS-NG sandbox via `rquickjs`. |
 | **`hya-app`** | Runtime composition: Config v3 (`config.toml`, `models.toml`, profiles, and per-bundle TOML), OAuth/provider loading, core `code_mode` adapter (`crates/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and `HyaRuntime` shutdown orchestration. |
 | **`hya-server`** | Single-port `/v2` Axum HTTP/SSE/WS router + `V2Grpc` (`BundleApi` mounting native + JS handlers), Host allowlist guard, ephemeral session reaper, and `relay_host` connector. |
 | **`hya-sdk`** | Typed Rust `/v2` HTTP + SSE client (`Sdk`, `Client`) and `SessionMirror` transcript + `extensions` reducer. |

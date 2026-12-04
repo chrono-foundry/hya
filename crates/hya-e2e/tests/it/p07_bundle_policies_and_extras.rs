@@ -494,7 +494,7 @@ async fn code_mode_only_with_tools_and_default() {
     let (names, desc) = offered(&reqs[before]);
     assert_eq!(names, [TOOL, "rewrite", "todo"]);
     let desc = desc.unwrap();
-    assert!(desc.contains("\n\n### read\n") && desc.contains("\n\n### bash\n"));
+    assert!(desc.contains("\n  read(args: {") && desc.contains("\n  bash(args: {"));
     let f1 = fake_requests_from(&reqs, before + 1);
     assert!(
         f1.contains("Script completed")
@@ -532,7 +532,7 @@ async fn code_mode_only_with_tools_and_default() {
     for name in [TOOL, "read", "bash", "edit"] {
         assert!(names.iter().any(|n| n == name), "missing {name}");
     }
-    assert!(!desc.unwrap().contains("### read"));
+    assert!(!desc.unwrap().contains("read(args:"));
     let f2 = fake_requests_from(&reqs, before + 1);
     assert!(
         f2.contains("#1 L1 tools.read")

@@ -365,8 +365,8 @@ transport = "sse"
 
 ### `tools.code` and `tools.code.judge`
 
-Code Mode runs JavaScript inside Hya so an agent can combine multiple tool
-calls and return a single result. The
+Code Mode runs TypeScript scripts inside Hya so an agent can combine multiple
+tool calls and return a single result. The
 [Code Mode guide](../guide/skills-commands-and-mcp.md#4-optional-code-mode-toolscodemode)
 includes a worked tool call.
 

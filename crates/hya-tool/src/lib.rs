@@ -23,6 +23,8 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
+/// TypeScript declarations of tools for Code Mode scripts.
+pub mod declaration;
 /// Host-only per-invocation scheduling metadata.
 pub mod effects;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for

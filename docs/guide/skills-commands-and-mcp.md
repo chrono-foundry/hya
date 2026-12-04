@@ -98,10 +98,14 @@ Type **`/mcp`** in the TUI to see every configured server:
 
 **Code Mode** lets an agent call several Hya tools in parallel, filter their
 outputs, and return a summary in a single round. `hya-app` exposes the native
-`crates/hya-code-mode` runtime through `code-mode__run`. It runs async
-JavaScript in-process in a QuickJS-NG sandbox via `rquickjs`. Before execution,
-an AST checker built on `oxc_parser` checks syntax, tool names, required
-arguments, and available globals. Code Mode requires no Bun runtime.
+`crates/hya-code-mode` runtime through `code-mode__run`. Scripts are
+TypeScript, run in-process in a QuickJS-NG sandbox via `rquickjs`. Before
+execution, an AST checker built on `oxc_parser` checks syntax, tool names,
+required arguments, and available globals, then erases the type syntax in
+place: types are not checked, and line and column numbers in diagnostics and
+traces match the script. `enum`, `namespace`, decorators, and class modifiers
+such as `private` or parameter properties change the emitted code and are
+refused. Code Mode requires no Bun runtime.
 
 ### Usage & Configuration
 
@@ -114,7 +118,7 @@ mode = "with_tools"   # normal | with_tools | only
 
 - `normal` *(default)*: `code-mode__run` is not loaded.
 - `with_tools`: offers `code-mode__run` alongside the agent's usual tools.
-- `only`: offers `code-mode__run` as the exclusive tool (with all other tools callable inside scripts via `tools.*`; direct model calls to hidden tools are refused).
+- `only`: offers `code-mode__run` as the exclusive tool (with all other tools callable inside scripts via `tools.*`; direct model calls to hidden tools are refused). Its description declares the hidden tools as TypeScript methods of `tools`, up to about 3000 tokens; tools past that are named, and `describeTool(name)` declares them.
 
 The host treats the outer `code-mode__run` call as exclusive. A script can
 dispatch tools from the agent's resource view, use the optional judge, and
@@ -144,7 +148,16 @@ Globals exposed inside the sandbox:
 - `args`: call arguments object (or `{}`).
 - `await tools.<name>(input)`: invokes any tool in the caller's view (non-identifier characters become `_`).
 - `ALL_TOOLS` lists callable tools as `{name, description}` objects.
-  `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.
+- `searchTools(query, {limit?, namespace?})` returns the tools that fit a task
+  as `{name, description}` objects, with the first paragraph of each
+  description. Tools named exactly in `query` (full name, or the part after an
+  MCP server prefix when it has several words, such as `get_issue`) come first;
+  the rest are ranked by BM25 over each tool's name, description, and argument
+  names and descriptions. `limit` defaults to 8; `namespace` keeps one MCP
+  server's tools and accepts `mcp__github` or `github`.
+- `describeTool(name)` returns `{name, description, declaration}` or
+  `undefined`; `declaration` is the TypeScript signature of the call, rendered
+  from the tool's JSON Schema.
 - `await agent(input)` and `await agents.run(input)` are available when a tool
   with `ToolPermission::Task` is registered. Pass
   `{agent, prompt, description?, result?, model?, effort?, timeout_secs?}`.
@@ -173,6 +186,14 @@ Example (`code-mode__run` input):
 {
   "script": "const [a, b] = await Promise.all([tools.read({ path: 'Cargo.toml' }), tools.grep({ pattern: 'hya-core' })]); return { hasCore: b.output.length > 0, bytes: a.output.length };"
 }
+```
+
+A script can find a tool it was not told about and read its declaration
+before calling it in a later run:
+
+```ts
+const [hit] = searchTools("open pull requests", { namespace: "github" });
+return describeTool(hit.name)?.declaration;
 ```
 
 Want to write your own Skills, Commands, or full Bundles? See **[Extending Hya](../extend/overview.md)**.

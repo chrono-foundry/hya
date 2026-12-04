@@ -2,8 +2,10 @@
 
 mod agent;
 mod check;
+mod erase;
 mod input;
 mod judge;
+mod search;
 mod store;
 mod trace;
 mod vm;
@@ -16,7 +18,6 @@ use async_trait::async_trait;
 use hya_proto::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError};
 use input::{Input, Options};
-use oxc_syntax::identifier::{is_identifier_part, is_identifier_start};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use trace::{Report, RunLog};
@@ -167,9 +168,15 @@ impl CodeModeTool {
     ) -> (Option<String>, RunLog) {
         let deadline = vm::Deadline::new(cancel.clone(), options.timeout_ms);
         match check::check(script, || ctx.nested.list(), self.config.agent_run) {
-            Ok(schemas) => {
-                let (result, log) =
-                    vm::execute(script, args, &schemas, self, &ctx.nested, deadline);
+            Ok(checked) => {
+                let (result, log) = vm::execute(
+                    &checked.javascript,
+                    args,
+                    &checked.schemas,
+                    self,
+                    &ctx.nested,
+                    deadline,
+                );
                 (result.err(), log)
             }
             Err(diagnostics) => (Some(check::render(script, &diagnostics)), RunLog::default()),
@@ -236,26 +243,12 @@ fn trace_path(directory: &Path, ctx: &ToolCtx) -> PathBuf {
         .join(format!("{}.jsonl", trace::component(&call)))
 }
 
-fn tool_identifier(name: &str) -> String {
-    name.chars()
-        .enumerate()
-        .map(|(index, ch)| {
-            let valid = if index == 0 {
-                is_identifier_start(ch)
-            } else {
-                is_identifier_part(ch)
-            };
-            if valid { ch } else { '_' }
-        })
-        .collect()
-}
-
 fn description(agent_run: bool) -> String {
-    let mut description = String::from("Run a JavaScript program that calls your other tools");
+    let mut description = String::from("Run a TypeScript program that calls your other tools");
     if agent_run {
         description.push_str(" and can run child agents");
     }
-    description.push_str(". Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it.\n\n`script` is the body of an async function: top-level `await` and `return` work. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{title, output, metadata}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{name, description}]` for every tool the program can call. `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.\n");
+    description.push_str(". Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it.\n\n`script` is TypeScript, the body of an async function: top-level `await` and `return` work. Types are erased before it runs and are not checked; `enum`, `namespace`, decorators, and class modifiers such as `private` are refused. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{title, output, metadata}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{name, description}]` for every tool the program can call. `searchTools(query, {limit?, namespace?})` returns the tools that fit a task as `[{name, description}]` with each description's first paragraph: tools named exactly in `query` first, then by relevance, 8 unless `limit` says otherwise; `namespace` keeps one MCP server's tools (`mcp__github` or `github`). `describeTool(name)` returns `{name, description, declaration}`, where `declaration` types the call as TypeScript, or `undefined`.\n");
     if agent_run {
         description.push_str("- `await agent({agent, prompt, description?, result?, model?, effort?, timeout_secs?})` (or `agents.run(...)`) starts one child agent you may run and waits for its report; it resolves to `{handle, session, status, report, result}`. `result` maps field names to descriptions: the child must end its report with a `RESULT: {...}` line holding those fields, which comes back parsed as `result` (or `null`). A child gets 600 seconds unless you pass `timeout_secs` (at most 1800). Start several with `Promise.all`.\n");
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use hya_proto::ToolSchema;
-use hya_tool::{NestedToolPlane, ToolError};
+use hya_tool::{NestedToolPlane, ToolError, declaration::identifier as tool_identifier};
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Error, FromJs, Function, Promise, Runtime,
     Value as JsValue, context::EvalOptions,
@@ -17,7 +17,7 @@ use tokio::{sync::mpsc, task::LocalSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CodeModeTool, agent, check, judge, tool_identifier,
+    CodeModeTool, agent, check, judge,
     trace::{Entry, Kind, RunLog},
 };
 
@@ -172,9 +172,20 @@ impl Vm<'_> {
         schemas: &[ToolSchema],
         requests: mpsc::UnboundedSender<Request>,
     ) -> Result<Function<'js>, String> {
-        let catalog = schemas.iter().map(|schema| json!({
-            "name": schema.name, "description": schema.description, "input_schema": schema.input_schema,
-        })).collect::<Vec<_>>();
+        let catalog = schemas
+            .iter()
+            .map(|schema| {
+                json!({
+                    "name": schema.name, "description": schema.description,
+                    "declaration": hya_tool::declaration::signature(schema),
+                })
+            })
+            .collect::<Vec<_>>();
+        let index = crate::search::Index::new(schemas);
+        let hits = schemas
+            .iter()
+            .map(|schema| json!({"name": schema.name, "description": crate::search::summary(&schema.description)}))
+            .collect::<Vec<_>>();
         let mut identifiers = HashSet::new();
         let names = schemas
             .iter()
@@ -221,10 +232,18 @@ impl Vm<'_> {
                     log.items.push(value);
                 }
             })?;
+            let search = Function::new(
+                ctx.clone(),
+                move |query: String, limit: usize, namespace: Option<String>| {
+                    let found = index.search(&query, limit, namespace.as_deref());
+                    json!(found.into_iter().map(|at| &hits[at]).collect::<Vec<_>>()).to_string()
+                },
+            )?;
             let setup: Function = ctx.eval(include_str!("bridge.js"))?;
             setup.call((
                 enqueue,
                 emit,
+                search,
                 ctx.json_parse(args.to_string())?,
                 ctx.json_parse(json!(catalog).to_string())?,
                 names,

@@ -178,18 +178,33 @@ pub(super) fn hidden_behind<'a>(
         .filter(|_| !offered.iter().any(|schema| schema.name.as_str() == name))
 }
 
+/// Characters of declarations the exclusive tool's description lists (about
+/// 3000 tokens); tools past it are named only, for `describeTool()`.
+const DECLARATION_BUDGET: usize = 12_000;
+
 /// What the exclusive tool's description says about the tools the model is
 /// not offered: they are its only way to learn their names and arguments.
 fn hidden_tools_section(hidden: &[hya_proto::ToolSchema]) -> String {
-    let mut section = String::from(
-        "\n\nYou are offered no other tool. These tools exist only inside this one; each is listed with its description and the JSON Schema of its arguments.",
-    );
+    let mut declared = String::new();
+    let mut undeclared = Vec::new();
     for schema in hidden {
+        let declaration = hya_tool::declaration::declaration(schema);
+        if undeclared.is_empty() && declared.len() + declaration.len() <= DECLARATION_BUDGET {
+            for line in declaration.lines() {
+                declared.push_str("\n  ");
+                declared.push_str(line);
+            }
+        } else {
+            undeclared.push(schema.name.as_str());
+        }
+    }
+    let mut section = format!(
+        "\n\nYou are offered no other tool. These tools exist only inside this one, as methods of the `tools` object a script calls:\n\n```ts\ndeclare const tools: {{{declared}\n}};\n```"
+    );
+    if !undeclared.is_empty() {
         section.push_str(&format!(
-            "\n\n### {}\n{}\nArguments: {}",
-            schema.name.as_str(),
-            schema.description.trim_end(),
-            schema.input_schema
+            "\n\nAlso callable, declared by `describeTool(name)`: {}.",
+            undeclared.join(", ")
         ));
     }
     section
@@ -431,10 +446,12 @@ mod tests {
                 .ok_or("bash")?;
             let read = resources.resolve_tool("read").ok_or("read")?.tool.schema();
             assert!(
-                bash.description.contains("\n\n### read\n")
-                    && bash.description.contains(&read.input_schema.to_string())
-                    && !bash.description.contains("### bash")
-                    && !bash.description.contains("### report")
+                bash.description.contains("\n  read(args: {")
+                    && bash
+                        .description
+                        .contains(&hya_tool::declaration::signature(&read).replace('\n', "\n  "))
+                    && !bash.description.contains("  bash(args:")
+                    && !bash.description.contains("  report(args:")
             );
         }
         assert_eq!(
@@ -515,7 +532,7 @@ mod tests {
                 for name in human {
                     assert_eq!(offered.iter().any(|t| t.name.as_str() == name), interactive);
                     assert_eq!(
-                        bash.description.contains(&format!("### {name}\n")),
+                        bash.description.contains(&format!("\n  {name}(args:")),
                         interactive
                     );
                     assert!(view.resolve_tool(name).is_some());
@@ -523,6 +540,26 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn hidden_tools_past_the_budget_are_named_only() {
+        let tool = |name: &str, size: usize| hya_proto::ToolSchema {
+            name: hya_proto::ToolName::new(name),
+            description: "x".repeat(size),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+        };
+        let section = hidden_tools_section(&[
+            tool("first", 100),
+            tool("large", DECLARATION_BUDGET),
+            tool("small", 10),
+        ]);
+        assert!(section.contains("\n  first(args: Record<string, any>): Promise<any>;"));
+        assert!(!section.contains("small(args:"));
+        assert!(
+            section.ends_with("Also callable, declared by `describeTool(name)`: large, small.")
+        );
     }
 
     #[test]

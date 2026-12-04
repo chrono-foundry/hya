@@ -18,7 +18,7 @@ The standard tools live in `hya-core`. Hya registers the native runtime in `crat
 | `todo` | Allow | Replace/update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Permanently kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps in the current turn behind a clean marker while preserving user messages and todos. Permanently kernel-exclusive; cannot be overridden. |
 | `skill` | Allow (`read_only`) | Load the full body of a discovered or bundled `SKILL.md` by name. |
-| `code-mode__run` | Ask *(opt-in via `tools.code.mode`)* | Run a traced JavaScript async program calling `tools.*`. The script can use `agent()` or `agents.run` when a tool with `ToolPermission::Task` is registered. |
+| `code-mode__run` | Ask *(opt-in via `tools.code.mode`)* | Run a traced TypeScript async program calling `tools.*`, with `searchTools()` and `describeTool()` to find and declare tools. The script can use `agent()` or `agents.run` when a tool with `ToolPermission::Task` is registered. |
 
 ### Paged `read` and bounded `grep`
 
