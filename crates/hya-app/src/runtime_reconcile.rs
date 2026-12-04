@@ -9,7 +9,6 @@ use hya_engine::{
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginSpec;
 use hya_proto::ConfigGeneration;
-use hya_tool::{Tool, ToolPermission};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -93,19 +92,11 @@ pub(crate) struct ReconcileOutcome {
     pub(crate) published_generation: Option<ConfigGeneration>,
 }
 
-pub(crate) struct PreparedExport {
-    declared_id: String,
-    aliases: Vec<String>,
-    tool: Arc<dyn Tool>,
-    permission: ToolPermission,
-    effects: Option<hya_tool::effects::EffectSelector>,
-}
-
 pub(crate) struct PreparedSource {
     id: SourceId,
     declaration_digest: [u8; 32],
     owner: Arc<dyn RuntimeSourceOwner>,
-    exports: Vec<PreparedExport>,
+    exports: Vec<RuntimeSourceExport>,
     skills: Vec<RuntimeSourceSkill>,
     resources: BTreeMap<String, Value>,
     schemas: Vec<SourceSchema>,
@@ -183,39 +174,13 @@ impl DesiredRecord {
     }
 }
 
-impl PreparedExport {
-    #[must_use]
-    pub(crate) fn tool(
-        declared_id: impl Into<String>,
-        aliases: Vec<String>,
-        tool: Arc<dyn Tool>,
-        permission: ToolPermission,
-    ) -> Self {
-        Self {
-            declared_id: declared_id.into(),
-            aliases,
-            tool,
-            permission,
-            effects: None,
-        }
-    }
-
-    pub(crate) fn with_effect_selector(
-        mut self,
-        effects: Option<hya_tool::effects::EffectSelector>,
-    ) -> Self {
-        self.effects = effects;
-        self
-    }
-}
-
 impl PreparedSource {
     #[must_use]
     pub(crate) fn new(
         id: SourceId,
         declaration_digest: [u8; 32],
         owner: Arc<dyn RuntimeSourceOwner>,
-        exports: Vec<PreparedExport>,
+        exports: Vec<RuntimeSourceExport>,
     ) -> Self {
         Self {
             id,
@@ -244,22 +209,7 @@ impl PreparedSource {
 
     /// Consume this validated candidate into the immutable runtime source shape.
     pub(crate) fn into_runtime_source(self) -> RuntimeSource {
-        let exports = self
-            .exports
-            .into_iter()
-            .map(|export| {
-                let canonical_name = export.tool.name().to_string();
-                RuntimeSourceExport::tool(
-                    export.declared_id,
-                    canonical_name,
-                    export.aliases,
-                    export.tool,
-                    export.permission,
-                )
-                .with_effect_selector(export.effects)
-            })
-            .collect();
-        let source = RuntimeSource::new(self.id, self.declaration_digest, self.owner, exports)
+        let source = RuntimeSource::new(self.id, self.declaration_digest, self.owner, self.exports)
             .with_skills(self.skills)
             .with_resources(self.resources)
             .with_schemas(self.schemas);
@@ -807,8 +757,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        DesiredSource, ObservedState, PreparedExport, PreparedFailure, PreparedResult,
-        PreparedSource, ReconcileError, RuntimeReconciler, SourceId,
+        DesiredSource, ObservedState, PreparedFailure, PreparedResult, PreparedSource,
+        ReconcileError, RuntimeReconciler, RuntimeSourceExport, SourceId,
     };
 
     struct MarkerTool(&'static str);
@@ -894,7 +844,8 @@ mod tests {
             source,
             declaration_digest,
             Arc::new(CloseCounter(closes)),
-            vec![PreparedExport::tool(
+            vec![RuntimeSourceExport::tool(
+                tool_name,
                 tool_name,
                 Vec::new(),
                 Arc::new(MarkerTool(tool_name)),

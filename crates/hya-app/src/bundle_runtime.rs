@@ -612,6 +612,16 @@ pub(crate) async fn prepare_source(
             if config.enabled == Some(false) {
                 continue;
             }
+            // A bundle curates its agents' tools with `advertise` instead.
+            if config.description.is_some()
+                || config.exposure.is_some()
+                || config.tool_exposure.is_some()
+            {
+                return Err(invalid(
+                    "decode bundle MCP",
+                    "`description`, `exposure`, and `tool_exposure` belong to `[mcp.<server>]` in the user's config",
+                ));
+            }
             config.command = argv(&config.command, &root.0, bundle_config);
             // Host defaults sit under the declared map (declared keys win);
             // `hya_mcp::prepare_bundle` adds inherited `PATH` below both and

@@ -1244,9 +1244,10 @@ async fn build_session_engine_with_mcp_defer(
         // candidates instead of failing the whole turn.
         .with_model_fallbacks(category_model_fallbacks(&categories))
         .with_token_accounting(TokenAccounting::new(token_accounting))
-        .with_exclusive_tool(
-            (!options.pure && code_mode == config::CodeMode::Only)
+        .with_code_tool(
+            (!options.pure && code_mode != config::CodeMode::Normal)
                 .then(|| config::CodeMode::TOOL.to_string()),
+            code_mode == config::CodeMode::Only,
         )
         .with_interaction(interaction);
 

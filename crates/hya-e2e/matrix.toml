@@ -538,3 +538,9 @@ path = "crates/hya-e2e/tests/it/p01_core_session.rs"
 [[retired]]
 id = "T2.63"
 reason = "Scenario covers behavior owned by a bundle in chrono-foundry/hya-bundles after ADR-0042."
+
+[[scenario]]
+id = "T2.64"
+title = "MCP exposure tiers: code tools sit behind code-mode__run (listed by namespace, refused directly, describeNamespace) in with_tools and only, are offered directly in normal, and hidden tools are never registered"
+track = "P"
+path = "crates/hya-e2e/tests/it/p08_code_mode_mcp_exposure.rs"

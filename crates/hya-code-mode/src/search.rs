@@ -51,11 +51,9 @@ impl Index {
     pub(crate) fn search(&self, query: &str, limit: usize, namespace: Option<&str>) -> Vec<usize> {
         let namespace = namespace.map(normalize);
         let candidates = |index: &usize| {
-            namespace.as_ref().is_none_or(|wanted| {
-                self.docs[*index].namespace.as_ref().is_some_and(|ns| {
-                    ns == wanted || ns.strip_prefix("mcp__") == Some(wanted.as_str())
-                })
-            })
+            namespace
+                .as_ref()
+                .is_none_or(|wanted| self.docs[*index].in_namespace(wanted))
         };
         let mut ranked = Vec::new();
         for word in query
@@ -81,6 +79,14 @@ impl Index {
         ranked.extend(scored.into_iter().map(|(index, _)| index));
         ranked.truncate(limit);
         ranked
+    }
+
+    /// Indexes of the tools of `namespace` (`mcp__github` or `github`), in order.
+    pub(crate) fn members(&self, namespace: &str) -> Vec<usize> {
+        let wanted = normalize(namespace);
+        (0..self.docs.len())
+            .filter(|index| self.docs[*index].in_namespace(&wanted))
+            .collect()
     }
 
     fn score(&self, doc: &Doc, terms: &[String]) -> f64 {
@@ -122,6 +128,14 @@ impl Doc {
                 .rsplit_once(NAMESPACE_SEPARATOR)
                 .map(|(namespace, _)| normalize(namespace)),
         }
+    }
+}
+
+impl Doc {
+    fn in_namespace(&self, wanted: &str) -> bool {
+        self.namespace
+            .as_ref()
+            .is_some_and(|ns| ns == wanted || ns.strip_prefix("mcp__") == Some(wanted))
     }
 }
 

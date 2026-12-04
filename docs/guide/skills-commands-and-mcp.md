@@ -75,6 +75,23 @@ url = "https://mcp.example.com/mcp"
 
 Every tool from an MCP server appears to Hya as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and goes through Hya's normal permission checks.
 
+With [Code Mode](#4-optional-code-mode-toolscodemode) on, MCP tools are called
+from scripts instead of being offered to the model one by one, which keeps a
+large server from filling every request with its tool definitions. The Code
+Mode description names each server, with the summary you give it:
+
+```toml
+[mcp.github]
+command = ["npx", "-y", "@modelcontextprotocol/server-github"]
+description = "GitHub repositories, issues, and pull requests"
+exposure = "code"                                     # code (default) | direct | hidden
+tool_exposure = { search_code = "direct", "delete_*" = "hidden" }
+```
+
+`direct` offers a tool to the model as well, and `hidden` drops it. Without
+Code Mode, `code` tools are offered as usual. See
+[`mcp.<server>`](../reference/configuration.md#mcpserver) for the rules.
+
 Each stdio, Streamable HTTP, or HTTP+SSE MCP connection admits 64 concurrent
 ordinary requests. For example, a 65th simultaneous call to `mcp__github__list_issues`
 fails immediately with `McpError::Overloaded` while all slots are occupied.
@@ -117,8 +134,14 @@ mode = "with_tools"   # normal | with_tools | only
 ```
 
 - `normal` *(default)*: `code-mode__run` is not loaded.
-- `with_tools`: offers `code-mode__run` alongside the agent's usual tools.
+- `with_tools`: offers `code-mode__run` alongside the agent's usual tools, except MCP tools of `exposure = "code"` (the default), which scripts call.
 - `only`: offers `code-mode__run` as the exclusive tool (with all other tools callable inside scripts via `tools.*`; direct model calls to hidden tools are refused). Its description declares the hidden tools as TypeScript methods of `tools`, up to about 3000 tokens; tools past that are named, and `describeTool(name)` declares them.
+
+In both modes, the description does not declare MCP tools of `exposure = "code"`;
+it lists their servers as namespaces with each server's `description`, so it
+stays the same as servers connect. Scripts find those tools with `searchTools`
+or `ALL_TOOLS`. A direct model call to one is refused with a pointer to
+`code-mode__run`.
 
 The host treats the outer `code-mode__run` call as exclusive. A script can
 dispatch tools from the agent's resource view, use the optional judge, and
@@ -158,6 +181,11 @@ Globals exposed inside the sandbox:
 - `describeTool(name)` returns `{name, description, declaration}` or
   `undefined`; `declaration` is the TypeScript signature of the call, rendered
   from the tool's JSON Schema.
+- `describeNamespace(name)` returns `{name, description?, instructions?, tools}`
+  for the tools that share a name prefix, such as an MCP server's (`mcp__github`
+  or `github`), or `undefined`. `description` is the server's configured
+  summary, `instructions` is what the server's `initialize` reply says about
+  using its tools, and `tools` lists `{name, description}`.
 - `await agent(input)` and `await agents.run(input)` are available when a tool
   with `ToolPermission::Task` is registered. Pass
   `{agent, prompt, description?, result?, model?, effort?, timeout_secs?}`.

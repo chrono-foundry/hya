@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use hya_proto::ToolSchema;
-use hya_tool::{NestedToolPlane, ToolError, declaration::identifier as tool_identifier};
+use hya_tool::{
+    NAMESPACE_SEPARATOR, NestedToolPlane, ToolError, ToolNamespace,
+    declaration::identifier as tool_identifier,
+};
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Error, FromJs, Function, Promise, Runtime,
     Value as JsValue, context::EvalOptions,
@@ -84,6 +87,8 @@ struct Vm<'a> {
     tool: &'a CodeModeTool,
     deadline: Deadline,
     log: Rc<RefCell<RunLog>>,
+    /// What the callable tools' sources say about their namespaces.
+    namespaces: Vec<ToolNamespace>,
 }
 
 pub(crate) fn execute(
@@ -98,6 +103,7 @@ pub(crate) fn execute(
         tool,
         deadline,
         log: Rc::new(RefCell::new(RunLog::default())),
+        namespaces: nested.namespaces(),
     };
     let result = vm.execute(script, args, schemas, nested);
     (result, std::mem::take(&mut vm.log.borrow_mut()))
@@ -181,11 +187,14 @@ impl Vm<'_> {
                 })
             })
             .collect::<Vec<_>>();
-        let index = crate::search::Index::new(schemas);
-        let hits = schemas
-            .iter()
-            .map(|schema| json!({"name": schema.name, "description": crate::search::summary(&schema.description)}))
-            .collect::<Vec<_>>();
+        let index = Rc::new(crate::search::Index::new(schemas));
+        let hits = Rc::new(
+            schemas
+                .iter()
+                .map(|schema| json!({"name": schema.name, "description": crate::search::summary(&schema.description)}))
+                .collect::<Vec<_>>(),
+        );
+        let namespaces = self.namespaces.clone();
         let mut identifiers = HashSet::new();
         let names = schemas
             .iter()
@@ -232,18 +241,32 @@ impl Vm<'_> {
                     log.items.push(value);
                 }
             })?;
+            let (found, listed) = (Rc::clone(&index), Rc::clone(&hits));
             let search = Function::new(
                 ctx.clone(),
                 move |query: String, limit: usize, namespace: Option<String>| {
-                    let found = index.search(&query, limit, namespace.as_deref());
-                    json!(found.into_iter().map(|at| &hits[at]).collect::<Vec<_>>()).to_string()
+                    let found = found.search(&query, limit, namespace.as_deref());
+                    json!(found.into_iter().map(|at| &listed[at]).collect::<Vec<_>>()).to_string()
                 },
             )?;
+            // A namespace is what tool names share before the last separator;
+            // its source may describe it.
+            let describe_namespace = Function::new(ctx.clone(), move |name: String| {
+                let members = index.members(&name);
+                let tool = hits[*members.first()?]["name"].as_str()?;
+                let (prefix, _) = tool.rsplit_once(NAMESPACE_SEPARATOR)?;
+                let mut described = namespaces
+                    .iter()
+                    .find(|namespace| namespace.name == prefix)
+                    .map_or_else(|| json!({ "name": prefix }), |namespace| json!(namespace));
+                described["tools"] = json!(members.iter().map(|at| &hits[*at]).collect::<Vec<_>>());
+                Some(described.to_string())
+            })?;
             let setup: Function = ctx.eval(include_str!("bridge.js"))?;
             setup.call((
                 enqueue,
                 emit,
-                search,
+                vec![search, describe_namespace],
                 ctx.json_parse(args.to_string())?,
                 ctx.json_parse(json!(catalog).to_string())?,
                 names,

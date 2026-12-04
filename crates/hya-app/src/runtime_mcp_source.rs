@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_engine::RuntimeSourceOwner;
-use hya_mcp::{McpServerConfig, McpToolExport, PreparedMcpServer};
-use hya_tool::ToolPermission;
+use hya_engine::{RuntimeSourceExport, RuntimeSourceOwner};
+use hya_mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
+use hya_tool::{ToolNamespace, ToolPermission};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::runtime_reconcile::{
-    PreparedExport, PreparedFailure, PreparedResult, PreparedSource, SourceId, update_bytes,
+    PreparedFailure, PreparedResult, PreparedSource, SourceId, update_bytes,
 };
 
 pub(crate) fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
@@ -35,8 +35,8 @@ pub(crate) async fn prepare(id: SourceId, mut config: McpServerConfig) -> Prepar
             }
         }
     }
-    match hya_mcp::prepare(id.configured_id().to_string(), config).await {
-        Ok(server) => PreparedResult::Ready(prepared_mcp_source(id, server)),
+    match hya_mcp::prepare(id.configured_id().to_string(), config.clone()).await {
+        Ok(server) => PreparedResult::Ready(prepared_mcp_source(id, &config, server)),
         Err(error) => PreparedResult::Failed(PreparedFailure::new(
             id,
             format!("MCP_START_FAILED: {error}"),
@@ -51,16 +51,31 @@ impl RuntimeSourceOwner for McpSourceOwner {
     }
 }
 
-fn prepared_mcp_source(id: SourceId, server: PreparedMcpServer) -> PreparedSource {
+fn prepared_mcp_source(
+    id: SourceId,
+    config: &McpServerConfig,
+    server: PreparedMcpServer,
+) -> PreparedSource {
     let tools = server.tools_with_effects();
     let resources = server.resources();
-    let declaration_digest = digest_mcp_declaration(tools, &resources);
+    let prefix = format!("mcp__{}__", server.name());
+    let namespace = Arc::new(ToolNamespace {
+        name: format!("mcp__{}", server.name()),
+        description: config.description.clone(),
+        instructions: server.instructions().map(str::to_owned),
+    });
+    let declaration_digest = digest_mcp_declaration(tools, &resources, config, &namespace);
     let exports = tools
         .iter()
-        .map(|(tool, effects)| {
-            let declared_id = tool.name().to_string();
-            PreparedExport::tool(declared_id, Vec::new(), tool.clone(), ToolPermission::Mcp)
-                .with_effect_selector(effects.clone())
+        .filter_map(|(tool, effects)| {
+            let name = tool.name();
+            let exposure = config.exposure_of(name.strip_prefix(&prefix).unwrap_or(name));
+            (exposure != McpExposure::Hidden).then(|| {
+                RuntimeSourceExport::tool(name, name, Vec::new(), tool.clone(), ToolPermission::Mcp)
+                    .with_effect_selector(effects.clone())
+                    .with_code_only(exposure == McpExposure::Code)
+                    .with_namespace(Some(namespace.clone()))
+            })
         })
         .collect();
     let owner = Arc::new(McpSourceOwner(server));
@@ -70,9 +85,20 @@ fn prepared_mcp_source(id: SourceId, server: PreparedMcpServer) -> PreparedSourc
 fn digest_mcp_declaration(
     tools: &[McpToolExport],
     resources: &BTreeMap<String, Value>,
+    config: &McpServerConfig,
+    namespace: &ToolNamespace,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(b"hya:mcp-declaration:v1\0");
+    digest.update(b"hya:mcp-declaration:v2\0");
+    for part in [
+        serde_json::to_vec(namespace),
+        serde_json::to_vec(&(config.exposure, &config.tool_exposure)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        update_bytes(&mut digest, &part);
+    }
     for (tool, effects) in tools {
         if let Ok(schema) = serde_json::to_vec(&tool.schema()) {
             update_bytes(&mut digest, &schema);

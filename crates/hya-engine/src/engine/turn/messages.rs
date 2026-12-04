@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use hya_proto::{ModelRef, Projection, Role};
 use hya_provider::ReasoningEffort;
-use hya_tool::ToolRegistrySnapshot;
+use hya_tool::{NAMESPACE_SEPARATOR, ToolRegistrySnapshot};
 
-use crate::engine::AgentSpec;
+use crate::engine::{AgentSpec, CodeTool};
 use crate::hooks::ToolVisibilityOutcome;
 use crate::runtime_registry::CompiledResourceView;
 
@@ -112,31 +113,52 @@ pub(in crate::engine) fn tool_visible_by_outcome(
     }
 }
 
-/// The tools a round offers: the advertised ones `visibility` keeps. With an
-/// exclusive tool in effect only it and the tools that end the turn are
-/// offered; the rest are described inside the exclusive tool.
+/// The tools a round offers: the advertised ones `visibility` keeps. Where
+/// the Code Mode tool is offered, the tools behind it are not; they are
+/// described inside it instead.
 pub(super) fn filtered_tool_schemas(
     resources: &CompiledResourceView,
     visibility: &ToolVisibilityOutcome,
-    exclusive: Option<&str>,
+    code: Option<&CodeTool>,
     model: &ModelRef,
 ) -> Vec<hya_proto::ToolSchema> {
     let offered = offered_tool_schemas(resources, visibility, model);
-    let Some(exclusive) = exclusive_in_effect(&offered, exclusive) else {
+    let Some(code) = code_in_effect(&offered, code) else {
         return offered;
     };
-    let (mut shown, hidden): (Vec<_>, Vec<_>) = offered.into_iter().partition(|schema| {
+    let mut shown = Vec::new();
+    let mut declared = Vec::new();
+    let mut namespaces = BTreeMap::new();
+    for schema in offered {
         let name = schema.name.as_str();
-        name == exclusive
-            || resources
-                .resolve_tool(name)
-                .is_some_and(|resolved| resolved.tool.ends_turn())
-    });
+        match resources.resolve_tool(name) {
+            Some(resolved) if name != &*code.name && !resolved.tool.ends_turn() => {
+                if resolved.is_code_only() {
+                    let namespace = name
+                        .rsplit_once(NAMESPACE_SEPARATOR)
+                        .map_or(name, |(ns, _)| ns);
+                    let description = resolved.namespace().and_then(|ns| ns.description.clone());
+                    namespaces.insert(namespace.to_owned(), description);
+                } else if code.exclusive {
+                    declared.push(schema);
+                } else {
+                    shown.push(schema);
+                }
+            }
+            _ => shown.push(schema),
+        }
+    }
     if let Some(tool) = shown
         .iter_mut()
-        .find(|schema| schema.name.as_str() == exclusive)
+        .find(|schema| schema.name.as_str() == &*code.name)
     {
-        tool.description.push_str(&hidden_tools_section(&hidden));
+        if code.exclusive {
+            tool.description
+                .push_str(&declared_tools_section(&declared));
+        }
+        if !namespaces.is_empty() {
+            tool.description.push_str(&namespaces_section(&namespaces));
+        }
     }
     shown
 }
@@ -160,52 +182,79 @@ fn offered_tool_schemas(
         .collect()
 }
 
-fn exclusive_in_effect<'a>(
+fn code_in_effect<'a>(
     offered: &[hya_proto::ToolSchema],
-    exclusive: Option<&'a str>,
-) -> Option<&'a str> {
-    exclusive.filter(|name| offered.iter().any(|schema| schema.name.as_str() == *name))
+    code: Option<&'a CodeTool>,
+) -> Option<&'a CodeTool> {
+    code.filter(|code| {
+        offered
+            .iter()
+            .any(|schema| schema.name.as_str() == &*code.name)
+    })
 }
 
-/// The tool a model call of `name` has to go through instead, when the
-/// agent's exclusive tool hid `name` from the round's `offered` schemas.
+/// The Code Mode tool a model call of `name` has to go through instead, when
+/// `name` is behind it: not in the round's `offered` schemas while the Code
+/// Mode tool is, and code-only or every tool is behind it.
 pub(super) fn hidden_behind<'a>(
     offered: &[hya_proto::ToolSchema],
-    exclusive: Option<&'a str>,
+    code: Option<&'a CodeTool>,
     name: &str,
+    code_only: bool,
 ) -> Option<&'a str> {
-    exclusive_in_effect(offered, exclusive)
-        .filter(|_| !offered.iter().any(|schema| schema.name.as_str() == name))
+    code_in_effect(offered, code)
+        .filter(|code| {
+            (code.exclusive || code_only)
+                && !offered.iter().any(|schema| schema.name.as_str() == name)
+        })
+        .map(|code| &*code.name)
 }
 
 /// Characters of declarations the exclusive tool's description lists (about
 /// 3000 tokens); tools past it are named only, for `describeTool()`.
 const DECLARATION_BUDGET: usize = 12_000;
 
-/// What the exclusive tool's description says about the tools the model is
-/// not offered: they are its only way to learn their names and arguments.
-fn hidden_tools_section(hidden: &[hya_proto::ToolSchema]) -> String {
-    let mut declared = String::new();
+/// What the exclusive Code Mode tool's description says about the tools the
+/// model is not offered: it is the model's way to learn their names and
+/// arguments without a call.
+fn declared_tools_section(declared: &[hya_proto::ToolSchema]) -> String {
+    let mut declarations = String::new();
     let mut undeclared = Vec::new();
-    for schema in hidden {
+    for schema in declared {
         let declaration = hya_tool::declaration::declaration(schema);
-        if undeclared.is_empty() && declared.len() + declaration.len() <= DECLARATION_BUDGET {
+        if undeclared.is_empty() && declarations.len() + declaration.len() <= DECLARATION_BUDGET {
             for line in declaration.lines() {
-                declared.push_str("\n  ");
-                declared.push_str(line);
+                declarations.push_str("\n  ");
+                declarations.push_str(line);
             }
         } else {
             undeclared.push(schema.name.as_str());
         }
     }
     let mut section = format!(
-        "\n\nYou are offered no other tool. These tools exist only inside this one, as methods of the `tools` object a script calls:\n\n```ts\ndeclare const tools: {{{declared}\n}};\n```"
+        "\n\nYou are offered no other tool. These tools exist only inside this one, as methods of the `tools` object a script calls:\n\n```ts\ndeclare const tools: {{{declarations}\n}};\n```"
     );
     if !undeclared.is_empty() {
         section.push_str(&format!(
             "\n\nAlso callable, declared by `describeTool(name)`: {}.",
             undeclared.join(", ")
         ));
+    }
+    section
+}
+
+/// The namespaces of the code-only tools, by name and the user's summary:
+/// their tools are not declared, so the description stays the same as tools
+/// come and go.
+fn namespaces_section(namespaces: &BTreeMap<String, Option<String>>) -> String {
+    let mut section = String::from(
+        "\n\nScripts can also call the tools of these namespaces. Find them with `searchTools(query, { namespace })` or `ALL_TOOLS`, and read one with `describeTool(name)` or a namespace with `describeNamespace(name)`:",
+    );
+    for (name, description) in namespaces {
+        section.push_str(&format!("\n- `{name}`"));
+        if let Some(description) = description {
+            section.push_str(&format!(": {description}"));
+        }
     }
     section
 }
@@ -236,6 +285,13 @@ fn gpt_family(model: &ModelRef) -> bool {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn only(name: &str) -> CodeTool {
+        CodeTool {
+            name: name.into(),
+            exclusive: true,
+        }
+    }
 
     fn model() -> ModelRef {
         ModelRef::new("test")
@@ -436,7 +492,8 @@ mod tests {
             "resource_view: { allow: ['harness:tool/bash', 'harness:tool/read'] }",
         )?;
         {
-            let offered = filtered_tool_schemas(&resources, &preserve, Some("bash"), &model());
+            let offered =
+                filtered_tool_schemas(&resources, &preserve, Some(&only("bash")), &model());
             let mut names: Vec<_> = offered.iter().map(|s| s.name.as_str()).collect();
             names.sort_unstable();
             assert_eq!(names, ["bash", "report"]);
@@ -456,25 +513,28 @@ mod tests {
         }
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, Some("bash"), &model()),
-                Some("bash"),
-                "read"
+                &filtered_tool_schemas(&resources, &preserve, Some(&only("bash")), &model()),
+                Some(&only("bash")),
+                "read",
+                false
             ),
             Some("bash")
         );
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, Some("bash"), &model()),
-                Some("bash"),
-                "report"
+                &filtered_tool_schemas(&resources, &preserve, Some(&only("bash")), &model()),
+                Some(&only("bash")),
+                "report",
+                false
             ),
             None
         );
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, Some("absent"), &model()),
-                Some("absent"),
-                "read"
+                &filtered_tool_schemas(&resources, &preserve, Some(&only("absent")), &model()),
+                Some(&only("absent")),
+                "read",
+                false
             ),
             None
         );
@@ -486,7 +546,7 @@ mod tests {
         ] {
             let view = bundle_advertise_view(fields)?;
             assert_eq!(
-                filtered_tool_schemas(&view, &preserve, Some("bash"), &model()),
+                filtered_tool_schemas(&view, &preserve, Some(&only("bash")), &model()),
                 filtered_tool_schemas(&view, &preserve, None, &model())
             );
         }
@@ -524,7 +584,8 @@ mod tests {
                     }
                 };
                 let offered = filtered_tool_schemas(&view, &visibility, None, &model());
-                let exclusive = filtered_tool_schemas(&view, &visibility, Some("bash"), &model());
+                let exclusive =
+                    filtered_tool_schemas(&view, &visibility, Some(&only("bash")), &model());
                 let bash = exclusive
                     .iter()
                     .find(|t| t.name.as_str() == "bash")
@@ -550,7 +611,7 @@ mod tests {
             input_schema: serde_json::json!({"type": "object"}),
             output_schema: None,
         };
-        let section = hidden_tools_section(&[
+        let section = declared_tools_section(&[
             tool("first", 100),
             tool("large", DECLARATION_BUDGET),
             tool("small", 10),

@@ -93,7 +93,7 @@ async fn add_server(
             url: None,
             transport: None,
             enabled: request.enabled,
-            timeout_ms: None,
+            ..McpServerConfig::default()
         },
         Some(Transport::Url(url)) => McpServerConfig {
             command: Vec::new(),
@@ -103,7 +103,7 @@ async fn add_server(
             // stays configurable through the config file `transport:` field.
             transport: None,
             enabled: request.enabled,
-            timeout_ms: None,
+            ..McpServerConfig::default()
         },
         None => return Err(V2Error::invalid_argument("missing mcp transport")),
     };

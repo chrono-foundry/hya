@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hya_engine::RuntimeSourceExport;
 use hya_engine::runtime_registry::RuntimeSourceSkill;
 use hya_plugin::PreparedPlugin;
 use hya_plugin::config::PluginSpec;
@@ -10,8 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::PluginHostAdapter;
 use crate::runtime_reconcile::{
-    PreparedExport, PreparedFailure, PreparedResult, PreparedSource, ReconcileError, SourceId,
-    update_bytes,
+    PreparedFailure, PreparedResult, PreparedSource, ReconcileError, SourceId, update_bytes,
 };
 
 pub(crate) async fn prepare(id: SourceId, spec: PluginSpec) -> PreparedResult {
@@ -106,8 +106,14 @@ fn prepared_plugin_source(
             let local_name = tool.name().to_string();
             let qualified = format!("{}__{local_name}", plugin.id());
             let exposed = owner.named_tool(qualified, tool);
-            PreparedExport::tool(local_name, Vec::new(), exposed, ToolPermission::Tool)
-                .with_effect_selector(declaration.effects.clone())
+            RuntimeSourceExport::tool(
+                local_name,
+                exposed.name().to_owned(),
+                Vec::new(),
+                exposed,
+                ToolPermission::Tool,
+            )
+            .with_effect_selector(declaration.effects.clone())
         })
         .collect();
     Ok(PreparedSource::new(id, declaration_digest, owner, exports).with_skills(skills))
