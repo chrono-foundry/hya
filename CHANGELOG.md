@@ -1,36 +1,16 @@
-## Unreleased
-
-- OAuth revision 3 supports renewable-session revocation and browser-only ID-token hints for saved accounts.
-- `hya auth logout` keeps token-free OAuth registrations in `auth-registrations.json`. Use `--forget` to delete them. `hya auth list --json` adds `signed_in`.
-- **Breaking:** Legacy `openai-codex` providers migrate to `hya/openai-oauth` and require a new `chatgpt-plan` sign-in.
-
-# 0.57.0
+# 0.57.1
 
 ## Changes
 
-- **Sign in with ChatGPT.** Native ABI v3 adds revision 2 of the `OAuth` and `OAuthHost` interfaces. A flow can now:
-  - keep the client id an issuer hands out at sign-in;
-  - receive a stable per-installation host id (`<data>/oauth-host-id`);
-  - require the localhost callback;
-  - read the callback's query parameters;
-  - check ID-token claims without ever holding the token.
-
-  With the `hya/openai-oauth` bundle, `hya auth login chatgpt --oauth chatgpt-plan` uses OpenAI's official Sign in with ChatGPT flow for open-source apps. Revision 1 bundles keep working. `abi_version` stays 3.0.0.
-- **Several accounts per provider.** Each login adds a numbered account (`1`, `2`, …) and makes it the one requests use.
-  - `hya auth use <provider> <id>` switches the active account.
-  - `hya auth logout <provider> [<id>]` removes one account.
-  - `hya auth login … --account <id>` signs in again to a saved account. It reuses that account's registration and refuses a sign-in as anyone else.
-  - A new API key replaces the provider's earlier API key.
-  - `auth.json` keeps its old format for a provider with a single account.
-- **`hya auth list [<provider>] [--json]`** replaces `hya auth status`, which stays as an alias. It shows each configured provider with its accounts: type, account email or id, expiry, and which one is active.
-  - **Breaking:** the `--json` output is now one object per provider with an `accounts` array.
-- **`hya/provider-openai` 0.3.0 drops the `openai-codex` provider kind and its login.** That login borrowed the Codex CLI's OAuth client, which OpenAI does not offer to third-party apps.
-  - To migrate, run `hya bundle upgrade --all -y`, install `hya/openai-oauth`, and sign in with `hya auth login chatgpt --oauth chatgpt-plan`.
-- **Code Mode scripts are TypeScript.** Type-only syntax is erased in place, so line and column positions stay exact. `enum`, `namespace`, decorators and class modifiers are refused with a located error.
-  - Tools are declared to scripts as TypeScript methods of `tools`. In `only` mode, the `code-mode__run` description declares the hidden tools, up to about 3000 tokens.
-  - `describeTool(name)` now returns `{name, description, declaration}` instead of `input_schema`.
-  - New script global `searchTools(query, {limit, namespace})` searches the tools a script may call.
-- **MCP exposure tiers.** `[mcp.<server>]` takes `exposure` (`code`, `direct` or `hidden`), a per-tool `tool_exposure` table with `*` patterns, and a `description`.
-  - **Breaking:** the default is `code`. When Code Mode is offered to the agent, a server's tools are no longer offered directly: scripts call them, and the Code Mode description lists the server as a namespace. Set `exposure = "direct"` to keep the old behavior. Without Code Mode, tools are offered as before.
-  - New script global `describeNamespace(name)` returns a server's description, its `initialize` instructions and its tools.
-- Hya is released under the MIT license.
+- **Sign out of ChatGPT at OpenAI.** `hya auth logout <provider> [<id>]` now revokes the account's refresh token at OpenAI, then clears its tokens.
+  - The account's registration (issued client id and identity, no tokens) stays in `auth-registrations.json`. `hya auth login … --account <id>` signs in to it again without registering a new client. `--forget` deletes the registration.
+  - If OpenAI does not confirm the revocation, hya still signs out locally and says so. You can disconnect hya in ChatGPT Settings.
+  - `auth.json` keeps the 0.57.0 format.
+  - `hya auth list` shows signed-out accounts. `--json` adds `signed_in`.
+- **Sign in again to a saved ChatGPT account** with `--account <id>`. Hya passes the account's email as `login_hint`, and while the account is still signed in, its ID token as `id_token_hint`. The ID token goes only into the URL opened in the browser, never into printed or logged output.
+- **Native ABI v3: `OAuth` interface revision 3** adds `Revoke`, the sign-in hints, and `OAuthPrompt.secret_query`. Revision 1 and 2 bundles keep working. `abi_version` stays 3.0.0.
+- **`hya/openai-oauth` 0.2.0** implements revision 3. It joins the `default`, `minimal` and `providers` profiles of the v2 registry, so `hya bundle install --profile default` includes Sign in with ChatGPT.
+- **`openai-codex` migration.**
+  - `hya-migration` turns old `openai-codex` providers and model overrides into `openai-chatgpt` providers served by `hya/openai-oauth`. It replaces the retired `chatgpt.com/backend-api/codex` route with `https://api.openai.com/v1`.
+  - Configs and credentials that still use `openai-codex` fail with the command to run.
+  - **Breaking:** old `openai-codex` sign-ins cannot be reused. Sign in again with `hya auth login <provider> --oauth chatgpt-plan`.
