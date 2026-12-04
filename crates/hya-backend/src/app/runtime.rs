@@ -1,8 +1,8 @@
 //! Backend runtime bootstrap: config → store → session engine → optional HTTP router.
 //!
 //! Call [`resolve_runtime`] (or build a [`RuntimeConfig`] offline), open a store with
-//! [`open_store`], assemble a [`BuiltSessionEngine`] via [`build_session_engine`], or
-//! use [`HyaRuntime::start`] for the full server-ready process path.
+//! [`open_store`], and assemble a [`BuiltSessionEngine`] via [`build_session_engine`]
+//! or a server through [`ServerEngine`].
 
 use crate::app::provider_kinds::ProviderKinds;
 
@@ -37,7 +37,6 @@ use std::collections::{BTreeMap, HashMap};
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::app::config;
-use crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh;
 use crate::app::runtime_mcp_control::RuntimeMcpControl;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeReconciler, SourceId};
 use crate::app::{InstalledBundleRefresh, bundle_registry_path, plugins};
@@ -166,12 +165,6 @@ pub fn agent_with_model(model: &str, reasoning: Option<ReasoningEffort>) -> Agen
         workdir: caller_workdir(),
         ..agent_base_with_model(model, reasoning)
     }
-}
-
-/// Agent base for direct `--pure` commands. The pure runtime omits external
-/// project instructions when it records the session's initial context.
-pub fn agent_with_model_pure(model: &str, reasoning: Option<ReasoningEffort>) -> AgentSpec {
-    agent_with_model(model, reasoning)
 }
 
 /// Resolve which agent id a headless root session (`exec`/`run`, `-p` goal
@@ -358,42 +351,38 @@ impl RuntimeConfig {
     }
 }
 
-/// The built-in bundle selection of a CLI invocation: `--bare` or
-/// `--bundles <SPEC>` take highest precedence, then
-/// [`hya_bundle::BUILTIN_BUNDLES_ENV`] (`HYA_BUILTIN_BUNDLES`), then
-/// `config.toml` `bundles.builtin`.
-///
-/// # Errors
-/// Returns an error when both `bare` and `bundles` are specified, when a
-/// `--bundles` or `HYA_BUILTIN_BUNDLES` specification is invalid, or when
-/// neither override is set and an existing `config.toml` cannot be read or
-/// parsed.
-pub(crate) fn builtin_selection_for(
+/// The `--bare`/`--bundles`/`HYA_BUILTIN_BUNDLES` selection when one overrides config.
+fn selection_override(
     bare: bool,
     bundles: Option<&str>,
-) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+) -> anyhow::Result<Option<hya_bundle::BuiltinBundleSelection>> {
     if bare && bundles.is_some() {
         anyhow::bail!(
             "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
         );
     }
     if bare {
-        return Ok(hya_bundle::BuiltinBundleSelection::bare());
+        return Ok(Some(hya_bundle::BuiltinBundleSelection::bare()));
     }
     if let Some(spec) = bundles {
-        return hya_bundle::BuiltinBundleSelection::parse_spec(spec).map_err(Into::into);
+        return Ok(Some(hya_bundle::BuiltinBundleSelection::parse_spec(spec)?));
     }
-    if let Some(spec) = env_builtin_bundles() {
-        return hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
-            .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
-    }
-    config::configured_builtin_bundles()
+    env_builtin_bundles()
+        .map(|spec| {
+            hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
+                .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV))
+        })
+        .transpose()
 }
 
-/// The offline-provider runtime, built without reading `config.toml`: no
-/// providers, MCP servers, or plugins, with the provider `kinds` given.
-/// `strict` asks before every tool use (the fallback after a configuration
-/// error).
+/// The built-in bundle selection: flags, then `HYA_BUILTIN_BUNDLES`, then config.
+pub(crate) fn builtin_selection_for(
+    bare: bool,
+    bundles: Option<&str>,
+) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+    selection_override(bare, bundles)?.map_or_else(config::configured_builtin_bundles, Ok)
+}
+
 #[must_use]
 pub(crate) fn offline_runtime(
     model_override: Option<String>,
@@ -446,26 +435,15 @@ pub async fn resolve_runtime(
     flags: RuntimeFlags,
 ) -> anyhow::Result<RuntimeConfig> {
     if flags.bare && flags.bundles.is_some() {
-        anyhow::bail!(
-            "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
-        );
+        selection_override(true, flags.bundles.as_deref())?;
     }
     let parsed = config::parse()?;
-    let (selection, overridden) = if flags.bare {
-        (hya_bundle::BuiltinBundleSelection::bare(), true)
-    } else if let Some(spec) = flags.bundles.as_deref() {
-        (hya_bundle::BuiltinBundleSelection::parse_spec(spec)?, true)
-    } else if let Some(spec) = env_builtin_bundles() {
-        let parsed_env = hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
-            .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV))?;
-        (parsed_env, true)
-    } else {
-        let from_config = match &parsed {
-            Some(parsed) => parsed.builtin_bundles().clone(),
-            None => hya_bundle::BuiltinBundleSelection::default(),
-        };
-        (from_config, false)
-    };
+    let overridden = selection_override(flags.bare, flags.bundles.as_deref())?;
+    let selection = overridden.clone().unwrap_or_else(|| {
+        parsed
+            .as_ref()
+            .map_or_else(Default::default, |parsed| parsed.builtin_bundles().clone())
+    });
     let kinds = crate::app::provider_kinds::load(&selection, flags.pure).await?;
     let permission_settings = parsed
         .as_ref()
@@ -500,7 +478,7 @@ pub async fn resolve_runtime(
         runtime.settings.permissions_store = Some(store);
         runtime.settings.file.permission_preset = preset;
     }
-    if overridden {
+    if overridden.is_some() {
         if !selection.is_enabled("hya/core-agents")
             && runtime.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
         {
@@ -610,15 +588,6 @@ pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {
         .map_err(RuntimeStoreOpenError::into_anyhow)
 }
 
-/// Open a runtime store with memory fallback, returning failures through
-/// `anyhow`. Use [`open_runtime_store_or_memory`] to handle contention directly.
-#[cfg(test)]
-pub(crate) async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
-    open_runtime_store_or_memory(db)
-        .await
-        .map_err(RuntimeStoreOpenError::into_anyhow)
-}
-
 use crate::server::RuntimeTaskOwner;
 
 /// Public aggregate returned by [`build_session_engine`].
@@ -630,7 +599,7 @@ use crate::server::RuntimeTaskOwner;
 pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
-    catalog_refresh: Arc<RuntimeExtensionsRefresh>,
+    catalog_refresh: Arc<crate::app::ProjectScopeRefresh>,
     provider_manager: Arc<crate::app::ProviderManager>,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
@@ -772,117 +741,32 @@ impl BuiltSessionEngine {
 /// listen without waiting on child process handshakes. Set `HYA_DEFER_SIDEPLANES=0`
 /// to restore the classic await-before-listen path.
 fn defer_sideplanes() -> bool {
-    match std::env::var("HYA_DEFER_SIDEPLANES") {
-        Ok(value) => {
-            let text = value.trim();
-            !(text.eq_ignore_ascii_case("0")
-                || text.eq_ignore_ascii_case("false")
-                || text.eq_ignore_ascii_case("off")
-                || text.eq_ignore_ascii_case("no"))
+    std::env::var("HYA_DEFER_SIDEPLANES").map_or(true, |value| {
+        !["0", "false", "off", "no"].contains(&value.trim().to_ascii_lowercase().as_str())
+    })
+}
+
+/// How [`build_session_engine`] composes the engine.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineBuild {
+    /// `--pure`: no MCP, plugins, installed bundles, skills, or Code Mode.
+    pub pure: bool,
+    /// Load `.hya/plugins` from trusted Project roots.
+    pub project_plugins: bool,
+    /// Connect MCP servers in a background service (`HYA_DEFER_SIDEPLANES`).
+    pub defer_mcp: bool,
+}
+
+impl Default for EngineBuild {
+    fn default() -> Self {
+        Self {
+            pure: false,
+            project_plugins: true,
+            defer_mcp: defer_sideplanes(),
         }
-        Err(_) => true,
     }
 }
 
-#[derive(Clone, Copy)]
-struct EngineBuildOptions {
-    defer_mcp: bool,
-    /// `--pure`: the runtime registry serves builtin skills only and never
-    /// reads external skill directories.
-    pure: bool,
-    /// Load `<root>/.hya/plugins` manifests (always off under `pure`).
-    project_plugins: bool,
-}
-
-/// Build a fully wired [`SessionEngine`] plus plugin host, MCP, and ask/question channels.
-///
-/// MCP connect deferral follows process policy (`defer_sideplanes`). Callers must
-/// eventually shut down the returned [`BuiltSessionEngine`].
-pub async fn build_session_engine(
-    store: SessionStore,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (InvocationPolicy, config::EngineSettings),
-) -> anyhow::Result<BuiltSessionEngine> {
-    build_session_engine_with_mcp_defer(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        EngineBuildOptions {
-            defer_mcp: defer_sideplanes(),
-            pure: false,
-            project_plugins: true,
-        },
-    )
-    .await
-}
-
-/// [`build_session_engine`] in `--pure` mode: identical wiring except the
-/// runtime registry never discovers external skill directories (the builtin
-/// embedded catalog is the whole skill surface).
-pub async fn build_session_engine_pure(
-    store: SessionStore,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (InvocationPolicy, config::EngineSettings),
-) -> anyhow::Result<BuiltSessionEngine> {
-    build_session_engine_with_mcp_defer(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        EngineBuildOptions {
-            defer_mcp: defer_sideplanes(),
-            pure: true,
-            project_plugins: true,
-        },
-    )
-    .await
-}
-
-/// [`build_session_engine`] that loads no project plugins: a read-only
-/// command must not run commands from the repository it inspects.
-pub async fn build_session_engine_without_project_plugins(
-    store: SessionStore,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (InvocationPolicy, config::EngineSettings),
-) -> anyhow::Result<BuiltSessionEngine> {
-    build_session_engine_with_mcp_defer(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        EngineBuildOptions {
-            defer_mcp: defer_sideplanes(),
-            pure: false,
-            project_plugins: false,
-        },
-    )
-    .await
-}
-
-/// Seed the engine's cross-model failover plane from configured categories.
-///
-/// Every candidate position seeds its forward suffix chain (`candidate[k..]`),
-/// so members resolved onto a servability-picked candidate — not only the
-/// configured preference — keep working failover for their whole lifetime.
-/// Single-candidate categories contribute nothing (there is no cross-model
-/// step). When two categories share a preferred model the first category in
-/// canonical key order wins; identical configs collapse to the same chain.
 fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, Vec<ModelRef>> {
     let mut fallbacks: HashMap<ModelRef, Vec<ModelRef>> = HashMap::new();
     for (_, candidates) in categories.resolution_candidates() {
@@ -930,14 +814,15 @@ impl Drop for RuntimeOwnerGuard {
     }
 }
 
-async fn build_session_engine_with_mcp_defer(
+/// Claim the store, recover interrupted turns, and assemble the session engine.
+pub async fn build_session_engine(
     store: SessionStore,
     router: ProviderRouter,
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
     plugins: Vec<PluginSpec>,
     tool_config: (InvocationPolicy, config::EngineSettings),
-    options: EngineBuildOptions,
+    options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine> {
     let (invocation_policy, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
@@ -1073,13 +958,12 @@ async fn build_session_engine_with_mcp_defer(
         .with_host_runtime(app_host_runtime.clone())
         .with_startup_provider_kinds(startup_provider_kinds.clone());
     let installed_refresh = Arc::new(installed_refresh);
-    let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
+    let catalog_refresh = Arc::new(
         crate::app::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
-            .with_permissions(permissions),
-        reconciler.clone(),
-        options.pure,
-    )?);
+            .with_permissions(permissions)
+            .with_config_plugins(reconciler.clone(), options.pure)?,
+    );
 
     let (interaction, questions) = InteractionPlane::new();
 
@@ -1297,17 +1181,16 @@ impl ServerEngine {
             ..agent_base_with_model(&runtime.model, None)
         });
         let tool_config = (runtime.permission, runtime.settings);
-        let built = build_session_engine_with_mcp_defer(
+        let built = build_session_engine(
             store,
             runtime.router,
             &agent,
             runtime.mcp,
             runtime.plugins,
             tool_config,
-            EngineBuildOptions {
-                defer_mcp: defer_sideplanes(),
+            EngineBuild {
                 pure: runtime.pure,
-                project_plugins: true,
+                ..EngineBuild::default()
             },
         )
         .await?;
@@ -1429,119 +1312,19 @@ impl ServerRuntime {
     }
 }
 
-/// Inputs for [`HyaRuntime::start`] (store path, model, and safety flags).
-pub struct RuntimeOptions {
-    /// Override default model; `None` uses config / offline default.
-    pub model: Option<String>,
-    /// SQLite path, or empty string for an in-memory store.
-    pub db: String,
-    /// When true, bypass permission prompts.
-    pub yolo: bool,
-    /// Override the preferred primary agent id for new sessions.
-    pub default_agent: Option<String>,
-    /// When true, skip live config and always use the offline dev provider.
-    pub force_offline: bool,
-}
-
-/// Holds the built engine for the process lifetime so side
-/// planes stay connected until the runtime is dropped.
-pub struct HyaRuntime {
-    router: axum::Router,
-    runtime: ServerRuntime,
-}
-
-impl HyaRuntime {
-    /// Open the store, resolve providers, build the engine, and install the HTTP router.
-    /// The router has no bundle control, so the four bundle routes answer
-    /// `BUNDLE_CONTROL_UNAVAILABLE`.
-    ///
-    /// When `force_offline` is set, uses only [`offline_router`]. Otherwise loads
-    /// config via [`resolve_runtime`]. `yolo` forces Bypass permissions and logs
-    /// a stderr warning. Returns a runtime whose [`HyaRuntime::router`] can be
-    /// served with axum (or inspected by embedders).
-    pub async fn start(opts: RuntimeOptions) -> anyhow::Result<Self> {
-        let store = open_store(&opts.db).await?;
-        let exit_store = store.clone();
-        match Self::start_with_store(store, opts).await {
-            Ok(runtime) => Ok(runtime),
-            Err(error) => {
-                exit_store
-                    .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
-                    .await;
-                Err(error)
-            }
-        }
-    }
-
-    async fn start_with_store(store: SessionStore, opts: RuntimeOptions) -> anyhow::Result<Self> {
-        let runtime = if opts.force_offline {
-            let mut runtime = offline_runtime(
-                opts.model,
-                false,
-                crate::app::provider_kinds::load(
-                    &hya_bundle::BuiltinBundleSelection::default(),
-                    false,
-                )
-                .await?,
-            )
-            .with_active_permissions()?;
-            runtime.default_agent = opts.default_agent;
-            runtime
-        } else {
-            let mut runtime = resolve_runtime(opts.model, RuntimeFlags::default()).await?;
-            if opts.default_agent.is_some() {
-                runtime.default_agent = opts.default_agent;
-            }
-            runtime
-        }
-        .with_yolo(opts.yolo);
-        if opts.yolo {
-            eprintln!("hya: --yolo bypasses tool permission prompts");
-        }
-        let runtime = ServerEngine::build(store, runtime)
-            .await?
-            .assemble(crate::server::HostPolicy::loopback())?;
-        if let Err(error) = runtime.app_state().restore_saved_permissions().await {
-            tracing::warn!(%error, "failed to restore saved permission grants");
-        }
-        runtime.resume_interrupted().await?;
-        let router = crate::server::router(runtime.app_state().clone());
-        Ok(Self { router, runtime })
-    }
-
-    /// Shut down server admission, runtime services, and the database owner.
-    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.runtime
-            .drain(crate::server::ShutdownReason::Stop, || {})
-            .await;
-        self.runtime.finish_shutdown().await
-    }
-
-    /// Axum router for the v1 HTTP surface (from [`crate::server::router`]).
-    pub fn router(&self) -> &axum::Router {
-        &self.router
-    }
-
-    /// Shared session engine for in-process callers (same instance the router uses).
-    #[must_use]
-    pub fn engine(&self) -> Arc<SessionEngine> {
-        self.runtime.built.engine()
-    }
-
-    /// Clone of the HTTP `AppState` wrapped by the router.
-    #[must_use]
-    pub fn app_state(&self) -> crate::server::AppState {
-        self.runtime.app_state().clone()
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod open_store_tests {
-    use super::{HyaRuntime, RuntimeOptions, open_store, open_store_or_memory};
+    use super::*;
+
+    async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
+        open_runtime_store_or_memory(db)
+            .await
+            .map_err(RuntimeStoreOpenError::into_anyhow)
+    }
 
     #[tokio::test]
     async fn open_store_is_strict_while_open_store_or_memory_falls_back() {
@@ -1569,23 +1352,6 @@ mod open_store_tests {
         assert!(
             strict_err.to_string().contains("open store"),
             "{strict_err}"
-        );
-
-        let runtime_err = match HyaRuntime::start(RuntimeOptions {
-            db: blocker("runtime"),
-            model: None,
-            default_agent: None,
-            yolo: false,
-            force_offline: true,
-        })
-        .await
-        {
-            Ok(_) => panic!("HyaRuntime::start must fail on directory db"),
-            Err(err) => err,
-        };
-        assert!(
-            runtime_err.to_string().contains("open store"),
-            "{runtime_err}"
         );
 
         let fallback = match open_store_or_memory(&blocker("fallback")).await {

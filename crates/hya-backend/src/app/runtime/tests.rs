@@ -583,7 +583,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
     };
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
-    let mut built = build_session_engine_with_mcp_defer(
+    let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
@@ -608,7 +608,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
-        EngineBuildOptions {
+        EngineBuild {
             defer_mcp: false,
             pure: true,
             project_plugins: true,
@@ -683,7 +683,7 @@ async fn built_shutdown_cancels_and_joins_deferred_mcp_preparation() {
     });
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
-    let mut built = build_session_engine_with_mcp_defer(
+    let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
@@ -700,7 +700,7 @@ async fn built_shutdown_cancels_and_joins_deferred_mcp_preparation() {
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
-        EngineBuildOptions {
+        EngineBuild {
             defer_mcp: true,
             pure: true,
             project_plugins: true,
@@ -778,7 +778,7 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
         async move {
             let (router, model) = offline_router(None);
             let agent = agent_with_model(&model, None);
-            build_session_engine_pure(
+            build_session_engine(
                 store,
                 router,
                 &agent,
@@ -788,6 +788,10 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
                     InvocationPolicy::default(),
                     config::EngineSettings::default(),
                 ),
+                crate::app::EngineBuild {
+                    pure: true,
+                    ..Default::default()
+                },
             )
             .await
         }
@@ -878,6 +882,7 @@ async fn resolve_runtime_config_permission_and_reasoning() {
         rt.mcp,
         rt.plugins,
         (rt.permission, rt.settings),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -958,7 +963,7 @@ fn agent_spec_catalog_and_pure_runtime_invariants() {
 
     for direct in [
         agent_with_model("fake", None),
-        agent_with_model_pure("fake", None),
+        agent_with_model("fake", None),
     ] {
         assert!(!direct.system_prompt.contains("baseline-skill"));
         assert!(direct.workdir.is_absolute());
@@ -1061,6 +1066,7 @@ async fn built_engine_lazily_refreshes_installed_catalog_at_root_binding() {
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -1198,7 +1204,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
         "\"hooks\":[{\"name\":\"message.user.before\"}]",
     );
     let started = std::time::Instant::now();
-    let mut built = build_session_engine_with_mcp_defer(
+    let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
@@ -1255,7 +1261,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
-        EngineBuildOptions {
+        EngineBuild {
             defer_mcp: true,
             pure: false,
             project_plugins: true,
@@ -1320,7 +1326,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
         )
         .await
         .unwrap();
-    let mut built = build_session_engine_with_mcp_defer(
+    let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
@@ -1346,7 +1352,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
-        EngineBuildOptions {
+        EngineBuild {
             defer_mcp: false,
             pure: false,
             project_plugins: true,
@@ -1471,14 +1477,14 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
                 disable: vec!["hya/session-title".into()],
                 ..hya_bundle::BuiltinBundleSelection::full()
             });
-            let mut runtime = build_session_engine_with_mcp_defer(
+            let mut runtime = build_session_engine(
                 store,
                 ProviderRouter::new().with(provider.clone()),
                 &agent,
                 BTreeMap::new(),
                 Vec::new(),
                 (InvocationPolicy::default(), settings),
-                EngineBuildOptions {
+                EngineBuild {
                     defer_mcp: false,
                     pure,
                     project_plugins: true,
@@ -2798,6 +2804,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         BTreeMap::new(),
         Vec::new(),
         (InvocationPolicy::default(), bare_settings()),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -2851,13 +2858,17 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         ]]),
         requests: Arc::clone(&requests),
     };
-    let mut pure_built = build_session_engine_pure(
+    let mut pure_built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         ProviderRouter::new().with(Arc::new(provider_pure)),
         &agent,
         BTreeMap::new(),
         Vec::new(),
         (InvocationPolicy::default(), bare_settings()),
+        crate::app::EngineBuild {
+            pure: true,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -2964,6 +2975,7 @@ async fn installed_bundle_missing_a_prerequisite_is_left_out_of_the_catalog() {
             InvocationPolicy::default(),
             config::EngineSettings::default(),
         ),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -3092,6 +3104,7 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
         runtime.mcp,
         runtime.plugins,
         (runtime.permission, runtime.settings),
+        Default::default(),
     )
     .await?;
     let engine = built.engine();
@@ -3248,25 +3261,27 @@ mod native_v3 {
             .await?;
         let value = serde_json::json!({"unsigned": u64::MAX, "signed": i64::MIN});
         let exact = serde_json::to_vec(&value)?;
-        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api(
+        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
             id,
             "echo",
             value.clone(),
             workdir.clone(),
             vec![],
             false,
+            None,
             false,
         )
         .await?
         .unwrap();
         assert_eq!((cli.status, cli.body), (207, value.clone()));
-        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api(
+        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
             id,
             "echo",
             serde_json::Value::Null,
             workdir.clone(),
             vec![],
             false,
+            None,
             false,
         )
         .await?
@@ -3299,13 +3314,14 @@ mod native_v3 {
             .await?
             .is_none()
         );
-        let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
+        let error = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
             id,
             "busy",
             serde_json::Value::Null,
             workdir.clone(),
             vec![],
             false,
+            None,
             false,
         )
         .await
@@ -3313,13 +3329,14 @@ mod native_v3 {
         assert!(error.to_string().contains("database: read route"));
         let oversized =
             serde_json::Value::String("x".repeat(crate::engine::MAX_BUNDLE_API_BODY_BYTES));
-        let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
+        let error = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
             id,
             "echo",
             oversized,
             workdir.clone(),
             vec![],
             false,
+            None,
             false,
         )
         .await
@@ -3340,6 +3357,7 @@ mod native_v3 {
                 InvocationPolicy::default(),
                 config::EngineSettings::load_existing_at(&config::active_config_path())?,
             ),
+            Default::default(),
         )
         .await?;
         assert!(built.installed_refresh.native_generation(id).is_none());
@@ -3585,13 +3603,14 @@ mod native_v3 {
             (workdir.clone(), Vec::new()),
             (binaries.path().to_path_buf(), vec![workdir.clone()]),
         ] {
-            let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
+            let error = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
                 id,
                 "demo",
                 serde_json::Value::Null,
                 cwd,
                 roots,
                 false,
+                None,
                 false,
             )
             .await
@@ -3606,13 +3625,14 @@ mod native_v3 {
             );
         }
         config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All)?;
-        let cli_error = crate::app::bundle_cli::invoke_read_only_bundle_api(
+        let cli_error = crate::app::bundle_cli::invoke_read_only_bundle_api_for(
             id,
             "demo",
             serde_json::Value::Null,
             workdir.clone(),
             Vec::new(),
             false,
+            None,
             false,
         )
         .await
@@ -3638,6 +3658,7 @@ mod native_v3 {
             BTreeMap::new(),
             Vec::new(),
             (InvocationPolicy::default(), settings),
+            Default::default(),
         )
         .await?;
         assert_eq!(

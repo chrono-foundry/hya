@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::mcp::client::{McpError, Pending};
-use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
+use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 /// `Accept` header value required by the Streamable HTTP spec.
 const STREAMABLE_ACCEPT: &str = "application/json, text/event-stream";
@@ -40,16 +40,30 @@ pub(crate) fn response_result(response: JsonRpcResponse) -> Result<Value, McpErr
     }
 }
 
-fn http_error(status: u16, body: String) -> McpError {
-    let mut detail = body;
+/// Pass a successful response through; turn any other status into `McpError::Http`.
+async fn check(sent: reqwest::Result<reqwest::Response>) -> Result<reqwest::Response, McpError> {
+    let response = sent.map_err(io_error)?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let mut detail = response.text().await.unwrap_or_default();
     if detail.len() > MAX_ERROR_BODY_BYTES {
         detail.truncate(MAX_ERROR_BODY_BYTES);
         detail.push('…');
     }
-    McpError::Http {
-        status,
+    Err(McpError::Http {
+        status: status.as_u16(),
         detail: detail.trim().to_string(),
-    }
+    })
+}
+
+fn io_error(error: impl std::fmt::Display) -> McpError {
+    McpError::Io(error.to_string())
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
 }
 
 fn same_origin(base: &reqwest::Url, next: &reqwest::Url) -> bool {
@@ -84,7 +98,7 @@ fn http_client(
         .connect_timeout(Duration::from_secs(10))
         .default_headers(map)
         .build()
-        .map_err(|e| McpError::Io(e.to_string()))
+        .map_err(io_error)
 }
 
 /// One POST per JSON-RPC message, with the session header from `initialize`.
@@ -114,77 +128,48 @@ impl StreamableHttpTransport {
         })
     }
 
-    fn session_header(&self) -> Option<String> {
+    fn state(&self) -> std::sync::MutexGuard<'_, StreamableState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .clone()
     }
 
     fn remember_handshake(&self, response: &reqwest::Response) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(session) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-        {
-            state.session = Some(session.to_string());
+        let header = |name| Some(response.headers().get(name)?.to_str().ok()?.to_string());
+        let mut state = self.state();
+        if let Some(session) = header("mcp-session-id") {
+            state.session = Some(session);
         }
-        if let Some(version) = response
-            .headers()
-            .get("mcp-protocol-version")
-            .and_then(|value| value.to_str().ok())
-        {
-            state.protocol_version = Some(version.to_string());
+        if let Some(version) = header("mcp-protocol-version") {
+            state.protocol_version = Some(version);
         }
     }
 
     async fn send(&self, body: Value) -> Result<reqwest::Response, McpError> {
-        let mut request = self
-            .http
-            .post(self.url.clone())
+        let mut request = (self.http.post(self.url.clone()))
             .header("Accept", STREAMABLE_ACCEPT)
             .json(&body);
-        if let Some(session) = self.session_header() {
+        let (session, version) = {
+            let state = self.state();
+            (state.session.clone(), state.protocol_version.clone())
+        };
+        if let Some(session) = session {
             request = request.header("Mcp-Session-Id", session);
         }
-        if let Some(version) = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .protocol_version
-            .clone()
-        {
+        if let Some(version) = version {
             request = request.header("MCP-Protocol-Version", version);
         }
-        request
-            .send()
-            .await
-            .map_err(|e| McpError::Io(e.to_string()))
+        check(request.send().await).await
     }
 
     /// POST one JSON-RPC request and decode the response in either wire mode.
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id,
-            method: method.to_string(),
-            params,
-        };
+        let request = JsonRpcRequest::new(id, method, params);
         let body = serde_json::to_value(&request).map_err(|e| McpError::Json(e.to_string()))?;
         let is_initialize = method == METHOD_INITIALIZE;
 
         let response = self.send(body).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(status.as_u16(), body));
-        }
         if is_initialize {
             self.remember_handshake(&response);
         }
@@ -197,10 +182,7 @@ impl StreamableHttpTransport {
         if content_type.contains("text/event-stream") {
             read_matching_sse_response(response, id).await
         } else {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| McpError::Io(e.to_string()))?;
+            let bytes = response.bytes().await.map_err(io_error)?;
             let response: JsonRpcResponse =
                 serde_json::from_slice(&bytes).map_err(|e| McpError::Json(e.to_string()))?;
             response_result(response)
@@ -209,14 +191,7 @@ impl StreamableHttpTransport {
 
     /// POST one JSON-RPC notification; the server answers 202 without a body.
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        let body = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let response = self.send(body).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(http_error(status.as_u16(), text));
-        }
-        Ok(())
+        self.send(notification(method, params)).await.map(drop)
     }
 }
 
@@ -227,7 +202,7 @@ async fn read_matching_sse_response(
 ) -> Result<Value, McpError> {
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
-        let event = event.map_err(|e| McpError::Io(e.to_string()))?;
+        let event = event.map_err(io_error)?;
         if !(event.event.is_empty() || event.event == "message") {
             continue;
         }
@@ -268,17 +243,8 @@ impl ClassicSseTransport {
         let base =
             reqwest::Url::parse(url).map_err(|e| McpError::Io(format!("invalid SSE url: {e}")))?;
         let http = http_client(&base, headers)?;
-        let response = http
-            .get(base.clone())
-            .header("Accept", "text/event-stream")
-            .send()
-            .await
-            .map_err(|e| McpError::Io(e.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(status.as_u16(), body));
-        }
+        let get = http.get(base.clone()).header("Accept", "text/event-stream");
+        let response = check(get.send().await).await?;
         let pending = Arc::new(PendingReplies::default());
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
         let response_url = response.url().clone();
@@ -326,45 +292,20 @@ impl ClassicSseTransport {
     /// POST a request and await its response frame on the SSE stream.
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id,
-            method: method.to_string(),
-            params,
-        };
+        let request = JsonRpcRequest::new(id, method, params);
         let (tx, rx) = oneshot::channel();
         let _pending = self.pending.register(id, tx).ok_or(McpError::Closed)?;
-        let response = self
-            .http
-            .post(&self.post_url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| McpError::Io(e.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(status.as_u16(), body));
-        }
+        check(self.http.post(&self.post_url).json(&request).send().await).await?;
         rx.await.map_err(|_| McpError::Closed)?
     }
 
     /// POST a notification; no response frame is awaited.
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        let body = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let response = self
+        let post = self
             .http
             .post(&self.post_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| McpError::Io(e.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(http_error(status.as_u16(), text));
-        }
-        Ok(())
+            .json(&notification(method, params));
+        check(post.send().await).await.map(drop)
     }
 }
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use hya_provider::OAuthLoginRequest;
 
-use crate::app::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
+use crate::app::auth::{AuthCredential, JsonFileCredentialStore};
 use crate::app::config;
 
 pub(crate) use ensure::{OAuthStatus, oauth_status_in};

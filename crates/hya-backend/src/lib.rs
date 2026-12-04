@@ -1279,7 +1279,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{InvocationPolicy, agent_with_model_pure};
+    use crate::app::{InvocationPolicy, agent_with_model};
     use crate::stop_signals::StopSignal;
     use hya_native_v3_wire::domain::{FinishCause, ModelRef};
     use std::sync::Arc;
@@ -1310,15 +1310,19 @@ mod tests {
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
-        let agent = agent_with_model_pure("hya/offline", None);
+        let agent = agent_with_model("hya/offline", None);
         let settings = config::EngineSettings::default();
-        let mut built = crate::app::build_session_engine_pure(
+        let mut built = crate::app::build_session_engine(
             SessionStore::connect_memory().await.unwrap(),
             router,
             &agent,
             Default::default(),
             Vec::new(),
             (InvocationPolicy::default(), settings),
+            crate::app::EngineBuild {
+                pure: true,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

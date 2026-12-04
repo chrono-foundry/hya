@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_backend::app::{
-    BuiltSessionEngine, InvocationPolicy, agent_with_model_pure, build_session_engine_pure,
+    BuiltSessionEngine, InvocationPolicy, agent_with_model, build_session_engine,
     config::EngineSettings, open_store,
 };
 use hya_backend::engine::CreateSession;
@@ -29,16 +29,20 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let mut agent = agent_with_model_pure("hya/offline", None);
+    let mut agent = agent_with_model("hya/offline", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
-    let built = build_session_engine_pure(
+    let built = build_session_engine(
         open_store("").await.unwrap(),
         ProviderRouter::new().with(Arc::new(DevProvider::new())),
         &agent,
         BTreeMap::new(),
         Vec::new(),
         (InvocationPolicy::default(), EngineSettings::default()),
+        hya_backend::app::EngineBuild {
+            pure: true,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -337,7 +341,7 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
 async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     // A bundle-driven `run_turn` calling `bash` MUST hit the permission Ask
     // channel (never `approving_own_call()`).
-    let mut agent = agent_with_model_pure("fake/model", None);
+    let mut agent = agent_with_model("fake/model", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let provider = hya_provider_test_support::FakeProvider::scripted_turns(vec![
@@ -357,13 +361,17 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
             ),
         ],
     ]);
-    let mut built = build_session_engine_pure(
+    let mut built = build_session_engine(
         open_store("").await.unwrap(),
         ProviderRouter::new().with(Arc::new(provider)),
         &agent,
         BTreeMap::new(),
         Vec::new(),
         (InvocationPolicy::default(), EngineSettings::default()),
+        hya_backend::app::EngineBuild {
+            pure: true,
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

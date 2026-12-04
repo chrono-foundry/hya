@@ -100,7 +100,7 @@ struct ProviderReload {
     _env: crate::app::test_env::EnvGuard,
     registry: crate::app::bundle_registry::BundleRegistry,
     runtime: Arc<crate::engine::RuntimeRegistry>,
-    refresh: Arc<crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh>,
+    refresh: Arc<crate::app::ProjectScopeRefresh>,
     engine: Arc<crate::engine::SessionEngine>,
     providers: Arc<crate::app::ProviderManager>,
 }
@@ -152,12 +152,12 @@ models = ["fixture"]
             Arc::new(crate::engine::CategoryRegistry::default()),
         ));
         let refresh = Arc::new(
-            crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
-                crate::app::ProjectScopeRefresh::new(Arc::new(
-                    crate::app::InstalledBundleRefresh::new(path)
-                        .with_config_file(config)
-                        .with_host_runtime(host.clone()),
-                )),
+            crate::app::ProjectScopeRefresh::new(Arc::new(
+                crate::app::InstalledBundleRefresh::new(path)
+                    .with_config_file(config)
+                    .with_host_runtime(host.clone()),
+            ))
+            .with_config_plugins(
                 Arc::new(crate::app::runtime_reconcile::RuntimeReconciler::new(
                     runtime.clone(),
                 )),
@@ -180,7 +180,7 @@ models = ["fixture"]
             engine.clone(),
             Arc::new(ProviderKinds::core()),
         ));
-        refresh.catalogs.installed().attach_providers(&providers);
+        refresh.installed().attach_providers(&providers);
         let harness = Self {
             dir,
             _env: env,
@@ -291,7 +291,6 @@ async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
 
     let native = harness
         .refresh
-        .catalogs
         .installed()
         .native_generation(&bundle().identity().id)
         .unwrap();
@@ -879,7 +878,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
 
 #[tokio::test]
 async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_on_failure() {
-    use crate::app::auth::{AuthCredential, CredentialStore as _, JsonFileCredentialStore};
+    use crate::app::auth::{AuthCredential, JsonFileCredentialStore};
 
     let dir = tempfile::tempdir().unwrap();
     let store = JsonFileCredentialStore::new(dir.path().join("auth.json"));

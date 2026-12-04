@@ -45,7 +45,7 @@ impl PluginHostAdapter {
     pub(super) fn registered_points(plugins: &[PreparedPlugin]) -> (Vec<HookPoint>, Vec<String>) {
         let mut points = Vec::new();
         let mut declared = Vec::new();
-        for id in plugins.iter().flat_map(PreparedPlugin::hook_ids) {
+        for id in plugins.iter().flat_map(|plugin| plugin.hook_ids()) {
             match id {
                 HookId::Core(name) => {
                     if let Some(point) = HookPoint::from_name(name.as_str())

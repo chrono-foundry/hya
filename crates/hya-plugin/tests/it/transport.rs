@@ -83,8 +83,6 @@ for line in sys.stdin:
         break
 "#;
 
-const STDERR_TAIL_SENTINEL: &str = "STDERR_TAIL_SENTINEL";
-
 const SPAWN_IN_FIXTURE: &str = r#"
 import json, os, sys
 for line in sys.stdin:
@@ -172,7 +170,14 @@ async fn bundle_client_tool_call_uses_existing_request_reply_path() {
     });
 
     let reply = client
-        .call_tool("echo", session, call, json!({"text": "hello"}))
+        .call_tool(
+            "echo",
+            session,
+            call,
+            json!({"text": "hello"}),
+            None,
+            DEFAULT_CALL_TIMEOUT,
+        )
         .await
         .unwrap();
     assert!(reply.ok);
@@ -256,7 +261,14 @@ async fn native_tool_capability_is_call_scoped_and_revoked_after_reply() {
     });
 
     let reply = client
-        .call_tool_with_capability("native", session, call, json!({}), Arc::new(EchoCapability))
+        .call_tool(
+            "native",
+            session,
+            call,
+            json!({}),
+            Some(Arc::new(EchoCapability)),
+            DEFAULT_CALL_TIMEOUT,
+        )
         .await
         .unwrap();
     assert!(reply.ok);
@@ -303,7 +315,14 @@ async fn cancelling_native_tool_call_revokes_its_host_capability() {
     let call_client = client.clone();
     let task = tokio::spawn(async move {
         call_client
-            .call_tool_with_capability("native", session, call, json!({}), Arc::new(EchoCapability))
+            .call_tool(
+                "native",
+                session,
+                call,
+                json!({}),
+                Some(Arc::new(EchoCapability)),
+                DEFAULT_CALL_TIMEOUT,
+            )
             .await
     });
     ready_rx.await.unwrap();
@@ -348,12 +367,15 @@ async fn rpc_error_reply_maps_to_rpc_error() {
 #[tokio::test]
 async fn handshake_with_fixture_reports_hooks_and_tools() {
     let command = vec!["python3".to_string(), "-c".to_string(), FIXTURE.to_string()];
-    let (client, _guard) = PluginClient::spawn(&command, None).unwrap();
+    let (client, _guard) = PluginClient::spawn(&command, None, None, false).unwrap();
     let init = client
-        .initialize(HostInfo {
-            name: "hya".to_string(),
-            version: "0.0.0".to_string(),
-        })
+        .initialize(
+            HostInfo {
+                name: "hya".to_string(),
+                version: "0.0.0".to_string(),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -394,12 +416,15 @@ async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
         "-c".to_string(),
         SHUTDOWN_FIXTURE.to_string(),
     ];
-    let (client, mut guard) = PluginClient::spawn(&command, Some(&env)).unwrap();
+    let (client, mut guard) = PluginClient::spawn(&command, None, Some(&env), false).unwrap();
     client
-        .initialize(HostInfo {
-            name: "hya".to_string(),
-            version: "0.0.0".to_string(),
-        })
+        .initialize(
+            HostInfo {
+                name: "hya".to_string(),
+                version: "0.0.0".to_string(),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -409,7 +434,7 @@ async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
 }
 
 #[tokio::test]
-async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_with_bounded_stderr() {
+async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_flood() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-{}-{}",
         std::process::id(),
@@ -424,18 +449,18 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_with_bounded_stde
         "-c".to_string(),
         BUNDLE_PROCESS_FIXTURE.to_string(),
     ];
-    let (client, mut guard) = PluginClient::spawn_bundle(&command, &dir, None).unwrap();
+    let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
 
     let init = client
-        .initialize_activation(
+        .initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Persistent,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -456,9 +481,6 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_with_bounded_stde
 
     let status = guard.shutdown().await.unwrap();
     assert!(status.success());
-    let tail = guard.stderr_tail();
-    assert!(tail.len() <= 64 * 1024);
-    assert!(tail.ends_with(STDERR_TAIL_SENTINEL.as_bytes()));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -481,13 +503,17 @@ async fn spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env() {
     // A relative command: it only resolves to the fixture script when the
     // child's current directory is `script_dir`.
     let command = vec!["python3".to_string(), "script.py".to_string()];
-    let (client, mut guard) = PluginClient::spawn_in(&command, &script_dir, None).unwrap();
+    let (client, mut guard) =
+        PluginClient::spawn(&command, Some(&script_dir), None, false).unwrap();
 
     client
-        .initialize(HostInfo {
-            name: "hya".to_string(),
-            version: "0.0.0".to_string(),
-        })
+        .initialize(
+            HostInfo {
+                name: "hya".to_string(),
+                version: "0.0.0".to_string(),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -541,19 +567,12 @@ async fn bundle_process_receives_only_explicit_configuration_environment() {
         ),
     ]);
     let (_client, mut guard) =
-        PluginClient::spawn_bundle(&command, &dir, Some(&environment)).unwrap();
+        PluginClient::spawn(&command, Some(&dir), Some(&environment), true).unwrap();
 
     let status = guard.wait_for_exit().await.unwrap();
-    let tail = guard.stderr_tail();
     let _ = std::fs::remove_dir_all(dir);
 
     assert!(status.success());
-    assert!(tail.len() <= 64 * 1024);
-    assert!(
-        tail.is_empty(),
-        "bundle stderr: {}",
-        String::from_utf8_lossy(&tail)
-    );
 }
 
 #[tokio::test]
@@ -572,17 +591,17 @@ async fn bundle_process_terminate_reaps_without_shutdown() {
         "-c".to_string(),
         BUNDLE_PROCESS_FIXTURE.to_string(),
     ];
-    let (client, mut guard) = PluginClient::spawn_bundle(&command, &dir, None).unwrap();
+    let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
-        .initialize_activation(
+        .initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -611,17 +630,17 @@ async fn bundle_process_exit_is_observed_without_transparent_restart() {
         "-c".to_string(),
         BUNDLE_PROCESS_FIXTURE.to_string(),
     ];
-    let (client, mut guard) = PluginClient::spawn_bundle(&command, &dir, None).unwrap();
+    let (client, mut guard) = PluginClient::spawn(&command, Some(&dir), None, true).unwrap();
     client
-        .initialize_activation(
+        .initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -672,32 +691,32 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
         BUNDLE_PROCESS_FIXTURE.to_string(),
     ];
     let (first, second) = tokio::join!(
-        async { PluginClient::spawn_bundle(&command, &transient_a_dir, None) },
-        async { PluginClient::spawn_bundle(&command, &transient_b_dir, None) },
+        async { PluginClient::spawn(&command, Some(&transient_a_dir), None, true) },
+        async { PluginClient::spawn(&command, Some(&transient_b_dir), None, true) },
     );
     let (first_client, mut first_guard) = first.unwrap();
     let (second_client, mut second_guard) = second.unwrap();
 
     let (first_init, second_init) = tokio::join!(
-        first_client.initialize_activation(
+        first_client.initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-transient-a".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
-            },
+            }),
         ),
-        second_client.initialize_activation(
+        second_client.initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-transient-b".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
-            },
+            }),
         ),
     );
     first_init.unwrap();
@@ -711,17 +730,17 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
     assert_ne!(first_pid, second_pid);
 
     let (resident_client, mut resident_guard) =
-        PluginClient::spawn_bundle(&command, &resident_dir, None).unwrap();
+        PluginClient::spawn(&command, Some(&resident_dir), None, true).unwrap();
     resident_client
-        .initialize_activation(
+        .initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-resident".to_string(),
                 lifecycle: ActivationLifecycle::Persistent,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -839,15 +858,15 @@ async fn bundle_activation_initialize_preserves_method_roles() {
     });
 
     let init = client
-        .initialize_activation(
+        .initialize(
             HostInfo {
                 name: "hya".to_string(),
                 version: "0.34.11-test".to_string(),
             },
-            ActivationMetadata {
+            Some(ActivationMetadata {
                 activation_id: "activation-test".to_string(),
                 lifecycle: ActivationLifecycle::Transient,
-            },
+            }),
         )
         .await
         .unwrap();

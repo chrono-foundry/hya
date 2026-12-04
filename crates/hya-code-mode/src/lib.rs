@@ -23,8 +23,7 @@ use tokio_util::sync::CancellationToken;
 use trace::{Report, RunLog};
 
 pub use judge::{
-    JudgeConfig, JudgeConfigResolver, JudgeSource, JudgeTransport, load_legacy_judge_yaml,
-    parse_judge_yaml_str,
+    JudgeConfig, JudgeSource, JudgeTransport, load_legacy_judge_yaml, parse_judge_yaml_str,
 };
 
 /// Registered tool name for native Code Mode.
@@ -50,7 +49,7 @@ impl Default for CodeModeConfig {
         Self {
             config_dir: PathBuf::from("."),
             agent_run: false,
-            judge: JudgeSource::None,
+            judge: None,
             memory_limit_bytes: 128 * 1024 * 1024,
             max_stack_bytes: 1024 * 1024,
         }

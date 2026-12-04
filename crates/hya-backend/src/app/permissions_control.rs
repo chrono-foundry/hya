@@ -5,21 +5,21 @@ use crate::engine::{ScopeKey, SessionEngine};
 use crate::server::{PermissionsControl, ProjectTrustView, RulePermission, StoredRuleView};
 use hya_tool::{Action, ProjectTrust, format_rule_for_grant};
 
+use crate::app::ProjectScopeRefresh;
 use crate::app::config::{self, PermissionRuleScope, RuleBucket, StoredPermissionRule};
-use crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh;
 
 pub(crate) struct PermissionsManager {
     engine: Arc<SessionEngine>,
-    refresh: Arc<RuntimeExtensionsRefresh>,
+    refresh: Arc<ProjectScopeRefresh>,
 }
 
 impl PermissionsManager {
-    pub fn new(engine: Arc<SessionEngine>, refresh: Arc<RuntimeExtensionsRefresh>) -> Self {
+    pub fn new(engine: Arc<SessionEngine>, refresh: Arc<ProjectScopeRefresh>) -> Self {
         Self { engine, refresh }
     }
 
     fn config(&self) -> &Path {
-        self.refresh.catalogs.installed().config_file()
+        self.refresh.installed().config_file()
     }
 }
 
@@ -47,11 +47,7 @@ fn saved_rule(row: StoredPermissionRule) -> StoredRuleView {
 #[async_trait::async_trait]
 impl PermissionsControl for PermissionsManager {
     fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String> {
-        let snapshot = self
-            .refresh
-            .catalogs
-            .permissions_snapshot()
-            .map_err(diagnostic)?;
+        let snapshot = self.refresh.permissions_snapshot().map_err(diagnostic)?;
         let view = config::permissions_file::inspect_trust_snapshot(&snapshot, path)
             .map_err(diagnostic)?;
         Ok(ProjectTrustView {
@@ -72,7 +68,6 @@ impl PermissionsControl for PermissionsManager {
         config::set_project_trust(self.config(), &canonical, trust).map_err(diagnostic)?;
         self.engine.invalidate_catalog_inputs();
         self.refresh
-            .catalogs
             .refresh_permission_slots()
             .await
             .map_err(diagnostic)?;
@@ -133,7 +128,6 @@ impl PermissionsControl for PermissionsManager {
             .map_err(diagnostic)?;
         self.engine.invalidate_catalog_inputs();
         self.refresh
-            .catalogs
             .refresh_permission_slots()
             .await
             .map_err(diagnostic)
@@ -150,7 +144,6 @@ impl PermissionsControl for PermissionsManager {
             .map_err(diagnostic)?;
         self.engine.invalidate_catalog_inputs();
         self.refresh
-            .catalogs
             .refresh_permission_slots()
             .await
             .map_err(diagnostic)
@@ -167,7 +160,6 @@ impl PermissionsControl for PermissionsManager {
         let removed = row.remove(self.config()).map_err(diagnostic)?;
         self.engine.invalidate_catalog_inputs();
         self.refresh
-            .catalogs
             .refresh_permission_slots()
             .await
             .map_err(diagnostic)?;

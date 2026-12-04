@@ -2319,7 +2319,7 @@ fn verify_migrated_v2_loaders() {
 
 #[tokio::test]
 async fn migration_merges_existing_destinations_and_restores_them_exactly() {
-    use hya_backend::app::auth::{CredentialStore as _, JsonFileCredentialStore};
+    use hya_backend::app::auth::JsonFileCredentialStore;
 
     let ws = TempWorkspace::new("v3-merge");
     let targets = MigrationTargets {

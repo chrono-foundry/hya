@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use crate::engine::{
@@ -34,17 +34,6 @@ pub(crate) struct DesiredSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AttemptTicket {
-    revision: u64,
-    source: SourceId,
-}
-
-#[derive(Clone)]
-struct DesiredRecord {
-    spec: DesiredSpec,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ObservedState {
     Connecting,
     Ready,
@@ -54,7 +43,8 @@ pub(crate) enum ObservedState {
 
 #[derive(Clone)]
 struct ObservedRecord {
-    ticket: Option<AttemptTicket>,
+    /// Desired revision of the attempt that produced this state.
+    ticket: Option<u64>,
     state: ObservedState,
     declaration_digest: Option<[u8; 32]>,
     typed_error: Option<String>,
@@ -74,8 +64,8 @@ pub(crate) struct SourceStatus {
 #[derive(Default)]
 struct ReconcileState {
     desired_revision: u64,
-    desired: BTreeMap<SourceId, DesiredRecord>,
-    attempt: BTreeMap<SourceId, AttemptTicket>,
+    desired: BTreeMap<SourceId, DesiredSpec>,
+    attempt: BTreeMap<SourceId, u64>,
     observed: BTreeMap<SourceId, ObservedRecord>,
 }
 
@@ -86,7 +76,8 @@ pub(crate) struct RuntimeReconciler {
 }
 
 pub(crate) struct ReconcilePlan {
-    tickets: BTreeMap<SourceId, AttemptTicket>,
+    /// Desired revision each planned source is attempted at.
+    tickets: BTreeMap<SourceId, u64>,
     sources: Vec<DesiredSource>,
 }
 
@@ -153,8 +144,8 @@ impl DesiredSource {
         &self.id
     }
 
-    fn into_record(self) -> (SourceId, DesiredRecord) {
-        (self.id, DesiredRecord { spec: self.spec })
+    fn into_record(self) -> (SourceId, DesiredSpec) {
+        (self.id, self.spec)
     }
 }
 
@@ -163,15 +154,6 @@ impl DesiredSpec {
         match self {
             Self::Mcp(spec) => spec.enabled != Some(false),
             Self::Plugin(_) => true,
-        }
-    }
-}
-
-impl DesiredRecord {
-    fn as_source(&self, id: SourceId) -> DesiredSource {
-        DesiredSource {
-            id,
-            spec: self.spec.clone(),
         }
     }
 }
@@ -270,7 +252,7 @@ impl RuntimeReconciler {
 
     pub(crate) async fn reconcile_plan(
         &self,
-        mut plan: ReconcilePlan,
+        plan: ReconcilePlan,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<ReconcileOutcome, ReconcileError> {
         if plan.is_complete() {
@@ -321,20 +303,9 @@ impl RuntimeReconciler {
                     ))
                 }
             };
-            let id = result.source().clone();
-            let ticket = plan.tickets.remove(&id).ok_or_else(|| {
-                ReconcileError::InvalidPrepared(format!("missing planned ticket for {id}"))
-            })?;
-            let source_plan = ReconcilePlan {
-                tickets: BTreeMap::from([(id, ticket)]),
-                sources: Vec::new(),
-            };
-            match self.finish_revision(&source_plan, [result]) {
-                Ok(outcome) => {
-                    if outcome.published_generation.is_some() {
-                        published_generation = outcome.published_generation;
-                    }
-                }
+            match self.finish(&plan, result) {
+                Ok(Some(generation)) => published_generation = Some(generation),
+                Ok(None) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -422,7 +393,7 @@ impl RuntimeReconciler {
         let Some(record) = state.desired.get(&id) else {
             return Ok(None);
         };
-        let DesiredSpec::Mcp(mut config) = record.spec.clone() else {
+        let DesiredSpec::Mcp(mut config) = record.clone() else {
             return Ok(None);
         };
         config.enabled = Some(enabled);
@@ -437,7 +408,7 @@ impl RuntimeReconciler {
     fn apply_desired_locked(
         &self,
         state: &mut ReconcileState,
-        next: BTreeMap<SourceId, DesiredRecord>,
+        next: BTreeMap<SourceId, DesiredSpec>,
         retry: &BTreeSet<SourceId>,
     ) -> Result<ReconcilePlan, ReconcileError> {
         let revision = state
@@ -447,18 +418,18 @@ impl RuntimeReconciler {
         let removed = state
             .desired
             .iter()
-            .filter(|(_, record)| record.spec.enabled())
-            .filter(|(id, _)| next.get(*id).is_none_or(|record| !record.spec.enabled()))
+            .filter(|(_, record)| record.enabled())
+            .filter(|(id, _)| next.get(*id).is_none_or(|record| !record.enabled()))
             .map(|(id, _)| id.clone())
             .collect::<BTreeSet<_>>();
         let changed = next
             .iter()
-            .filter(|(_, record)| record.spec.enabled())
+            .filter(|(_, record)| record.enabled())
             .filter(|(id, record)| {
                 state
                     .desired
                     .get(*id)
-                    .is_none_or(|old| !old.spec.enabled() || old.spec != record.spec)
+                    .is_none_or(|old| !old.enabled() || old != *record)
                     || (retry.contains(*id)
                         && !state.attempt.contains_key(*id)
                         && state
@@ -470,34 +441,32 @@ impl RuntimeReconciler {
             .collect::<Vec<_>>();
         let sources = changed
             .iter()
-            .filter_map(|id| next.get(id).map(|record| record.as_source(id.clone())))
+            .filter_map(|id| {
+                next.get(id).map(|spec| DesiredSource {
+                    id: id.clone(),
+                    spec: spec.clone(),
+                })
+            })
             .collect::<Vec<_>>();
 
         state.desired_revision = revision;
         state.desired = next;
-        state.attempt.retain(|id, _| {
-            state
-                .desired
-                .get(id)
-                .is_some_and(|record| record.spec.enabled())
-        });
+        state
+            .attempt
+            .retain(|id, _| state.desired.get(id).is_some_and(|record| record.enabled()));
         let mut tickets = BTreeMap::new();
         for source in changed {
-            let ticket = AttemptTicket {
-                revision,
-                source: source.clone(),
-            };
-            state.attempt.insert(source.clone(), ticket.clone());
+            state.attempt.insert(source.clone(), revision);
             state.observed.insert(
                 source.clone(),
                 ObservedRecord {
-                    ticket: Some(ticket.clone()),
+                    ticket: Some(revision),
                     state: ObservedState::Connecting,
                     declaration_digest: None,
                     typed_error: None,
                 },
             );
-            tickets.insert(source, ticket);
+            tickets.insert(source, revision);
         }
 
         if !removed.is_empty() {
@@ -522,105 +491,61 @@ impl RuntimeReconciler {
         Ok(ReconcilePlan { tickets, sources })
     }
 
-    pub(crate) fn finish_revision<I, T>(
+    /// Publish one prepared result of `plan` if its attempt is still current.
+    /// Returns the published generation when the registry changed.
+    pub(crate) fn finish(
         &self,
         plan: &ReconcilePlan,
-        results: I,
-    ) -> Result<ReconcileOutcome, ReconcileError>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<PreparedResult>,
-    {
-        let results = results.into_iter().map(Into::into).collect::<Vec<_>>();
+        result: PreparedResult,
+    ) -> Result<Option<ConfigGeneration>, ReconcileError> {
+        let id = result.source().clone();
+        let Some(&ticket) = plan.tickets.get(&id) else {
+            return Err(ReconcileError::InvalidPrepared(format!(
+                "unexpected source {id}"
+            )));
+        };
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut seen = BTreeSet::new();
-        for result in &results {
-            let source = result.source();
-            if !plan.tickets.contains_key(source) {
-                let error = ReconcileError::InvalidPrepared(format!("unexpected source {source}"));
-                return reject_after_unlock(state, results, error);
-            }
-            if !seen.insert(source.clone()) {
-                let error =
-                    ReconcileError::InvalidPrepared(format!("duplicate result for {source}"));
-                return reject_after_unlock(state, results, error);
-            }
-        }
-        if seen.len() != plan.tickets.len() {
-            let error = ReconcileError::InvalidPrepared(format!(
-                "expected {} results, got {}",
-                plan.tickets.len(),
-                seen.len()
-            ));
-            return reject_after_unlock(state, results, error);
-        }
-
-        let mut first_error = None;
-        let mut published_generation = None;
-        for result in results {
-            let id = result.source().clone();
-            if let Err(error) = validate_result_source(&state, plan, &id) {
-                first_error.get_or_insert(error);
-                continue;
-            }
-            let outcome = match result {
-                PreparedResult::Failed(failure) => Err(ReconcileError::PreparationFailed {
-                    source_id: id.clone(),
-                    error: failure.error,
-                }),
-                PreparedResult::Ready(prepared) => {
-                    let declaration_digest = prepared.declaration_digest;
-                    let source = prepared.into_runtime_source();
-                    let before = self.registry.effective_manifest().generation;
-                    match self
-                        .registry
-                        .refresh(|candidate| candidate.upsert_sources(vec![source]))
-                    {
-                        Ok(generation) => {
-                            if generation != before {
-                                published_generation = Some(generation);
-                            }
-                            state.observed.insert(
-                                id.clone(),
-                                ObservedRecord {
-                                    ticket: plan.tickets.get(&id).cloned(),
-                                    state: ObservedState::Ready,
-                                    declaration_digest: Some(declaration_digest),
-                                    typed_error: None,
-                                },
-                            );
-                            Ok(())
-                        }
-                        Err(error) => Err(ReconcileError::Runtime(error)),
-                    }
-                }
-            };
-            state.attempt.remove(&id);
-            if let Err(error) = outcome {
-                state.observed.insert(
-                    id.clone(),
-                    ObservedRecord {
-                        ticket: plan.tickets.get(&id).cloned(),
-                        state: ObservedState::Failed,
-                        declaration_digest: None,
-                        typed_error: Some(match &error {
-                            ReconcileError::PreparationFailed { error, .. } => error.clone(),
-                            _ => error.to_string(),
-                        }),
-                    },
-                );
-                first_error.get_or_insert(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(ReconcileOutcome {
-                published_generation,
+        validate_ticket(&state, &id, ticket)?;
+        let mut published = None;
+        let outcome = match result {
+            PreparedResult::Failed(failure) => Err(ReconcileError::PreparationFailed {
+                source_id: id.clone(),
+                error: failure.error,
             }),
-        }
+            PreparedResult::Ready(prepared) => {
+                let declaration_digest = prepared.declaration_digest;
+                let source = prepared.into_runtime_source();
+                let before = self.registry.effective_manifest().generation;
+                self.registry
+                    .refresh(|candidate| candidate.upsert_sources(vec![source]))
+                    .map(|generation| {
+                        published = (generation != before).then_some(generation);
+                        Some(declaration_digest)
+                    })
+                    .map_err(ReconcileError::Runtime)
+            }
+        };
+        state.attempt.remove(&id);
+        let (observed, declaration_digest, typed_error) = match &outcome {
+            Ok(digest) => (ObservedState::Ready, *digest, None),
+            Err(ReconcileError::PreparationFailed { error, .. }) => {
+                (ObservedState::Failed, None, Some(error.clone()))
+            }
+            Err(error) => (ObservedState::Failed, None, Some(error.to_string())),
+        };
+        state.observed.insert(
+            id,
+            ObservedRecord {
+                ticket: Some(ticket),
+                state: observed,
+                declaration_digest,
+                typed_error,
+            },
+        );
+        outcome.map(|_| published)
     }
 
     #[must_use]
@@ -677,59 +602,32 @@ impl ReconcilePlan {
     }
 }
 
-fn validate_result_source(
+fn validate_ticket(
     state: &ReconcileState,
-    plan: &ReconcilePlan,
     source: &SourceId,
+    ticket: u64,
 ) -> Result<(), ReconcileError> {
-    let Some(ticket) = plan.tickets.get(source) else {
-        return Err(ReconcileError::InvalidPrepared(format!(
-            "unexpected source {source}"
-        )));
+    let stale = |current| ReconcileError::StaleAttempt {
+        attempted: ticket,
+        current,
     };
-    let Some(active) = state.attempt.get(source) else {
-        if let Some(current) = state
+    match state.attempt.get(source) {
+        Some(&active) if active == ticket => Ok(()),
+        Some(&active) => Err(stale(active)),
+        None => match state
             .observed
             .get(source)
-            .and_then(|observed| observed.ticket.as_ref())
-            && current.revision > ticket.revision
+            .and_then(|observed| observed.ticket)
         {
-            return Err(ReconcileError::StaleAttempt {
-                attempted: ticket.revision,
-                current: current.revision,
-            });
-        }
-        if !state
-            .desired
-            .get(source)
-            .is_some_and(|record| record.spec.enabled())
-        {
-            return Err(ReconcileError::StaleAttempt {
-                attempted: ticket.revision,
-                current: state.desired_revision,
-            });
-        }
-        return Err(ReconcileError::InvalidPrepared(format!(
-            "missing active attempt for {source}"
-        )));
-    };
-    if active != ticket {
-        return Err(ReconcileError::StaleAttempt {
-            attempted: ticket.revision,
-            current: active.revision,
-        });
+            Some(current) if current > ticket => Err(stale(current)),
+            _ if !state.desired.get(source).is_some_and(DesiredSpec::enabled) => {
+                Err(stale(state.desired_revision))
+            }
+            _ => Err(ReconcileError::InvalidPrepared(format!(
+                "missing active attempt for {source}"
+            ))),
+        },
     }
-    Ok(())
-}
-
-fn reject_after_unlock<T>(
-    state: MutexGuard<'_, ReconcileState>,
-    staged: T,
-    error: ReconcileError,
-) -> Result<ReconcileOutcome, ReconcileError> {
-    drop(state);
-    drop(staged);
-    Err(error)
 }
 
 pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
@@ -759,8 +657,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        DesiredSource, ObservedState, PreparedFailure, PreparedResult, PreparedSource,
-        ReconcileError, RuntimeReconciler, RuntimeSourceExport, SourceId,
+        DesiredSource, ObservedState, PreparedFailure, PreparedSource, ReconcileError,
+        RuntimeReconciler, RuntimeSourceExport, SourceId,
     };
 
     struct MarkerTool(&'static str);
@@ -912,14 +810,15 @@ mod tests {
                 .len(),
             1
         );
-        reconciler.finish_revision(
+        reconciler.finish(
             &p1,
-            vec![prepared(
+            prepared(
                 a.clone(),
                 [1; 32],
                 "mcp__a__tool",
                 Arc::new(AtomicUsize::new(0)),
-            )],
+            )
+            .into(),
         )?;
         assert!(reconciler.status()[&a].effective);
 
@@ -930,28 +829,23 @@ mod tests {
         let new_closes = Arc::new(AtomicUsize::new(0));
         assert!(
             reconciler
-                .finish_revision(
+                .finish(
                     &new_plan,
-                    vec![prepared(
+                    prepared(
                         alpha.clone(),
                         [2; 32],
                         "mcp__alpha__new",
                         new_closes.clone()
-                    )]
+                    )
+                    .into()
                 )?
-                .published_generation
                 .is_some()
         );
         let stale_closes = Arc::new(AtomicUsize::new(0));
         assert!(matches!(
-            reconciler.finish_revision(
+            reconciler.finish(
                 &old_plan,
-                vec![prepared(
-                    alpha,
-                    [1; 32],
-                    "mcp__alpha__old",
-                    stale_closes.clone()
-                )]
+                prepared(alpha, [1; 32], "mcp__alpha__old", stale_closes.clone()).into()
             ),
             Err(ReconcileError::StaleAttempt { .. })
         ));
@@ -987,26 +881,24 @@ mod tests {
         let removed = SourceId::mcp("removed");
         let init = reconciler.replace_desired(vec![desired(&removed, "init")])?;
         let retained_closes = Arc::new(AtomicUsize::new(0));
-        reconciler.finish_revision(
+        reconciler.finish(
             &init,
-            vec![prepared(
+            prepared(
                 removed,
                 [3; 32],
                 "mcp__removed__tool",
                 retained_closes.clone(),
-            )],
+            )
+            .into(),
         )?;
         let old_binding = registry.bind_turn(&workdir)?;
         let failing = SourceId::mcp("failing");
         let repl = reconciler.replace_desired(vec![desired(&failing, "fails")])?;
         let gen_after_drop = registry.effective_manifest().generation;
         assert!(matches!(
-            reconciler.finish_revision(
+            reconciler.finish(
                 &repl,
-                vec![PreparedFailure::new(
-                    failing.clone(),
-                    "MCP_HANDSHAKE_FAILED"
-                )]
+                PreparedFailure::new(failing.clone(), "MCP_HANDSHAKE_FAILED").into()
             ),
             Err(ReconcileError::PreparationFailed { .. })
         ));
@@ -1030,14 +922,15 @@ mod tests {
             },
         )?;
         assert_eq!(retry.sources().len(), 1);
-        reconciler.finish_revision(
+        reconciler.finish(
             &retry,
-            vec![prepared(
+            prepared(
                 failing.clone(),
                 [4; 32],
                 "mcp__failing__ok",
                 Arc::new(AtomicUsize::new(0)),
-            )],
+            )
+            .into(),
         )?;
         assert_eq!(reconciler.status()[&failing].observed, ObservedState::Ready);
 
@@ -1047,18 +940,13 @@ mod tests {
         let plan = reconciler.replace_desired(vec![desired(&ready, "r"), desired(&bad, "b")])?;
         let ready_closes = Arc::new(AtomicUsize::new(0));
         assert!(matches!(
-            reconciler.finish_revision(
-                &plan,
-                vec![
-                    PreparedResult::from(prepared(
-                        ready,
-                        [5; 32],
-                        "mcp__ready__t",
-                        ready_closes.clone()
-                    )),
-                    PreparedResult::from(PreparedFailure::new(bad.clone(), "ERR")),
-                ]
-            ),
+            {
+                reconciler.finish(
+                    &plan,
+                    prepared(ready, [5; 32], "mcp__ready__t", ready_closes.clone()).into(),
+                )?;
+                reconciler.finish(&plan, PreparedFailure::new(bad.clone(), "ERR").into())
+            },
             Err(ReconcileError::PreparationFailed { .. })
         ));
         assert_eq!(ready_closes.load(Ordering::SeqCst), 0);
@@ -1077,29 +965,31 @@ mod tests {
         let cplan = reconciler.replace_desired(vec![desired_plugin(&col, "c")])?;
         let c1 = Arc::new(AtomicUsize::new(0));
         assert!(matches!(
-            reconciler.finish_revision(
+            reconciler.finish(
                 &cplan,
-                vec![prepared_with_permission(
+                prepared_with_permission(
                     col.clone(),
                     [20; 32],
                     "mcp__reserved__tool",
                     c1.clone(),
                     ToolPermission::Tool
-                )]
+                )
+                .into()
             ),
             Err(ReconcileError::Runtime(_))
         ));
         assert_eq!(c1.load(Ordering::SeqCst), 1);
         assert!(matches!(
-            reconciler.finish_revision(
+            reconciler.finish(
                 &cplan,
-                vec![prepared_with_permission(
+                prepared_with_permission(
                     col,
                     [21; 32],
                     "retry_ok",
                     Arc::new(AtomicUsize::new(0)),
                     ToolPermission::Tool
-                )]
+                )
+                .into()
             ),
             Err(ReconcileError::InvalidPrepared(_))
         ));
@@ -1118,71 +1008,57 @@ mod tests {
         let plugin = SourceId::plugin("mixed-plugin");
         let initial =
             reconciler.replace_desired(vec![desired(&mcp, "m1"), desired_plugin(&plugin, "p1")])?;
-        reconciler.finish_revision(
-            &initial,
-            vec![
+        {
+            reconciler.finish(
+                &initial,
                 prepared(
                     mcp.clone(),
                     [10; 32],
                     "mcp__mixed__lookup",
                     Arc::new(AtomicUsize::new(0)),
-                ),
+                )
+                .into(),
+            )?;
+            reconciler.finish(
+                &initial,
                 prepared_with_permission(
                     plugin.clone(),
                     [11; 32],
                     "mixed-plugin__lookup",
                     Arc::new(AtomicUsize::new(0)),
                     ToolPermission::Tool,
-                ),
-            ],
-        )?;
-        let old_binding = registry.bind_turn(&std::env::temp_dir())?;
+                )
+                .into(),
+            )
+        }?;
 
-        // Incomplete result list is rejected and closes staged owner without publishing.
+        // Each result of the plan publishes and records its declaration digest.
         let repl =
             reconciler.replace_desired(vec![desired(&mcp, "m2"), desired_plugin(&plugin, "p2")])?;
-        let partial_closes = Arc::new(AtomicUsize::new(0));
-        assert!(matches!(
-            reconciler.finish_revision(
+        let outcome = {
+            reconciler.finish(
                 &repl,
-                vec![prepared(
-                    mcp.clone(),
-                    [12; 32],
-                    "mcp__mixed__lookup",
-                    partial_closes.clone()
-                )]
-            ),
-            Err(ReconcileError::InvalidPrepared(_))
-        ));
-        assert_eq!(partial_closes.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            registry.effective_manifest().generation,
-            old_binding.generation()
-        );
-
-        // Complete result list publishes both and records declaration digests.
-        let outcome = reconciler.finish_revision(
-            &repl,
-            vec![
                 prepared(
                     mcp.clone(),
                     [12; 32],
                     "mcp__mixed__lookup",
                     Arc::new(AtomicUsize::new(0)),
-                ),
+                )
+                .into(),
+            )?;
+            reconciler.finish(
+                &repl,
                 prepared_with_permission(
                     plugin.clone(),
                     [13; 32],
                     "mixed-plugin__lookup",
                     Arc::new(AtomicUsize::new(0)),
                     ToolPermission::Tool,
-                ),
-            ],
-        )?;
-        assert_eq!(
-            outcome.published_generation,
-            Some(registry.effective_manifest().generation)
-        );
+                )
+                .into(),
+            )
+        }?;
+        assert_eq!(outcome, Some(registry.effective_manifest().generation));
         let status = reconciler.status();
         assert_eq!(status[&mcp].effective_declaration_digest, Some([12; 32]));
         assert_eq!(status[&plugin].effective_declaration_digest, Some([13; 32]));

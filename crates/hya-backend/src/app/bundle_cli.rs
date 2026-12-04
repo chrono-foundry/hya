@@ -94,40 +94,12 @@ fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
 }
 
 /// Invoke a Global native `BundleApi` endpoint for a `database: read` CLI
-/// route without starting `SessionEngine`, native services, provider cdylibs,
+/// route, with an optional `--bundles <SPEC>` override, without starting `SessionEngine`, native services, provider cdylibs,
 /// or the `code-mode` subprocess.
 ///
 /// Returns `Ok(None)` when the target bundle is not a native bundle
 /// (for example a JS bundle whose `database: read` route needs the offline
 /// runtime fallback).
-///
-/// # Errors
-/// Active bundle resolution, native library loading, endpoint lookup, or the
-/// handler invocation fails.
-#[cfg(test)]
-pub(crate) async fn invoke_read_only_bundle_api(
-    bundle_id: &str,
-    api_id: &str,
-    body: Value,
-    cwd: PathBuf,
-    project_roots: Vec<PathBuf>,
-    bare: bool,
-    pure: bool,
-) -> anyhow::Result<Option<BundleApiReply>> {
-    invoke_read_only_bundle_api_for(
-        bundle_id,
-        api_id,
-        body,
-        cwd,
-        project_roots,
-        bare,
-        None,
-        pure,
-    )
-    .await
-}
-
-/// [`invoke_read_only_bundle_api`] with an explicit `--bundles <SPEC>` override.
 ///
 /// # Errors
 /// Selection parsing, active bundle resolution, native library loading,

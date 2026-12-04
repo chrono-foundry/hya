@@ -61,37 +61,20 @@ async fn start_with(
         }
     };
     let tool_config = (runtime.permission, runtime.settings);
-    let built_res = if runtime.pure {
-        crate::app::build_session_engine_pure(
-            store,
-            runtime.router,
-            &agent,
-            runtime.mcp,
-            runtime.plugins,
-            tool_config,
-        )
-        .await
-    } else if !project_plugins {
-        crate::app::build_session_engine_without_project_plugins(
-            store,
-            runtime.router,
-            &agent,
-            runtime.mcp,
-            runtime.plugins,
-            tool_config,
-        )
-        .await
-    } else {
-        crate::app::build_session_engine(
-            store,
-            runtime.router,
-            &agent,
-            runtime.mcp,
-            runtime.plugins,
-            tool_config,
-        )
-        .await
-    };
+    let built_res = crate::app::build_session_engine(
+        store,
+        runtime.router,
+        &agent,
+        runtime.mcp,
+        runtime.plugins,
+        tool_config,
+        crate::app::EngineBuild {
+            pure: runtime.pure,
+            project_plugins,
+            ..Default::default()
+        },
+    )
+    .await;
     let built = match built_res {
         Ok(built) => built,
         Err(error) => {

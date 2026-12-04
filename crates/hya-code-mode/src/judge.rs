@@ -33,33 +33,8 @@ impl JudgeConfig {
     pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 }
 
-/// Resolves judge settings when a script invokes the classifier.
-pub trait JudgeConfigResolver: Send + Sync {
-    /// Return the current settings, absence of settings, or a configuration error.
-    fn resolve(&self) -> Result<Option<JudgeConfig>, String>;
-}
-
-/// Where Code Mode obtains its optional classifier settings.
-#[derive(Clone, Default)]
-pub enum JudgeSource {
-    /// Classification is disabled.
-    #[default]
-    None,
-    /// Reuse already resolved settings.
-    Static(JudgeConfig),
-    /// Resolve settings on demand.
-    Resolver(Arc<dyn JudgeConfigResolver>),
-}
-
-impl JudgeSource {
-    fn resolve(&self) -> Result<Option<JudgeConfig>, String> {
-        match self {
-            Self::None => Ok(None),
-            Self::Static(config) => Ok(Some(config.clone())),
-            Self::Resolver(resolver) => resolver.resolve(),
-        }
-    }
-}
+/// Resolves classifier settings when a script invokes the judge; `None` disables it.
+pub type JudgeSource = Option<Arc<dyn Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync>>;
 
 /// HTTP boundary for the Jev classifier.
 #[async_trait]
@@ -302,7 +277,8 @@ pub(crate) async fn classify(
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
     let config = source
-        .resolve()
+        .as_ref()
+        .map_or(Ok(None), |resolve| resolve())
         .map_err(|error| format!("Invalid judge config: {error}"))?
         .ok_or(
             "No judge configured; set api_key or api_key_file under [tools.code.judge] in config.toml",

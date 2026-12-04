@@ -18,7 +18,7 @@ struct RefreshHarness {
     root: std::path::PathBuf,
     engine: crate::engine::SessionEngine,
     reconciler: Arc<RuntimeReconciler>,
-    refresh: Arc<super::RuntimeExtensionsRefresh>,
+    refresh: Arc<super::ProjectScopeRefresh>,
 }
 
 impl RefreshHarness {
@@ -37,15 +37,17 @@ impl RefreshHarness {
             crate::app::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = Arc::new(RuntimeReconciler::new(registry.clone()));
-        let refresh = Arc::new(super::RuntimeExtensionsRefresh {
-            catalogs: crate::app::ProjectScopeRefresh::new(Arc::new(
-                crate::app::InstalledBundleRefresh::new(root.join("registry.db")),
-            )),
+        // Plugins read their own config so a malformed file does not also fail the catalogs.
+        let mut refresh = super::ProjectScopeRefresh::new(Arc::new(
+            crate::app::InstalledBundleRefresh::new(root.join("registry.db")),
+        ));
+        refresh.config_plugins = Some(super::ConfigPlugins {
             reconciler: reconciler.clone(),
             config_file: root.join("config.toml"),
             applied: tokio::sync::Mutex::new(Some("schema_version = 3\nplugins = {}\n".into())),
             pure: false,
         });
+        let refresh = Arc::new(refresh);
         let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
         let engine = crate::engine::SessionEngine::new(
             hya_store::SessionStore::connect_memory().await?,
@@ -147,7 +149,13 @@ async fn failed_config_does_not_repeat_on_bind_and_explicit_refresh_retries() ->
 
     // Repair config & script; explicit refresh retries previously failed plugin even without config edit.
     h.config(&["bad", "good"])?;
-    *h.refresh.applied.lock().await = super::read_plugin_config(&h.root.join("config.toml"))?;
+    *h.refresh
+        .config_plugins
+        .as_ref()
+        .unwrap()
+        .applied
+        .lock()
+        .await = super::read_plugin_config(&h.root.join("config.toml"))?;
     let specs = crate::app::config::parse_plugin_config(&std::fs::read_to_string(
         h.root.join("config.toml"),
     )?)?;
@@ -651,7 +659,7 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
         let child = command
             .args([
                 "--exact",
-                "app::runtime_extensions_refresh::tests::steady_rebind_with_real_app_runtime",
+                "app::project_scope::config_plugin_tests::steady_rebind_with_real_app_runtime",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -706,15 +714,14 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
         hya_tool::ToolRegistry::default(),
         crate::app::runtime::builtin_agent_catalog()?,
     ));
-    let refresh = Arc::new(super::RuntimeExtensionsRefresh::new(
-        crate::app::ProjectScopeRefresh::new(Arc::new(
+    let refresh = Arc::new(
+        super::ProjectScopeRefresh::new(Arc::new(
             crate::app::InstalledBundleRefresh::new(root.join("registry.sqlite3"))
                 .with_config_file(config)
                 .with_builtin_selection(hya_bundle::BuiltinBundleSelection::bare()),
-        )),
-        Arc::new(RuntimeReconciler::new(registry.clone())),
-        false,
-    )?);
+        ))
+        .with_config_plugins(Arc::new(RuntimeReconciler::new(registry.clone())), false)?,
+    );
     let _sql_trace = hya_store::bench::enable();
     let database = tempfile::tempdir()?;
     let store =
@@ -750,7 +757,13 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
 
     // A real process-wide refresh lock is held. Each rebind must be ready
     // on its first poll while the lock is unavailable.
-    let global_refresh_lock = refresh.applied.lock().await;
+    let global_refresh_lock = refresh
+        .config_plugins
+        .as_ref()
+        .unwrap()
+        .applied
+        .lock()
+        .await;
     std::thread::scope(|threads| -> anyhow::Result<()> {
         let (locked, ready) = std::sync::mpsc::sync_channel(0);
         let (release, wait) = std::sync::mpsc::sync_channel(1);

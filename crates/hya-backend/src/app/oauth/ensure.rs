@@ -6,8 +6,6 @@ use std::time::Duration;
 
 use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
-#[cfg(test)]
-use crate::app::auth::cached_auth;
 use crate::app::auth::{AuthCredential, CachedAuth, OAuthCredential};
 
 use super::{OAuthError, is_expired};
@@ -48,16 +46,6 @@ pub(crate) struct OAuthStatus {
     pub email: Option<String>,
 }
 
-/// Ensure a valid access token under an explicit data directory.
-#[cfg(test)]
-pub(crate) async fn ensure_access_token_in(
-    dir: &Path,
-    provider: &str,
-    flow: &dyn ProviderAuthFlow,
-) -> Result<SecretString, OAuthError> {
-    ensure_access_token_cached(&cached_auth(dir), provider, flow).await
-}
-
 pub(crate) async fn ensure_access_token_cached(
     auth: &CachedAuth,
     provider: &str,
@@ -91,17 +79,6 @@ pub(crate) async fn ensure_access_token_cached(
     }
 }
 
-/// Force-refresh an access token under an explicit data directory.
-#[cfg(test)]
-pub(crate) async fn force_refresh_access_token_in(
-    dir: &Path,
-    provider: &str,
-    stale_access_token: &str,
-    flow: &dyn ProviderAuthFlow,
-) -> Result<SecretString, OAuthError> {
-    force_refresh_access_token_cached(&cached_auth(dir), provider, stale_access_token, flow).await
-}
-
 pub(crate) async fn force_refresh_access_token_cached(
     auth: &CachedAuth,
     provider: &str,
@@ -130,28 +107,6 @@ fn needs_login(provider: &str, oauth_type: &str) -> OAuthError {
         oauth_type: oauth_type.to_owned(),
         reason: "no saved credentials".into(),
     }
-}
-
-#[cfg(test)]
-async fn force_refresh_with<F, Fut>(
-    dir: &Path,
-    provider: &str,
-    stale_access_token: &str,
-    expected_oauth_type: &str,
-    network_refresh: F,
-) -> Result<SecretString, OAuthError>
-where
-    F: FnOnce(OAuthCredential) -> Fut,
-    Fut: std::future::Future<Output = Result<OAuthCredential, OAuthError>>,
-{
-    refresh_and_store(
-        &cached_auth(dir),
-        provider,
-        expected_oauth_type,
-        Some(stale_access_token),
-        network_refresh,
-    )
-    .await
 }
 
 async fn refresh_and_store<F, Fut>(
@@ -307,11 +262,50 @@ pub(crate) fn oauth_status_in(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::app::auth::{load_credential_in, save_credential_in, save_token_in};
+    use crate::app::auth::{cached_auth, load_credential_in, save_credential_in, save_token_in};
     use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    async fn ensure_access_token_in(
+        dir: &Path,
+        provider: &str,
+        flow: &dyn ProviderAuthFlow,
+    ) -> Result<SecretString, OAuthError> {
+        ensure_access_token_cached(&cached_auth(dir), provider, flow).await
+    }
+
+    async fn force_refresh_access_token_in(
+        dir: &Path,
+        provider: &str,
+        stale_access_token: &str,
+        flow: &dyn ProviderAuthFlow,
+    ) -> Result<SecretString, OAuthError> {
+        force_refresh_access_token_cached(&cached_auth(dir), provider, stale_access_token, flow)
+            .await
+    }
+
+    async fn force_refresh_with<F, Fut>(
+        dir: &Path,
+        provider: &str,
+        stale_access_token: &str,
+        expected_oauth_type: &str,
+        network_refresh: F,
+    ) -> Result<SecretString, OAuthError>
+    where
+        F: FnOnce(OAuthCredential) -> Fut,
+        Fut: std::future::Future<Output = Result<OAuthCredential, OAuthError>>,
+    {
+        refresh_and_store(
+            &cached_auth(dir),
+            provider,
+            expected_oauth_type,
+            Some(stale_access_token),
+            network_refresh,
+        )
+        .await
+    }
 
     #[tokio::test]
     #[ignore = "serial release baseline"]

@@ -1,7 +1,4 @@
 //! Errors surfaced by the plugin host and per-plugin client.
-//!
-//! Modeled on `crate::mcp::client::McpError` (the in-repo stdio JSON-RPC
-//! precedent) so the two crates can later share a transport helper.
 
 use thiserror::Error;
 
@@ -91,4 +88,17 @@ pub enum PluginError {
     /// A single JSONL frame exceeded the maximum line length.
     #[error("plugin line exceeded {0} bytes")]
     OversizedLine(usize),
+}
+
+impl From<crate::child_io::codec::FrameError> for PluginError {
+    fn from(error: crate::child_io::codec::FrameError) -> Self {
+        use crate::child_io::codec::FrameError;
+        match error {
+            error @ FrameError::ReplyQueueFull => Self::Io(error.to_string()),
+            FrameError::Closed => Self::Closed,
+            FrameError::Io(message) => Self::Io(message),
+            FrameError::Json(message) => Self::Json(message),
+            FrameError::OversizedLine { limit, .. } => Self::OversizedLine(limit),
+        }
+    }
 }

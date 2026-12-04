@@ -300,6 +300,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             InvocationPolicy::default(),
             hya_backend::app::config::EngineSettings::default(),
         ),
+        Default::default(),
     )
     .await
     .unwrap();

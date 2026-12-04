@@ -104,7 +104,7 @@ impl PluginHost {
                     continue;
                 }
             };
-            let Ok(reply) = conn.call_hook(HookName::PermissionAsk, value).await else {
+            let Ok(reply) = conn.call_hook_value(HookName::PermissionAsk, value).await else {
                 continue;
             };
             match serde_json::from_value::<PermissionOutcomeWire>(reply) {
@@ -141,7 +141,7 @@ impl PluginHost {
                 continue;
             }
             let reply = match conn
-                .call_hook(HookName::PermissionApprove, value.clone())
+                .call_hook_value(HookName::PermissionApprove, value.clone())
                 .await
             {
                 Ok(reply) => reply,

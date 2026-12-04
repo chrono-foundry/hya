@@ -141,7 +141,7 @@ impl Plan {
                     permissions::validate(path)?;
                 }
                 ArtifactKind::AuthJson => {
-                    use crate::app::auth::{CredentialStore as _, JsonFileCredentialStore};
+                    use crate::app::auth::JsonFileCredentialStore;
                     JsonFileCredentialStore::new(path.clone())
                         .list()
                         .map_err(|_| {
