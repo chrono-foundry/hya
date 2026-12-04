@@ -1699,7 +1699,35 @@ fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
         config["providers"]["gw"]["models"][1]["kind"].as_str(),
         Some("openai-chatgpt")
     );
+    assert_eq!(
+        config["providers"]["gw"]["base_url"].as_str(),
+        Some("https://gw.example/v1")
+    );
     assert!(notes.iter().any(|note| note.contains("hya/openai-oauth")));
+
+    let (config, _) = migrated(
+        "retired-model-route",
+        r#"
+providers:
+  mixed:
+    kind: openai-response
+    base_url: https://chatgpt.com/backend-api/codex
+    models: [{id: codex, kind: openai-codex}]
+  already-chatgpt:
+    kind: openai-chatgpt
+    base_url: https://chatgpt.com/backend-api/another-route
+    models: [gpt-5]
+"#,
+    );
+    let mixed = &config["providers"]["mixed"];
+    assert_eq!(mixed["kind"].as_str(), Some("openai-response"));
+    assert_eq!(mixed["models"][0]["kind"].as_str(), Some("openai-chatgpt"));
+    for id in ["mixed", "already-chatgpt"] {
+        assert_eq!(
+            config["providers"][id]["base_url"].as_str(),
+            Some("https://api.openai.com/v1")
+        );
+    }
 
     // Full configs already enable every provider bundle; bare configs on core kinds need none.
     let (config, _) = migrated(

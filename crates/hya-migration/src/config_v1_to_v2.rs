@@ -501,6 +501,7 @@ fn rewrite_codex_providers(root: &mut Mapping, notes: &mut Vec<String>) {
                 ));
                 converted = true;
             }
+            let mut chatgpt_model = false;
             if let Some(models) = provider
                 .get_mut(key("models"))
                 .and_then(Value::as_sequence_mut)
@@ -513,7 +514,31 @@ fn rewrite_codex_providers(root: &mut Mapping, notes: &mut Vec<String>) {
                         ));
                         converted = true;
                     }
+                    chatgpt_model |=
+                        model.get(key("kind")).and_then(Value::as_str) == Some("openai-chatgpt");
                 }
+            }
+            let uses_chatgpt = chatgpt_model
+                || provider.get(key("kind")).and_then(Value::as_str) == Some("openai-chatgpt");
+            let retired_route = provider
+                .get(key("base_url"))
+                .and_then(Value::as_str)
+                .is_some_and(|url| {
+                    url.trim().split_once("://").is_some_and(|(scheme, rest)| {
+                        scheme.eq_ignore_ascii_case("https")
+                            && rest.split_once('/').is_some_and(|(authority, path)| {
+                                (authority.eq_ignore_ascii_case("chatgpt.com")
+                                    || authority.eq_ignore_ascii_case("chatgpt.com:443"))
+                                    && path.starts_with("backend-api/")
+                            })
+                    })
+                });
+            if uses_chatgpt && retired_route {
+                provider.insert(key("base_url"), key("https://api.openai.com/v1"));
+                notes.push(format!(
+                    "provider `{id}` moves to `https://api.openai.com/v1`"
+                ));
+                converted = true;
             }
         }
     }
