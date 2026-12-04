@@ -8,17 +8,17 @@ use std::{
     process::{Command, Output},
 };
 
+use crate::app::bundle_registry::load_bundle_trusted_root;
+use crate::bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use anyhow::{Context as _, ensure};
-use hya_app::bundle_registry::load_bundle_trusted_root;
 use hya_bundle::BundleSource;
-use hya_bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir};
 
-const V3: u32 = hya_tool_loader::ABI_VERSION_V3;
+const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 
 /// User consent and SDK selection for one native build.
@@ -169,7 +169,7 @@ pub async fn build(
             std::io::stdin().is_terminal(),
             "{summary}source builds require -y with non-interactive stdin"
         );
-        crate::cli::install::confirm(&summary, "build", false)?;
+        crate::bundle_tooling::cli::install::confirm(&summary, "build", false)?;
     }
 
     let cache = hya_cache_dir()?;
@@ -394,11 +394,13 @@ pub async fn build(
         .first()
         .context("Cargo did not produce a cdylib")?;
     let source = source.with_file(runtime.library, fs::read(library)?);
-    Ok(crate::package::write_public_package_for_target(
-        &source,
-        &target.target,
-        options.rustc,
-    )?)
+    Ok(
+        crate::bundle_tooling::package::write_public_package_for_target(
+            &source,
+            &target.target,
+            options.rustc,
+        )?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -427,7 +429,7 @@ pub(super) fn check_source_abi(
             "host does not support ABI v3 source builds"
         );
         metadata.validate().map_err(anyhow::Error::msg)?;
-        metadata.check_host(hya_tool_loader::ABI_V3_REVISIONS)?;
+        metadata.check_host(crate::tool_loader::ABI_V3_REVISIONS)?;
     } else {
         if major != 0 {
             hya_bundle::require_native_abi("source recipe", Some(major))?;
@@ -766,7 +768,7 @@ impl super::SelectedBundle {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::registry::RegistryEntry;
+    use crate::bundle_tooling::registry::RegistryEntry;
 
     #[test]
     fn sdk_origin_is_shown_and_partitions_the_cache() {

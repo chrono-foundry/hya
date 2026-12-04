@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hya_e2e::{FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step};
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, ModelRef, PartProjection, Projection, Role, SessionId, SessionKind,
 };
 use hya_sdk::Sdk;

@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use hya_proto::{ModelRef, SessionId};
+use hya_native_v3_wire::domain::{ModelRef, SessionId};
 use hya_provider::{ProviderCatalogSnapshot, ProviderModel, ProviderRouter, ReasoningEffort};
 use hya_tool::AgentDef;
 
 use super::SessionEngine;
-use crate::{CoreError, TurnBinding};
+use crate::engine::{CoreError, TurnBinding};
 
 /// The router and display catalog from one provider publication.
 pub struct ProviderSnapshot {
@@ -122,7 +122,7 @@ impl SessionEngine {
         agent_id: &str,
         authored: Option<ReasoningEffort>,
         binding: Option<&TurnBinding>,
-    ) -> Result<Option<(ReasoningEffort, crate::AgentEffortSource)>, CoreError> {
+    ) -> Result<Option<(ReasoningEffort, crate::engine::AgentEffortSource)>, CoreError> {
         self.agent_effort_with(agent_id, authored, binding, None)
             .await
     }
@@ -133,7 +133,7 @@ impl SessionEngine {
         authored: Option<ReasoningEffort>,
         binding: Option<&TurnBinding>,
         turn: Option<(SessionId, &mut TurnEffortFallback)>,
-    ) -> Result<Option<(ReasoningEffort, crate::AgentEffortSource)>, CoreError> {
+    ) -> Result<Option<(ReasoningEffort, crate::engine::AgentEffortSource)>, CoreError> {
         let store = &self.store;
         let preference = cached_pref(
             store.read_timeout(),
@@ -164,7 +164,9 @@ impl SessionEngine {
                     .get(agent_id)
                     .copied()
             });
-        Ok(crate::agent_effort(preference, configured, authored))
+        Ok(crate::engine::agent_effort(
+            preference, configured, authored,
+        ))
     }
 
     /// Layer the user's runtime (durable) and configured Agent efforts over a
@@ -215,7 +217,7 @@ impl SessionEngine {
             .map(|agent| {
                 let authored = agent.effort.as_deref().and_then(ReasoningEffort::parse);
                 let mut agent = agent.clone();
-                if let Some((effort, source)) = crate::agent_effort(
+                if let Some((effort, source)) = crate::engine::agent_effort(
                     preferences.get(&agent.name).copied(),
                     binding
                         .and_then(|binding| binding.project_agent_effort(&agent.name).flatten())
@@ -225,9 +227,9 @@ impl SessionEngine {
                     agent.effort = Some(effort.as_str().to_string());
                     agent.effort_source = Some(
                         match source {
-                            crate::AgentEffortSource::Preference => "preference",
-                            crate::AgentEffortSource::Configured => "configured",
-                            crate::AgentEffortSource::Authored => "authored",
+                            crate::engine::AgentEffortSource::Preference => "preference",
+                            crate::engine::AgentEffortSource::Configured => "configured",
+                            crate::engine::AgentEffortSource::Authored => "authored",
                         }
                         .to_string(),
                     );
@@ -254,7 +256,7 @@ impl SessionEngine {
         agent_id: Option<&str>,
         authored: Option<ReasoningEffort>,
         binding: Option<&TurnBinding>,
-    ) -> Result<crate::EffectiveEffort, CoreError> {
+    ) -> Result<crate::engine::EffectiveEffort, CoreError> {
         let router = self.provider_router();
         self.effective_effort_with(
             router.reasoning_default(model),
@@ -275,7 +277,7 @@ impl SessionEngine {
         authored: Option<ReasoningEffort>,
         binding: Option<&TurnBinding>,
         mut turn: Option<(SessionId, &mut TurnEffortFallback)>,
-    ) -> Result<crate::EffectiveEffort, CoreError> {
+    ) -> Result<crate::engine::EffectiveEffort, CoreError> {
         let agent = match agent_id {
             Some(id) => self
                 .agent_effort_with(
@@ -318,7 +320,7 @@ impl SessionEngine {
             }
             None => None,
         };
-        Ok(crate::resolve_effort(
+        Ok(crate::engine::resolve_effort(
             model,
             agent,
             preference,

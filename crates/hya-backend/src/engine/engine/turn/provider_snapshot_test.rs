@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_proto::{FinishReason, MessageId, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot, ProviderError,
     ProviderRouter,
@@ -10,7 +10,7 @@ use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 
 use super::{RequestLineage, SessionEngine};
-use crate::EventBus;
+use crate::engine::EventBus;
 
 struct PublishingProvider {
     engine: Mutex<Option<Weak<SessionEngine>>>,
@@ -62,7 +62,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await?,
         Arc::new(ProviderRouter::new().with(original.clone())),
-        crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+        crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     ));

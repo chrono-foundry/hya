@@ -13,7 +13,7 @@
 //! a `data:` URL image part.
 
 use base64::Engine as _;
-use hya_proto::PartId;
+use hya_native_v3_wire::domain::PartId;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -216,7 +216,7 @@ pub(crate) fn file_entry(part: PartId, attachment: &PromptAttachment, hash: &str
     entry
 }
 
-pub use crate::kernel::request::RecordedAttachment;
+pub use crate::engine::kernel::request::RecordedAttachment;
 
 /// The prompt images recorded in a message's `files`, in order.
 #[must_use]

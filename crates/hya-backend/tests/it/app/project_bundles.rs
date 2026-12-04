@@ -8,18 +8,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-use hya_engine::{
+use hya_backend::app::bundle_registry::{
+    BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
+};
+use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
     TurnBinding,
 };
-use hya_proto::{ModelRef, ProjectId};
+use hya_backend::server::AgentModelControl as _;
+use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::AgentModelControl as _;
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 use sha2::{Digest, Sha256};
@@ -103,7 +105,7 @@ async fn install(registry_path: &Path, source: hya_bundle::BundleSource, digest:
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
+    let prepared = hya_bundle::prepare::prepare_package(source).unwrap();
     registry
         .install(
             &[],
@@ -139,26 +141,30 @@ fn installed_agent_source(
 struct Harness {
     engine: Arc<SessionEngine>,
     runtime: Arc<RuntimeRegistry>,
-    refresh: Arc<hya_app::ProjectScopeRefresh>,
+    refresh: Arc<hya_backend::app::ProjectScopeRefresh>,
 }
 
 impl Harness {
     async fn new(state: &Path, roots: &[&Path]) -> Self {
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            hya_app::builtin_agent_catalog().unwrap(),
+            hya_backend::app::builtin_agent_catalog().unwrap(),
         ));
         let config = state.join("config.toml");
         for root in roots {
-            hya_app::config::set_project_trust(&config, root, hya_app::config::ProjectTrust::All)
-                .unwrap();
+            hya_backend::app::config::set_project_trust(
+                &config,
+                root,
+                hya_backend::app::config::ProjectTrust::All,
+            )
+            .unwrap();
         }
         let installed = Arc::new(
-            hya_app::InstalledBundleRefresh::new(state.join("registry.db"))
+            hya_backend::app::InstalledBundleRefresh::new(state.join("registry.db"))
                 .with_config_file(config),
         );
-        let refresh = Arc::new(hya_app::ProjectScopeRefresh::new(installed));
+        let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
         let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
         let engine = Arc::new(
             SessionEngine::new(
@@ -242,7 +248,7 @@ async fn wait_until_exited(pid: u32) -> bool {
 
 #[tokio::test]
 async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("iso-state");
     let root_a = temp_path("iso-a");
     let root_b = temp_path("iso-b");
@@ -340,7 +346,7 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
 
 #[tokio::test]
 async fn editing_evicting_and_zero_read_caching_stay_scoped() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("cache-state");
     let root_a = temp_path("cache-a");
     let root_b = temp_path("cache-b");
@@ -430,7 +436,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
 
 #[tokio::test]
 async fn project_bundle_process_drop_share_and_disable_lifecycle() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("proc-state");
     let root_a = temp_path("proc-a");
     let root_b = temp_path("proc-b");
@@ -506,7 +512,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     // Capacity eviction stops the idle Project child and preserves the
     // installed process it shared with a still-bound Project.
     h.engine
-        .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
+        .set_catalog_scope_cache_config(hya_backend::engine::CatalogScopeCacheConfig {
             max_project_scopes: 1,
             ..Default::default()
         });
@@ -537,7 +543,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
 
 #[tokio::test]
 async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("shadow-state");
     let first = temp_path("shadow-first");
     let second = temp_path("shadow-second");
@@ -591,7 +597,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
 
 #[tokio::test]
 async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("fault-state");
     let bad = temp_path("fault-bad");
     let good = temp_path("fault-good");
@@ -689,7 +695,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
 
 #[tokio::test]
 async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retries() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("fail-proc-state");
     let root = temp_path("fail-proc-root");
     write_project_process(&root, "proc", "acme/proj-proc");
@@ -743,7 +749,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn agent_model_config_applies_to_bundle_agents_across_projects() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
     impl Provider for Recording {
@@ -761,8 +767,8 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         async fn stream(
             &self,
             request: CompletionRequest,
-            session: hya_proto::SessionId,
-            message: hya_proto::MessageId,
+            session: hya_native_v3_wire::domain::SessionId,
+            message: hya_native_v3_wire::domain::MessageId,
         ) -> Result<EventStream, ProviderError> {
             self.0.lock().unwrap().push(request);
             Provider::stream(
@@ -803,7 +809,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 
     let provider = Arc::new(Recording(Default::default()));
     let store = SessionStore::connect_memory().await.unwrap();
-    let owner = hya_proto::OwnerRunId::new();
+    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(
@@ -820,7 +826,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         )
         .with_catalog_refresh(h.refresh.clone()),
     );
-    let control = hya_app::PersistentAgentModelControl::load(
+    let control = hya_backend::app::PersistentAgentModelControl::load(
         store.clone(),
         owner,
         Arc::clone(&h.runtime),
@@ -828,9 +834,9 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     )
     .await
     .unwrap()
-    .with_configuration(hya_app::agent_model_config::AgentModelConfigFiles::new(
-        user_config.clone(),
-    ))
+    .with_configuration(
+        hya_backend::app::agent_model_config::AgentModelConfigFiles::new(user_config.clone()),
+    )
     .await
     .unwrap();
     let a = h.bind(&scope_a).await;
@@ -847,13 +853,13 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         .await
         .unwrap();
     let session = engine
-        .create(hya_engine::CreateSession {
+        .create(hya_backend::engine::CreateSession {
             parent: None,
-            agent: hya_proto::AgentName::new("tools-agent"),
+            agent: hya_native_v3_wire::domain::AgentName::new("tools-agent"),
             model: ModelRef::new("p/fallback"),
             workdir: root_a.display().to_string(),
             project: Some(registered.id),
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -864,7 +870,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     engine
         .run_turn(
             session,
-            &hya_app::agent_base_with_model("p/fallback", None),
+            &hya_backend::app::agent_base_with_model("p/fallback", None),
             Default::default(),
         )
         .await
@@ -879,7 +885,9 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         .save_configuration(
             a,
             "tools-agent".into(),
-            Some(hya_server::AgentModelIdentity::new("hya", "offline")),
+            Some(hya_backend::server::AgentModelIdentity::new(
+                "hya", "offline",
+            )),
             ModelRef::new("fallback"),
         )
         .await
@@ -909,7 +917,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     use std::os::unix::fs::symlink;
 
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let scratch = temp_path("symlink-escape");
     let outside_dir = scratch.join("outside");
     std::fs::create_dir_all(&outside_dir).unwrap();
@@ -927,22 +935,24 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     .unwrap();
     symlink(&secret, bundle_dir.join("leak.txt")).unwrap();
 
-    let err = hya_app::project_bundles::directory_source(&bundle_dir)
+    let err = hya_backend::app::project_bundles::directory_source(&bundle_dir)
         .expect_err("file symlink inside project bundle must be rejected");
     assert!(
         matches!(
             err,
-            hya_app::project_bundles::ProjectBundleError::Bundle(
+            hya_backend::app::project_bundles::ProjectBundleError::Bundle(
                 hya_bundle::BundleError::InvalidSourcePath { .. }
             )
         ),
         "unexpected error: {err:?}"
     );
-    let err = hya_app::project_bundles::load_project_bundles(&root_file_link.join(".hya/bundles"))
-        .expect_err("load_project_bundles must reject file symlink");
+    let err = hya_backend::app::project_bundles::load_project_bundles(
+        &root_file_link.join(".hya/bundles"),
+    )
+    .expect_err("load_project_bundles must reject file symlink");
     assert!(matches!(
         err,
-        hya_app::project_bundles::ProjectBundleError::Bundle(
+        hya_backend::app::project_bundles::ProjectBundleError::Bundle(
             hya_bundle::BundleError::InvalidSourcePath { .. }
         )
     ));
@@ -953,11 +963,11 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     std::fs::create_dir_all(&bundles_root).unwrap();
     symlink(&outside_dir, bundles_root.join("linked-bundle")).unwrap();
 
-    let err = hya_app::project_bundles::list_project_bundle_dirs(&bundles_root)
+    let err = hya_backend::app::project_bundles::list_project_bundle_dirs(&bundles_root)
         .expect_err("directory symlink under .hya/bundles must be rejected");
     assert!(matches!(
         err,
-        hya_app::project_bundles::ProjectBundleError::Bundle(
+        hya_backend::app::project_bundles::ProjectBundleError::Bundle(
             hya_bundle::BundleError::InvalidSourcePath { .. }
         )
     ));

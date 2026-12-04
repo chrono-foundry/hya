@@ -21,14 +21,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 // allow: SIZE_OK - permission rules, async asks, and tests already share one module.
-use hya_proto::{MessageId, PermissionRequestId, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-pub use hya_proto::hook_matcher::glob_match;
-pub use hya_proto::tool_error::{Action, PermissionError, Resource};
+pub use hya_native_v3_wire::domain::hook_matcher::glob_match;
+pub use hya_native_v3_wire::domain::tool_error::{Action, PermissionError, Resource};
 
 mod policy;
 pub use policy::{
@@ -1559,7 +1559,7 @@ fn append_permission_target(bytes: &mut Vec<u8>, target: PermissionTarget) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_proto::SessionId;
+    use hya_native_v3_wire::domain::SessionId;
 
     #[tokio::test]
     async fn ask_request_carries_session() {

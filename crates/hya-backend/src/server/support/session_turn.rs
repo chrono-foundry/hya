@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use hya_engine::{AgentSpec, CoreError};
-use hya_proto::SessionId;
+use crate::engine::{AgentSpec, CoreError};
+use hya_native_v3_wire::domain::SessionId;
 
-use crate::ServerState;
+use crate::server::ServerState;
 
 /// A session's recorded workdir. Every session has one; the server has no
 /// working directory to fall back on (ADR-0024).
@@ -30,7 +30,7 @@ pub(crate) async fn session_workdir(
 pub(crate) async fn session_agent(
     st: &ServerState,
     session: SessionId,
-    model: Option<&hya_proto::ModelRef>,
+    model: Option<&hya_native_v3_wire::domain::ModelRef>,
 ) -> Result<AgentSpec, CoreError> {
     let projection = st.engine.store().read_projection_shared(session).await?;
     let workdir = projection
@@ -65,7 +65,7 @@ pub(crate) async fn session_agent(
 /// Persist a shell turn's client model selection for session continuity.
 /// The turn itself runs under the session's agent and records no model.
 pub(crate) async fn keep_shell_model(
-    st: &crate::ServerState,
+    st: &crate::server::ServerState,
     session: SessionId,
     req: &hya_api::v2::ShellTurn,
 ) -> Result<(), CoreError> {
@@ -76,7 +76,7 @@ pub(crate) async fn keep_shell_model(
             st.engine
                 .switch_model(
                     session,
-                    hya_proto::ModelRef::new(format!("{provider}/{model_id}")),
+                    hya_native_v3_wire::domain::ModelRef::new(format!("{provider}/{model_id}")),
                 )
                 .await?;
         }

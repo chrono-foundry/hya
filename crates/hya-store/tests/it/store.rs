@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     Event, EventSeq, FinishReason, MessageId, PartId, PartProjection, Projection, Role, SessionId,
 };
 use hya_store::{SessionStore, StoreError};
@@ -15,7 +15,7 @@ fn created(session: SessionId, parent: Option<SessionId>) -> Event {
         model: "fake".into(),
         workdir: "/tmp".into(),
         project: None,
-        kind: hya_proto::SessionKind::Project,
+        kind: hya_native_v3_wire::domain::SessionKind::Project,
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use hya_proto::{MessageId, PermissionRequestId, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
 use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
 use hya_tool::{AskRequest, Decision};
 use tokio_util::sync::CancellationToken;
@@ -79,10 +79,10 @@ impl PermissionRequests {
 
     pub(super) async fn publish_batch(
         &self,
-        batch: hya_engine::engine::StepApprovalBatch,
-        engine: &hya_engine::SessionEngine,
+        batch: crate::engine::engine::StepApprovalBatch,
+        engine: &crate::engine::SessionEngine,
     ) {
-        let hya_engine::engine::StepApprovalBatch {
+        let crate::engine::engine::StepApprovalBatch {
             asks,
             finished,
             published,

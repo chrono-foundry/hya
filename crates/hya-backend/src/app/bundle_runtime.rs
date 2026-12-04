@@ -4,21 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::engine::{CoreError, RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use hya_bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
     PreparedSchema,
 };
-use hya_engine::{CoreError, RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
-use hya_mcp::{McpServerConfig, PreparedMcpServer};
 use hya_plugin::config::PluginSpec;
+use hya_plugin::mcp::{McpServerConfig, PreparedMcpServer};
 use hya_plugin::messages::PluginKindWire;
 use hya_plugin::{PluginContributionSet, PluginHost, SkillContribution};
 use hya_tool::{NamedTool, Tool, ToolPermission};
 use sha2::{Digest, Sha256};
 
 use self::source::{bundle_schema_claims, prepared_bundle_skill_exports};
-use crate::bundle_config::BundleConfigLocation;
-use crate::plugin_adapter::{PluginHostAdapter, session_usage_reader};
+use crate::app::bundle_config::BundleConfigLocation;
+use crate::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
 
 pub mod sidecar;
 pub(crate) mod source;
@@ -115,20 +115,20 @@ impl Drop for MaterializedRoot {
 struct BundleOwner {
     // Drop clients before removing their restart files.
     plugin: Option<Arc<PluginHostAdapter>>,
-    _native_v3: Option<Arc<hya_tool_loader::LoadedV3>>,
+    _native_v3: Option<Arc<crate::tool_loader::LoadedV3>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
     _root: Option<MaterializedRoot>,
 }
 
-impl hya_engine::RuntimeSourceOwner for BundleOwner {
-    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
+impl crate::engine::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
         self.plugin.as_ref().map(|plugin| plugin.tool_hooks.clone())
     }
 
-    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
         self.plugin
             .as_deref()
-            .map(|plugin| plugin as &dyn hya_engine::hooks::ChatParamsHook)
+            .map(|plugin| plugin as &dyn crate::engine::hooks::ChatParamsHook)
     }
 
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -146,7 +146,7 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
 fn materialize(bundle: &Bundle) -> Result<MaterializedRoot, CoreError> {
     let root = std::env::temp_dir().join(format!(
         "hya-bundle-runtime-{}",
-        hya_proto::SessionId::new()
+        hya_native_v3_wire::domain::SessionId::new()
     ));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -309,9 +309,9 @@ pub(crate) struct BundleRuntimeParts<'a> {
     /// Declared session permission modes.
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
     /// Read-only host services behind the process's capabilities.
-    pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
-    pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
-    pub(crate) startup_native_hooks: Option<&'a [hya_engine::HookEntry]>,
+    pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
+    pub(crate) startup_native_hooks: Option<&'a [crate::engine::HookEntry]>,
     /// Project native hooks are bound to the scope. Installed hooks use the startup chain.
     pub(crate) project_native_hooks: bool,
 }
@@ -322,7 +322,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
 fn source_apis(
     bundle: &Bundle,
     apis: &[PreparedApi],
-) -> Result<Vec<hya_engine::SourceApi>, CoreError> {
+) -> Result<Vec<crate::engine::SourceApi>, CoreError> {
     let id = &bundle.identity().id;
     let schema = |path: &Option<String>| -> Result<Option<serde_json::Value>, CoreError> {
         let Some(path) = path else {
@@ -343,11 +343,11 @@ fn source_apis(
     };
     apis.iter()
         .map(|api| {
-            Ok(hya_engine::SourceApi {
+            Ok(crate::engine::SourceApi {
                 id: api.id.clone(),
                 method: api.method,
                 scope: api.scope,
-                path: hya_engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
+                path: crate::engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
                     CoreError::Invalid(format!(
                         "bundle `{id}` API `{}` path `{}` {reason}",
                         api.id, api.path
@@ -392,9 +392,10 @@ pub(crate) async fn prepare_source(
             if entrypoints.is_empty() {
                 None
             } else {
-                let mut command = crate::plugins::bundle_sidecar_command().ok_or_else(|| {
-                    CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
-                })?;
+                let mut command =
+                    crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
+                        CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
+                    })?;
                 command.extend(["--plugin-id".into(), bundle.namespace().into()]);
                 for path in entrypoints {
                     command.extend([
@@ -435,14 +436,14 @@ pub(crate) async fn prepare_source(
     }
     let mut owner = BundleOwner {
         plugin: None,
-        _native_v3: (startup_native_hooks.is_none() && hya_tool_loader::is_v3_bundle(bundle))
+        _native_v3: (startup_native_hooks.is_none() && crate::tool_loader::is_v3_bundle(bundle))
             .then(|| {
                 #[cfg(unix)]
-                return crate::native_v3::load_scoped(bundle, host_runtime);
+                return crate::app::native_v3::load_scoped(bundle, host_runtime);
                 #[cfg(not(unix))]
                 {
                     let _ = host_runtime;
-                    hya_tool_loader::load_bundle_v3(bundle).map(Arc::new)
+                    crate::tool_loader::load_bundle_v3(bundle).map(Arc::new)
                 }
             })
             .transpose()
@@ -451,8 +452,8 @@ pub(crate) async fn prepare_source(
         _root: None,
     };
     let mut resources = BTreeMap::new();
-    let mut hooks: Option<Arc<dyn hya_engine::NativeHook>> = None;
-    let mut api_provider: Option<Arc<dyn hya_engine::BundleApiProvider>> = None;
+    let mut hooks: Option<Arc<dyn crate::engine::NativeHook>> = None;
+    let mut api_provider: Option<Arc<dyn crate::engine::BundleApiProvider>> = None;
     let mut declaration = Sha256::new();
     declaration.update(fingerprint);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -468,19 +469,19 @@ pub(crate) async fn prepare_source(
                 PreparedProcessKind::Bun => {
                     // A release ships its own Bun, which need not be on `PATH`.
                     if command.first().is_some_and(|program| program == "bun")
-                        && let Some(bun) = crate::plugins::find_bun()
+                        && let Some(bun) = crate::app::plugins::find_bun()
                     {
                         command[0] = bun.to_string_lossy().into_owned();
                     }
                     PluginKindWire::Bun
                 }
                 PreparedProcessKind::Claude => {
-                    let bun = crate::plugins::find_bun()
+                    let bun = crate::app::plugins::find_bun()
                         .ok_or_else(|| CoreError::Invalid("Claude bundle requires Bun".into()))?;
                     let mut runner = vec![
                         bun.to_string_lossy().into_owned(),
                         "run".into(),
-                        crate::plugins::claude_adapter_dir()
+                        crate::app::plugins::claude_adapter_dir()
                             .join("src/main.ts")
                             .to_string_lossy()
                             .into_owned(),
@@ -506,7 +507,7 @@ pub(crate) async fn prepare_source(
             let host = Arc::new(
                 PluginHost::connect(
                     spec.in_bundle(root.0.clone()),
-                    crate::host_info(),
+                    crate::app::host_info(),
                     reads.map(session_usage_reader),
                 )
                 .await
@@ -582,8 +583,8 @@ pub(crate) async fn prepare_source(
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                let effects =
-                    hya_tool_loader::tool_effect_selector(metadata).map_err(CoreError::Invalid)?;
+                let effects = crate::tool_loader::tool_effect_selector(metadata)
+                    .map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,
@@ -624,7 +625,7 @@ pub(crate) async fn prepare_source(
             }
             config.command = argv(&config.command, &root.0, bundle_config);
             // Host defaults sit under the declared map (declared keys win);
-            // `hya_mcp::prepare_bundle` adds inherited `PATH` below both and
+            // `hya_plugin::mcp::prepare_bundle` adds inherited `PATH` below both and
             // pins `HYA_BUNDLE_ROOT` above them.
             let mut env = bundle_config.env();
             if let Some(declared) = config.env.take() {
@@ -636,7 +637,7 @@ pub(crate) async fn prepare_source(
             config.env = Some(env);
             let server_name = format!("{}_{}", bundle.namespace(), resource.local_id);
             let server = Arc::new(
-                hya_mcp::prepare_bundle(server_name, config, root.0.clone())
+                hya_plugin::mcp::prepare_bundle(server_name, config, root.0.clone())
                     .await
                     .map_err(|error| invalid("start bundle MCP", error))?,
             );
@@ -689,14 +690,19 @@ pub(crate) async fn prepare_source(
     let native_apis = owner
         ._native_v3
         .as_ref()
-        .map(|loaded| crate::native_v3::apis(bundle, loaded))
+        .map(|loaded| crate::app::native_v3::apis(bundle, loaded))
         .transpose()?
         .flatten();
     #[cfg(unix)]
     let native_hooks = match (startup_native_hooks, &owner._native_v3, host_runtime) {
         (Some(entries), _, _) if !permission_modes.is_empty() => entries.to_vec(),
         (_, Some(loaded), Some(host)) if project_native_hooks || !permission_modes.is_empty() => {
-            crate::native_v3::hooks::entries(bundle, loaded, host, !permission_modes.is_empty())?
+            crate::app::native_v3::hooks::entries(
+                bundle,
+                loaded,
+                host,
+                !permission_modes.is_empty(),
+            )?
         }
         _ => Vec::new(),
     };
@@ -734,7 +740,7 @@ pub(crate) async fn prepare_source(
         source = source.with_permission_modes(
             permission_modes
                 .iter()
-                .map(|mode| hya_engine::RuntimePermissionMode {
+                .map(|mode| crate::engine::RuntimePermissionMode {
                     id: mode.id.clone(),
                     title: mode.title.clone(),
                     description: mode.description.clone(),
@@ -760,17 +766,19 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::test_env::StableEnvGuard;
+    use crate::app::test_env::StableEnvGuard;
+    use hya_bundle::prepare::prepare_package;
     use hya_bundle::{BundleSource, SourceFile};
-    use hya_bundle_prepare::prepare_package;
 
     fn test_config(bundle_id: &str) -> BundleConfigLocation {
-        let root =
-            std::env::temp_dir().join(format!("hya-bundle-config-{}", hya_proto::SessionId::new()));
-        crate::bundle_config::bundle_config_location(
+        let root = std::env::temp_dir().join(format!(
+            "hya-bundle-config-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
+        crate::app::bundle_config::bundle_config_location(
             &root.join("hya/config.toml"),
             bundle_id,
-            crate::bundle_config::BundleConfigScope::User,
+            crate::app::bundle_config::BundleConfigScope::User,
         )
         .unwrap()
     }
@@ -780,7 +788,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let report = std::env::temp_dir().join(format!(
             "hya-bundle-mcp-env-{}.txt",
-            hya_proto::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         let script = r#"import json,os,sys
 report = "|".join([
@@ -1053,7 +1061,7 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(
             cached.source.permission_modes(),
-            [hya_engine::RuntimePermissionMode {
+            [crate::engine::RuntimePermissionMode {
                 id: "careful".into(),
                 title: "Careful".into(),
                 description: "Approves reads".into(),

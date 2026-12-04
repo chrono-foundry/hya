@@ -1,5 +1,7 @@
 //! Unified hya release version and compatibility minimum.
 
+pub mod paths;
+
 /// The unified release version of shipped `hya` (backend, bundles, and TUI/WebUI).
 pub const VERSION: &str = env!("HYA_VERSION");
 /// Alias for [`VERSION`] retained for backend crates.

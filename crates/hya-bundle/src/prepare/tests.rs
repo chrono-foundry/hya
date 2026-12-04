@@ -1,12 +1,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use hya_bundle::{
+use crate::{
     AgentRole, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
     PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind, PreparedRuntimeKind,
     SourceFile,
 };
 
-use crate::{package_closure, prepare_package};
+use crate::prepare::{package_closure, prepare_package};
 
 #[test]
 fn native_chat_params_scope_requires_the_resource_runtime_reads() {
@@ -612,8 +612,8 @@ fn tool_descriptor_effects_reject_unknown_fields() {
         "description": "Inspect a document",
         "effects": {"effect_class": "read_only", "read_paths": ["/path"]}
     });
-    let error =
-        serde_json::from_value::<crate::source::SourceToolDescriptor>(descriptor).unwrap_err();
+    let error = serde_json::from_value::<crate::prepare::source::SourceToolDescriptor>(descriptor)
+        .unwrap_err();
     assert!(error.to_string().contains("unknown field `read_paths`"));
 }
 

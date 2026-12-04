@@ -2,13 +2,13 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support;
+use crate::app::support;
 
 use std::sync::Arc;
 
-use hya_app::{AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl};
-use hya_engine::{EventBus, SessionEngine};
-use hya_proto::{AgentName, ModelRef, OwnerRunId};
+use hya_backend::app::{AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl};
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_store::{AgentModelPreference, SessionStore};
 use hya_tool::{PermissionPlane, PermissionRules};

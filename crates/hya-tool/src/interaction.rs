@@ -1,6 +1,6 @@
 //! Human interaction plane for structured and free-text questions.
 
-use hya_proto::{QuestionRequestId, SessionId};
+use hya_native_v3_wire::domain::{QuestionRequestId, SessionId};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 

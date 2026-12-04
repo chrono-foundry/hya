@@ -17,29 +17,29 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures::stream;
 use hya_api::v2 as pb;
-use hya_engine::{
+use hya_backend::engine::{
     BoundSidecarFactory, CoreError, CreateSession, SessionEngine, SidecarEnvironment,
     SidecarHandle, SidecarStart, TurnBinding,
 };
-use hya_proto::{
+use hya_backend::server::{AppState, EphemeralGrace, router};
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{AppState, EphemeralGrace, router};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionRules, Rule};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 
-use crate::harness::{
+use crate::server::harness::{
     GatedProvider, TextProvider, assert_err, collect_sse, create_session, create_session_id,
     create_session_with, default_caps, engine_on, get_json, grpc_channel, id_str, ok_get, ok_patch,
     ok_post, patch, post, run_prompt, start_turn, state_of, state_with_provider, state_with_rules,
     text_events, wait_not_busy, wait_turn,
 };
-use crate::support;
+use crate::server::support;
 
 // ---- Archive ----
 
@@ -251,7 +251,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
     }
 
     #[async_trait]
-    impl hya_engine::NativeHook for VetoHook {
+    impl hya_backend::engine::NativeHook for VetoHook {
         fn id(&self) -> &str {
             "veto-hook"
         }
@@ -866,7 +866,7 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     }
 
     #[async_trait]
-    impl hya_engine::NativeHook for LifecycleHook {
+    impl hya_backend::engine::NativeHook for LifecycleHook {
         fn id(&self) -> &str {
             "temp-chat-lifecycle"
         }
@@ -1099,7 +1099,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
                         model: ModelRef::new("fake"),
                         workdir: std::env::temp_dir().to_string_lossy().into_owned(),
                         project: None,
-                        kind: hya_proto::SessionKind::Project,
+                        kind: hya_native_v3_wire::domain::SessionKind::Project,
                     })
                     .await
                     .unwrap(),
@@ -1399,7 +1399,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             model: ModelRef::new("fake"),
             workdir: dir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Temporary,
+            kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         })
         .await
         .unwrap();
@@ -1416,7 +1416,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             .unwrap()
             .session
             .kind,
-        hya_proto::SessionKind::Temporary
+        hya_native_v3_wire::domain::SessionKind::Temporary
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 
+use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+use crate::app::provider_kinds::ProviderKinds;
+use crate::app::{auth, config, model_cache};
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use hya_app::provider_control::{SavedProviderKey, persist_provider_upsert};
-use hya_app::provider_kinds::ProviderKinds;
-use hya_app::{auth, config, model_cache};
 
 use crate::prompt;
 
@@ -255,7 +255,7 @@ async fn add(
         }
         None => None,
     };
-    let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
+    let kinds = crate::app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
     // A given `--protocol` is checked before any prompt and saved as its
     // canonical kind label, so an alias never reaches `models.toml`.
     let given = match &args.protocol {
@@ -396,7 +396,7 @@ async fn list(
             && !pure
             && refresh_through_backend(db, None).await?.is_some();
         let parsed = config::parse()?.context("models.toml is missing")?;
-        let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
+        let kinds = crate::app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
         let resolved = config::resolve(parsed, &kinds).await?;
         let catalog = if refresh && !refreshed {
             config::rebuild_providers(

@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
+use hya_plugin::mcp::McpServerConfig;
 use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
 use hya_tool::PermissionPolicy;
 

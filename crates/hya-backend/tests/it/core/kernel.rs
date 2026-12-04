@@ -4,8 +4,8 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use hya_core::kernel;
-use hya_proto::context::tool_result_text;
+use hya_backend::core::kernel;
+use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -72,10 +72,10 @@ async fn read_verbatim_and_literal_edit_validation() {
     }
 }
 
-const RED_PNG: &[u8] = include_bytes!("../fixtures/red-2x2.png");
-const RED_JPEG: &[u8] = include_bytes!("../fixtures/red-2x2.jpg");
-const RED_GIF: &[u8] = include_bytes!("../fixtures/red-2x2.gif");
-const RED_WEBP: &[u8] = include_bytes!("../fixtures/red-2x2.webp");
+const RED_PNG: &[u8] = include_bytes!("../../fixtures/red-2x2.png");
+const RED_JPEG: &[u8] = include_bytes!("../../fixtures/red-2x2.jpg");
+const RED_GIF: &[u8] = include_bytes!("../../fixtures/red-2x2.gif");
+const RED_WEBP: &[u8] = include_bytes!("../../fixtures/red-2x2.webp");
 
 #[tokio::test]
 async fn read_image_validation_and_valid_formats() {

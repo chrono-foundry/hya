@@ -96,7 +96,7 @@ pub(crate) async fn cmd_server_action(
     };
     use crate::daemon;
     let spec = |allow_hosts: Vec<String>| -> anyhow::Result<daemon::DaemonSpec> {
-        let _ = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
+        let _ = crate::app::builtin_selection_for(bare, bundles.as_deref())?;
         Ok(daemon::DaemonSpec {
             db: db.clone(),
             model: model.clone(),
@@ -118,7 +118,7 @@ pub(crate) async fn cmd_server_action(
             eprintln!("{note}");
         }
     };
-    let stop = |timeout: u64, force: bool, quiet: bool, reason: hya_server::ShutdownReason| {
+    let stop = |timeout: u64, force: bool, quiet: bool, reason: crate::server::ShutdownReason| {
         let db = db.clone();
         async move {
             let stopped =
@@ -128,7 +128,7 @@ pub(crate) async fn cmd_server_action(
                 daemon::Stopped::Stopped { pid, killed } => {
                     let how = if killed { "killed" } else { "stopped" };
                     let mut line = format!("{how} hya server pid {pid} (db {db})");
-                    if reason == hya_server::ShutdownReason::Stop {
+                    if reason == crate::server::ShutdownReason::Stop {
                         line.push_str(
                             "\nconnected TUIs stay disconnected until /reconnect, or until a new hya client starts the next server",
                         );
@@ -180,7 +180,7 @@ pub(crate) async fn cmd_server_action(
                 old.as_ref().and_then(|found| found.relay.as_ref()),
             );
             let daemon_spec = spec(restart_allow_hosts(allow_hosts, old.as_ref()))?;
-            stop(timeout, force, json, hya_server::ShutdownReason::Restart).await?;
+            stop(timeout, force, json, crate::server::ShutdownReason::Restart).await?;
             let ready = daemon::start_with_relay(&daemon_spec, &relay, daemon::START_WAIT).await?;
             if json {
                 let mut value = daemon::ready_json(&ready, &db);
@@ -192,7 +192,7 @@ pub(crate) async fn cmd_server_action(
             print_daemon_link(&ready, &relay).await;
         }
         ServerCommand::Stop { force, timeout } => {
-            stop(timeout, force, false, hya_server::ShutdownReason::Stop).await?;
+            stop(timeout, force, false, crate::server::ShutdownReason::Stop).await?;
         }
         ServerCommand::Status { json } => {
             let Some(found) = daemon::running(&db).await else {
@@ -342,13 +342,13 @@ pub(crate) struct PreparedServer {
     /// `http://<addr>` of `extra`.
     pub(crate) extra_url: Option<String>,
     /// The HTTP router and the gRPC services over one server state.
-    server: hya_server::Server,
-    runtime: hya_app::ServerRuntime,
+    server: crate::server::Server,
+    runtime: crate::app::ServerRuntime,
     /// Published discovery metadata, removed before releasing database ownership.
     lock: Option<db_lock::DbLock>,
     /// The relay host connector (joined by `--relay` or `hya serve relay
     /// connect`); left after the drain.
-    pub(crate) relay: hya_server::RelayHost,
+    pub(crate) relay: crate::server::RelayHost,
 }
 
 /// Drain interrupted sessions before releasing the listeners and database locks.
@@ -383,7 +383,9 @@ pub(crate) async fn serve_until(
             let reason = stop_request
                 .as_ref()
                 .and_then(|path| db_lock::take_stop_request(path, std::process::id()))
-                .map_or(hya_server::ShutdownReason::Signal, |notice| notice.reason);
+                .map_or(crate::server::ShutdownReason::Signal, |notice| {
+                    notice.reason
+                });
             runtime.drain(reason, || stopping.cancel()).await;
             let _ = drained.send(runtime);
         })
@@ -411,7 +413,9 @@ async fn shutdown_prepared(prepared: PreparedServer) {
     } = prepared;
     relay.shutdown().await;
     drop(lock);
-    runtime.drain(hya_server::ShutdownReason::Stop, || {}).await;
+    runtime
+        .drain(crate::server::ShutdownReason::Stop, || {})
+        .await;
     if let Err(error) = runtime.finish_shutdown().await {
         eprintln!("hya: shutdown after startup failure failed: {error:#}");
     }
@@ -429,10 +433,10 @@ pub(crate) async fn prepare_server(
     bundles: Option<String>,
     pure: bool,
     relay_flags: &RelayFlags,
-    hosts: &hya_server::HostPolicy,
+    hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
     emit_startup_mark("backend_start", None);
-    let store = match hya_app::open_runtime_store(&db).await {
+    let store = match crate::app::open_runtime_store(&db).await {
         Ok(store) => store,
         Err(error) if error.is_owner_busy() => {
             if let Some(busy) = db_lock::holder(&db).ok().flatten() {
@@ -480,14 +484,14 @@ async fn prepare_server_with_store(
     bundles: Option<String>,
     pure: bool,
     relay_flags: &RelayFlags,
-    hosts: &hya_server::HostPolicy,
+    hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
     let has_file_store = store.paths().is_some();
     emit_startup_mark("store_open", None);
     crate::first_run_config_bootstrap(false)?;
-    let config = hya_app::resolve_runtime(
+    let config = crate::app::resolve_runtime(
         model_override,
-        hya_app::RuntimeFlags {
+        crate::app::RuntimeFlags {
             bare,
             bundles,
             pure,
@@ -497,7 +501,7 @@ async fn prepare_server_with_store(
     .with_yolo(yolo);
     emit_startup_mark("runtime_resolved", None);
     let selection = config.settings.builtin_bundles().clone();
-    let engine = hya_app::ServerEngine::build(store, config).await?;
+    let engine = crate::app::ServerEngine::build(store, config).await?;
     let mut lock = if has_file_store {
         db_lock::owned_metadata(db)?
     } else {
@@ -507,14 +511,14 @@ async fn prepare_server_with_store(
     let runtime = engine
         .assemble(hosts.clone())?
         .with_bundle_control(Arc::new(
-            hya_bundle_tooling::admin::BundleManager::with_selection(selection),
+            crate::bundle_tooling::admin::BundleManager::with_selection(selection),
         ));
     if yolo {
         eprintln!("hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)");
     }
     // The relay host connector: its identity lives next to the database;
     // the discovery file records the relay it joins (never the link).
-    let relay = hya_server::RelayHost::new(serve_relay::host_config(db, relay_flags));
+    let relay = crate::server::RelayHost::new(serve_relay::host_config(db, relay_flags));
     if let Some(discovery) = lock.as_ref().map(db_lock::DbLock::discovery_path) {
         let heartbeat = relay_flags.relay_heartbeat;
         relay.set_settings_hook(Arc::new(move |settings| {
@@ -552,7 +556,7 @@ async fn prepare_server_with_store(
         .and_then(|extra| extra.local_addr().ok())
         .map(|addr| format!("http://{addr}"));
     // Build the complete shared server before advertising readiness.
-    let server = hya_server::build(runtime.app_state().clone());
+    let server = crate::server::build(runtime.app_state().clone());
     relay.set_service(server.clone());
     let resumed = runtime
         .resume_interrupted()
@@ -614,7 +618,7 @@ async fn next_signal(signals: &mut TerminationSignals) {
 
 /// Emit a structured startup mark when `HYA_STARTUP_TRACE` is truthy.
 fn emit_startup_mark(mark: &str, detail: Option<&str>) {
-    hya_app::startup_trace::mark(mark, detail);
+    crate::app::startup_trace::mark(mark, detail);
 }
 
 #[cfg(test)]
@@ -625,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_prepared_drains_store_after_post_prepare_failure() {
-        hya_bundle_tooling::install_source_preparer();
+        crate::bundle_tooling::install_source_preparer();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -636,7 +640,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("s.db");
-        let hosts = hya_server::HostPolicy::loopback();
+        let hosts = crate::server::HostPolicy::loopback();
         let prepared: PreparedServer = prepare_server(
             "127.0.0.1:0",
             db.to_string_lossy().into_owned(),
@@ -653,11 +657,11 @@ mod tests {
         let store = prepared.runtime.app_state().engine.store().clone();
         // Force degradation before post-prepare teardown (e.g. relay failure) runs.
         std::fs::remove_file(&db).unwrap();
-        let session = hya_proto::SessionId::new();
+        let session = hya_native_v3_wire::domain::SessionId::new();
         store
             .append_event(
                 session,
-                &hya_proto::Event::SessionTitled {
+                &hya_native_v3_wire::domain::Event::SessionTitled {
                     session,
                     title: "unpersisted-on-relay-fail".into(),
                 },

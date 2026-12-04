@@ -8,13 +8,13 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_app::bundle_registry::{BundleInstallCandidate, BundleInstallProvenance};
+use crate::app::bundle_registry::{BundleInstallCandidate, BundleInstallProvenance};
+use crate::server::BundleControlError;
 use hya_bundle::Bundle;
-use hya_server::BundleControlError;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::{failure, invalid};
-use crate::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
+use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
 
 /// Lines kept from a failed self-check's output.
 const CHECK_TAIL_LINES: usize = 40;
@@ -47,7 +47,7 @@ pub fn validate_package_path(package: &Path) -> Result<(), BundleControlError> {
 /// # Errors
 /// The package cannot be read, staged, or decoded.
 pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
-    let registry_path = hya_app::bundle_registry_path();
+    let registry_path = crate::app::bundle_registry_path();
     let staging_root = registry_path
         .parent()
         .ok_or_else(|| failure("bundle registry path has no parent"))?
@@ -76,7 +76,7 @@ pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, Bundle
 /// # Errors
 /// Any of those checks fails.
 pub fn inspect_installable(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
-    crate::install_source_preparer();
+    crate::bundle_tooling::install_source_preparer();
     validate_package_path(package)?;
     inspect_package(package)
 }
@@ -208,7 +208,7 @@ pub(crate) async fn run_install_check(
     let [bundle] = public.prepared.bundles() else {
         return Err(invalid("a public package must contain exactly one bundle").into());
     };
-    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+    crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
     if bundle.check().is_none() {
         return Ok(SelfCheck::None);
     }
@@ -304,7 +304,7 @@ pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, Bundle
 /// `hya-bare`. Other agent id clashes fail at catalog composition.
 #[must_use]
 pub fn reserved_agent_ids() -> Vec<&'static str> {
-    vec![hya_engine::BARE_AGENT_ID]
+    vec![crate::engine::BARE_AGENT_ID]
 }
 
 /// Verify a detached Sigstore proof against the exact archive that was inspected.
@@ -342,7 +342,7 @@ pub fn install_candidate(public: &PublicPackageInspection) -> BundleInstallCandi
         source_digest: public.source_digest,
         prepared_digest: public.prepared.digest().to_owned(),
         prepared_bytes: public.prepared.bytes().to_vec(),
-        installed_at: hya_proto::now_millis(),
+        installed_at: hya_native_v3_wire::domain::now_millis(),
     }
 }
 

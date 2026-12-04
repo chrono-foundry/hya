@@ -1,6 +1,6 @@
+use crate::engine::SessionEngine;
 use hya_api::v2 as pb;
-use hya_engine::SessionEngine;
-use hya_proto::PermissionRequestId;
+use hya_native_v3_wire::domain::PermissionRequestId;
 use hya_tool::permission_batch::{ApprovalScope, EffectClass, ScopedGrant};
 
 use super::{PendingPermission, PermissionReply, PermissionRequests, V2Error};
@@ -27,7 +27,7 @@ fn member(entry: &PendingPermission) -> pb::PermissionGroupMember {
         input: entry
             .tool
             .as_ref()
-            .map(|tool| crate::v2::convert::to_struct(tool.input.clone())),
+            .map(|tool| crate::server::v2::convert::to_struct(tool.input.clone())),
     }
 }
 
@@ -88,7 +88,7 @@ impl PermissionRequests {
                 "interaction has no permission group",
             ));
         }
-        let (members, page) = crate::v2::catalog::paginate(
+        let (members, page) = crate::server::v2::catalog::paginate(
             std::iter::once(entry)
                 .chain(&entry.group.followers)
                 .collect(),
@@ -105,7 +105,7 @@ impl PermissionRequests {
         engine: &SessionEngine,
         id: &str,
         response: pb::PermissionGroupResponse,
-        control: Option<&dyn crate::PermissionsControl>,
+        control: Option<&dyn crate::server::PermissionsControl>,
     ) -> Result<bool, V2Error> {
         let mut pending = self.inner.lock().await;
         self.prune(&mut pending);

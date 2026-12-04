@@ -67,10 +67,10 @@ for line in sys.stdin:
     std::fs::write(src.join("plugin.py"), matching_plugin).unwrap();
 
     // Directory source verify with --strict --protocol-smoke succeeds.
-    crate::cli::verify::verify(
+    crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         true,
         false,
@@ -80,11 +80,11 @@ for line in sys.stdin:
 
     // Packed .hyabundle verify with --strict --protocol-smoke also succeeds.
     let pkg = dir.path().join("smoke.hyabundle");
-    crate::cli::verify::pack(&src, &pkg).unwrap();
-    crate::cli::verify::verify(
+    crate::bundle_tooling::cli::verify::pack(&src, &pkg).unwrap();
+    crate::bundle_tooling::cli::verify::verify(
         &pkg,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         true,
         false,
@@ -95,10 +95,10 @@ for line in sys.stdin:
     // Mismatched tool declaration must fail --protocol-smoke.
     let mismatch_plugin = matching_plugin.replace(r#""name": "ping""#, r#""name": "pong""#);
     std::fs::write(src.join("plugin.py"), mismatch_plugin).unwrap();
-    let err = crate::cli::verify::verify(
+    let err = crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         false,
         true,
         false,

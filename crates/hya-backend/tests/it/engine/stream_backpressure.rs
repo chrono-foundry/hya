@@ -3,12 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_core::{
+use hya_backend::core::{
     CoreError,
     kernel::{Emit, round},
 };
-use hya_engine::SessionStoreExt as _;
-use hya_proto::{Event, FinishReason, MessageId, ModelRef, SessionId};
+use hya_backend::engine::SessionStoreExt as _;
+use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
 use hya_store::SessionStore;
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ impl Emit for StoreEmit {
 
 #[tokio::test]
 async fn http_tool_input_streams_while_its_durable_batch_waits_for_sqlite() {
-    let dir = crate::support::TestDir::new("http-backpressure");
+    let dir = crate::engine::support::TestDir::new("http-backpressure");
     let db = dir.path().join("turn.db");
     let store =
         SessionStore::connect_with_write_timeout(db.to_str().unwrap(), Duration::from_secs(10))

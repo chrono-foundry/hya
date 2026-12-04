@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use hya_bundle::{
+use crate::{
     AgentRole, ApiMethod, ApiScope, BundleError, BundleIdentity, BundleToolPlane, ChatParamsScope,
     CliCommand, HandoffPolicy, ModelPolicy, ResourceView,
 };
@@ -154,11 +154,11 @@ pub(crate) struct SourceRuntime {
     #[serde(default)]
     pub abi_version: Option<u32>,
     #[serde(default)]
-    pub encoding: Option<hya_bundle::NativeV3Encoding>,
+    pub encoding: Option<crate::NativeV3Encoding>,
     #[serde(default)]
-    pub required_interfaces: Vec<hya_bundle::NativeV3Interface>,
+    pub required_interfaces: Vec<crate::NativeV3Interface>,
     #[serde(default)]
-    pub optional_interfaces: Vec<hya_bundle::NativeV3Interface>,
+    pub optional_interfaces: Vec<crate::NativeV3Interface>,
     #[serde(default)]
     pub crate_dir: Option<String>,
     #[serde(default)]
@@ -391,7 +391,7 @@ pub(crate) struct SourceToolDescriptor {
     pub permission: Option<SourceToolPermission>,
     #[allow(dead_code)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effects: Option<hya_proto::effects::EffectSelector>,
+    pub effects: Option<hya_native_v3_wire::domain::effects::EffectSelector>,
     #[serde(default)]
     pub aliases: Vec<SourceToolDescriptorAlias>,
     #[allow(dead_code)]
@@ -470,7 +470,7 @@ pub(crate) struct SourceHookEntry {
     #[serde(default)]
     pub matcher: Option<String>,
     #[serde(default)]
-    pub mode: Option<hya_proto::hook_matcher::HookMode>,
+    pub mode: Option<hya_native_v3_wire::domain::hook_matcher::HookMode>,
     pub handler: SourceHookHandler,
     #[serde(default)]
     pub failure_mode: Option<SourceHookFailureMode>,

@@ -7,11 +7,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
+use crate::app::CliContribution;
 use anyhow::Context as _;
 use clap::{
     Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches, Parser as _,
 };
-use hya_app::CliContribution;
 use hya_bundle::{
     CliArg, CliCommand, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
     is_reserved_long_flag, is_reserved_short_flag,
@@ -314,7 +314,7 @@ pub(crate) async fn build_full_command(
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<ClapCommand> {
-    let contributions = hya_app::cli_contributions_for(bare, bundles, pure)
+    let contributions = crate::app::cli_contributions_for(bare, bundles, pure)
         .await
         .context("load bundle CLI contributions")?;
     let (command, _) = build_command(&contributions)?;
@@ -326,14 +326,14 @@ pub(crate) fn parse_core(argv: &[OsString]) -> anyhow::Result<Result<Cli, FlagSc
     match Cli::try_parse_from(argv) {
         Ok(cli) => {
             if let Some(path) = &cli.config {
-                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+                crate::app::config::set_cli_config_path(std::path::absolute(path)?);
             }
             if let Some(profile) = &cli.profile {
                 // Clap also populates the field from the environment. Leave that
                 // source to the config loader unless the flag was present.
                 let scan = scan_global_flags(argv, &Cli::command());
                 if scan.profile.is_some() {
-                    hya_app::config::set_cli_profile(profile.clone());
+                    crate::app::config::set_cli_profile(profile.clone());
                 }
             }
             Ok(Ok(cli))
@@ -361,13 +361,13 @@ pub(crate) async fn parse_bundled(
     initial: FlagScan,
 ) -> anyhow::Result<Parsed> {
     if let Some(path) = &initial.config {
-        hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+        crate::app::config::set_cli_config_path(std::path::absolute(path)?);
     }
     if let Some(profile) = &initial.profile {
-        hya_app::config::set_cli_profile(profile.clone());
+        crate::app::config::set_cli_profile(profile.clone());
     }
     let contributions = if initial.ambiguous {
-        let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
+        let candidate = crate::app::cli_contributions_for(false, None, initial.pure)
             .await
             .context("load bundle CLI contributions")?;
         let refined = match build_command(&candidate) {
@@ -375,12 +375,12 @@ pub(crate) async fn parse_bundled(
             Err(_) => initial.clone(),
         };
         match &refined.config {
-            Some(path) => hya_app::config::set_cli_config_path(std::path::absolute(path)?),
-            None => hya_app::config::clear_cli_config_path(),
+            Some(path) => crate::app::config::set_cli_config_path(std::path::absolute(path)?),
+            None => crate::app::config::clear_cli_config_path(),
         }
         match &refined.profile {
-            Some(profile) => hya_app::config::set_cli_profile(profile.clone()),
-            None => hya_app::config::clear_cli_profile(),
+            Some(profile) => crate::app::config::set_cli_profile(profile.clone()),
+            None => crate::app::config::clear_cli_profile(),
         }
         if refined.config != initial.config
             || refined.profile != initial.profile
@@ -388,14 +388,18 @@ pub(crate) async fn parse_bundled(
             || refined.bundles.is_some()
             || (refined.pure && !initial.pure)
         {
-            hya_app::cli_contributions_for(refined.bare, refined.bundles.as_deref(), refined.pure)
-                .await
-                .context("load bundle CLI contributions")?
+            crate::app::cli_contributions_for(
+                refined.bare,
+                refined.bundles.as_deref(),
+                refined.pure,
+            )
+            .await
+            .context("load bundle CLI contributions")?
         } else {
             candidate
         }
     } else {
-        hya_app::cli_contributions_for(initial.bare, initial.bundles.as_deref(), initial.pure)
+        crate::app::cli_contributions_for(initial.bare, initial.bundles.as_deref(), initial.pure)
             .await
             .context("load bundle CLI contributions")?
     };

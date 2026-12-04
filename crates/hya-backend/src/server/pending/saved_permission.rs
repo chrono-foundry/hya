@@ -224,7 +224,7 @@ pub(crate) fn parse_action(name: &str) -> Option<Action> {
 mod tests {
     use std::time::Duration;
 
-    use hya_proto::SessionId;
+    use hya_native_v3_wire::domain::SessionId;
     use hya_store::{SavedPermission, SessionStore};
     use hya_tool::{
         Action, AskRequest, GrantScope, PermissionPlane, PermissionRules, RememberScope, Resource,
@@ -278,7 +278,7 @@ mod tests {
                 let Ok(Ok(event)) = asked else {
                     panic!("expected a permission request event");
                 };
-                let crate::pending::PendingEvent::PermissionRequested(view) = event else {
+                let crate::server::pending::PendingEvent::PermissionRequested(view) = event else {
                     panic!("expected a permission request");
                 };
                 let id = view.id;
@@ -294,11 +294,11 @@ mod tests {
     ) -> (
         PermissionPlane,
         PermissionRequests,
-        crate::state::ServerHandlers,
+        crate::server::state::ServerHandlers,
     ) {
         let (plane, rx): (PermissionPlane, UnboundedReceiver<AskRequest>) =
             PermissionPlane::new(PermissionRules::default());
-        let owner = crate::state::ServerHandlers::default();
+        let owner = crate::server::state::ServerHandlers::default();
         let requests = PermissionRequests::spawn(rx, store.clone(), None, &owner);
         (plane, requests, owner)
     }

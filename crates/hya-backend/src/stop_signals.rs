@@ -4,9 +4,9 @@ use std::future::Future;
 use std::io::Write as _;
 use std::time::Duration;
 
+use crate::app::BuiltSessionEngine;
 use anyhow::Context as _;
-use hya_app::BuiltSessionEngine;
-use hya_proto::{FinishCause, SessionId};
+use hya_native_v3_wire::domain::{FinishCause, SessionId};
 use hya_store::SessionStore;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
@@ -203,11 +203,11 @@ pub(crate) fn exit_if_stopped(stop: Option<StopSignal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_loader::{CallOptions, Payload};
     use hya_native_v3_wire::{
         dispatch, ffi,
         wire::host::{RegisterJobRequest, RegisterJobResponse},
     };
-    use hya_tool_loader::{CallOptions, Payload};
     use std::process::Stdio;
 
     #[tokio::test]
@@ -307,7 +307,7 @@ mod tests {
         let store = SessionStore::connect_memory().await?;
         let mut signals = StopSignals::install()?;
 
-        let bundle = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+        let bundle = crate::bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
             "stop-signals-fixture",
             vec![
                 hya_bundle::SourceFile::new(
@@ -317,7 +317,7 @@ mod tests {
                 hya_bundle::SourceFile::new("jobs.so", std::fs::read(lib)?),
             ],
         ))?;
-        let loaded = hya_tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
+        let loaded = crate::tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
         let reply = loaded
             .client()
             .invoke(

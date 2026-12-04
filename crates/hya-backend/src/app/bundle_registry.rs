@@ -4,12 +4,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use hya_bundle::TrustTier;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
-use hya_bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use sha2::{Digest, Sha256};
 
-pub use crate::bundle_install::{
+pub use crate::app::bundle_install::{
     BundleInstallAction, BundleInstallPlan, InstallScope, NamespaceInstallPolicy,
     check_reserved_agents, is_downgrade, native_abi_major, plan_install, validate_install_catalog,
 };
@@ -22,17 +22,17 @@ const BUNDLE_MIGRATIONS: hya_store::EmbeddedMigrations = &[
     (
         1,
         "init",
-        include_str!("../bundle_migrations/0001_init.sql"),
+        include_str!("../../bundle_migrations/0001_init.sql"),
     ),
     (
         2,
         "disabled",
-        include_str!("../bundle_migrations/0002_disabled.sql"),
+        include_str!("../../bundle_migrations/0002_disabled.sql"),
     ),
     (
         3,
         "trust",
-        include_str!("../bundle_migrations/0003_trust.sql"),
+        include_str!("../../bundle_migrations/0003_trust.sql"),
     ),
 ];
 
@@ -213,9 +213,9 @@ impl BundleRegistryRecord {
 }
 
 /// Load the root used for offline install and registry verification.
-pub fn load_bundle_trusted_root() -> Result<TrustedRoot, hya_bundle_trust::TrustError> {
+pub fn load_bundle_trusted_root() -> Result<TrustedRoot, crate::bundle_trust::TrustError> {
     let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
-    hya_bundle_trust::load_trusted_root(cache.as_deref())
+    crate::bundle_trust::load_trusted_root(cache.as_deref())
 }
 
 /// Exact archive bytes and proof verified under the official bundle policy.
@@ -1028,7 +1028,7 @@ fn validate_provenance(
 
 async fn write_candidate(
     transaction: &mut Transaction<'_, Sqlite>,
-    identity: &hya_proto::bundle::BundleIdentity,
+    identity: &hya_native_v3_wire::domain::bundle::BundleIdentity,
     candidate: BundleInstallCandidate,
     provenance: Option<BundleInstallProvenance>,
 ) -> Result<(), BundleRegistryError> {
@@ -1236,7 +1236,7 @@ mod disabled_tests {
             ("test/original", "1.0.0", 4),
             ("test/replacement", "1.0.0", 3),
         ] {
-            let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
                 id,
                 vec![hya_bundle::SourceFile::new(
                     "bundle.yaml",

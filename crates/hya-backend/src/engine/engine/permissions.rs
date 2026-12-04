@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use hya_proto::{ActorClaim, AgentName, Event, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{ActorClaim, AgentName, Event, SessionId, ToolCallId};
 use hya_tool::{Action, GrantScope, Mode, PermissionModel, PermissionPlane, Rule};
 
 use hya_tool::permission_batch::{
@@ -13,12 +13,12 @@ use hya_tool::permission_batch::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::hooks::HookChain;
-use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
-use crate::store_bridge::commit_permission_change;
+use crate::engine::hooks::HookChain;
+use crate::engine::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
+use crate::engine::store_bridge::commit_permission_change;
 
 use super::SessionEngine;
-use crate::{CoreError, TurnBinding};
+use crate::engine::{CoreError, TurnBinding};
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
 type StepView = (u64, PermissionPlane, Option<Arc<dyn BatchSnapshot>>);
@@ -62,7 +62,7 @@ impl CanonicalPathCache {
     fn resolve(
         &mut self,
         path: &Path,
-        watches: &hya_core::kernel::WorkspaceWatches,
+        watches: &crate::core::kernel::WorkspaceWatches,
     ) -> Result<PathBuf, hya_tool::project_scope::Unresolved> {
         let raw = path.as_os_str();
         let revision = watches.path_revision(path);
@@ -102,7 +102,7 @@ struct SessionPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LiveParentRoots {
-    pub(super) project: hya_proto::ProjectId,
+    pub(super) project: hya_native_v3_wire::domain::ProjectId,
     pub(super) roots: Vec<PathBuf>,
 }
 
@@ -146,7 +146,7 @@ impl ToolPermission {
     ) -> Result<serde_json::Value, hya_tool::ToolError> {
         if tool.name() == "grep" {
             let cell = self.approver.policy.clone();
-            hya_core::kernel::tools::with_grep_policy(
+            crate::core::kernel::tools::with_grep_policy(
                 move || {
                     let scan = cell
                         .read()
@@ -260,7 +260,7 @@ impl ToolPermission {
     pub(super) fn grant_audit_refs(
         &self,
         ids: impl Iterator<Item = GrantId>,
-    ) -> Vec<hya_proto::permission::PermissionGrantRef> {
+    ) -> Vec<hya_native_v3_wire::domain::permission::PermissionGrantRef> {
         self.approver
             .modes
             .grants
@@ -402,14 +402,14 @@ fn effective_model(
 struct LivePermissionAsk(SessionPolicyCell);
 
 impl LivePermissionAsk {
-    fn interceptor(&self) -> Option<crate::bundle_hooks::BundlePermissionInterceptor> {
+    fn interceptor(&self) -> Option<crate::engine::bundle_hooks::BundlePermissionInterceptor> {
         let hooks = self
             .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ask_hooks
             .clone()?;
-        Some(crate::bundle_hooks::BundlePermissionInterceptor::new(hooks))
+        Some(crate::engine::bundle_hooks::BundlePermissionInterceptor::new(hooks))
     }
 }
 
@@ -505,8 +505,8 @@ impl SessionEngine {
 
     /// The mode inherited from the process-wide permission plane.
     #[must_use]
-    pub fn default_permission_mode(&self) -> crate::permission_mode::SessionPermissionMode {
-        crate::permission_mode::SessionPermissionMode::process_default(
+    pub fn default_permission_mode(&self) -> crate::engine::permission_mode::SessionPermissionMode {
+        crate::engine::permission_mode::SessionPermissionMode::process_default(
             self.permission.invocation_model(),
         )
     }
@@ -563,7 +563,7 @@ impl SessionEngine {
             .and_then(TurnBinding::scoped_permission)
             .unwrap_or(&self.permission);
         Ok(
-            crate::permission_mode::SessionPermissionMode::process_default(
+            crate::engine::permission_mode::SessionPermissionMode::process_default(
                 plane.invocation_model(),
             )
             .as_wire(),
@@ -663,9 +663,11 @@ impl SessionEngine {
     /// (after refreshing the runtime catalog so newly installed bundles
     /// appear). Project bundles' modes are not listed (see
     /// [`Self::session_permission_modes`]).
-    pub async fn permission_modes(&self) -> Vec<crate::permission_mode::PublishedPermissionMode> {
+    pub async fn permission_modes(
+        &self,
+    ) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
         self.refresh_catalog_for_bundle_api().await;
-        let mut modes = crate::permission_mode::builtin_permission_modes();
+        let mut modes = crate::engine::permission_mode::builtin_permission_modes();
         modes.extend(self.runtime.published_permission_modes());
         modes
     }
@@ -679,9 +681,9 @@ impl SessionEngine {
     pub async fn session_permission_modes(
         &self,
         session: SessionId,
-    ) -> Result<Vec<crate::permission_mode::PublishedPermissionMode>, CoreError> {
+    ) -> Result<Vec<crate::engine::permission_mode::PublishedPermissionMode>, CoreError> {
         let binding = self.acquire_session_catalog(session).await?;
-        let mut modes = crate::permission_mode::builtin_permission_modes();
+        let mut modes = crate::engine::permission_mode::builtin_permission_modes();
         modes.extend(binding.published_permission_modes());
         Ok(modes)
     }
@@ -703,9 +705,9 @@ impl SessionEngine {
         session: SessionId,
         mode: &str,
     ) -> Result<SessionId, CoreError> {
-        let parsed = crate::permission_mode::SessionPermissionMode::parse(mode)
+        let parsed = crate::engine::permission_mode::SessionPermissionMode::parse(mode)
             .ok_or_else(|| CoreError::Invalid(format!("unknown permission mode: {mode:?}")))?;
-        if let crate::permission_mode::SessionPermissionMode::Bundle { .. } = &parsed {
+        if let crate::engine::permission_mode::SessionPermissionMode::Bundle { .. } = &parsed {
             let wire = parsed.as_wire();
             // Validate in the session's scope; an unknown session falls back
             // to the global view and fails the existence check below.
@@ -898,7 +900,7 @@ impl SessionEngine {
                 .with_projection(session, |projection| {
                     projection.session.messages.iter().any(|row| {
                         row.id == message
-                            && row.role == hya_proto::Role::Assistant
+                            && row.role == hya_native_v3_wire::domain::Role::Assistant
                             && row.finish.is_none()
                     })
                 })
@@ -994,7 +996,7 @@ impl SessionEngine {
         let event = Event::PermissionGrantRevoked {
             session,
             grant,
-            reason: hya_proto::permission::PermissionRevocation::Revoked,
+            reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Revoked,
         };
         commit_permission_change(&self.store, None, session, vec![event], move |envelopes| {
             let revoked = publish
@@ -1256,19 +1258,19 @@ impl SessionEngine {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use hya_proto::{ModelRef, SessionKind};
+    use hya_native_v3_wire::domain::{ModelRef, SessionKind};
     use hya_provider::ProviderRouter;
     use hya_tool::PermissionPolicy;
     use hya_tool::{Invocation, PermissionRuleSpec, PermissionRules, ToolRegistry};
 
     use super::*;
-    use crate::engine::roots::SessionWorkspace;
-    use crate::{CreateSession, EventBus};
+    use crate::engine::engine::roots::SessionWorkspace;
+    use crate::engine::{CreateSession, EventBus};
 
     #[tokio::test]
     async fn concurrent_lineage_checks_see_modes_rules_and_rebind_without_folding_again() {
         let workdir = std::env::current_dir().unwrap();
-        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let runtime = crate::engine::test_support::runtime(ToolRegistry::default());
         let base = PermissionPlane::new(PermissionRules::default())
             .0
             .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
@@ -1330,7 +1332,7 @@ mod tests {
         let before_rebind = child_policy.generation();
         runtime
             .publish_catalog(Arc::new(
-                crate::AgentCatalog::new(Arc::new(
+                crate::engine::AgentCatalog::new(Arc::new(
                     hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
                 ))
                 .unwrap(),
@@ -1388,7 +1390,7 @@ mod tests {
             PermissionRules::default(),
             hya_tool::InvocationPolicy::compile(PermissionModel::Default, vec![]).unwrap(),
         );
-        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let runtime = crate::engine::test_support::runtime(ToolRegistry::default());
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
@@ -1522,10 +1524,12 @@ mod tests {
         let base =
             base.with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap());
         let (engine, binding, session, agent, workspace) = permission_fixture(base).await;
-        let hooks = Arc::new(HookChain::new(vec![crate::hooks::HookEntry::scoped(
-            Arc::new(AllowPermissionAsk),
-            &["test/hook/permission.ask".into()],
-        )]));
+        let hooks = Arc::new(HookChain::new(vec![
+            crate::engine::hooks::HookEntry::scoped(
+                Arc::new(AllowPermissionAsk),
+                &["test/hook/permission.ask".into()],
+            ),
+        ]));
         let old = engine
             .tool_call_permission(&binding, session, &agent, &[], &workspace, Some(&hooks))
             .await
@@ -1543,7 +1547,7 @@ mod tests {
         let runtime = engine.runtime_registry();
         runtime
             .publish_catalog(Arc::new(
-                crate::AgentCatalog::new(Arc::new(
+                crate::engine::AgentCatalog::new(Arc::new(
                     hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
                 ))
                 .unwrap(),
@@ -1627,7 +1631,7 @@ mod tests {
             .await
             .unwrap();
         let create = |parent, workdir: String| {
-            engine.create(crate::CreateSession {
+            engine.create(crate::engine::CreateSession {
                 parent,
                 project: Some(project.id),
                 kind: SessionKind::Project,
@@ -1814,7 +1818,8 @@ mod tests {
                 .any(|entry| matches!(
                     entry.event,
                     Event::PermissionGrantRevoked {
-                        reason: hya_proto::permission::PermissionRevocation::Exhausted,
+                        reason:
+                            hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted,
                         ..
                     }
                 ))
@@ -1823,7 +1828,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_grant_waiting_on_terminalization_cannot_be_issued_after_finish() {
-        use hya_proto::{FinishReason, MessageId, Role};
+        use hya_native_v3_wire::domain::{FinishReason, MessageId, Role};
         use hya_tool::permission_batch::ApprovalScope;
         let base = PermissionPlane::new(PermissionRules::default())
             .0
@@ -1892,7 +1897,7 @@ mod tests {
         AgentName,
         SessionWorkspace,
     ) {
-        let runtime = crate::test_support::runtime(ToolRegistry::default());
+        let runtime = crate::engine::test_support::runtime(ToolRegistry::default());
         let engine = SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new()),
@@ -1936,7 +1941,7 @@ mod tests {
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(ToolRegistry::default()),
+            crate::engine::test_support::runtime(ToolRegistry::default()),
             PermissionPlane::new(PermissionRules::default()).0,
             EventBus::default(),
         );

@@ -19,7 +19,7 @@ pub fn root_plugins_dir(root: &Path) -> PathBuf {
 /// `claude` entries without a command to the bundled Claude adapter when Bun
 /// is on `PATH` (or `BUN`); otherwise they are skipped with a notice.
 /// Project plugins (`<root>/.hya/plugins`) are not part of this set: they load
-/// per Project, see [`crate::ProjectScopeRefresh`].
+/// per Project, see [`crate::app::ProjectScopeRefresh`].
 pub fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
     resolve_js_specs(specs_from_config(config), find_bun)
 }
@@ -365,7 +365,7 @@ pub(crate) fn project_plugins_digest(root: &Path, hasher: &mut sha2::Sha256) -> 
 
 #[cfg(test)]
 mod tests {
-    use crate::test_env::StableEnvGuard;
+    use crate::app::test_env::StableEnvGuard;
 
     use std::collections::BTreeMap;
     use std::path::PathBuf;

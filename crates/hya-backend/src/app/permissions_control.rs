@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::{ScopeKey, SessionEngine};
-use hya_server::{PermissionsControl, ProjectTrustView, RulePermission, StoredRuleView};
+use crate::engine::{ScopeKey, SessionEngine};
+use crate::server::{PermissionsControl, ProjectTrustView, RulePermission, StoredRuleView};
 use hya_tool::{Action, ProjectTrust, format_rule_for_grant};
 
-use crate::config::{self, PermissionRuleScope, RuleBucket, StoredPermissionRule};
-use crate::runtime_extensions_refresh::RuntimeExtensionsRefresh;
+use crate::app::config::{self, PermissionRuleScope, RuleBucket, StoredPermissionRule};
+use crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh;
 
 pub(crate) struct PermissionsManager {
     engine: Arc<SessionEngine>,

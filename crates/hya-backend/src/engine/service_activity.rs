@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
-use crate::{EventBus, SessionActivity, SessionActivityObserver};
+use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
 
 /// Session operations of an asynchronous background service.
 #[async_trait::async_trait]

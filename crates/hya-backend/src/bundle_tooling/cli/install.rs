@@ -4,17 +4,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::project_install::plan_project_install;
-use anyhow::Context as _;
-use hya_app::bundle_registry::{
+use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleInstallProvenance, BundleRegistry,
     BundleRegistryError, NamespaceInstallPolicy, trust_tier_label,
 };
+use crate::bundle_tooling::project_install::plan_project_install;
+use anyhow::Context as _;
 
 use super::claude::stage_claude_source;
 use super::{FindBackend, Scope, project_dir, refresh_daemon, report_refresh_errors};
-use crate::PublicPackageInspection;
-use crate::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
+use crate::bundle_tooling::PublicPackageInspection;
+use crate::bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
 
 pub(super) struct InstallInput {
     pub(super) package: Option<PathBuf>,
@@ -179,7 +179,7 @@ pub(super) async fn preview_install(
     let reserved = bundle_admin::reserved_agent_ids();
     match scope {
         Scope::User => {
-            let registry_path = hya_app::bundle_registry_path();
+            let registry_path = crate::app::bundle_registry_path();
             let plan = if let Some(registry) = registry {
                 registry
                     .plan_install(&reserved, policy, &bundle_admin::install_candidate(public))
@@ -278,7 +278,7 @@ fn confirm_from(
 }
 
 async fn confirm_and_run_self_check(
-    public: &crate::PublicPackageInspection,
+    public: &crate::bundle_tooling::PublicPackageInspection,
     summary: &str,
     yes: bool,
     reader: impl std::io::BufRead,
@@ -330,7 +330,7 @@ pub(super) async fn install_inspected(
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
-        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+        crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
         let trust_tier = match &registry {
             Some(registry) => registry
                 .snapshot_with_catalogs()
@@ -449,7 +449,7 @@ pub(super) async fn remove(
             format!(
                 "Remove {bundle_id} {} from user scope\n  registry: {}\n",
                 record.version,
-                hya_app::bundle_registry_path().display()
+                crate::app::bundle_registry_path().display()
             )
         }
         Some(dir) => {

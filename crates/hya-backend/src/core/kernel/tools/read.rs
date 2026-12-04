@@ -12,14 +12,14 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
 use super::media::{decode_image, max_image_attachment_bytes, sniff_image_mime};
-use crate::line_window::{BUFFER_BYTES, read_line_window};
-use crate::output_cap::{
+use crate::core::line_window::{BUFFER_BYTES, read_line_window};
+use crate::core::output_cap::{
     cap_tool_output_with_policy, json_char_len, serialized_string_len,
     serialized_string_len_bounded, serialized_string_len_within,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::HandleError;
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
@@ -505,52 +505,11 @@ fn format_text_page(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
     use std::io::{BufWriter, Write as _};
 
     use super::*;
 
-    struct CountingAllocator;
-
-    thread_local! {
-        static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    }
-
-    fn allocation_change(allocated: usize, freed: usize) {
-        let _ = ALLOCATIONS.try_with(|state| {
-            if let Some((live, peak)) = state.get() {
-                let live = live.saturating_sub(freed) + allocated;
-                state.set(Some((live, peak.max(live))));
-            }
-        });
-    }
-
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let ptr = unsafe { System.alloc(layout) };
-            if !ptr.is_null() {
-                allocation_change(layout.size(), 0);
-            }
-            ptr
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            allocation_change(0, layout.size());
-            unsafe { System.dealloc(ptr, layout) };
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            let ptr = unsafe { System.realloc(ptr, layout, size) };
-            if !ptr.is_null() {
-                allocation_change(size, layout.size());
-            }
-            ptr
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
+    use crate::test_alloc::LIVE_PEAK as ALLOCATIONS;
 
     #[test]
     fn paged_read_of_100_mib_keeps_less_than_512_kib_live() {

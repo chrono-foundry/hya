@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use hya_proto::{Envelope, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{HostError, HostRuntime};
 use serde_json::Value;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ impl hya_tool::host_runtime::HostSessionStore for MinimalHostRuntime {
     async fn read_events(
         &self,
         _session: SessionId,
-        _after_seq: Option<hya_proto::EventSeq>,
+        _after_seq: Option<hya_native_v3_wire::domain::EventSeq>,
         _limit: Option<usize>,
     ) -> Result<Vec<Envelope>, HostError> {
         Ok(Vec::new())
@@ -53,8 +53,8 @@ impl hya_tool::host_runtime::HostSessionStore for MinimalHostRuntime {
     async fn append_events(
         &self,
         _session: SessionId,
-        _claim: Option<hya_proto::ActorClaim>,
-        _events: Vec<hya_proto::Event>,
+        _claim: Option<hya_native_v3_wire::domain::ActorClaim>,
+        _events: Vec<hya_native_v3_wire::domain::Event>,
     ) -> Result<Vec<Envelope>, HostError> {
         Err(HostError::Unavailable("session store unavailable".into()))
     }
@@ -65,7 +65,7 @@ impl hya_tool::host_runtime::HostSessionStore for MinimalHostRuntime {
         _bundle: &str,
         _kind: &str,
         _payload: Value,
-        _claim: Option<hya_proto::ActorClaim>,
+        _claim: Option<hya_native_v3_wire::domain::ActorClaim>,
     ) -> Result<Envelope, HostError> {
         Err(HostError::Unavailable("session store unavailable".into()))
     }
@@ -73,7 +73,7 @@ impl hya_tool::host_runtime::HostSessionStore for MinimalHostRuntime {
     async fn read_projection(
         &self,
         _session: SessionId,
-    ) -> Result<Arc<hya_proto::Projection>, HostError> {
+    ) -> Result<Arc<hya_native_v3_wire::domain::Projection>, HostError> {
         Err(HostError::Unavailable("session store unavailable".into()))
     }
 
@@ -240,7 +240,7 @@ impl hya_tool::host_runtime::HostModelCaller for MinimalHostRuntime {
     async fn compact_window(
         &self,
         _model: &ModelRef,
-        _messages: &[hya_proto::Message],
+        _messages: &[hya_native_v3_wire::domain::Message],
     ) -> Result<Option<String>, HostError> {
         Ok(None)
     }
@@ -285,7 +285,7 @@ impl hya_tool::host_runtime::HostCatalogReader for MinimalHostRuntime {
 
     async fn get_agent(
         &self,
-        _name: &hya_proto::AgentName,
+        _name: &hya_native_v3_wire::domain::AgentName,
         _session: Option<SessionId>,
     ) -> Result<Option<hya_bundle::PreparedAgent>, HostError> {
         Ok(None)

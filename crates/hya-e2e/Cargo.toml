@@ -17,7 +17,7 @@ workspace = true
 axum = { workspace = true }
 hya-api = { path = "../hya-api" }
 hya-sdk = { path = "../hya-sdk" }
-hya-proto = { workspace = true }
+hya-native-v3-wire = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
@@ -27,7 +27,7 @@ tokio = { workspace = true }
 [dev-dependencies]
 # integration tests may use unwrap
 hya-bundle = { path = "../hya-bundle" }
-hya-bundle-tooling = { path = "../hya-bundle-tooling" }
+hya-backend = { workspace = true }
 # p43 hostile-storage E2E: external SQLite lock setup and read-only disk replay
 hya-store = { path = "../hya-store" }
 sqlx = { workspace = true }

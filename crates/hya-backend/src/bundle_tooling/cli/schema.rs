@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use crate::project_install::{ProjectBundle, find_project_bundle};
-use hya_app::bundle_registry::BundleRegistryError;
+use crate::app::bundle_registry::BundleRegistryError;
+use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle};
 use hya_bundle::PreparedCatalog;
 
 use super::{ScopeFilter, installed_record_if_exists, project_dir};
-use crate::admin as bundle_admin;
+use crate::bundle_tooling::admin as bundle_admin;
 
 /// Print the URI-scheme extensions one bundle declares, one
 /// `SCHEME TOOL WRITABLE` row each (or JSON array when `json` is true).

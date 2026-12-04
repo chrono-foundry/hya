@@ -8,7 +8,7 @@ members = [
     "crates/hya-backend/tests/fixtures/cli-driver-example/native",
     "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
-exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
+exclude = ["crates/hya-plugin-bun", "crates/hya-plugin-claude", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
 version = "0.57.1"
@@ -17,31 +17,19 @@ rust-version = "1.91"
 license = "MIT"
 
 [workspace.dependencies]
-hya-paths = { path = "crates/hya-paths" }
 hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
+hya-backend = { path = "crates/hya-backend" }
 hya-bundle = { path = "crates/hya-bundle" }
-hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
-hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
-hya-bundle-trust = { path = "crates/hya-bundle-trust" }
-hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
+hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
 hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
-hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-store = { path = "crates/hya-store" }
-hya-core = { path = "crates/hya-core" }
 hya-code-mode = { path = "crates/hya-code-mode" }
-hya-engine = { path = "crates/hya-engine" }
-hya-server = { path = "crates/hya-server" }
-hya-child-io = { path = "crates/hya-child-io" }
-hya-mcp = { path = "crates/hya-mcp" }
 hya-plugin = { path = "crates/hya-plugin" }
-hya-plugin-claude = { path = "crates/hya-plugin-claude" }
-hya-app = { path = "crates/hya-app" }
 hya-sdk = { path = "crates/hya-sdk" }
-hya-migration = { path = "crates/hya-migration" }
 hya-relay = { path = "crates/hya-relay" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
 # `full` minus `parking_lot`: host and native bundle libraries each link their

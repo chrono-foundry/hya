@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 
+use crate::app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
+use crate::bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use anyhow::Context as _;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
-use hya_app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
-use hya_bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use reqwest::{StatusCode, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -581,7 +581,7 @@ fn hya_cache_dir_from(
     xdg_cache_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> anyhow::Result<PathBuf> {
-    hya_paths::cache_dir_from(hya_home, xdg_cache_home, home)
+    hya_version::paths::cache_dir_from(hya_home, xdg_cache_home, home)
         .context("set HYA_HOME, XDG_CACHE_HOME, or HOME to locate the hya cache")
 }
 

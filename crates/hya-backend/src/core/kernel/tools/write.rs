@@ -9,9 +9,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
-use crate::output_cap::cap_tool_output_with_policy;
+use crate::core::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};

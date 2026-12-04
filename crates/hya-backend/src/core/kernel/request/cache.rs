@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hya_proto::MessageId;
-use hya_proto::context_tokens::TokenAccounting;
+use hya_native_v3_wire::domain::MessageId;
+use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
 use hya_store::TranscriptChange;
 
-use crate::kernel::rewrite::token_cache::{MessageMemo, RoundTokenCache, TranscriptTokens};
+use crate::core::kernel::rewrite::token_cache::{MessageMemo, RoundTokenCache, TranscriptTokens};
 
 use super::canonical::HashCheckpoint;
 
@@ -61,13 +61,13 @@ impl RenderedTranscriptCache {
     /// Attachment data grows by immutable blob key for the lifetime of the cache.
     pub fn update(
         &mut self,
-        agent: &hya_proto::AgentName,
+        agent: &hya_native_v3_wire::domain::AgentName,
         projection: &Projection,
         model: &ModelRef,
         attachments: &AttachmentData,
         changes: Option<&[TranscriptChange]>,
     ) -> &[Message] {
-        let _timer = PhaseTimer::new(hya_proto::bench::phase::MSGS_REBUILD);
+        let _timer = PhaseTimer::new(hya_native_v3_wire::domain::bench::phase::MSGS_REBUILD);
         if changes.is_none() {
             self.tokens = RoundTokenCache::default();
             self.hash = HashCheckpoint::default();
@@ -275,12 +275,12 @@ impl RenderedTranscriptCache {
     ) -> RequestTokenEstimate {
         let totals = unchanged_messages.map(|cut| self.tokens.with_suffix(&request.messages, cut));
         let overhead = overhead.unwrap_or_else(|| {
-            let _timer = PhaseTimer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
+            let _timer = PhaseTimer::new(hya_native_v3_wire::domain::bench::phase::TOKEN_ESTIMATE);
             TokenAccounting::default().estimate_request(
                 &[],
                 request.system.as_deref(),
                 &request.tools,
-                hya_proto::context::ReasoningReplayPolicy::None,
+                hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
             )
         });
         RequestTokenEstimate::new(totals, overhead)
@@ -296,7 +296,7 @@ impl RenderedTranscriptCache {
         prompt_revision: Option<u64>,
         unchanged_messages: usize,
     ) -> Result<String, CoreError> {
-        let _timer = PhaseTimer::new(hya_proto::bench::phase::REQUEST_HASH);
+        let _timer = PhaseTimer::new(hya_native_v3_wire::domain::bench::phase::REQUEST_HASH);
         let cut = self
             .tokens
             .stable_prefix()

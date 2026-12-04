@@ -12,27 +12,27 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use hya_api::v2 as pb;
-use hya_engine::{
+use hya_backend::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     CatalogScope, CoreError, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode,
     RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
-use hya_proto::FinishReason;
+use hya_backend::server::{AppState, V2Grpc, build, router};
+use hya_native_v3_wire::domain::FinishReason;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{AppState, V2Grpc, build, router};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
-use crate::harness::{
+use crate::server::harness::{
     GatedProvider, assert_err, assert_error, create_session_id, create_session_with, del, enc,
     engine_on, get_json, grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch,
     ok_post, patch, post, send, send_raw, serve_server, state_of, state_with_provider,
 };
-use crate::support::{self, AgentFixture};
+use crate::server::support::{self, AgentFixture};
 
 const SCOPED_BUNDLE: &str = "hya/server-tests-scoped";
 const HEADER_REFUSAL: &str =
@@ -151,7 +151,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
             "invalid_argument",
         );
     }
-    let missing = hya_proto::ProjectId::new().to_string();
+    let missing = hya_native_v3_wire::domain::ProjectId::new().to_string();
     for (method, uri, body) in [
         (Method::GET, format!("/v2/projects/{missing}"), Value::Null),
         (
@@ -222,7 +222,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
         grpc_code(
             projects
                 .get_project(pb::GetProjectRequest {
-                    project: hya_proto::ProjectId::new().to_string()
+                    project: hya_native_v3_wire::domain::ProjectId::new().to_string()
                 })
                 .await
         ),
@@ -532,7 +532,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     assert_err(
         create_session_with(
             &app,
-            json!({"projectId": hya_proto::ProjectId::new().to_string()}),
+            json!({"projectId": hya_native_v3_wire::domain::ProjectId::new().to_string()}),
         )
         .await,
         StatusCode::NOT_FOUND,
@@ -609,9 +609,15 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     );
     assert!(listed_session_ids(&app, "").await.contains(&temp));
     assert!(
-        listed_session_ids(&app, &format!("?projectId={}", hya_proto::ProjectId::new()))
-            .await
-            .is_empty()
+        listed_session_ids(
+            &app,
+            &format!(
+                "?projectId={}",
+                hya_native_v3_wire::domain::ProjectId::new()
+            )
+        )
+        .await
+        .is_empty()
     );
     assert_err(
         get_json(&app, "/v2/sessions?projectId=bogus").await,
@@ -1391,13 +1397,16 @@ async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
 
 struct TestPermissions {
     trust: std::sync::Mutex<Option<hya_tool::ProjectTrust>>,
-    rules: std::sync::Mutex<Vec<hya_server::StoredRuleView>>,
+    rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
 }
 
 #[async_trait]
-impl hya_server::PermissionsControl for TestPermissions {
-    fn get_project_trust(&self, path: &Path) -> Result<hya_server::ProjectTrustView, String> {
-        Ok(hya_server::ProjectTrustView {
+impl hya_backend::server::PermissionsControl for TestPermissions {
+    fn get_project_trust(
+        &self,
+        path: &Path,
+    ) -> Result<hya_backend::server::ProjectTrustView, String> {
+        Ok(hya_backend::server::ProjectTrustView {
             canonical_path: path.to_path_buf(),
             trust: *self.trust.lock().unwrap(),
             detected_artifacts: vec![".hya/config.toml".into()],
@@ -1413,13 +1422,13 @@ impl hya_server::PermissionsControl for TestPermissions {
         Ok(path.to_path_buf())
     }
 
-    fn list_rules(&self) -> Result<Vec<hya_server::StoredRuleView>, String> {
+    fn list_rules(&self) -> Result<Vec<hya_backend::server::StoredRuleView>, String> {
         Ok(self
             .rules
             .lock()
             .unwrap()
             .iter()
-            .map(|rule| hya_server::StoredRuleView {
+            .map(|rule| hya_backend::server::StoredRuleView {
                 id: rule.id.clone(),
                 project_path: rule.project_path.clone(),
                 permission: rule.permission,
@@ -1461,7 +1470,7 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
         .await
         .with_permissions_control(Arc::new(TestPermissions {
             trust: std::sync::Mutex::new(None),
-            rules: std::sync::Mutex::new(vec![hya_server::StoredRuleView {
+            rules: std::sync::Mutex::new(vec![hya_backend::server::StoredRuleView {
                 id: "rule-1".into(),
                 project_path: Some("/repo".into()),
                 permission: pb::RulePermission::Deny,

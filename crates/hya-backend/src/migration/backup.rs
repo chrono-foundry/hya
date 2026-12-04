@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::Connection as _;
 
-use crate::error::{MigrationError, Result};
+use crate::migration::error::{MigrationError, Result};
 
 /// Schema version of the backup manifest file (`manifest.json`).
 pub const BACKUP_MANIFEST_VERSION: u32 = 1;

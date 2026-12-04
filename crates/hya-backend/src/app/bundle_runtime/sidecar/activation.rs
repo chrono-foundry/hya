@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::{CoreError, SidecarHandle, SidecarStart};
+use crate::engine::{CoreError, SidecarHandle, SidecarStart};
 use hya_tool::ResolvedTool;
 use tokio_util::task::TaskTracker;
 
@@ -15,7 +15,7 @@ pub struct ActivationBindings {
     /// Tools exposed to the activated agent.
     pub tools: Arc<[ResolvedTool]>,
     /// Hooks exposed to the activated agent.
-    pub hooks: Option<hya_engine::HookEntry>,
+    pub hooks: Option<crate::engine::HookEntry>,
 }
 
 /// Initialize one private activation, validate its selected exports, and retain its process owner.
@@ -51,7 +51,7 @@ pub async fn start_activation_sidecar(
     let activation_dir = BundleActivationDirGuard::new(activation_dir);
     let spec = launch(&start, activation_dir.path())?;
     let host = Arc::new(
-        hya_child_io::io_tasks::scope(io_tasks, PluginHost::connect(spec, host_info, None))
+        hya_plugin::child_io::io_tasks::scope(io_tasks, PluginHost::connect(spec, host_info, None))
             .await
             .map_err(|error| CoreError::Invalid(format!("initialize bundle sidecar: {error}")))?,
     );
@@ -107,7 +107,7 @@ struct BundleSidecarHandle {
     loss: tokio_util::sync::CancellationToken,
     activation_dir: Option<PathBuf>,
     tools: Arc<[ResolvedTool]>,
-    hooks: Option<hya_engine::HookEntry>,
+    hooks: Option<crate::engine::HookEntry>,
 }
 
 impl BundleSidecarHandle {
@@ -179,7 +179,7 @@ impl SidecarHandle for BundleSidecarHandle {
         Arc::clone(&self.tools)
     }
 
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
         self.hooks.clone()
     }
 }

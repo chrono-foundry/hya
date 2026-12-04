@@ -1,17 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hya_proto::{ModelRef, Projection, Role};
+use hya_native_v3_wire::domain::{ModelRef, Projection, Role};
 use hya_provider::ReasoningEffort;
 use hya_tool::{NAMESPACE_SEPARATOR, ToolRegistrySnapshot};
 
-use crate::engine::{AgentSpec, CodeTool};
-use crate::hooks::ToolVisibilityOutcome;
-use crate::runtime_registry::CompiledResourceView;
+use crate::engine::engine::{AgentSpec, CodeTool};
+use crate::engine::hooks::ToolVisibilityOutcome;
+use crate::engine::runtime_registry::CompiledResourceView;
 
-pub(super) use crate::kernel::request::AttachmentData;
-use crate::kernel::request::compacted_messages;
-pub(crate) use crate::kernel::request::map_parts;
+pub(super) use crate::engine::kernel::request::AttachmentData;
+use crate::engine::kernel::request::compacted_messages;
+pub(crate) use crate::engine::kernel::request::map_parts;
 
 /// Blob hashes (with their image type) of the prompt images in the messages
 /// a request sends (after the latest compaction).
@@ -21,7 +21,7 @@ pub(super) fn attachment_blobs(
     compacted_messages(projection)
         .iter()
         .filter(|message| message.role == Role::User)
-        .flat_map(|message| crate::attachments::recorded_attachments(&message.files))
+        .flat_map(|message| crate::engine::attachments::recorded_attachments(&message.files))
         .map(|attachment| (attachment.blob, attachment.mime))
 }
 
@@ -34,7 +34,7 @@ pub(super) fn system_prompt(
     agent: &AgentSpec,
     workdir: &Path,
     initial_context: Option<&str>,
-    tools: &[hya_proto::ToolSchema],
+    tools: &[hya_native_v3_wire::domain::ToolSchema],
     registry: &ToolRegistrySnapshot,
 ) -> String {
     let offered = |name: &str| tools.iter().any(|schema| schema.name.as_str() == name);
@@ -45,14 +45,14 @@ pub(super) fn system_prompt(
             registry
                 .prompt_line(name)
                 .or_else(|| {
-                    (name == crate::kernel::tools::SKILL)
-                        .then_some(crate::kernel::tools::SKILL_PROMPT)
+                    (name == crate::engine::kernel::tools::SKILL)
+                        .then_some(crate::engine::kernel::tools::SKILL_PROMPT)
                 })
                 .map(|line| (name, line))
         })
         .collect::<Vec<_>>();
     let file_ops_rule = registry.file_operations_rule(offered);
-    let kernel = crate::kernel::prompt::compose(workdir, offered, &lines, file_ops_rule);
+    let kernel = crate::engine::kernel::prompt::compose(workdir, offered, &lines, file_ops_rule);
     [
         Some(kernel.as_str()),
         Some(agent.system_prompt.trim_end()),
@@ -69,11 +69,12 @@ pub(super) fn system_prompt(
 /// JSON-serialized tool schema list.
 pub(super) fn prompt_digests(
     system: &str,
-    tools: &[hya_proto::ToolSchema],
-) -> Result<(String, String), crate::error::CoreError> {
+    tools: &[hya_native_v3_wire::domain::ToolSchema],
+) -> Result<(String, String), crate::engine::error::CoreError> {
     use sha2::{Digest, Sha256};
-    let tools = serde_json::to_vec(tools)
-        .map_err(|error| crate::error::CoreError::Invalid(format!("tool schemas: {error}")))?;
+    let tools = serde_json::to_vec(tools).map_err(|error| {
+        crate::engine::error::CoreError::Invalid(format!("tool schemas: {error}"))
+    })?;
     Ok((
         format!("{:x}", Sha256::digest(system.as_bytes())),
         format!("{:x}", Sha256::digest(tools)),
@@ -97,7 +98,7 @@ pub(super) fn reasoning_for_model(
 
 /// Whether a tool (by advertised schema name or canonical tool name) passes
 /// the active `tool.visibility` hook outcome.
-pub(in crate::engine) fn tool_visible_by_outcome(
+pub(in crate::engine::engine) fn tool_visible_by_outcome(
     schema_name: &str,
     canonical_name: &str,
     outcome: &ToolVisibilityOutcome,
@@ -121,7 +122,7 @@ pub(super) fn filtered_tool_schemas(
     visibility: &ToolVisibilityOutcome,
     code: Option<&CodeTool>,
     model: &ModelRef,
-) -> Vec<hya_proto::ToolSchema> {
+) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
     let offered = offered_tool_schemas(resources, visibility, model);
     let Some(code) = code_in_effect(&offered, code) else {
         return offered;
@@ -167,7 +168,7 @@ fn offered_tool_schemas(
     resources: &CompiledResourceView,
     visibility: &ToolVisibilityOutcome,
     model: &ModelRef,
-) -> Vec<hya_proto::ToolSchema> {
+) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
     resources
         .tool_schemas()
         .into_iter()
@@ -183,7 +184,7 @@ fn offered_tool_schemas(
 }
 
 fn code_in_effect<'a>(
-    offered: &[hya_proto::ToolSchema],
+    offered: &[hya_native_v3_wire::domain::ToolSchema],
     code: Option<&'a CodeTool>,
 ) -> Option<&'a CodeTool> {
     code.filter(|code| {
@@ -197,7 +198,7 @@ fn code_in_effect<'a>(
 /// `name` is behind it: not in the round's `offered` schemas while the Code
 /// Mode tool is, and code-only or every tool is behind it.
 pub(super) fn hidden_behind<'a>(
-    offered: &[hya_proto::ToolSchema],
+    offered: &[hya_native_v3_wire::domain::ToolSchema],
     code: Option<&'a CodeTool>,
     name: &str,
     code_only: bool,
@@ -217,7 +218,7 @@ const DECLARATION_BUDGET: usize = 12_000;
 /// What the exclusive Code Mode tool's description says about the tools the
 /// model is not offered: it is the model's way to learn their names and
 /// arguments without a call.
-fn declared_tools_section(declared: &[hya_proto::ToolSchema]) -> String {
+fn declared_tools_section(declared: &[hya_native_v3_wire::domain::ToolSchema]) -> String {
     let mut declarations = String::new();
     let mut undeclared = Vec::new();
     for schema in declared {
@@ -318,12 +319,12 @@ mod tests {
     /// `selective-agent` declared with `fields`.
     fn advertise_binding(
         fields: &str,
-    ) -> Result<crate::runtime_registry::TurnBinding, Box<dyn std::error::Error>> {
-        use crate::{AgentCatalog, RuntimeRegistry};
+    ) -> Result<crate::engine::runtime_registry::TurnBinding, Box<dyn std::error::Error>> {
+        use crate::engine::{AgentCatalog, RuntimeRegistry};
+        use hya_bundle::prepare::prepare_package;
         use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
-        use hya_bundle_prepare::prepare_package;
 
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let prepared = prepare_package(BundleSource::new(
             "advertise",
             vec![SourceFile::new(
@@ -333,15 +334,15 @@ mod tests {
                 ),
             )],
         ))?;
-        let multi_agent = crate::test_support::first_party_catalog("hya/multi-agent");
+        let multi_agent = crate::engine::test_support::first_party_catalog("hya/multi-agent");
         let catalog = AgentCatalog::new(std::sync::Arc::new(
             BundleCatalog::from_verified_catalogs(&[
                 &prepared,
                 multi_agent,
-                crate::test_support::first_party_catalog("hya/core-agents"),
+                crate::engine::test_support::first_party_catalog("hya/core-agents"),
             ])?,
         ))?;
-        let tools = crate::test_support::stand_in_registry();
+        let tools = crate::engine::test_support::stand_in_registry();
         tools.add_file_operations_rule(
             ["ls", "glob", "find"].map(str::to_owned).to_vec(),
             FILE_OPERATIONS_RULE,
@@ -363,11 +364,11 @@ mod tests {
         let mut tools =
             filtered_tool_schemas(&resources, &ToolVisibilityOutcome::Preserve, None, &model);
         tools.extend([
-            crate::kernel::tools::rewrite_schema(),
-            crate::kernel::tools::todo_schema(),
+            crate::engine::kernel::tools::rewrite_schema(),
+            crate::engine::kernel::tools::todo_schema(),
         ]);
         let spec = AgentSpec {
-            name: hya_proto::AgentName::new(agent),
+            name: hya_native_v3_wire::domain::AgentName::new(agent),
             model,
             system_prompt: "AGENT PROMPT".to_string(),
             workdir: "/work".into(),
@@ -605,8 +606,8 @@ mod tests {
 
     #[test]
     fn hidden_tools_past_the_budget_are_named_only() {
-        let tool = |name: &str, size: usize| hya_proto::ToolSchema {
-            name: hya_proto::ToolName::new(name),
+        let tool = |name: &str, size: usize| hya_native_v3_wire::domain::ToolSchema {
+            name: hya_native_v3_wire::domain::ToolName::new(name),
             description: "x".repeat(size),
             input_schema: serde_json::json!({"type": "object"}),
             output_schema: None,
@@ -639,7 +640,7 @@ mod tests {
             None
         );
 
-        let builtins: BTreeSet<_> = crate::test_support::stand_in_registry()
+        let builtins: BTreeSet<_> = crate::engine::test_support::stand_in_registry()
             .schemas()
             .into_iter()
             .map(|s| s.name.to_string())

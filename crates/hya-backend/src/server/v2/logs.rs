@@ -6,7 +6,7 @@ use axum::Router;
 use axum::routing::post;
 use serde_json::Value;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
 
 pub(crate) fn router() -> Router<ServerState> {

@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
+use hya_native_v3_wire::domain::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
 use hya_provider::{ProviderError, ProviderRouter, router::ResolvedRoute};
 use hya_tool::rewrite::{
     CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,
@@ -19,14 +19,14 @@ use hya_tool::rewrite::{
 use super::super::summary::summary_messages;
 use super::super::{AgentSpec, SessionEngine};
 use super::messages::AttachmentData;
-use crate::error::CoreError;
-use crate::hooks::{
+use crate::engine::error::CoreError;
+use crate::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
 };
-use crate::kernel::request::projection_to_messages;
+use crate::engine::kernel::request::projection_to_messages;
 
 /// The window of `model`'s route, when it advertises one.
-pub(in crate::engine) fn model_window(
+pub(in crate::engine::engine) fn model_window(
     router: &ProviderRouter,
     model: &ModelRef,
 ) -> Option<ModelWindow> {
@@ -45,7 +45,7 @@ pub(super) fn resolved_window(route: &ResolvedRoute) -> ModelWindow {
 
 /// The last host error one rewrite saw, in its original type.
 #[derive(Default)]
-pub(in crate::engine) struct HostErrors(Mutex<Option<CoreError>>);
+pub(in crate::engine::engine) struct HostErrors(Mutex<Option<CoreError>>);
 
 impl HostErrors {
     /// Keep `error` and hand the rewriter its `ToolError` form.
@@ -57,7 +57,7 @@ impl HostErrors {
 
     /// The error a failed rewrite ends with: the host error behind `error`,
     /// when the host raised one.
-    pub(in crate::engine) fn into_error(self, error: ToolError) -> CoreError {
+    pub(in crate::engine::engine) fn into_error(self, error: ToolError) -> CoreError {
         self.0
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
@@ -66,10 +66,10 @@ impl HostErrors {
 }
 
 /// The session log a rewrite appends to, under the turn's actor claim.
-pub(in crate::engine) struct TurnLog<'a> {
-    pub(in crate::engine) engine: &'a SessionEngine,
-    pub(in crate::engine) actor_claim: Option<&'a ActorClaim>,
-    pub(in crate::engine) errors: &'a HostErrors,
+pub(in crate::engine::engine) struct TurnLog<'a> {
+    pub(in crate::engine::engine) engine: &'a SessionEngine,
+    pub(in crate::engine::engine) actor_claim: Option<&'a ActorClaim>,
+    pub(in crate::engine::engine) errors: &'a HostErrors,
 }
 
 #[async_trait]
@@ -120,10 +120,10 @@ impl CompactionHooks for SessionEngine {
 }
 
 /// A rewrite's side model call, the route's native compaction.
-pub(in crate::engine) struct TurnModels<'a> {
-    pub(in crate::engine) router: &'a ProviderRouter,
-    pub(in crate::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
-    pub(in crate::engine) errors: &'a HostErrors,
+pub(in crate::engine::engine) struct TurnModels<'a> {
+    pub(in crate::engine::engine) router: &'a ProviderRouter,
+    pub(in crate::engine::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
+    pub(in crate::engine::engine) errors: &'a HostErrors,
 }
 
 #[async_trait]
@@ -154,10 +154,10 @@ impl ModelHost for TurnModels<'_> {
 /// The messages a full-mode round sends: the agent's rendering of the
 /// projection. A rewrite only removes context, so the round's prompt images
 /// cover every projection the rewrite produces.
-pub(in crate::engine) struct TurnTranscript<'a> {
-    pub(in crate::engine) agent: &'a AgentSpec,
-    pub(in crate::engine) model: &'a ModelRef,
-    pub(in crate::engine) attachments: &'a AttachmentData,
+pub(in crate::engine::engine) struct TurnTranscript<'a> {
+    pub(in crate::engine::engine) agent: &'a AgentSpec,
+    pub(in crate::engine::engine) model: &'a ModelRef,
+    pub(in crate::engine::engine) attachments: &'a AttachmentData,
 }
 
 #[async_trait]
@@ -173,7 +173,7 @@ impl Transcript for TurnTranscript<'_> {
 }
 
 /// What `/summarize` folds: the session's current context window.
-pub(in crate::engine) struct WindowTranscript;
+pub(in crate::engine::engine) struct WindowTranscript;
 
 #[async_trait]
 impl Transcript for WindowTranscript {

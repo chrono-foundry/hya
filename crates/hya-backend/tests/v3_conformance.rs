@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use hya_tool_loader::conformance::RUN_TIMEOUT;
+use hya_backend::tool_loader::conformance::RUN_TIMEOUT;
 
 fn runner() -> PathBuf {
     // Nextest remaps the path when it runs the prebuilt CI archive.
@@ -46,7 +46,8 @@ fn compile(dir: &Path, fault: &str) -> PathBuf {
 
 fn run_child(path: &Path, timeout: Duration) -> (Output, bool) {
     // The outer process exercises the runner's real supervision code.
-    hya_tool_loader::conformance::supervise_with(&runner(), &["--worker"], path, timeout).unwrap()
+    hya_backend::tool_loader::conformance::supervise_with(&runner(), &["--worker"], path, timeout)
+        .unwrap()
 }
 
 fn assert_conforms(path: &Path) {

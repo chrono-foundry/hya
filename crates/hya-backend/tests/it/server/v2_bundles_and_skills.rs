@@ -13,24 +13,24 @@ use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use hya_api::v2 as pb;
 use hya_api::v2::bundle_api_client::BundleApiClient;
-use hya_engine::{
+use hya_backend::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
 };
-use hya_proto::SessionId;
+use hya_backend::server::{AppState, V2Grpc, router};
+use hya_native_v3_wire::domain::SessionId;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::FakeProvider;
-use hya_server::{AppState, V2Grpc, router};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::harness::{
+use crate::server::harness::{
     TextProvider, create_session, enc, get_json, id_str, ok_get, ok_post, start_turn, state_of,
     wait_turn,
 };
-use crate::support::{self, AgentFixture};
+use crate::server::support::{self, AgentFixture};
 
 // ---- Bundle APIs ----
 
@@ -342,7 +342,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
         Body::from("not json"),
         Body::from(format!(
             "\"{}\"",
-            "x".repeat(hya_engine::MAX_BUNDLE_API_BODY_BYTES)
+            "x".repeat(hya_backend::engine::MAX_BUNDLE_API_BODY_BYTES)
         )),
     ] {
         let reply = send_body(&app, Method::POST, &format!("{gb}/items/1"), body).await;

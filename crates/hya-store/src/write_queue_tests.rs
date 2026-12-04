@@ -516,7 +516,7 @@ async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() 
                 model: "test".into(),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             },
             title(parent, "reject-me".into()).remove(0),
         ],
@@ -693,7 +693,7 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
             model: "test".into(),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         };
         store
             .append_event(parent, &create(parent, None))
@@ -741,7 +741,7 @@ async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishin
         release: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl hya_proto::ProjectionReducer for PausedReducer {
+    impl hya_native_v3_wire::domain::ProjectionReducer for PausedReducer {
         fn bundle_id(&self) -> &str {
             "test/pause"
         }
@@ -1834,7 +1834,7 @@ mod projection_contention {
     use super::*;
     #[tokio::test]
     async fn projection_mutation_allocations() {
-        use hya_proto::{MessageId, PartId, Role};
+        use hya_native_v3_wire::domain::{MessageId, PartId, Role};
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
         let queue = store.write_queue.as_ref().unwrap();
         for messages in [16, 1024] {
@@ -1975,13 +1975,13 @@ mod projection_contention {
         }
         tx.commit().await.unwrap();
         let mut conn = store.read_pool.acquire().await.unwrap();
-        let phase = hya_proto::bench::phase::FOLD_LOCKED;
-        hya_proto::bench::phase::set_enabled(true);
+        let phase = hya_native_v3_wire::domain::bench::phase::FOLD_LOCKED;
+        hya_native_v3_wire::domain::bench::phase::set_enabled(true);
         for _ in 0..5 {
             let mut times = Vec::new();
             for _ in 0..21 {
                 queue.0.0.projections.remove_all([session]);
-                let before = hya_proto::bench::phase::snapshot()[phase].1;
+                let before = hya_native_v3_wire::domain::bench::phase::snapshot()[phase].1;
                 let snapshot = queue.begin_fold();
                 let prepared = crate::projection_cache::fold(
                     &mut conn,
@@ -1992,7 +1992,7 @@ mod projection_contention {
                 .await
                 .unwrap();
                 let _ = queue.finish_fold(session, snapshot, prepared, 0, 0);
-                times.push(hya_proto::bench::phase::snapshot()[phase].1 - before);
+                times.push(hya_native_v3_wire::domain::bench::phase::snapshot()[phase].1 - before);
             }
             times.sort_unstable();
             eprintln!(
@@ -2005,7 +2005,7 @@ mod projection_contention {
                 times[10]
             );
         }
-        hya_proto::bench::phase::set_enabled(false);
+        hya_native_v3_wire::domain::bench::phase::set_enabled(false);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2014,7 +2014,7 @@ mod projection_contention {
 
         struct PausedReducer(Mutex<Option<Gate>>);
 
-        impl hya_proto::ProjectionReducer for PausedReducer {
+        impl hya_native_v3_wire::domain::ProjectionReducer for PausedReducer {
             fn bundle_id(&self) -> &str {
                 "paused"
             }
@@ -2192,7 +2192,7 @@ mod projection_contention {
 
         struct Versioned(u32, Mutex<Option<Gate>>);
 
-        impl hya_proto::ProjectionReducer for Versioned {
+        impl hya_native_v3_wire::domain::ProjectionReducer for Versioned {
             fn bundle_id(&self) -> &str {
                 "versioned"
             }

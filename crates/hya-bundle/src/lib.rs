@@ -14,6 +14,7 @@ mod error;
 mod hook;
 mod native_v3;
 mod package;
+pub mod prepare;
 mod prepared;
 mod prerequisites;
 mod selection;
@@ -30,7 +31,7 @@ pub use hook::{
     IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,
     read_bundle_identity_via_hook, register_source_preparer,
 };
-pub use hya_proto::bundle::*;
+pub use hya_native_v3_wire::domain::bundle::*;
 pub use native_v3::{
     MissingNativeV3Interface, NativeV3Encoding, NativeV3Interface, NativeV3Metadata,
     native_v3_metadata, prepare_native_v3_metadata,

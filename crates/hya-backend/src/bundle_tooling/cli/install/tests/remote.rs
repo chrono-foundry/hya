@@ -18,7 +18,7 @@ use hya_bundle::{BundleSource, SourceFile};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{
+use crate::bundle_tooling::{
     cli::{BundleCommand, run},
     registry::ArtifactTarget,
 };
@@ -67,14 +67,15 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
         manifest.push_str("runtime: { kind: native, abi_version: 3, library: libfixture.so }\n");
         files.push(SourceFile::new(
             "libfixture.so",
-            crate::package::native_library_fixture(hya_version::TARGET),
+            crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET),
         ));
         "native"
     } else {
         "static"
     };
     files.push(SourceFile::new("bundle.yaml", manifest.into_bytes()));
-    let bytes = crate::write_public_package(&BundleSource::new(name, files)).unwrap();
+    let bytes =
+        crate::bundle_tooling::write_public_package(&BundleSource::new(name, files)).unwrap();
     let filename = format!("{name}-{version}.hyabundle");
     let path = format!("v1/artifacts/{filename}");
     write(&root.join(&path), &bytes);
@@ -112,8 +113,8 @@ fn index_entry(name: &str, version: &str) -> Value {
     })
 }
 
-async fn records() -> Vec<hya_app::bundle_registry::BundleRegistryRecord> {
-    crate::admin::existing_registry()
+async fn records() -> Vec<crate::app::bundle_registry::BundleRegistryRecord> {
+    crate::bundle_tooling::admin::existing_registry()
         .await
         .unwrap()
         .unwrap()
@@ -148,12 +149,12 @@ async fn serve_file(
 
 #[cfg(unix)]
 async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
-    let v3 = crate::write_public_package(&BundleSource::new("v3-demo", vec![
+    let v3 = crate::bundle_tooling::write_public_package(&BundleSource::new("v3-demo", vec![
         SourceFile::new(
             "bundle.yaml",
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 2 }] }\n",
         ),
-        SourceFile::new("libfixture.so", crate::package::native_library_fixture(&target.target)),
+        SourceFile::new("libfixture.so", crate::bundle_tooling::package::native_library_fixture(&target.target)),
     ])).unwrap();
     let path = "v2/artifacts/v3-demo-abi3.hyabundle";
     // Deliberately leave the v3 artifact absent: its requirements must reject it
@@ -197,12 +198,12 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
             .iter()
             .any(|row| row.bundle_id == "acme/v3-demo")
     );
-    let compatible = crate::write_public_package(&BundleSource::new("v3-demo", vec![
+    let compatible = crate::bundle_tooling::write_public_package(&BundleSource::new("v3-demo", vec![
         SourceFile::new(
             "bundle.yaml",
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, encoding: protobuf, required_interfaces: [{ interface_id: 1, min_revision: 1 }] }\n",
         ),
-        SourceFile::new("libfixture.so", crate::package::native_library_fixture(&target.target)),
+        SourceFile::new("libfixture.so", crate::bundle_tooling::package::native_library_fixture(&target.target)),
     ])).unwrap();
     let sha = hex::encode(Sha256::digest(&compatible));
     write(&root.join(path), &compatible);
@@ -246,10 +247,12 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
     .unwrap();
     assert!(mirror.join(".well-known/hya-registry-v2.json").is_file());
     let mirror_url = reqwest::Url::from_directory_path(&mirror).unwrap();
-    let client = crate::registry::RegistryClient::new(crate::registry::RegistryEntry {
-        name: "mirror".into(),
-        url: mirror_url.into(),
-    })
+    let client = crate::bundle_tooling::registry::RegistryClient::new(
+        crate::bundle_tooling::registry::RegistryEntry {
+            name: "mirror".into(),
+            url: mirror_url.into(),
+        },
+    )
     .unwrap();
     let manifest = client.bundle("acme/v3-demo").await.unwrap().unwrap();
     assert_eq!(manifest.versions[0].artifacts[0].abi_major, Some(3));
@@ -403,8 +406,13 @@ async fn remote_registry_cli_lifecycle() {
         .await
         .unwrap();
     let project = cwd.join(".hya/bundles");
-    assert!(crate::project_install::find_project_bundle(&project, "acme/federated").is_ok());
-    assert!(crate::project_install::find_project_bundle(&project, "acme/leaf").is_ok());
+    assert!(
+        crate::bundle_tooling::project_install::find_project_bundle(&project, "acme/federated")
+            .is_ok()
+    );
+    assert!(
+        crate::bundle_tooling::project_install::find_project_bundle(&project, "acme/leaf").is_ok()
+    );
     cli(&["registry", "remove", "secondary"]).await.unwrap();
 
     let target = ArtifactTarget::current().unwrap();
@@ -805,7 +813,10 @@ hya_bundle_sdk::export_native_bundle_v3!(Fixture, id = "acme/source-fixture", ve
     .await
     .unwrap();
 
-    let registry = crate::admin::existing_registry().await.unwrap().unwrap();
+    let registry = crate::bundle_tooling::admin::existing_registry()
+        .await
+        .unwrap()
+        .unwrap();
     let installed = registry.snapshot_with_catalogs().await.unwrap().bundles;
     assert_eq!(installed.len(), 2);
     for loaded in installed {

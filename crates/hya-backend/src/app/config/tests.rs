@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use super::provider::{
     resolve_provider_credential_with, resolve_providers_filtered,
 };
 use super::*;
-use crate::test_env::{EnvGuard, StableEnvGuard};
+use crate::app::test_env::{EnvGuard, StableEnvGuard};
 
 const FIXTURE: &str = "schema_version = 3\ndefault_model = \"gpt-5.5\"\n\n[providers.gw-oai]\nkind = \"openai\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"sk-test-literal\"\nmodels = [\"gpt-5.5\", \"gpt-5.4\"]\n\n[providers.gw-anth]\nkind = \"anthropic\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"sk-test-literal\"\nmodels = [\"claude-sonnet-4-6\"]\n\n[providers.gw-google]\nkind = \"google\"\nbase_url = \"https://gl.googleapis.com/v1beta\"\napi_key = \"sk-test-literal\"\nmodels = [\"gemini-2.0-flash\"]\n\n[providers.no-models]\nkind = \"openai\"\nbase_url = \"https://y/v1\"\napi_key = \"x\"\n";
 
@@ -51,12 +51,12 @@ fn split_provider_fixture(raw: &str) -> (String, String) {
     (settings, format!("schema_version = 1\n{providers}"))
 }
 
-fn cached(id: &str) -> crate::model_cache::CachedModel {
-    crate::model_cache::CachedModel {
+fn cached(id: &str) -> crate::app::model_cache::CachedModel {
+    crate::app::model_cache::CachedModel {
         id: id.to_string(),
         tools: Some(true),
         fetched_at_ms: 1,
-        ..crate::model_cache::CachedModel::default()
+        ..crate::app::model_cache::CachedModel::default()
     }
 }
 
@@ -103,8 +103,8 @@ impl Protocol for TestKind {
     }
     fn decoder(
         &self,
-        session: hya_proto::SessionId,
-        message: hya_proto::MessageId,
+        session: hya_native_v3_wire::domain::SessionId,
+        message: hya_native_v3_wire::domain::MessageId,
         reasoning: Option<ReasoningEffort>,
     ) -> Box<dyn hya_provider::Decoder> {
         OpenAiChatProtocol.decoder(session, message, reasoning)
@@ -320,10 +320,10 @@ fn retired_codex_provider_kind_and_oauth_credential_show_the_upgrade_command() {
         reason
     );
     std::fs::write(
-        crate::auth::auth_file_in(dir.path()),
+        crate::app::auth::auth_file_in(dir.path()),
         r#"{"chatgpt":{"type":"oauth","oauth_type":"openai-codex","access_token":"retired-access","refresh_token":"retired-refresh","expires_at":"2030-01-01T00:00:00Z"}}"#,
     ).unwrap();
-    let err = crate::auth::load_credential_in(dir.path(), "chatgpt")
+    let err = crate::app::auth::load_credential_in(dir.path(), "chatgpt")
         .unwrap_err()
         .to_string();
     assert_eq!(err, reason);
@@ -483,7 +483,7 @@ fn model_limits_and_modalities_validate_and_reach_route_capabilities() {
     assert_eq!(
         hya_provider::Provider::capabilities(
             &plan.routes[0],
-            &hya_proto::ModelRef::new("12th/glm-5.3-flash")
+            &hya_native_v3_wire::domain::ModelRef::new("12th/glm-5.3-flash")
         )
         .map(|c| c.max_output),
         Some(131_072)
@@ -544,17 +544,21 @@ fn model_kind_override_partitions_routes_and_applies_to_cached_rows() {
     }
     assert!(
         router
-            .resolve(&hya_proto::ModelRef::new("12th/gpt-6-astra"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(
+                "12th/gpt-6-astra"
+            ))
             .is_some()
     );
     assert!(
         router
-            .resolve(&hya_proto::ModelRef::new("12th/claude-opus-5"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(
+                "12th/claude-opus-5"
+            ))
             .is_some()
     );
     assert!(
         router
-            .resolve(&hya_proto::ModelRef::new("missing"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("missing"))
             .is_none()
     );
 
@@ -645,7 +649,7 @@ fn cache_and_config_merge_preserves_overrides_unknowns_and_constraints() {
     assert_eq!(
         hya_provider::Provider::capabilities(
             &plan.routes[0],
-            &hya_proto::ModelRef::new("gw/plain")
+            &hya_native_v3_wire::domain::ModelRef::new("gw/plain")
         )
         .map(|c| c.max_context),
         Some(200_000)
@@ -843,7 +847,7 @@ async fn implicit_local_presets_start_without_models_dev_metadata() -> anyhow::R
     )?;
 
     for provider in ["ollama", "lmstudio"] {
-        crate::model_cache::store_provider_or_warn(provider, &[cached("test-local")]).await;
+        crate::app::model_cache::store_provider_or_warn(provider, &[cached("test-local")]).await;
     }
     let parsed = parse()?.ok_or_else(|| anyhow::anyhow!("missing test config"))?;
     assert_eq!(parsed.provider_count(), 0);
@@ -867,8 +871,10 @@ const MIXED_KINDS: &str = "schema_version = 3\ndefault_model = \"local/qwen\"\n\
 
 #[tokio::test]
 async fn unregistered_kind_is_unsupported_and_other_providers_route() {
-    let home =
-        std::env::temp_dir().join(format!("hya-unsupported-{}", hya_proto::SessionId::new()));
+    let home = std::env::temp_dir().join(format!(
+        "hya-unsupported-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let mut env = EnvGuard::with_home(&home, &home);
     env.set("XDG_CACHE_HOME", home.join("cache"));
     std::fs::create_dir_all(home.join("hya")).unwrap();
@@ -878,10 +884,10 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     std::fs::write(home.join("hya/config.toml"), config).unwrap();
     std::fs::write(home.join("hya/models.toml"), models).unwrap();
     // `codex` holds an OAuth credential whose type no registered kind provides.
-    crate::auth::save_credential_in(
-        &crate::auth::auth_dir().unwrap(),
+    crate::app::auth::save_credential_in(
+        &crate::app::auth::auth_dir().unwrap(),
         "codex",
-        &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
+        &crate::app::auth::AuthCredential::OAuth(crate::app::auth::OAuthCredential {
             oauth_type: "other-oauth".into(),
             client_id: None,
             access_token: "a".into(),
@@ -932,7 +938,7 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     let routed = |model: &str| {
         resolved
             .router
-            .resolve(&hya_proto::ModelRef::new(model))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(model))
             .is_some()
     };
     assert!(routed("local/qwen") && !routed("claude/sonnet") && !routed("codex/m"));
@@ -949,12 +955,12 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     let full = resolve(parse().unwrap().unwrap(), &kinds()).await.unwrap();
     assert!(
         full.router
-            .resolve(&hya_proto::ModelRef::new("claude/sonnet"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("claude/sonnet"))
             .is_some()
     );
     assert!(
         full.router
-            .resolve(&hya_proto::ModelRef::new("codex/m"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("codex/m"))
             .is_none()
     );
     drop(env);
@@ -966,12 +972,12 @@ async fn edit_succeeds_while_another_providers_kind_is_unregistered() {
     let _env = StableEnvGuard::new();
     let path = temp_config("edit-unregistered", MIXED_KINDS);
     let kinds = bare_kinds();
-    crate::provider_control::persist_provider_upsert(
+    crate::app::provider_control::persist_provider_upsert(
         &path,
         "gw",
         "openai",
         "https://gw.example.test/v1",
-        crate::provider_control::SavedProviderKey::Keep,
+        crate::app::provider_control::SavedProviderKey::Keep,
         None,
         &kinds,
     )
@@ -990,12 +996,12 @@ async fn edit_succeeds_while_another_providers_kind_is_unregistered() {
     )
     .unwrap();
     // Only the written kind is checked.
-    let refused = crate::provider_control::persist_provider_upsert(
+    let refused = crate::app::provider_control::persist_provider_upsert(
         &path,
         "other",
         "anthropic",
         "https://other.example.test/v1",
-        crate::provider_control::SavedProviderKey::Keep,
+        crate::app::provider_control::SavedProviderKey::Keep,
         None,
         &kinds,
     )
@@ -1095,8 +1101,8 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
         }
         fn decoder(
             &self,
-            session: hya_proto::SessionId,
-            message: hya_proto::MessageId,
+            session: hya_native_v3_wire::domain::SessionId,
+            message: hya_native_v3_wire::domain::MessageId,
             reasoning: Option<ReasoningEffort>,
         ) -> Box<dyn hya_provider::Decoder> {
             OpenAiChatProtocol.decoder(session, message, reasoning)
@@ -1166,7 +1172,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
         plan_for_provider(codex_direct, &shared_cred, &[], None, &kinds).unwrap();
 
     let make_req = |model: &str| hya_provider::CompletionRequest {
-        model: hya_proto::ModelRef::new(model),
+        model: hya_native_v3_wire::domain::ModelRef::new(model),
         system: None,
         messages: vec![],
         tools: vec![],
@@ -1179,32 +1185,32 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     let _ = grok_gw_route
         .stream(
             make_req("grok-via-gw"),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = codex_gw_route
         .stream(
             make_req("codex-via-gw"),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = grok_direct_plan.routes[0]
         .stream(
             make_req("grok-4.5"),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = codex_direct_plan.routes[0]
         .stream(
             make_req("gpt-5-codex"),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
@@ -1278,7 +1284,7 @@ limit = { output = 8192 }
         }}}"#).unwrap()
     ));
     let rows = [
-        crate::model_cache::CachedModel {
+        crate::app::model_cache::CachedModel {
             output_limit: 16384,
             tools: Some(false),
             ..cached("claude-sonnet-4-6")
@@ -1406,15 +1412,15 @@ fn toml_parse_error_never_echoes_adjacent_inline_secret() {
 fn saved_credential_wins_over_unresolved_inline_api_key() {
     let home = std::env::temp_dir().join(format!(
         "hya-saved-cred-win-{}",
-        hya_proto::SessionId::new()
+        hya_native_v3_wire::domain::SessionId::new()
     ));
     let mut env = EnvGuard::with_home(&home, &home);
     env.set("XDG_DATA_HOME", home.join("data"));
     env.remove("MISSING_OLD_API_KEY_SENTINEL");
-    crate::auth::save_credential_in(
-        &crate::auth::auth_dir().unwrap(),
+    crate::app::auth::save_credential_in(
+        &crate::app::auth::auth_dir().unwrap(),
         "gw",
-        &crate::auth::AuthCredential::Api {
+        &crate::app::auth::AuthCredential::Api {
             token: "saved-token".into(),
         },
     )
@@ -1434,7 +1440,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     use hya_provider::Provider as _;
     let home = tempfile::tempdir()?;
     let _env = EnvGuard::with_home(home.path(), home.path());
-    let dir = crate::auth::auth_dir().unwrap();
+    let dir = crate::app::auth::auth_dir().unwrap();
     std::fs::create_dir_all(&dir)?;
     let body = "data: [DONE]\n\n";
     let response = format!(
@@ -1451,7 +1457,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     initial.token = Some("initial-api-key".into());
     let plan = plan_for_provider(provider, &initial, &[], None, &kinds())?;
     let route = &plan.routes[0];
-    let cache = crate::auth::cached_auth(&dir);
+    let cache = crate::app::auth::cached_auth(&dir);
     let request = || hya_provider::CompletionRequest {
         model: "oauth-test/m".into(),
         system: None,
@@ -1466,8 +1472,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
         route
             .stream(
                 request(),
-                hya_proto::SessionId::new(),
-                hya_proto::MessageId::new(),
+                hya_native_v3_wire::domain::SessionId::new(),
+                hya_native_v3_wire::domain::MessageId::new(),
             )
             .await?,
     );
@@ -1476,10 +1482,10 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
         ("grok-build", "external-second"),
     ] {
         let staging = tempfile::tempdir_in(&dir)?;
-        crate::auth::save_credential_in(
+        crate::app::auth::save_credential_in(
             staging.path(),
             "oauth-test",
-            &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
+            &crate::app::auth::AuthCredential::OAuth(crate::app::auth::OAuthCredential {
                 oauth_type: issuer.into(),
                 client_id: Some(format!("client-{issuer}")),
                 access_token: access.into(),
@@ -1490,8 +1496,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             }),
         )?;
         std::fs::rename(
-            crate::auth::auth_file_in(staging.path()),
-            crate::auth::auth_file_in(&dir),
+            crate::app::auth::auth_file_in(staging.path()),
+            crate::app::auth::auth_file_in(&dir),
         )?;
         // Wait for the watcher without forcing a reload, then issue a request
         // against the same published route.
@@ -1511,19 +1517,20 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             route
                 .stream(
                     request(),
-                    hya_proto::SessionId::new(),
-                    hya_proto::MessageId::new(),
+                    hya_native_v3_wire::domain::SessionId::new(),
+                    hya_native_v3_wire::domain::MessageId::new(),
                 )
                 .await?,
         );
     }
-    let store = crate::auth::JsonFileCredentialStore::new(crate::auth::auth_file_in(&dir));
+    let store =
+        crate::app::auth::JsonFileCredentialStore::new(crate::app::auth::auth_file_in(&dir));
     let logout = store.begin_logout("oauth-test", 1)?.unwrap();
     let Err(during) = route
         .stream(
             request(),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
     else {
@@ -1534,8 +1541,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     let Err(after) = route
         .stream(
             request(),
-            hya_proto::SessionId::new(),
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
     else {

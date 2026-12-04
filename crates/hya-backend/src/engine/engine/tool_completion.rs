@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use hya_proto::{MessageId, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId};
 use hya_tool::{ToolError, effects::EffectClass};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::host_runtime::{ACTIVE_STAGED_CALL_KEY, StagedCallKey, StagedEvent, StagedEvents};
-use crate::hooks::{
+use crate::engine::hooks::{
     HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
     NativeToolResult, TurnHookGrants,
 };
@@ -44,7 +44,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
         cancel: &CancellationToken,
-    ) -> Result<OwnedMutexGuard<()>, crate::CoreError> {
+    ) -> Result<OwnedMutexGuard<()>, crate::engine::CoreError> {
         let lock = Arc::clone(
             self.tool_completion
                 .lock()
@@ -58,7 +58,7 @@ impl SessionEngine {
             Err(_) => {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(crate::CoreError::Cancelled),
+                    () = cancel.cancelled() => Err(crate::engine::CoreError::Cancelled),
                     guard = lock.lock_owned() => Ok(guard),
                 }
             }

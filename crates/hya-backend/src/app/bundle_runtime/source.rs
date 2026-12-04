@@ -3,17 +3,17 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
+use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_bundle::{PreparedResource, PreparedSchema};
-use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_plugin::messages::{PluginContributionSet, SkillContribution};
 use hya_tool::SkillCatalogEntry;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
-use crate::plugin_adapter::source::parse_skill_contribution;
-use crate::runtime_reconcile::ReconcileError;
+use crate::app::plugin_adapter::source::parse_skill_contribution;
+use crate::app::runtime_reconcile::ReconcileError;
 #[cfg(test)]
-use crate::runtime_reconcile::{PreparedSource, SourceId, update_bytes};
+use crate::app::runtime_reconcile::{PreparedSource, SourceId, update_bytes};
 
 /// Convert prepared bundle Skill resources through the shared contribution seam.
 pub(crate) fn adapt_prepared_bundle_skills(

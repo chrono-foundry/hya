@@ -5,7 +5,7 @@
 //! changes (from the `FilesChanged` snapshots folded onto the hidden
 //! messages). The files' current content is kept first, so an unrevert can
 //! write it back. The next message on the session commits the revert: the
-//! reducer drops the hidden messages for good (see `hya_proto::Projection`).
+//! reducer drops the hidden messages for good (see `hya_native_v3_wire::domain::Projection`).
 //!
 //! Both operations hold the session's turn lease while they run, so no turn
 //! can start (or be running) on the session meanwhile.
@@ -13,11 +13,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use hya_proto::{Event, FileRestore, FileState, MessageId, Role, SessionId};
+use hya_native_v3_wire::domain::{Event, FileRestore, FileState, MessageId, Role, SessionId};
 
 use super::SessionEngine;
 use super::file_snapshot::BatchBlobBudget;
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// Which user message a revert hides from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

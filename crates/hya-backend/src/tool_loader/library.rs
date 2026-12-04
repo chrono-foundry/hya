@@ -75,7 +75,7 @@ pub(crate) fn stage_library(_payload: &[u8], filename: &str) -> Result<std::path
 
 #[cfg(unix)]
 pub(crate) fn native_cache_root() -> Option<std::path::PathBuf> {
-    hya_paths::cache_dir().map(|root| root.join("native-tools"))
+    hya_version::paths::cache_dir().map(|root| root.join("native-tools"))
 }
 
 /// Cache only bytes already validated against the trusted package; a cache hit

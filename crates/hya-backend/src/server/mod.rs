@@ -33,13 +33,17 @@ pub mod relay_host;
 mod runs;
 mod runtime_tasks;
 mod sanitize;
+#[expect(
+    clippy::module_inception,
+    reason = "kept from the former hya-server crate"
+)]
 mod server;
 mod session_list;
 mod state;
 mod streams;
 mod support;
 #[cfg(test)]
-#[path = "../tests/it/support/mod.rs"]
+#[path = "../../tests/it/server/support/mod.rs"]
 mod test_support;
 mod v2;
 
@@ -120,7 +124,7 @@ pub(crate) fn spawn_background_drivers(
 }
 
 /// Relay every dropped catalog scope
-/// ([`hya_engine::SessionEngine::invalidate_catalog_scope`]) as one live
+/// ([`crate::engine::SessionEngine::invalidate_catalog_scope`]) as one live
 /// `catalogUpdated {projectId}`; a lagged receiver may have missed any
 /// Project, so it publishes one global (empty `projectId`) notice. Holds
 /// only the receiver and the notice sender, so it ends with the engine.
@@ -131,11 +135,11 @@ fn spawn_catalog_scope_notices(state: &ServerState) {
     state.spawn_background(async move {
         loop {
             let project = match invalidations.recv().await {
-                Ok(hya_engine::ScopeKey::Project(project)) => Some(project),
+                Ok(crate::engine::ScopeKey::Project(project)) => Some(project),
                 Ok(_) | Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             };
-            crate::state::publish_catalog_updated(&notices, project);
+            crate::server::state::publish_catalog_updated(&notices, project);
         }
     });
 }

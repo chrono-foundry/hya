@@ -1,11 +1,13 @@
 //! Mount negotiated provider descriptors on the host HTTP codec.
 
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::sync::Arc;
 
+use crate::tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
 use async_trait::async_trait;
 use bytes::Bytes;
 use hya_bundle::Bundle;
+use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::provider::protocol,
     ffi::{
@@ -15,7 +17,6 @@ use hya_native_v3_wire::{
     rpc::Packet,
     wire::{self as w, provider as p},
 };
-use hya_proto::{Event, MessageId, SessionId};
 use hya_provider::{
     CatalogFailure, CompletionRequest, Decoder as LegacyDecoder, DiscoveredModel, ModelCompat,
     ModelCost, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort, ReasoningReplayPolicy,
@@ -23,7 +24,6 @@ use hya_provider::{
         Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
     },
 };
-use hya_tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
 
 use super::{Peer, rpc_error, scope_token};
 
@@ -32,7 +32,7 @@ mod oauth;
 pub(crate) fn register(kinds: &mut ProviderKinds, bundle: &Bundle) -> anyhow::Result<()> {
     use w::handshake::registration::Descriptor;
     let oauth = Arc::new(oauth::Flows::default());
-    let loaded = Arc::new(hya_tool_loader::load_bundle_v3_with_host(
+    let loaded = Arc::new(crate::tool_loader::load_bundle_v3_with_host(
         bundle,
         oauth.offer(),
     )?);
@@ -635,7 +635,7 @@ struct Decoder {
     message: MessageId,
     handle: u64,
     conduit: Option<Conduit>,
-    pending: Option<hya_tool_loader::Call>,
+    pending: Option<crate::tool_loader::Call>,
     runtime: tokio::runtime::Handle,
 }
 

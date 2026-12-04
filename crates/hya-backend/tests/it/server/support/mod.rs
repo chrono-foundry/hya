@@ -1,6 +1,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 
-#[path = "../../../../../tests/fixtures/catalogs.rs"]
+// The engine test support loads the same file into the same test binaries.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../../../tests/fixtures/catalogs.rs"]
 pub(crate) mod fixture_catalogs;
 
 use std::path::{Path, PathBuf};
@@ -9,15 +11,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
+use hya_backend::engine::{
+    AgentCatalog, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
+};
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, PreparedResource,
     PreparedTuiExtension, ResourceView,
 };
-use hya_engine::runtime_registry::RuntimeSourceSkill;
-use hya_engine::{
-    AgentCatalog, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
-};
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 use hya_tool::{SkillCatalogEntry, ToolRegistry};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -92,7 +94,7 @@ pub fn runtime_with_catalog(
         .collect::<Vec<_>>();
     let runtime = Arc::new(
         RuntimeRegistry::from_snapshot(tools.snapshot(), agent_catalog_of(&bundles))
-            .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new),
+            .with_skill_discovery(hya_backend::engine::skill_catalog::discover, Vec::new),
     );
     if !sources.is_empty() {
         runtime
@@ -181,7 +183,7 @@ pub fn test_agents() -> Vec<AgentFixture> {
 /// One prepared bundle per agent, over the first-party `hya/core-agents` and
 /// `hya/multi-agent`.
 fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let is_core_agent = |id: &str| {
         core_agents.bundles()[0]
@@ -283,7 +285,7 @@ fn bundle_skill_source(bundle: &Bundle) -> Option<RuntimeSource> {
         .skills()
         .iter()
         .map(|resource| {
-            let parsed = hya_engine::skill_catalog::parse_skill(&resource.content)
+            let parsed = hya_backend::engine::skill_catalog::parse_skill(&resource.content)
                 .expect("server fixture Skill must contain valid frontmatter");
             let path = PathBuf::from(format!(
                 "bundle:{}/{}",
@@ -335,7 +337,7 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 
 /// Standard file tools for fixtures whose scripted turns exercise file access.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
-    Arc::new(hya_engine::kernel::tools::standard_registry())
+    Arc::new(hya_backend::engine::kernel::tools::standard_registry())
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

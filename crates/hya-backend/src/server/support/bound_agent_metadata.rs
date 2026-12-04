@@ -10,12 +10,12 @@
 use std::path::Path;
 const BARE_PROVIDER: &str = "hya";
 
+use crate::engine::{CoreError, TurnBinding};
 use hya_api::error::Code;
 use hya_bundle::BundleError;
-use hya_engine::{CoreError, TurnBinding};
-use hya_proto::{AgentName, ModelRef};
+use hya_native_v3_wire::domain::{AgentName, ModelRef};
 
-use crate::{ApiError, ServerState};
+use crate::server::{ApiError, ServerState};
 
 /// Shared projection used by `/v2/agents`.
 pub(crate) struct BoundAgentRow {
@@ -29,7 +29,7 @@ pub(crate) struct BoundAgentRow {
 /// Resolve a new root Session's Agent and model from one immutable binding.
 pub(crate) async fn resolve_new_session_agent_model(
     st: &ServerState,
-    scope: &hya_engine::CatalogScope,
+    scope: &crate::engine::CatalogScope,
     workdir: &Path,
     requested_agent: Option<&str>,
     explicit_model: Option<ModelRef>,
@@ -84,7 +84,7 @@ async fn resolve_session_model(
             .list(binding, st.agent.model.clone())
             .await
             .map_err(|error| {
-                let error = crate::AgentModelControlError::new(error.code, error.message);
+                let error = crate::server::AgentModelControlError::new(error.code, error.message);
                 ApiError::legacy_control(&error.code, Code::Unavailable, error.message)
             })?;
         let state = states
@@ -114,7 +114,7 @@ async fn resolve_session_model(
 /// empty list fallback — there is no second authority when binding fails.
 pub(crate) async fn list(
     st: &ServerState,
-    place: &crate::support::catalog_place::CatalogPlace,
+    place: &crate::server::support::catalog_place::CatalogPlace,
 ) -> Result<Vec<BoundAgentRow>, ApiError> {
     let binding = place.bind(st).await?;
     let catalog = binding.agent_catalog();

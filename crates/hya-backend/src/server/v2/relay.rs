@@ -18,8 +18,8 @@ use hya_api::error::Code;
 use hya_api::v2 as pb;
 
 use super::{Json, V2Error};
-use crate::relay_host::{RelayHostError, RelaySettings, RelayState, RelayStatus};
-use crate::{Origin, ServerState};
+use crate::server::relay_host::{RelayHostError, RelaySettings, RelayState, RelayStatus};
+use crate::server::{Origin, ServerState};
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()

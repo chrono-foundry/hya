@@ -10,9 +10,9 @@ use axum::routing::{get, post};
 
 use super::Json;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
-use hya_proto::ProjectId;
+use hya_native_v3_wire::domain::ProjectId;
 use hya_store::Project;
 
 use super::{V2Error, scope_directory};
@@ -75,7 +75,7 @@ async fn project_info(
         created_at: super::convert::timestamp(project.created_at_ms),
         updated_at: super::convert::timestamp(project.updated_at_ms),
         session_count: u32::try_from(session_count).unwrap_or(u32::MAX),
-        busy: crate::session_list::project_busy(st, project.id).await?,
+        busy: crate::server::session_list::project_busy(st, project.id).await?,
     })
 }
 
@@ -94,7 +94,7 @@ pub(crate) async fn ensure_project_for_path(
     check_trust(st, &path)?;
     let store = st.engine.store();
     if let Some(project) =
-        hya_engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
+        crate::engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
     {
         check_placement(st, &path, &project.roots)?;
         return Ok((project, false));
@@ -131,7 +131,7 @@ async fn current_project(
 ) -> Result<Json<pb::ProjectInfo>, V2Error> {
     let request: pb::GetCurrentProjectRequest = super::query_request(&[], &query)?;
     let scope = scope_directory(&request.directory)?;
-    let project = hya_engine::catalog_scope::resolve_project(st.engine.store(), &scope)
+    let project = crate::engine::catalog_scope::resolve_project(st.engine.store(), &scope)
         .await?
         .ok_or_else(|| V2Error::not_found(format!("no project contains {}", scope.display())))?;
     Ok(Json(project_info(&st, &project, None).await?))
@@ -144,7 +144,7 @@ async fn resolve_project(
     let request: pb::ResolveProjectRequest = super::query_request(&[], &query)?;
     let path = canonical_workdir(request.path.trim())?;
     let project =
-        match hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
+        match crate::engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
             .await?
         {
             Some(project) => Some(project_info(&st, &project, None).await?),
@@ -245,7 +245,7 @@ async fn init_project_git(
     let Some(workdir) = project.roots.first().map(PathBuf::from) else {
         return Err(V2Error::internal("project has no roots"));
     };
-    if crate::support::git::is_repo(&workdir) {
+    if crate::server::support::git::is_repo(&workdir) {
         return Ok(Json(pb::InitProjectGitResponse { initialized: false }));
     }
     let output = tokio::process::Command::new("git")
@@ -277,7 +277,7 @@ async fn get_vcs_status(
 }
 
 fn vcs_status(workdir: &std::path::Path) -> Result<pb::VcsStatus, V2Error> {
-    let branch = crate::support::git::branch(workdir);
+    let branch = crate::server::support::git::branch(workdir);
     let head = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(workdir)
@@ -286,8 +286,8 @@ fn vcs_status(workdir: &std::path::Path) -> Result<pb::VcsStatus, V2Error> {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
-    let files = if crate::support::git::is_repo(workdir) {
-        crate::support::git::status(workdir)?
+    let files = if crate::server::support::git::is_repo(workdir) {
+        crate::server::support::git::status(workdir)?
     } else {
         Vec::new()
     };
@@ -317,7 +317,7 @@ fn vcs_status(workdir: &std::path::Path) -> Result<pb::VcsStatus, V2Error> {
     })
 }
 
-fn file_status(file: &crate::support::git::FileStatus) -> i32 {
+fn file_status(file: &crate::server::support::git::FileStatus) -> i32 {
     let value = serde_json::to_value(file).unwrap_or(serde_json::Value::Null);
     match value
         .get("status")
@@ -342,8 +342,8 @@ async fn get_vcs_diff(
     let workdir = scope_directory(&request.directory)?;
     let paths = diff_paths(&request.paths)?;
     // `raw` is accepted and ignored: the diff is always git's unified patch.
-    let diff = if crate::support::git::is_repo(&workdir) {
-        crate::support::git::raw_diff(&workdir, &paths)?
+    let diff = if crate::server::support::git::is_repo(&workdir) {
+        crate::server::support::git::raw_diff(&workdir, &paths)?
     } else {
         String::new()
     };
@@ -382,12 +382,12 @@ async fn apply_patch(
     Json(request): Json<pb::ApplyPatchRequest>,
 ) -> Result<Json<pb::ApplyPatchResponse>, V2Error> {
     let workdir = scope_directory(&request.directory)?;
-    if !crate::support::git::is_repo(&workdir) {
+    if !crate::server::support::git::is_repo(&workdir) {
         return Err(V2Error::invalid_argument(
             "patch cannot be applied: the directory is not a git repository",
         ));
     }
-    match crate::support::git::apply_patch(&workdir, &request.patch) {
+    match crate::server::support::git::apply_patch(&workdir, &request.patch) {
         Ok(()) => Ok(Json(pb::ApplyPatchResponse {
             applied: true,
             summary: String::new(),
@@ -401,7 +401,7 @@ async fn apply_patch(
 
 pub(super) fn canonical_workdir(path: &str) -> Result<String, V2Error> {
     let path = hya_store::normalize_project_path(path)?;
-    hya_engine::catalog_scope::canonical_project_path(Path::new(&path))
+    crate::engine::catalog_scope::canonical_project_path(Path::new(&path))
         .map_err(|error| V2Error::invalid_argument(format!("resolve {path}: {error}")))?
         .into_os_string()
         .into_string()
@@ -470,7 +470,7 @@ async fn set_project_trust(
     }))
 }
 
-fn trust_control(st: &ServerState) -> Result<&dyn crate::PermissionsControl, V2Error> {
+fn trust_control(st: &ServerState) -> Result<&dyn crate::server::PermissionsControl, V2Error> {
     st.permissions_control.as_deref().ok_or_else(|| {
         V2Error::new(
             hya_api::error::Code::Unavailable,

@@ -6,7 +6,7 @@
 
 use std::str::FromStr;
 
-use hya_app::bundle_registry::BundleRegistry;
+use hya_backend::app::bundle_registry::BundleRegistry;
 use sqlx::Error as SqlxError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 

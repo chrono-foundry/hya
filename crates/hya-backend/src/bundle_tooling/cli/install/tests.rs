@@ -3,11 +3,11 @@
 #[test]
 fn schema_rows_confirmation_prompts_and_scope_helpers() {
     assert_eq!(
-        crate::cli::schema::format_schema_rows(&[]),
+        crate::bundle_tooling::cli::schema::format_schema_rows(&[]),
         "SCHEME TOOL WRITABLE\n"
     );
     assert_eq!(
-        crate::cli::schema::format_schema_rows(&[hya_bundle::PreparedSchema {
+        crate::bundle_tooling::cli::schema::format_schema_rows(&[hya_bundle::PreparedSchema {
             scheme: "db".into(),
             tool: "query".into(),
             writable: false,
@@ -47,25 +47,27 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
     }
     assert_eq!(
         (
-            crate::cli::Scope::from(crate::cli::WriteScope::default()),
-            crate::cli::ReadScope::default().filter()
+            crate::bundle_tooling::cli::Scope::from(
+                crate::bundle_tooling::cli::WriteScope::default()
+            ),
+            crate::bundle_tooling::cli::ReadScope::default().filter()
         ),
-        (crate::cli::Scope::User, None)
+        (crate::bundle_tooling::cli::Scope::User, None)
     );
     assert_eq!(
-        crate::cli::Scope::from(crate::cli::WriteScope::Project),
-        crate::cli::Scope::Project
+        crate::bundle_tooling::cli::Scope::from(crate::bundle_tooling::cli::WriteScope::Project),
+        crate::bundle_tooling::cli::Scope::Project
     );
     assert_eq!(
-        crate::cli::ReadScope::User.filter(),
-        Some(crate::cli::ScopeFilter::User)
+        crate::bundle_tooling::cli::ReadScope::User.filter(),
+        Some(crate::bundle_tooling::cli::ScopeFilter::User)
     );
     assert_eq!(
-        crate::cli::ReadScope::Builtin.filter(),
-        Some(crate::cli::ScopeFilter::Builtin)
+        crate::bundle_tooling::cli::ReadScope::Builtin.filter(),
+        Some(crate::bundle_tooling::cli::ScopeFilter::Builtin)
     );
     assert_eq!(
-        super::action_label(&hya_app::bundle_registry::BundleInstallAction::Replace {
+        super::action_label(&crate::app::bundle_registry::BundleInstallAction::Replace {
             installed_version: "1.0.0".into()
         }),
         "replace from=1.0.0"
@@ -87,9 +89,9 @@ async fn declining_install_confirmation_never_executes_package_self_check() {
             .into_bytes(),
         )],
     );
-    let package_bytes = crate::write_public_package(&source).unwrap();
+    let package_bytes = crate::bundle_tooling::write_public_package(&source).unwrap();
     let (prepared, files) = hya_bundle::read_public_package(&package_bytes).unwrap();
-    let inspection = crate::PublicPackageInspection {
+    let inspection = crate::bundle_tooling::PublicPackageInspection {
         prepared,
         files,
         source_digest: [0_u8; 32],
@@ -125,7 +127,10 @@ async fn declining_install_confirmation_never_executes_package_self_check() {
     )
     .await
     .unwrap();
-    assert!(matches!(accepted, crate::admin::SelfCheck::Passed(_)));
+    assert!(matches!(
+        accepted,
+        crate::bundle_tooling::admin::SelfCheck::Passed(_)
+    ));
     assert!(
         marker.is_file(),
         "confirming install must execute declared self-check"
@@ -137,8 +142,8 @@ mod sigstore_fixture;
 
 #[tokio::test]
 async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
+    use crate::app::bundle_registry::BundleRegistry;
     use clap::Parser;
-    use hya_app::bundle_registry::BundleRegistry;
     use hya_bundle::TrustTier;
     use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
     use sqlx::Connection as _;
@@ -176,12 +181,12 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     #[derive(Parser)]
     struct Cli {
         #[command(subcommand)]
-        command: crate::cli::BundleCommand,
+        command: crate::bundle_tooling::cli::BundleCommand,
     }
 
     async fn run(args: &[&str]) -> anyhow::Result<()> {
         let command = Cli::try_parse_from(args)?.command;
-        crate::cli::run(command, "sigstore-test.db".into(), &|_| {
+        crate::bundle_tooling::cli::run(command, "sigstore-test.db".into(), &|_| {
             Box::pin(async { None })
         })
         .await
@@ -203,13 +208,13 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
             vec![SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec())],
         )
     };
-    let archive = crate::write_public_package(&source(MANIFEST)).unwrap();
+    let archive = crate::bundle_tooling::write_public_package(&source(MANIFEST)).unwrap();
     let (root, signature) = sigstore_fixture::signed_fixture(&archive);
     std::fs::write("root.json", root).unwrap();
     std::fs::write("good.sigstore.json", &signature).unwrap();
     std::fs::write("bad.sigstore.json", "{}").unwrap();
     std::fs::write("test.hyabundle", &archive).unwrap();
-    let registry_path = hya_app::bundle_registry_path();
+    let registry_path = crate::app::bundle_registry_path();
 
     let error = run(&[
         "bundle",
@@ -225,7 +230,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     assert!(!registry_path.exists());
 
     let other_source = source(&format!("{MANIFEST}check:\n  command: [\"true\"]\n"));
-    let other_archive = crate::write_public_package(&other_source).unwrap();
+    let other_archive = crate::bundle_tooling::write_public_package(&other_source).unwrap();
     std::fs::write("other.hyabundle", other_archive).unwrap();
     let error = run(&[
         "bundle",
@@ -300,7 +305,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
 
     // A valid official proof copied alongside a different prepared payload
     // cannot grant that payload the full plane.
-    let other = crate::prepare_package(other_source).unwrap();
+    let other = crate::bundle_tooling::prepare_package(other_source).unwrap();
     sqlx::query("UPDATE installed_bundle SET prepared_digest = ?, prepared_bytes = ?")
         .bind(other.digest())
         .bind(other.bytes())

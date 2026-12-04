@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CreateSession, EventBus};
+use crate::engine::{CreateSession, EventBus};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderRouter, ReasoningEffort,
 };
@@ -108,7 +108,7 @@ async fn check_interrupted_route(
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await?,
         Arc::new(ProviderRouter::new().with(provider.clone())),
-        crate::test_support::runtime(crate::test_support::stand_in_registry()),
+        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
         hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -127,7 +127,7 @@ async fn check_interrupted_route(
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await?;
     engine.admit_user_prompt(session, "go".into()).await?;

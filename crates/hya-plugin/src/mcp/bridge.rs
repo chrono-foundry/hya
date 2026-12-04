@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_proto::{ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
 
-use crate::client::McpClient;
-use crate::protocol::{ToolCallResult, ToolInfo};
+use crate::mcp::client::McpClient;
+use crate::mcp::protocol::{ToolCallResult, ToolInfo};
 
 const MAX_RESOURCE_BLOB_BYTES: usize = 10 * 1024 * 1024;
 

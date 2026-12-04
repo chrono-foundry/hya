@@ -1,9 +1,9 @@
 use super::*;
+use hya_native_v3_wire::domain::{MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::{admission, commit_observer},
     wire::bundle,
 };
-use hya_proto::{MessageId, SessionId};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn cancellable<T>(

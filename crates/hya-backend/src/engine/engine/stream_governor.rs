@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{ResolvedTool, ToolError, ToolPermission};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -67,7 +67,7 @@ impl Default for StreamGovernorPolicy {
 
 impl StreamGovernorPolicy {
     /// Validate policy supplied through startup configuration or the host control plane.
-    pub fn validate(&self) -> Result<(), crate::CoreError> {
+    pub fn validate(&self) -> Result<(), crate::engine::CoreError> {
         if self
             .depths
             .iter()
@@ -75,7 +75,7 @@ impl StreamGovernorPolicy {
             || self.session_tools == 0
             || self.wait_timeout.is_zero()
         {
-            return Err(crate::CoreError::Invalid(
+            return Err(crate::engine::CoreError::Invalid(
                 "stream, step, tool, per-session tool, and wait timeout limits must be positive"
                     .into(),
             ));
@@ -201,11 +201,11 @@ impl StreamGovernor {
         resource: Resource,
         depth: u32,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::CoreError> {
+    ) -> Result<Permit, crate::engine::CoreError> {
         self.acquire(resource, depth, cancel)
             .await
             .map_err(|error| match error {
-                ToolError::Cancelled => crate::CoreError::Cancelled,
+                ToolError::Cancelled => crate::engine::CoreError::Cancelled,
                 other => other.into(),
             })
     }
@@ -231,7 +231,7 @@ impl StreamGovernor {
         self: &Arc<Self>,
         reservation: StepReservation,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::CoreError> {
+    ) -> Result<Permit, crate::engine::CoreError> {
         let StepReservation { entry, deadline } = reservation;
         match entry {
             Entry::Granted(permit) => Ok(permit),
@@ -239,7 +239,7 @@ impl StreamGovernor {
                 self.wait(waiter, cancel, deadline, false)
                     .await
                     .map_err(|error| match error {
-                        ToolError::Cancelled => crate::CoreError::Cancelled,
+                        ToolError::Cancelled => crate::engine::CoreError::Cancelled,
                         other => other.into(),
                     })
             }
@@ -254,20 +254,20 @@ impl StreamGovernor {
         self: &Arc<Self>,
         depth: u32,
         cancel: &CancellationToken,
-        legacy: impl Future<Output = Result<T, crate::CoreError>>,
-    ) -> Result<(Permit, T), crate::CoreError> {
+        legacy: impl Future<Output = Result<T, crate::engine::CoreError>>,
+    ) -> Result<(Permit, T), crate::engine::CoreError> {
         let deadline = self.deadline();
         let mut permit = self
             .acquire_until(Resource::Stream, depth, cancel, deadline, true)
             .await
             .map_err(|error| match error {
-                ToolError::Cancelled => crate::CoreError::Cancelled,
+                ToolError::Cancelled => crate::engine::CoreError::Cancelled,
                 other => other.into(),
             })?;
         let started = Instant::now();
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(crate::CoreError::Cancelled),
+            () = cancel.cancelled() => Err(crate::engine::CoreError::Cancelled),
             result = tokio::time::timeout_at(deadline, legacy) => match result {
                 Ok(result) => result,
                 Err(_) => {
@@ -638,7 +638,7 @@ impl SessionEngine {
     pub async fn reserve_turn_step(
         &self,
         session: SessionId,
-    ) -> Result<StepReservation, crate::CoreError> {
+    ) -> Result<StepReservation, crate::engine::CoreError> {
         let depth = self.session_lineage(session).await?.1;
         Ok(self.stream_governor.reserve_step(depth)?)
     }
@@ -647,7 +647,7 @@ impl SessionEngine {
     pub fn configure_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::CoreError> {
+    ) -> Result<(), crate::engine::CoreError> {
         policy.validate()?;
         let mut state = self.stream_governor.state();
         state.policy = policy;
@@ -661,7 +661,7 @@ impl SessionEngine {
     pub fn configure_host_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::CoreError> {
+    ) -> Result<(), crate::engine::CoreError> {
         self.configure_stream_governor(policy)?;
         self.stream_governor
             .host_owned
@@ -892,9 +892,9 @@ mod tests {
             self.0
         }
 
-        fn schema(&self) -> hya_proto::ToolSchema {
-            hya_proto::ToolSchema {
-                name: hya_proto::ToolName::new(self.0),
+        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+            hya_native_v3_wire::domain::ToolSchema {
+                name: hya_native_v3_wire::domain::ToolName::new(self.0),
                 description: String::new(),
                 input_schema: serde_json::json!({"type": "object"}),
                 output_schema: None,
@@ -926,7 +926,7 @@ mod tests {
 
     async fn harness(
         provider: Arc<hya_provider_test_support::FakeProvider>,
-    ) -> (SessionEngine, SessionId, crate::AgentSpec) {
+    ) -> (SessionEngine, SessionId, crate::engine::AgentSpec) {
         let tools = hya_tool::ToolRegistry::default();
         for (name, permission) in [
             ("task", ToolPermission::Task),
@@ -946,28 +946,28 @@ mod tests {
         let engine = SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new().with(provider)),
-            crate::test_support::runtime(tools),
+            crate::engine::test_support::runtime(tools),
             hya_tool::PermissionPlane::new(rules).0,
-            crate::EventBus::default(),
+            crate::engine::EventBus::default(),
         );
         engine
             .configure_stream_governor(governor(1, 1).state().policy)
             .unwrap();
-        let agent = crate::AgentSpec {
-            name: hya_proto::AgentName::new("hya-main"),
-            model: hya_proto::ModelRef::new("fake"),
+        let agent = crate::engine::AgentSpec {
+            name: hya_native_v3_wire::domain::AgentName::new("hya-main"),
+            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: std::env::temp_dir(),
             system_prompt: String::new(),
             reasoning: None,
         };
         let session = engine
-            .create(crate::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1040,7 +1040,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(finish, hya_proto::FinishReason::Stop);
+        assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
         assert_eq!(provider.requests().len(), 6);
         let metrics = engine.stream_governor_metrics();
         assert_eq!(metrics.map(|tier| tier.steps.admitted), [2, 2, 2]);
@@ -1066,7 +1066,7 @@ mod tests {
             .run_turn(session, &agent, CancellationToken::new())
             .await;
         assert!(
-            matches!(result, Err(crate::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
+            matches!(result, Err(crate::engine::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
         );
         assert_eq!(provider.requests().len(), 2);
         let metrics = engine.stream_governor_metrics();
@@ -1075,7 +1075,7 @@ mod tests {
         let events = engine.replay(session).await.unwrap();
         assert_eq!(events.iter().filter(|envelope| matches!(
             &envelope.event,
-            hya_proto::Event::ToolError { value, .. }
+            hya_native_v3_wire::domain::Event::ToolError { value, .. }
                 if value.as_ref().is_some_and(|value| value["error"]["type"] == "overloaded")
         )).count(), 2);
     }
@@ -1088,13 +1088,13 @@ mod tests {
         let mut parent = root;
         for _ in 0..2 {
             parent = engine
-                .create(crate::CreateSession {
+                .create(crate::engine::CreateSession {
                     parent: Some(parent),
                     agent: agent.name.clone(),
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 })
                 .await
                 .unwrap();
@@ -1196,7 +1196,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(result, Err(crate::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(reason) if reason.contains("stream hook")))
+            matches!(result, Err(crate::engine::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(reason) if reason.contains("stream hook")))
         );
         let streams = engine.stream_governor_metrics()[0].streams;
         assert_eq!(

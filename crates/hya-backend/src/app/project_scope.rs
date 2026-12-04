@@ -6,28 +6,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
-use hya_engine::{
+use crate::engine::{
     CatalogScope, CoreError, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay,
 };
+use async_trait::async_trait;
+use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};
 use sha2::Digest as _;
 
-use crate::config::permissions_file::{path_for_config, runtime_roots_trust};
-use crate::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
+use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
+use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 
-use crate::bundle_config::BundleConfigResolver;
-use crate::installed_bundle_refresh::{
+use crate::app::bundle_config::BundleConfigResolver;
+use crate::app::installed_bundle_refresh::{
     BaseCatalogs, InstalledBundleRefresh, SourceKey, Unsatisfied, compose, retain_satisfied,
 };
-use crate::project_bundles::{
+use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, directory_digest, directory_source,
     project_roots_digest, root_bundles_dir,
 };
-use crate::project_plugins::{ProjectPluginSettings, ProjectPlugins};
+use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 
-use crate::file_changes::{FileChanges, WatchPath};
+use crate::app::file_changes::{FileChanges, WatchPath};
 
 /// Refreshes installed bundles and independently retained Project sources.
 pub struct ProjectScopeRefresh {
@@ -231,7 +231,7 @@ struct BundleRecord {
 struct PublishedBundle {
     enabled: bool,
     catalog: PreparedCatalog,
-    sources: BTreeMap<SourceKey, hya_engine::RuntimeSource>,
+    sources: BTreeMap<SourceKey, crate::engine::RuntimeSource>,
 }
 
 impl ProjectScopeRefresh {
@@ -280,7 +280,7 @@ impl ProjectScopeRefresh {
         let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
         for path in std::iter::once(workdir).chain(roots.iter().map(PathBuf::as_path)) {
             if !path.as_os_str().is_empty()
-                && crate::config::permissions_file::path_is_blocked(&snapshot, path)
+                && crate::app::config::permissions_file::path_is_blocked(&snapshot, path)
                     .map_err(invalid_permissions)?
             {
                 return Err(CoreError::Invalid(format!(
@@ -356,10 +356,10 @@ impl ProjectScopeRefresh {
     ) -> Result<bool, CoreError> {
         let state = self.scope_state(&key);
         #[cfg(test)]
-        let bench_wait = crate::read_in_code_tests::begin_wait();
+        let bench_wait = crate::app::read_in_code_tests::begin_wait();
         let mut guard = state.lock().await;
         #[cfg(test)]
-        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 2);
+        let _bench_hold = crate::app::read_in_code_tests::acquired(bench_wait, 2);
         // Split field borrows: the composed catalogs borrow `state.bundles`.
         let state = &mut *guard;
         let snapshot = match &self.permissions {
@@ -480,17 +480,18 @@ impl ProjectScopeRefresh {
             || (roots.is_empty() && fingerprint_changed);
         let retained_plugins =
             previous_overlay.map_or_else(Vec::new, |overlay| overlay.plugin_sources.clone());
-        let (plugin_sources, plugin_errors, plugins_changed) = hya_child_io::io_tasks::scope(
-            self.installed.io_tasks(),
-            state.plugins.refresh(
-                roots,
-                &self.plugins,
-                inputs.plugins,
-                &retained_plugins,
-                explicit,
-            ),
-        )
-        .await;
+        let (plugin_sources, plugin_errors, plugins_changed) =
+            hya_plugin::child_io::io_tasks::scope(
+                self.installed.io_tasks(),
+                state.plugins.refresh(
+                    roots,
+                    &self.plugins,
+                    inputs.plugins,
+                    &retained_plugins,
+                    explicit,
+                ),
+            )
+            .await;
         let mut errors = plugin_errors
             .into_iter()
             .map(|error| (key.to_string(), error))
@@ -704,7 +705,7 @@ impl ProjectScopeRefresh {
                 },
             ));
             let catalog = Arc::new(
-                hya_engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
+                crate::engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
             );
             (catalog, bundle_sources, project_bundle_dirs, sources)
         };
@@ -787,7 +788,7 @@ impl ProjectScopeRefresh {
             BTreeMap::from([(id, dir.to_path_buf())]),
         )
         .with_inline(inline.clone());
-        let composition = hya_child_io::io_tasks::scope(
+        let composition = hya_plugin::child_io::io_tasks::scope(
             self.installed.io_tasks(),
             compose(
                 &[&published.catalog],
@@ -956,7 +957,7 @@ fn bundle_input_digest(dir: &std::path::Path) -> Result<[u8; 32], CoreError> {
             .map_err(|error| CoreError::Invalid(error.to_string()))?
             .to_le_bytes(),
     );
-    match std::fs::read(dir.join(crate::bundle_config::BUNDLE_CONFIG_FILE_NAME)) {
+    match std::fs::read(dir.join(crate::app::bundle_config::BUNDLE_CONFIG_FILE_NAME)) {
         Ok(bytes) => digest.update(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(CoreError::Invalid(error.to_string())),
@@ -989,7 +990,7 @@ impl ScopeInputs {
         tokio::task::spawn_blocking(move || {
             let mut plugin_hasher = sha2::Sha256::new();
             plugin_hasher.update(b"hya-project-plugins-v1\0");
-            let report = crate::config::load_existing_layers(&config_file, &roots)
+            let report = crate::app::config::load_existing_layers(&config_file, &roots)
                 .map_err(invalid_permissions)?;
             report
                 .validate_project_permission_preset(&permissions)
@@ -1018,7 +1019,7 @@ impl ScopeInputs {
                 for root in &roots {
                     plugin_hasher.update(b"root\0");
                     plugin_hasher.update(root.as_os_str().as_encoded_bytes());
-                    crate::plugins::project_plugins_digest(root, &mut plugin_hasher);
+                    crate::app::plugins::project_plugins_digest(root, &mut plugin_hasher);
                 }
             }
             let plugin_digest: [u8; 32] = plugin_hasher.finalize().into();
@@ -1087,7 +1088,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             (config.to_owned(), WatchPath::File),
             (config.with_file_name("profiles"), WatchPath::Tree),
             (
-                crate::bundle_config::user_bundle_config_root(config),
+                crate::app::bundle_config::user_bundle_config_root(config),
                 WatchPath::Tree,
             ),
             (registry.to_owned(), WatchPath::File),
@@ -1103,14 +1104,14 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             .permissions_snapshot()
             .map(|snapshot| runtime_roots_trust(&snapshot, scope.roots()).trusted_all_roots)
             .unwrap_or_default();
-        let skills = if hya_engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted)
-        {
-            hya_engine::skill_catalog::skill_dirs_for(workdir, &trusted)
-        } else if let Some(root) = trusted.first() {
-            hya_engine::skill_catalog::skill_dirs_for(root, &trusted)
-        } else {
-            hya_engine::skill_catalog::user_skill_dirs()
-        };
+        let skills =
+            if crate::engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted) {
+                crate::engine::skill_catalog::skill_dirs_for(workdir, &trusted)
+            } else if let Some(root) = trusted.first() {
+                crate::engine::skill_catalog::skill_dirs_for(root, &trusted)
+            } else {
+                crate::engine::skill_catalog::user_skill_dirs()
+            };
         let mut paths: Vec<_> = skills
             .into_iter()
             .map(|path| (path, WatchPath::Tree))
@@ -1123,7 +1124,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             paths.extend([
                 (root_bundles_dir(root), WatchPath::Tree),
                 (
-                    crate::plugins::root_plugins_dir(root),
+                    crate::app::plugins::root_plugins_dir(root),
                     WatchPath::PluginTree,
                 ),
                 (root.join(".hya/config.toml"), WatchPath::File),
@@ -1202,8 +1203,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release baseline"]
     async fn read_in_code_project_refresh() {
-        use crate::config::permissions_file::{ProjectTrust, set_project_trust};
-        use crate::read_in_code_tests::{refresh_batch, runtime};
+        use crate::app::config::permissions_file::{ProjectTrust, set_project_trust};
+        use crate::app::read_in_code_tests::{refresh_batch, runtime};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
         let config = path.join("config.toml");
@@ -1213,7 +1214,7 @@ mod tests {
         );
         let refresh = ProjectScopeRefresh::new(installed);
         let runtime = runtime();
-        let key = ScopeKey::Project(hya_proto::ProjectId::new());
+        let key = ScopeKey::Project(hya_native_v3_wire::domain::ProjectId::new());
         let roots = [path];
         refresh
             .refresh_project(&runtime, key.clone(), &roots, false)
@@ -1237,12 +1238,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release measurement"]
     async fn read_in_code_project_scope_detachment() {
-        use hya_engine::{
+        use crate::engine::{
             CatalogScopeCacheConfig, EventBus, RuntimeSource, RuntimeSourceId, SessionEngine,
             engine::CreateSession,
             hooks::{HookPoint, NativeHook},
         };
-        use hya_proto::{AgentName, ModelRef, SessionKind};
+        use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
 
@@ -1284,7 +1285,7 @@ mod tests {
             let refresh = Arc::new(DetachOnly(ProjectScopeRefresh::new(Arc::new(
                 InstalledBundleRefresh::new(dir.path().join("registry.sqlite3")),
             ))));
-            let runtime = Arc::new(crate::read_in_code_tests::runtime());
+            let runtime = Arc::new(crate::app::read_in_code_tests::runtime());
             let engine = SessionEngine::new(
                 hya_store::SessionStore::connect_memory().await.unwrap(),
                 Arc::new(hya_provider::ProviderRouter::new()),
@@ -1331,7 +1332,7 @@ mod tests {
                 let session = engine
                     .create(CreateSession {
                         parent: None,
-                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                        agent: AgentName::new(crate::engine::BARE_AGENT_ID),
                         model: ModelRef::new("offline"),
                         workdir: workdir.to_string_lossy().into_owned(),
                         project: Some(project.id),
@@ -1416,7 +1417,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
             id,
             vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
         ))
@@ -1458,7 +1459,7 @@ mod tests {
 #[cfg(test)]
 mod remembered_tests {
     use super::*;
-    use hya_proto::SessionId;
+    use hya_native_v3_wire::domain::SessionId;
     use hya_tool::{GrantScope, Invocation, Mode, PermissionRules};
 
     #[tokio::test]
@@ -1474,7 +1475,7 @@ mod remembered_tests {
         let snapshot = store.snapshot();
         let plane = plane.with_policy(compile_effective_policy(&snapshot, None, &[], None)?);
         let runtime = RuntimePermissions::new(store, None, None, plane, snapshot);
-        let project = hya_proto::ProjectId::new();
+        let project = hya_native_v3_wire::domain::ProjectId::new();
         let key = ScopeKey::Project(project);
         let mut slot = None;
         runtime
@@ -1500,7 +1501,7 @@ mod remembered_tests {
         assert_eq!(snapshot.evaluate_invocation(&allowed).mode, Mode::Ask);
 
         let rule = "Bash(git status *)";
-        crate::config::add_remembered_rule(
+        crate::app::config::add_remembered_rule(
             &config,
             Some(&roots[0]),
             Action::custom("bash_simple"),
@@ -1523,7 +1524,7 @@ mod remembered_tests {
         );
         assert!(reopened.remembered(&[])?.is_empty());
 
-        let rules = crate::config::list_permission_rules(&config)?;
+        let rules = crate::app::config::list_permission_rules(&config)?;
         let saved = rules
             .iter()
             .find(|entry| entry.rule == rule)

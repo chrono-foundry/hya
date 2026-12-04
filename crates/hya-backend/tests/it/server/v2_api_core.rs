@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hya_proto::FinishReason;
+use hya_backend::server::{AppState, router};
+use hya_native_v3_wire::domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::harness::{
+use crate::server::harness::{
     assert_err, create_session, enc, get_json, id_str, ok_del, ok_get, ok_patch, ok_post, post,
     run_prompt, send_raw, state_with_provider,
 };
-use crate::support;
+use crate::server::support;
 
 async fn hello_state() -> AppState {
     state_with_provider(FakeProvider::scripted_turns(vec![vec![
@@ -228,7 +228,7 @@ async fn turn_lifecycle_busy_cancel_and_replay() {
     );
 
     // SessionInfo.busy reflects any engine turn lease and cancel stops it.
-    let id: hya_proto::SessionId = session.parse().unwrap();
+    let id: hya_native_v3_wire::domain::SessionId = session.parse().unwrap();
     let uri = format!("/v2/sessions/{session}");
     assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
     let lease = engine.try_begin_turn(id).unwrap();
@@ -254,7 +254,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     };
 
     let state = hello_state().await;
-    let mut grpc = BundleApiClient::new(hya_server::V2Grpc::new(state));
+    let mut grpc = BundleApiClient::new(hya_backend::server::V2Grpc::new(state));
 
     let global_req = || InvokeGlobalBundleApiRequest {
         body_json: None,
@@ -266,7 +266,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     };
     let session_req = || InvokeSessionBundleApiRequest {
         body_json: None,
-        session: hya_proto::SessionId::new().to_string(),
+        session: hya_native_v3_wire::domain::SessionId::new().to_string(),
         bundle: "hya/workspace-files".into(),
         method: "GET".into(),
         path: "/fs/list".into(),
@@ -308,7 +308,9 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
 
     // Relay-origin browser requests (Origin / Sec-Fetch-*) are refused with PermissionDenied.
     let mut g_relay = tonic::Request::new(global_req());
-    g_relay.extensions_mut().insert(hya_server::Origin::Relay);
+    g_relay
+        .extensions_mut()
+        .insert(hya_backend::server::Origin::Relay);
     g_relay
         .metadata_mut()
         .insert("host", "127.0.0.1:8080".parse().unwrap());
@@ -319,7 +321,9 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
     let mut s_relay = tonic::Request::new(session_req());
-    s_relay.extensions_mut().insert(hya_server::Origin::Relay);
+    s_relay
+        .extensions_mut()
+        .insert(hya_backend::server::Origin::Relay);
     s_relay
         .metadata_mut()
         .insert("host", "127.0.0.1:8080".parse().unwrap());
@@ -347,8 +351,8 @@ impl hya_tool::host_runtime::NativeBundleApiHandler for RecordingWorkflowApiHand
         ENDPOINTS.get_or_init(|| {
             vec![hya_tool::host_runtime::NativeApiEndpoint {
                 id: "list_workflows".to_owned(),
-                method: hya_engine::ApiMethod::Get,
-                scope: hya_engine::ApiScope::Global,
+                method: hya_backend::engine::ApiMethod::Get,
+                scope: hya_backend::engine::ApiScope::Global,
                 path: "/workflows".to_owned(),
                 description: "List discovered workflow sources for a directory.".to_owned(),
             }]
@@ -376,21 +380,23 @@ impl hya_tool::host_runtime::NativeBundleApiHandler for RecordingWorkflowApiHand
 #[tokio::test]
 async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let wf_api = Arc::new(RecordingWorkflowApiHandler::default());
-    let mcp_control = crate::mcp_fixture::TestMcpControl::new(std::collections::BTreeMap::from([
-        (
-            "disabled".into(),
-            hya_mcp::McpServerConfig {
-                enabled: Some(false),
-                ..Default::default()
-            },
-        ),
-        ("failed".into(), hya_mcp::McpServerConfig::default()),
-    ]))
-    .await;
+    let mcp_control =
+        crate::server::mcp_fixture::TestMcpControl::new(std::collections::BTreeMap::from([
+            (
+                "disabled".into(),
+                hya_plugin::mcp::McpServerConfig {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            ),
+            ("failed".into(), hya_plugin::mcp::McpServerConfig::default()),
+        ]))
+        .await;
     let state = hello_state().await.with_mcp_control(mcp_control);
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
     let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
-    let agent_catalog = Arc::new(hya_engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let agent_catalog =
+        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
     state
         .engine
         .runtime_registry()

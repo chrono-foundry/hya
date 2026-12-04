@@ -101,7 +101,7 @@ impl AgentResourcePolicy {
 }
 
 #[derive(Default)]
-pub(in crate::runtime_registry) struct ResourceSelections {
+pub(in crate::engine::runtime_registry) struct ResourceSelections {
     agents: Mutex<BTreeMap<String, Arc<SelectedResources>>>,
 }
 

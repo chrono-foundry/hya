@@ -4,9 +4,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use axum::{body::Body, http::Request};
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_proto::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
@@ -52,7 +52,12 @@ async fn fixture(
     commands: Vec<String>,
     mode: PermissionModel,
     block: Option<Arc<Notify>>,
-) -> (crate::AppState, Arc<SessionEngine>, AgentSpec, SessionId) {
+) -> (
+    crate::server::AppState,
+    Arc<SessionEngine>,
+    AgentSpec,
+    SessionId,
+) {
     let calls = commands
         .into_iter()
         .map(|command| FakeStep::ToolCall {
@@ -83,7 +88,12 @@ async fn approval_fixture(
     plane: PermissionPlane,
     asks: mpsc::UnboundedReceiver<AskRequest>,
     block: Option<Arc<Notify>>,
-) -> (crate::AppState, Arc<SessionEngine>, AgentSpec, SessionId) {
+) -> (
+    crate::server::AppState,
+    Arc<SessionEngine>,
+    AgentSpec,
+    SessionId,
+) {
     let engine = approval_engine(
         SessionStore::connect_memory().await.unwrap(),
         rounds,
@@ -108,7 +118,7 @@ async fn approval_fixture(
         })
         .await
         .unwrap();
-    let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
         .with_permission_requests(asks);
     (app, engine, agent, session)
 }
@@ -164,7 +174,7 @@ fn approval_engine(
     Arc::new(SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::test_runtime(tools),
+        crate::server::test_support::test_runtime(tools),
         plane,
         EventBus::default(),
     ))
@@ -184,8 +194,8 @@ async fn resolved(events: &mut broadcast::Receiver<PendingEvent>, expected: &str
     assert_eq!(id, expected);
 }
 
-async fn respond(app: &crate::AppState, id: &str, allowed: bool, persist: bool) -> bool {
-    let response = crate::router(app.clone())
+async fn respond(app: &crate::server::AppState, id: &str, allowed: bool, persist: bool) -> bool {
+    let response = crate::server::router(app.clone())
         .oneshot(
             Request::post(format!("/v2/interactions/{id}/respond"))
                 .header("content-type", "application/json")
@@ -509,7 +519,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     let (successes, errors) = outcomes(&engine, session).await;
     assert_eq!((successes, errors.len()), (3, 2));
 
-    use hya_proto::permission::{
+    use hya_native_v3_wire::domain::permission::{
         PermissionGrantRef, PermissionOutcome, PermissionRevocation, PermissionSource,
     };
     let log = engine.store().replay(session).await.unwrap();
@@ -578,7 +588,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     assert_eq!(denied.rule_ids, ["deny:Bash(blocked *)"]);
     assert_eq!(denied.outcome, PermissionOutcome::Denied);
     assert!(batch.denied_calls.contains(&call));
-    let projection = hya_proto::Projection::from_events(&log);
+    let projection = hya_native_v3_wire::domain::Projection::from_events(&log);
     assert!(projection.session.active_grants.is_empty());
     assert!(projection.session.pending_groups.is_empty());
 }
@@ -738,7 +748,7 @@ async fn sdk_answers_rotated_empty_always_prompts() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sdk = hya_sdk::Sdk::new(format!("http://{}", listener.local_addr().unwrap()), "");
     let stop = CancellationToken::new();
-    let server = crate::build(app);
+    let server = crate::server::build(app);
     let task = {
         let shutdown = stop.clone().cancelled_owned();
         tokio::spawn(async move { server.serve(listener, shutdown).await })
@@ -838,8 +848,11 @@ impl SkillPermissionControl {
 }
 
 #[async_trait::async_trait]
-impl crate::PermissionsControl for SkillPermissionControl {
-    fn get_project_trust(&self, _: &std::path::Path) -> Result<crate::ProjectTrustView, String> {
+impl crate::server::PermissionsControl for SkillPermissionControl {
+    fn get_project_trust(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<crate::server::ProjectTrustView, String> {
         unreachable!("permission test does not use project trust")
     }
 
@@ -851,16 +864,16 @@ impl crate::PermissionsControl for SkillPermissionControl {
         unreachable!("permission test does not use project trust")
     }
 
-    fn list_rules(&self) -> Result<Vec<crate::StoredRuleView>, String> {
+    fn list_rules(&self) -> Result<Vec<crate::server::StoredRuleView>, String> {
         Ok(self
             .allow
             .lock()
             .unwrap()
             .iter()
-            .map(|rule| crate::StoredRuleView {
+            .map(|rule| crate::server::StoredRuleView {
                 id: "skill-rule".into(),
                 project_path: None,
-                permission: crate::RulePermission::Allow,
+                permission: crate::server::RulePermission::Allow,
                 rule: rule.clone(),
             })
             .collect())
@@ -920,7 +933,7 @@ async fn ordinary_skill_approval_is_listed_and_revoked_through_permission_contro
     let (app, engine, agent, session) =
         approval_fixture(calls, plane, asks, Some(barrier.clone())).await;
     let app = app.with_permissions_control(control);
-    let router = crate::router(app.clone());
+    let router = crate::server::router(app.clone());
     let st = app.server_state();
     let mut requests = st.permission_requests.subscribe();
     let mut events = engine.bus().subscribe();
@@ -1028,7 +1041,7 @@ async fn unsavable_exact_bash_prompt_omits_always_and_rejects_persistent_reply()
 
 #[tokio::test]
 async fn durable_permission_batch_is_compact_for_2560_calls() {
-    use hya_proto::permission::PermissionOutcome;
+    use hya_native_v3_wire::domain::permission::PermissionOutcome;
 
     let (app, engine, agent, session) = fixture(
         (0..2560).map(|i| format!("park sample {i}")).collect(),
@@ -1108,7 +1121,7 @@ async fn durable_permission_batch_is_compact_for_2560_calls() {
     println!("PermissionBatchDecided settlement: {bytes} bytes for 2560 denied calls");
     assert!(bytes <= 2048);
     assert!(
-        hya_proto::Projection::from_events(&log)
+        hya_native_v3_wire::domain::Projection::from_events(&log)
             .session
             .pending_groups
             .is_empty()
@@ -1171,7 +1184,7 @@ async fn audit_session(
 }
 
 async fn scoped_reply(
-    app: &crate::AppState,
+    app: &crate::server::AppState,
     engine: &SessionEngine,
     id: &str,
     scope: hya_api::v2::ApprovalScope,
@@ -1221,7 +1234,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
             None,
         );
         let (agent, session) = audit_session(&engine, dir.path()).await;
-        let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+        let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
             .with_permission_requests(asks);
         let mut prompts = app.server_state().permission_requests.subscribe();
         let replies = async {
@@ -1275,7 +1288,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
         plane,
         None,
     );
-    let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
         .with_permission_requests(asks);
     let mut prompts = app.server_state().permission_requests.subscribe();
     let grants = engine.list_session_grants(session).await.unwrap();
@@ -1305,7 +1318,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
             .is_empty()
     );
     assert!(engine.store().replay(session).await.unwrap().iter().any(|entry| matches!(
-        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_proto::permission::PermissionRevocation::Exhausted, .. }
+        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted, .. }
         if grant.pattern == "park sample *" && grant.budget == Some(0)
     )));
     let replies = async {
@@ -1331,7 +1344,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
 #[tokio::test]
 async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
     use hya_api::v2::ApprovalScope;
-    use hya_proto::permission::PermissionOutcome;
+    use hya_native_v3_wire::domain::permission::PermissionOutcome;
     let dir = AuditDbDir::new();
     let path = dir.path().join("partial.db");
     let path = path.to_str().unwrap();
@@ -1343,7 +1356,7 @@ async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
         None,
     );
     let (agent, session) = audit_session(&engine, dir.path()).await;
-    let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
         .with_permission_requests(asks);
     let mut prompts = app.server_state().permission_requests.subscribe();
     let mut events = engine.bus().subscribe();
@@ -1552,7 +1565,7 @@ async fn irregular_interleaving_packs_2560_call_audit_under_two_kib() {
 #[tokio::test]
 async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
     use hya_api::v2::ApprovalScope;
-    use hya_proto::permission::PermissionRevocation;
+    use hya_native_v3_wire::domain::permission::PermissionRevocation;
 
     for (budget, uses) in [(2560u32, 2560u32), (100, 50)] {
         let dir = AuditDbDir::new();
@@ -1570,7 +1583,7 @@ async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
                 None,
             );
             let (agent, session) = audit_session(&engine, dir.path()).await;
-            let app = crate::AppState::new(engine.clone(), Arc::new(agent.clone()))
+            let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
                 .with_permission_requests(asks);
             let mut prompts = app.server_state().permission_requests.subscribe();
             let approve = async {

@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use hya_proto::{ActorClaim, FinishReason, MessageId, SessionId};
+use hya_native_v3_wire::domain::{ActorClaim, FinishReason, MessageId, SessionId};
 use hya_tool::{AgentDef, ResolvedTool};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -18,10 +18,10 @@ use super::{
     ExplicitTurnRoute, SessionEngine, TurnActivation, TurnLease, TurnRequestContext,
     scope_activation_hooks,
 };
-use crate::error::CoreError;
-use crate::hooks::HookChain;
-use crate::sidecar::{SidecarHandle, SidecarStart};
-use crate::{AgentResourcePolicy, AgentSpec, TurnBinding};
+use crate::engine::error::CoreError;
+use crate::engine::hooks::HookChain;
+use crate::engine::sidecar::{SidecarHandle, SidecarStart};
+use crate::engine::{AgentResourcePolicy, AgentSpec, TurnBinding};
 
 /// Async admission callback executed under the session's turn lease and after
 /// any fenced sidecar reaches readiness, right before the turn loop runs.
@@ -531,7 +531,7 @@ impl SessionEngine {
             tools: handle.tool_bindings(),
             hooks: handle
                 .hook_dispatcher()
-                .map(crate::bundle_hooks::restricted_sidecar_hooks),
+                .map(crate::engine::bundle_hooks::restricted_sidecar_hooks),
             handle,
         }))
     }

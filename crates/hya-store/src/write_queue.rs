@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use hya_proto::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -1067,7 +1067,7 @@ impl WriteQueue {
     pub(crate) fn begin_fold(&self) -> FoldSnapshot {
         let inner = &self.0.0;
         let st = inner.state();
-        let timing = hya_proto::bench::phase::start();
+        let timing = hya_native_v3_wire::domain::bench::phase::start();
         let snapshot = FoldSnapshot {
             was_degraded: st.degraded.is_some(),
             epoch: inner.projection_epoch(),
@@ -1075,7 +1075,10 @@ impl WriteQueue {
             pre_tail: Arc::clone(&st.acknowledged_tail),
         };
         drop(st);
-        hya_proto::bench::phase::end(hya_proto::bench::phase::FOLD_LOCKED, timing);
+        hya_native_v3_wire::domain::bench::phase::end(
+            hya_native_v3_wire::domain::bench::phase::FOLD_LOCKED,
+            timing,
+        );
         snapshot
     }
 
@@ -1135,12 +1138,15 @@ impl WriteQueue {
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
-        let submit_t = hya_proto::bench::phase::start();
+        let submit_t = hya_native_v3_wire::domain::bench::phase::start();
         let result = self
             .submit_inner(blobs, events, false, None, 0)
             .await
             .map(|result| result.envelopes);
-        hya_proto::bench::phase::end(hya_proto::bench::phase::SUBMIT, submit_t);
+        hya_native_v3_wire::domain::bench::phase::end(
+            hya_native_v3_wire::domain::bench::phase::SUBMIT,
+            submit_t,
+        );
         result
     }
 
@@ -1875,7 +1881,7 @@ async fn run_writer_task(inner: &Inner) {
 
         let durable_ops = ops.iter().filter(|op| op.durable.is_some()).count();
         let mixed = durable_ops != 0;
-        let tx_t = hya_proto::bench::phase::start();
+        let tx_t = hya_native_v3_wire::domain::bench::phase::start();
         let executed = {
             let execute = async {
                 match verify_file_identity(&inner.db_path, inner.db_identity) {
@@ -1903,7 +1909,10 @@ async fn run_writer_task(inner: &Inner) {
                 }
             }
         };
-        hya_proto::bench::phase::end(hya_proto::bench::phase::SQLITE_TX, tx_t);
+        hya_native_v3_wire::domain::bench::phase::end(
+            hya_native_v3_wire::domain::bench::phase::SQLITE_TX,
+            tx_t,
+        );
 
         {
             let mut st = inner.state();
@@ -2070,7 +2079,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
             st.publishing_events = true;
         }
     }
-    let apply_t = hya_proto::bench::phase::start();
+    let apply_t = hya_native_v3_wire::domain::bench::phase::start();
     let due = inner.projections.apply_envelopes(
         ops.iter()
             .zip(&completion.results)
@@ -2098,7 +2107,10 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
                 .mark_persisted(*session, *seq, *reducers_epoch);
         }
     }
-    hya_proto::bench::phase::end(hya_proto::bench::phase::CACHE_APPLY, apply_t);
+    hya_native_v3_wire::domain::bench::phase::end(
+        hya_native_v3_wire::domain::bench::phase::CACHE_APPLY,
+        apply_t,
+    );
     // Return ownership to the queue before moving envelopes to the waiters.
     ops.clear();
 

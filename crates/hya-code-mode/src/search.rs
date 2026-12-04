@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::{NAMESPACE_SEPARATOR, declaration::identifier};
 use serde_json::Value;
 

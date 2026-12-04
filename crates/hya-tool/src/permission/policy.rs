@@ -1895,7 +1895,10 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::symlink;
 
-        let root = std::env::temp_dir().join(format!("hya-policy-{}", hya_proto::SessionId::new()));
+        let root = std::env::temp_dir().join(format!(
+            "hya-policy-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         let workdir = root.join("workdir");
         fs::create_dir_all(workdir.join("sub")).expect("create workdir");
         fs::write(workdir.join(".env"), "").expect("create file");
@@ -2066,8 +2069,10 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::symlink;
 
-        let root =
-            std::env::temp_dir().join(format!("hya-extdir-policy-{}", hya_proto::SessionId::new()));
+        let root = std::env::temp_dir().join(format!(
+            "hya-extdir-policy-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         let allowed = root.join("allowed");
         let secret = allowed.join("secret");
         let secret_sub = secret.join("sub");

@@ -5,16 +5,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::engine::TurnLease;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use hya_engine::TurnLease;
-use hya_proto::{Envelope, Event, EventSeq, SessionKind};
+use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, SessionKind};
 use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
-use crate::AppState;
-use crate::v2::events::fanout_tests::{state, state_with_store};
+use crate::server::AppState;
+use crate::server::v2::events::fanout_tests::{state, state_with_store};
 
 #[derive(Default)]
 struct ServiceWork {
@@ -212,7 +212,7 @@ async fn busy_tracker_handles_archive_and_delete_with_active_references() {
     let app = state().await;
     let project = ProjectId::new();
     let session = SessionId::new();
-    let router = crate::router(app.clone());
+    let router = crate::server::router(app.clone());
     let st = app.server_state();
     let mut notices = st.session_list.subscribe();
     let store = app.engine.store();
@@ -365,7 +365,7 @@ async fn busy_tracker_seeds_archive_state_and_ignores_older_publication() {
 
 #[tokio::test]
 async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start() {
-    use hya_engine::{BoundSidecarFactory, CoreError, SidecarEnvironment, TurnBinding};
+    use crate::engine::{BoundSidecarFactory, CoreError, SidecarEnvironment, TurnBinding};
 
     struct FailingSidecar;
 
@@ -421,7 +421,7 @@ async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start()
             .any(|entry| matches!(
                 entry.event,
                 Event::MessageStarted {
-                    role: hya_proto::Role::Assistant,
+                    role: hya_native_v3_wire::domain::Role::Assistant,
                     ..
                 }
             ))
@@ -446,7 +446,7 @@ async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start()
 
 #[tokio::test]
 async fn busy_tracker_publishes_archive_after_file_writer_caller_cancels() {
-    let dir = crate::test_support::tempdir("cancelled-archive");
+    let dir = crate::server::test_support::tempdir("cancelled-archive");
     let path = dir.join("events.db");
     let path = path.to_str().unwrap();
     let store = hya_store::SessionStore::connect_with_write_timeout(path, Duration::from_secs(10))
@@ -463,7 +463,7 @@ async fn busy_tracker_publishes_archive_after_file_writer_caller_cancels() {
         .append_events(session, vec![created(&app, session, project.id)])
         .await
         .unwrap();
-    let router = crate::router(app.clone());
+    let router = crate::server::router(app.clone());
     let st = app.server_state();
     let lease = app.engine.try_begin_turn(session).unwrap();
     assert!(project_busy(&st, project.id).await.ok().unwrap());

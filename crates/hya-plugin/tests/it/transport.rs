@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{collections::BTreeMap, time::SystemTime};
 
+use hya_native_v3_wire::domain::{
+    Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId,
+};
 use hya_plugin::PluginError;
 use hya_plugin::client::{DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient};
 use hya_plugin::messages::{
@@ -15,7 +18,6 @@ use hya_plugin::messages::{
 };
 use hya_plugin::protocol::Frame;
 use hya_plugin::protocol::JsonRpcError;
-use hya_proto::{Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
 

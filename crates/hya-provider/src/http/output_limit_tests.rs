@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_proto::ModelRef;
+use hya_native_v3_wire::domain::ModelRef;
 use serde_json::Value;
 
 use std::sync::Arc;

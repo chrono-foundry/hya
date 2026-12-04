@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Context as _;
-use clap::Subcommand;
-use hya_app::config::{
+use crate::app::config::{
     ConfigSource, EffectiveConfigReport, active_config_path, load_effective_config,
     models_path_from_report, profile_path, schema::published_schema, validate_models_file,
 };
+use anyhow::Context as _;
+use clap::Subcommand;
 use serde_json::{Value, json};
 
 #[derive(Subcommand)]
@@ -63,7 +63,7 @@ pub(crate) async fn run(
     bundles: Option<&str>,
     yolo: bool,
 ) -> anyhow::Result<()> {
-    let paths = hya_paths::HyaPaths::from_env();
+    let paths = hya_version::paths::HyaPaths::from_env();
     let state = paths
         .state_dir
         .as_deref()
@@ -87,10 +87,10 @@ pub(crate) async fn run(
     let report = async |dir, show| {
         let roots = registered_roots(&db, dir).await?;
         let result = (|| {
-            let policy = hya_app::config::PermissionsStore::open(
-                hya_app::config::active_permissions_path()?,
+            let policy = crate::app::config::PermissionsStore::open(
+                crate::app::config::active_permissions_path()?,
             )?;
-            let trust = hya_app::config::runtime_roots_trust(&policy.snapshot(), &roots);
+            let trust = crate::app::config::runtime_roots_trust(&policy.snapshot(), &roots);
             load_effective_config(&config, &trust.trusted_all_roots)
         })();
         // TOML errors can contain entire source lines, including credentials.
@@ -111,11 +111,11 @@ pub(crate) async fn run(
         ConfigCommand::Schema { .. } => unreachable!(),
         ConfigCommand::Validate { dir, json } => {
             let result = async {
-                hya_app::config::validate_base_config(&config)?;
+                crate::app::config::validate_base_config(&config)?;
                 let (report, _) = report(dir, false).await?;
                 report.validate(&config)?;
                 validate_models_file(&models_path_from_report(&config, &report))?;
-                hya_app::config::validate_tui_file(&tui)
+                crate::app::config::validate_tui_file(&tui)
             }
             .await;
             match result {
@@ -147,11 +147,11 @@ pub(crate) async fn run(
                 "cache_dir": paths.cache_dir,
                 "config_file": config,
                 "models_file": models_path_from_report(&config, &report),
-                "permissions_file": hya_app::config::permissions_path_from_report(&config, &report),
+                "permissions_file": crate::app::config::permissions_path_from_report(&config, &report),
                 "profiles_dir": config.with_file_name("profiles"),
                 "active_profile": active_profile,
                 "active_profile_file": profile_path(&config, active_profile)?,
-                "auth_file": hya_app::auth::auth_file_path(),
+                "auth_file": crate::app::auth::auth_file_path(),
                 "tui_config_file": tui,
                 "tui_state_file": env_path("HYA_TUI_STATE").or_else(|| env_path("HYA_TUI_CONFIG")).unwrap_or_else(|| state.join("tui-state.json")),
                 "models_registry_cache": paths.cache_dir.as_ref().map(|path| path.join("models-registry.json")),
@@ -200,7 +200,7 @@ pub(crate) async fn registered_roots(
     let store = hya_store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(hya_engine::catalog_scope::resolve_project(&store, &dir)
+    Ok(crate::engine::catalog_scope::resolve_project(&store, &dir)
         .await?
         .map(|project| project.roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default())

@@ -20,12 +20,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use hya_engine::{RuntimeSource, RuntimeSourceId};
+use crate::engine::{RuntimeSource, RuntimeSourceId};
 use hya_plugin::{HostInfo, PluginHost};
 
-use crate::plugin_adapter::source::prepared_plugin_host;
+use crate::app::plugin_adapter::source::prepared_plugin_host;
 
-/// How a [`crate::ProjectScopeRefresh`] loads project plugins.
+/// How a [`crate::app::ProjectScopeRefresh`] loads project plugins.
 #[derive(Clone, Debug)]
 pub struct ProjectPluginSettings {
     enabled: bool,
@@ -35,7 +35,7 @@ pub struct ProjectPluginSettings {
 
 impl Default for ProjectPluginSettings {
     fn default() -> Self {
-        Self::new(crate::runtime::host_info())
+        Self::new(crate::app::runtime::host_info())
     }
 }
 
@@ -112,12 +112,12 @@ impl ProjectPlugins {
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for root in roots {
-            let inputs = match crate::plugins::project_plugin_inputs(root, &entries) {
+            let inputs = match crate::app::plugins::project_plugin_inputs(root, &entries) {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     errors.push(format!("project plugins {}: {error}", root.display()));
                     for (path, record) in &self.records {
-                        if path.starts_with(crate::plugins::root_plugins_dir(root)) {
+                        if path.starts_with(crate::app::plugins::root_plugins_dir(root)) {
                             present.insert(path.clone());
                             if let Some(id) = &record.source
                                 && let Some(source) =
@@ -131,7 +131,7 @@ impl ProjectPlugins {
                     continue;
                 }
             };
-            for crate::plugins::ProjectPluginInput { path, digest, spec } in inputs {
+            for crate::app::plugins::ProjectPluginInput { path, digest, spec } in inputs {
                 present.insert(path.clone());
                 let previous = self.records.entry(path.clone()).or_insert(PluginRecord {
                     digest: None,

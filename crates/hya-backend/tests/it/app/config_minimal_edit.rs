@@ -1,15 +1,17 @@
 use std::path::PathBuf;
 
-use hya_app::agent_model_config::AgentModelConfigFiles;
-use hya_app::config::{
+use hya_backend::app::agent_model_config::AgentModelConfigFiles;
+use hya_backend::app::config::{
     ModelEntryOverride, remove_model_entry, set_model_entry, upsert_provider_entry,
 };
-use hya_engine::AgentOrigin;
-use hya_proto::ModelRef;
+use hya_backend::engine::AgentOrigin;
+use hya_native_v3_wire::domain::ModelRef;
 
 fn config_path() -> anyhow::Result<PathBuf> {
-    let root =
-        std::env::temp_dir().join(format!("hya-config-edit-{}", hya_proto::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-config-edit-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir(&root)?;
     Ok(root.join("config.toml"))
 }

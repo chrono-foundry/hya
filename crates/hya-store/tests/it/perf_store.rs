@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hya_proto::bench::phase;
-use hya_proto::{
+use hya_native_v3_wire::domain::bench::phase;
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, SessionKind,
 };
 use hya_store::{SessionStore, StoreHealth};

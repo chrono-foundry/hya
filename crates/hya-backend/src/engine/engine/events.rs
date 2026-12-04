@@ -6,18 +6,22 @@ use tokio::runtime::{Builder, Handle, Id};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use hya_proto::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
+use hya_native_v3_wire::domain::{
+    ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis,
+};
 use hya_store::StoreHealth;
 use hya_tool::host_runtime::NativeService;
 
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
 use super::tool_reservation::ToolReservation;
-use crate::catalog_scope::ScopePin;
-use crate::error::CoreError;
-use crate::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
-use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results};
-use crate::{EventBus, SessionActivity};
+use crate::engine::catalog_scope::ScopePin;
+use crate::engine::error::CoreError;
+use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
+use crate::engine::store_bridge::{
+    SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
+};
+use crate::engine::{EventBus, SessionActivity};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -113,7 +117,7 @@ impl EventObserverDispatcher {
                                 let probe = match envelope.event {
                                     Event::MessageStarted {
                                         session,
-                                        role: hya_proto::Role::Assistant,
+                                        role: hya_native_v3_wire::domain::Role::Assistant,
                                         ..
                                     } => Some(session),
                                     _ => None,
@@ -503,7 +507,7 @@ impl SessionEngine {
 
     pub(super) fn publish_turn_live(&self, event: Event, chains: ObserverChains) {
         #[cfg(test)]
-        crate::hooks::publish_counts::LIVE_CLOCKS.with(|n| n.set(n.get() + 1));
+        crate::engine::hooks::publish_counts::LIVE_CLOCKS.with(|n| n.set(n.get() + 1));
         self.publish_to_observers(
             Envelope {
                 seq: EventSeq(0),
@@ -564,7 +568,7 @@ impl SessionEngine {
         let service_scope = match &envelope.event {
             Event::MessageStarted {
                 session,
-                role: hya_proto::Role::Assistant,
+                role: hya_native_v3_wire::domain::Role::Assistant,
                 ..
             } => chains
                 .scope_pin
@@ -620,8 +624,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::engine::read_in_code_tests::engine;
-    use crate::hooks::{HookEntry, HookPoint};
+    use crate::engine::engine::read_in_code_tests::engine;
+    use crate::engine::hooks::{HookEntry, HookPoint};
     use hya_tool::host_runtime::NativeHook;
     use std::future::{Future, poll_fn};
     use std::sync::Mutex;
@@ -801,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn observer_hands_off_scope_lease_to_native_service() {
-        use hya_proto::{MessageId, Role};
+        use hya_native_v3_wire::domain::{MessageId, Role};
         use hya_tool::host_runtime::{HostError, HostRuntime, ServiceHealth};
         use tokio_util::sync::CancellationToken;
 
@@ -857,16 +861,16 @@ mod tests {
             let service = Arc::new(Service::default());
             let engine = engine().await.with_hooks(service.clone());
             engine.register_native_services(vec![service.clone()]);
-            engine.set_catalog_scope_cache_config(crate::CatalogScopeCacheConfig {
+            engine.set_catalog_scope_cache_config(crate::engine::CatalogScopeCacheConfig {
                 idle_ttl: Duration::ZERO,
                 ..Default::default()
             });
-            let scope = crate::CatalogScope::Directory("service-scope".into());
+            let scope = crate::engine::CatalogScope::Directory("service-scope".into());
             let runtime = engine.runtime_registry();
             runtime
                 .publish_scope(
                     scope.key(),
-                    crate::ScopeOverlay::new(runtime.base_catalog()),
+                    crate::engine::ScopeOverlay::new(runtime.base_catalog()),
                 )
                 .unwrap();
             let session = SessionId::new();
@@ -904,7 +908,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_and_drain_close_messages_with_a_full_observer_fifo() {
-        use hya_proto::{FinishCause, FinishReason, MessageId, Role};
+        use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, Role};
 
         for drain in [false, true] {
             tokio::time::timeout(DEADLINE, async {

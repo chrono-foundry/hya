@@ -1,10 +1,10 @@
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     Envelope, Event, MessageId, MessageProjection, PartId, PartProjection, Projection, Role,
     SessionId,
 };
 
 use super::SessionEngine;
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// Where a fork cuts the source transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ impl SessionEngine {
         // Prompt images live in the source session's blob table; the copy
         // needs its own (blobs are removed with their session).
         if let Some(from) = from {
-            for attachment in crate::attachments::recorded_attachments(&source.files) {
+            for attachment in crate::engine::attachments::recorded_attachments(&source.files) {
                 if let Some(bytes) = self.store.file_blob(from, &attachment.blob).await? {
                     self.store
                         .put_file_blob(session, &attachment.blob, &bytes)

@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hya_api::v2::TurnInfo;
-use hya_proto::{MessageId, SessionId};
+use hya_native_v3_wire::domain::{MessageId, SessionId};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::session_list::BusyUpdate;
+use crate::server::session_list::BusyUpdate;
 
 /// Process-local registry of server-started runs, one per session. Every
 /// router and gRPC binding built from one `AppState` shares it.
@@ -58,7 +58,7 @@ pub(crate) struct DeleteGuard {
 }
 
 struct ActiveRun {
-    turn: Option<hya_proto::MessageId>,
+    turn: Option<hya_native_v3_wire::domain::MessageId>,
     id: u64,
     token: CancellationToken,
     admission_closed: Arc<AtomicBool>,
@@ -167,7 +167,10 @@ impl RunRegistry {
     }
 
     /// The client prompt admitted by the session's current run, if any.
-    pub(crate) fn admitted_turn(&self, session: SessionId) -> Option<hya_proto::MessageId> {
+    pub(crate) fn admitted_turn(
+        &self,
+        session: SessionId,
+    ) -> Option<hya_native_v3_wire::domain::MessageId> {
         self.lock_state()
             .runs
             .get(&session)
@@ -387,7 +390,7 @@ impl Drop for DeleteGuard {
 #[cfg(test)]
 mod acp_tests {
     use super::*;
-    use hya_proto::MessageId;
+    use hya_native_v3_wire::domain::MessageId;
 
     #[test]
     #[allow(clippy::unwrap_used)]

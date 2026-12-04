@@ -9,15 +9,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_proto::{AgentName, FinishReason, MessageId, SessionId, ToolCallId, ToolName};
+use hya_native_v3_wire::domain::{
+    AgentName, FinishReason, MessageId, SessionId, ToolCallId, ToolName,
+};
 use hya_tool::host_runtime::SHELL_COMMAND;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine, TurnLease};
-use crate::error::CoreError;
-use crate::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
+use crate::engine::error::CoreError;
+use crate::engine::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
 
 mod admission;
 

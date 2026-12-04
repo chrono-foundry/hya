@@ -1,11 +1,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::app::config::{self, PermissionRuleScope, PermissionsStore, ProjectTrust, RuleBucket};
 use anyhow::Context as _;
 use clap::{Subcommand, ValueEnum};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_app::config::{self, PermissionRuleScope, PermissionsStore, ProjectTrust, RuleBucket};
-use hya_proto::{SessionId, permission::PermissionGrantScope};
+use hya_native_v3_wire::domain::{SessionId, permission::PermissionGrantScope};
 use hya_sdk::{Sdk, SdkError};
 use serde_json::{Value, json};
 
@@ -184,7 +184,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
             let trust = config::effective_roots_trust(&permissions, &roots);
             let effective_trust = if trust.has_blocked || view.trust == Some(ProjectTrust::None) {
                 ProjectTrust::None
-            } else if hya_engine::catalog_scope::trusted_workdir(
+            } else if crate::engine::catalog_scope::trusted_workdir(
                 &view.canonical_path,
                 &roots,
                 &trust.trusted_all_roots,

@@ -1,4 +1,4 @@
-//! Newline-delimited JSON framing over async stdio shared with `hya_mcp`.
+//! Newline-delimited JSON framing over async stdio shared with [`crate::mcp`].
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -7,7 +7,7 @@ use crate::error::PluginError;
 use crate::protocol::Frame;
 
 /// Maximum accepted length of a single NDJSON line (1 MiB).
-pub use hya_child_io::codec::MAX_LINE_BYTES;
+pub use crate::child_io::codec::MAX_LINE_BYTES;
 
 /// Async reader that yields one classified [`Frame`] per newline-delimited line.
 pub struct FrameReader<R> {
@@ -45,20 +45,20 @@ pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
 ) -> Result<usize, PluginError> {
-    hya_child_io::codec::read_bounded_line(reader, buf)
+    crate::child_io::codec::read_bounded_line(reader, buf)
         .await
         .map_err(framing_error)
 }
 
-pub(crate) fn framing_error(error: hya_child_io::codec::FrameError) -> PluginError {
+pub(crate) fn framing_error(error: crate::child_io::codec::FrameError) -> PluginError {
     match error {
-        error @ hya_child_io::codec::FrameError::ReplyQueueFull => {
+        error @ crate::child_io::codec::FrameError::ReplyQueueFull => {
             PluginError::Io(error.to_string())
         }
-        hya_child_io::codec::FrameError::Closed => PluginError::Closed,
-        hya_child_io::codec::FrameError::Io(message) => PluginError::Io(message),
-        hya_child_io::codec::FrameError::Json(message) => PluginError::Json(message),
-        hya_child_io::codec::FrameError::OversizedLine { limit, .. } => {
+        crate::child_io::codec::FrameError::Closed => PluginError::Closed,
+        crate::child_io::codec::FrameError::Io(message) => PluginError::Io(message),
+        crate::child_io::codec::FrameError::Json(message) => PluginError::Json(message),
+        crate::child_io::codec::FrameError::OversizedLine { limit, .. } => {
             PluginError::OversizedLine(limit)
         }
     }
@@ -78,7 +78,7 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     /// # Errors
     /// `Json` if `frame` cannot serialize, `Io` on a write/flush failure.
     pub async fn write<T: Serialize>(&mut self, frame: &T) -> Result<(), PluginError> {
-        hya_child_io::codec::write_frame(&mut self.inner, frame)
+        crate::child_io::codec::write_frame(&mut self.inner, frame)
             .await
             .map_err(framing_error)
     }

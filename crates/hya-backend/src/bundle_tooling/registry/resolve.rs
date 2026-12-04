@@ -130,7 +130,7 @@ impl ResolvedBundle {
         let [bundle] = catalog.bundles() else {
             anyhow::bail!("public package must contain exactly one bundle");
         };
-        crate::package::validate_packaged_native(bundle, &files)?;
+        crate::bundle_tooling::package::validate_packaged_native(bundle, &files)?;
         self.check_bundle_identity(bundle)
     }
 
@@ -169,13 +169,13 @@ impl ResolvedBundle {
                     && match self.artifact.abi_digest.as_deref() {
                         Some(digest) => native.abi_digest.eq_ignore_ascii_case(digest),
                         None =>
-                            native.abi_version == hya_tool_loader::ABI_VERSION_V3
+                            native.abi_version == crate::tool_loader::ABI_VERSION_V3
                                 && native.abi_digest.is_empty(),
                     },
                 "archive native build identity does not match the registry artifact for {}",
                 identity.id
             );
-            if native.abi_version == hya_tool_loader::ABI_VERSION_V3 {
+            if native.abi_version == crate::tool_loader::ABI_VERSION_V3 {
                 let declared = hya_bundle::native_v3_metadata(bundle)?.unwrap_or_default();
                 anyhow::ensure!(
                     declared == self.artifact.native_v3,
@@ -235,7 +235,7 @@ fn select_artifact<'a>(
     let mut incompatible_v3 = None;
     for artifact in &release.artifacts {
         let major = artifact.major();
-        if manifest.schema_version == 1 && major == Some(hya_tool_loader::ABI_VERSION_V3) {
+        if manifest.schema_version == 1 && major == Some(crate::tool_loader::ABI_VERSION_V3) {
             continue;
         }
         anyhow::ensure!(
@@ -247,7 +247,7 @@ fn select_artifact<'a>(
             manifest.id,
             release.version
         );
-        if major == Some(hya_tool_loader::ABI_VERSION_V3) {
+        if major == Some(crate::tool_loader::ABI_VERSION_V3) {
             anyhow::ensure!(
                 manifest.schema_version == 2
                     && release.runtime_kind == "native"
@@ -263,12 +263,12 @@ fn select_artifact<'a>(
         }
         let preference = match release.runtime_kind.as_str() {
             "native" if artifact.target != target.target => None,
-            "native" if target.allow_v3 && major == Some(hya_tool_loader::ABI_VERSION_V3) => {
+            "native" if target.allow_v3 && major == Some(crate::tool_loader::ABI_VERSION_V3) => {
                 match artifact
                     .native_v3
-                    .check_host(hya_tool_loader::ABI_V3_REVISIONS)
+                    .check_host(crate::tool_loader::ABI_V3_REVISIONS)
                 {
-                    Ok(()) => Some(hya_tool_loader::ABI_VERSION_V3),
+                    Ok(()) => Some(crate::tool_loader::ABI_VERSION_V3),
                     Err(error) => {
                         incompatible_v3 = Some(error);
                         None

@@ -14,17 +14,17 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_bundle::validation::{
+use crate::validation::{
     PREPARED_FORMAT_VERSION, digest_bytes, normalize_source_path, set_bundle_digest, validate_apis,
     validate_cli, validate_identity, validate_overrides, validate_permission_modes,
     validate_relations, validate_resource_views, validate_schemas, validate_tui,
 };
-use hya_bundle::{
+use crate::{
     Bundle, BundleError, BundleSource, PreparedApi, PreparedCatalog, PreparedCheck,
     PreparedPermissionMode, PreparedResource, PreparedRuntimeKind, PreparedSchema,
     PreparedTuiExtension, SourceFile, closure_paths,
 };
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 
 use self::extensions::{ResolvedRuntime, resolve_runtime};
 use self::parse::{parse_source, resolve_namespace, split_markdown};
@@ -39,7 +39,7 @@ pub use self::source::SourceTuiExtension;
 /// Register [`prepare_package`] and [`read_bundle_identity`] with `hya-bundle`
 /// so dev-mode source directories and project hot-reload can prepare raw trees.
 pub fn install_source_preparer() {
-    hya_bundle::register_source_preparer(prepare_package, read_bundle_identity);
+    crate::register_source_preparer(prepare_package, read_bundle_identity);
 }
 
 fn reject_removed_exposure(
@@ -296,7 +296,7 @@ fn prepare_bundle(
     let permission_modes = validate_permission_modes(
         &bundle_id,
         &raw_modes,
-        process.is_some() || hya_bundle::validation::native_v3_hooks(runtime.as_ref()),
+        process.is_some() || crate::validation::native_v3_hooks(runtime.as_ref()),
         &hooks,
     )?;
     validate_cli(
@@ -361,10 +361,8 @@ fn prepare_bundle(
     if let Some(runtime) = &manifest.runtime {
         let metadata = extensions::native_v3_metadata(runtime);
         if !metadata.is_empty() {
-            extensions.push(hya_bundle::prepare_native_v3_metadata(
-                &bundle_id, &metadata,
-            )?);
-            extensions.sort_by(hya_bundle::validation::resource_order);
+            extensions.push(crate::prepare_native_v3_metadata(&bundle_id, &metadata)?);
+            extensions.sort_by(crate::validation::resource_order);
         }
     }
     let mut bundle = Bundle {

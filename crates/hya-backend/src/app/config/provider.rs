@@ -1,4 +1,4 @@
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -437,7 +437,7 @@ impl ProviderCredential {
 pub(super) fn resolve_provider_credential(
     provider: &ParsedProvider,
 ) -> anyhow::Result<ProviderCredential> {
-    if let Some(cred) = crate::auth::load_credential(&provider.id)? {
+    if let Some(cred) = crate::app::auth::load_credential(&provider.id)? {
         let token = cred.access_token().trim();
         let oauth = cred.oauth();
         return Ok(ProviderCredential {
@@ -709,11 +709,11 @@ pub(super) fn resolve_providers_filtered(
 /// Map OAuth failures onto provider errors exactly as the bearer-resolver
 /// route already does: re-login/entitlement issues are human actions and stay
 /// non-retryable `ProviderError::AuthExpired` for router/engine failover.
-fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError {
+fn map_oauth_error(err: crate::app::oauth::OAuthError) -> hya_provider::ProviderError {
     use hya_provider::ProviderError;
 
     match err {
-        crate::oauth::OAuthError::NeedsLogin {
+        crate::app::oauth::OAuthError::NeedsLogin {
             provider,
             oauth_type,
             reason,
@@ -721,7 +721,7 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
             provider: provider.clone(),
             hint: format!("{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"),
         },
-        crate::oauth::OAuthError::TypeMismatch {
+        crate::app::oauth::OAuthError::TypeMismatch {
             provider,
             expected,
             actual,
@@ -731,12 +731,14 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
                 "saved OAuth credential changed from `{expected}` to `{actual}`; reload provider routes (`hya model list --refresh` or restart the backend) before retrying"
             ),
         },
-        crate::oauth::OAuthError::Entitlement { provider, detail } => ProviderError::AuthExpired {
-            provider,
-            hint: format!(
-                "not entitled for API access ({detail}); API key path or subscription upgrade required"
-            ),
-        },
+        crate::app::oauth::OAuthError::Entitlement { provider, detail } => {
+            ProviderError::AuthExpired {
+                provider,
+                hint: format!(
+                    "not entitled for API access ({detail}); API key path or subscription upgrade required"
+                ),
+            }
+        }
         other => ProviderError::Http(other.to_string()),
     }
 }
@@ -778,7 +780,7 @@ pub(super) fn kind_protocol(
     label: &str,
 ) -> anyhow::Result<Arc<dyn Protocol>> {
     if label == "openai-codex" {
-        anyhow::bail!("{}", crate::oauth::legacy_codex_hint(provider_id));
+        anyhow::bail!("{}", crate::app::oauth::legacy_codex_hint(provider_id));
     }
     kinds.protocol(label).cloned().ok_or_else(|| {
         let owner = model_id.map_or_else(
@@ -826,7 +828,7 @@ pub(super) fn provider_support(
     kinds: &ProviderKinds,
 ) -> Result<ProviderSupport, String> {
     if provider.kind == "openai-codex" {
-        return Err(crate::oauth::legacy_codex_hint(&provider.id));
+        return Err(crate::app::oauth::legacy_codex_hint(&provider.id));
     }
     let protocol = kinds.protocol(&provider.kind).cloned().ok_or_else(|| {
         missing_kind_reason(&format!("provider {}", provider.id), &provider.kind, kinds)
@@ -892,7 +894,7 @@ fn variant_labels(kinds: &ProviderKinds, protocol: &dyn Protocol) -> Vec<String>
 /// never silently falls back to the provider's base protocol.
 pub(super) fn merge_provider_models(
     provider: &ParsedProvider,
-    cached: &[crate::model_cache::CachedModel],
+    cached: &[crate::app::model_cache::CachedModel],
     kinds: &ProviderKinds,
 ) -> anyhow::Result<MergedProviderModels> {
     let provider_protocol = kind_protocol(kinds, &provider.id, None, &provider.kind)?;
@@ -906,7 +908,7 @@ pub(super) fn merge_provider_models(
             .filter(|_| model.kind != "openai-codex")
         else {
             let reason = if model.kind == "openai-codex" {
-                crate::oauth::legacy_codex_hint(&provider.id)
+                crate::app::oauth::legacy_codex_hint(&provider.id)
             } else {
                 missing_kind_reason(
                     &format!("provider {} model {}", provider.id, model.id),
@@ -1011,7 +1013,7 @@ pub(super) fn merge_provider_models(
     })
 }
 
-fn cached_variants(fallback: &[String], row: &crate::model_cache::CachedModel) -> Vec<String> {
+fn cached_variants(fallback: &[String], row: &crate::app::model_cache::CachedModel) -> Vec<String> {
     let variants = row
         .reasoning_variants
         .iter()
@@ -1027,7 +1029,7 @@ fn cached_variants(fallback: &[String], row: &crate::model_cache::CachedModel) -
 
 /// Reasoning support a cached remote row declares: effort metadata means
 /// `Some(true)`; a row without any is unknown.
-fn cached_reasoning_declared(row: &crate::model_cache::CachedModel) -> Option<bool> {
+fn cached_reasoning_declared(row: &crate::app::model_cache::CachedModel) -> Option<bool> {
     let declared = row
         .reasoning_variants
         .iter()
@@ -1073,7 +1075,7 @@ fn effective_model(
     protocol: &dyn Protocol,
     id: &str,
     config: Option<&ParsedModel>,
-    row: Option<&crate::model_cache::CachedModel>,
+    row: Option<&crate::app::model_cache::CachedModel>,
 ) -> EffectiveModel {
     let kind = config.map_or_else(|| protocol.kind(), |model| &model.kind);
     let [synced, offline] = provider.registry_models(id, kind);
@@ -1277,9 +1279,9 @@ pub(super) fn route_for_models(
     if let Some(codec) = kinds.host_codec(route.kind()) {
         route = route.with_host_codec(codec.clone());
     }
-    let auth = crate::auth::auth_dir()
+    let auth = crate::app::auth::auth_dir()
         .as_deref()
-        .map(crate::auth::cached_auth);
+        .map(crate::app::auth::cached_auth);
     if let Some(auth) = auth {
         let fallback = if credential.saved {
             configured_token(provider)
@@ -1315,7 +1317,7 @@ pub(super) fn route_for_models(
 }
 
 struct LiveAuth {
-    auth: Arc<crate::auth::CachedAuth>,
+    auth: Arc<crate::app::auth::CachedAuth>,
     flows: std::collections::HashMap<String, Arc<dyn ProviderAuthFlow>>,
     fallback: Result<Option<RouteCredential>, String>,
     id: String,
@@ -1337,7 +1339,7 @@ impl LiveAuth {
     async fn resolve(
         &self,
     ) -> Result<(Option<RouteCredential>, bool), hya_provider::ProviderError> {
-        use crate::auth::AuthCredential;
+        use crate::app::auth::AuthCredential;
         use hya_provider::{ExposeSecret as _, ProviderError};
         let saved = self
             .auth
@@ -1356,9 +1358,10 @@ impl LiveAuth {
             )),
             Some(AuthCredential::OAuth(oauth)) => {
                 let flow = self.flow(&oauth.oauth_type)?;
-                let token = crate::oauth::ensure_access_token_cached(&self.auth, &self.id, flow)
-                    .await
-                    .map_err(map_oauth_error)?;
+                let token =
+                    crate::app::oauth::ensure_access_token_cached(&self.auth, &self.id, flow)
+                        .await
+                        .map_err(map_oauth_error)?;
                 let current = self
                     .auth
                     .credential(&self.id, false)
@@ -1412,7 +1415,7 @@ impl LiveAuth {
             .and_then(|entry| entry.credential().oauth())
             && oauth.access_token == *stale.expose_secret()
         {
-            crate::oauth::force_refresh_access_token_cached(
+            crate::app::oauth::force_refresh_access_token_cached(
                 &self.auth,
                 &self.id,
                 stale.expose_secret(),

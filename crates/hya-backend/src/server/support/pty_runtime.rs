@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::RwLock;
 
-use crate::support::pty_state::{PtyEvent, PtyRuntime, PtySession};
+use crate::server::support::pty_state::{PtyEvent, PtyRuntime, PtySession};
 
 const BUFFER_LIMIT: usize = 2 * 1024 * 1024;
 const EXITED_LIMIT: usize = 25;

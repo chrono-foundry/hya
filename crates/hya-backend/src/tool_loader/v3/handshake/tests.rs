@@ -174,7 +174,7 @@ fn fixture_entry(mode: u32) -> ffi::EntryFn {
 }
 
 fn entry_from_fixture(handle: usize) -> ffi::EntryFn {
-    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").unwrap();
+    let symbol = crate::tool_loader::library::symbol(handle, b"hya_v3_entry\0").unwrap();
     unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) }
 }
 

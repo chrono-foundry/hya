@@ -133,7 +133,7 @@ fn merge_at(
 fn declared_project_plugins(roots: &[PathBuf]) -> anyhow::Result<BTreeSet<String>> {
     let mut declared = BTreeSet::new();
     for root in roots {
-        let dir = crate::plugins::root_plugins_dir(root);
+        let dir = crate::app::plugins::root_plugins_dir(root);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -211,12 +211,12 @@ fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
                     "project bundles.builtin cannot change the built-in profile or disable built-in bundles"
                 );
                 for enabled in &selection.enable {
-                    crate::bundle_config::split_bundle_id(enabled).with_context(|| {
+                    crate::app::bundle_config::split_bundle_id(enabled).with_context(|| {
                         format!("invalid project bundles.builtin.enable identity {enabled:?}")
                     })?;
                 }
             } else {
-                crate::bundle_config::split_bundle_id(id)?;
+                crate::app::bundle_config::split_bundle_id(id)?;
                 ensure!(
                     value.is_table(),
                     "project bundle {id:?} settings must be a table"
@@ -371,7 +371,7 @@ fn add_external_bundles(
     config_file: &Path,
     report: &mut EffectiveConfigReport,
 ) -> anyhow::Result<()> {
-    let root = crate::bundle_config::user_bundle_config_root(config_file);
+    let root = crate::app::bundle_config::user_bundle_config_root(config_file);
     let namespaces = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -392,7 +392,7 @@ fn add_external_bundles(
                 namespace.file_name().to_string_lossy(),
                 path.file_stem().unwrap_or_default().to_string_lossy()
             );
-            if crate::bundle_config::split_bundle_id(&id).is_err() {
+            if crate::app::bundle_config::split_bundle_id(&id).is_err() {
                 continue;
             }
             let Some(external) = read_table(&path)? else {
@@ -449,7 +449,7 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
         );
     }
     if let Ok(value) = std::env::var("HYA_TOKEN_ACCOUNTING")
-        && hya_engine::TokenAccountingMode::parse(&value).is_some()
+        && crate::engine::TokenAccountingMode::parse(&value).is_some()
     {
         add(
             "HYA_TOKEN_ACCOUNTING",
@@ -595,7 +595,7 @@ impl EffectiveConfigReport {
             );
         }
         if bare || bundles.is_some() {
-            let selection = crate::builtin_selection_for(bare, bundles)?;
+            let selection = crate::app::builtin_selection_for(bare, bundles)?;
             let flag = if bare { "--bare" } else { "--bundles" };
             self.provenance
                 .retain(|key, _| !key.starts_with(&["bundles".into(), "builtin".into()]));
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn shared_project_profile_blocks_allow_and_bypass_ignores_deny_presets() -> anyhow::Result<()> {
-        let _env = crate::test_env::StableEnvGuard::new();
+        let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
         let profiles = dir.path().join("profiles");
@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn validate_ignores_permissions_file_from_project_selected_profile() -> anyhow::Result<()> {
-        let _env = crate::test_env::StableEnvGuard::new();
+        let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
         let profiles = dir.path().join("profiles");

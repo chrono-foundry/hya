@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_proto::ModelRef;
+use hya_native_v3_wire::domain::ModelRef;
 use hya_provider::{ProviderError, ReasoningEffort};
 use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// One runtime-resolved candidate in an explicit turn model route.
 #[derive(Clone, Debug, Eq, PartialEq)]

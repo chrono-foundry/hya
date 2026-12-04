@@ -105,8 +105,11 @@ pub(super) fn model_schema_public_names(
             continue;
         }
         // The kernel loop handles calls of these names itself.
-        if [crate::kernel::tools::REWRITE, crate::kernel::tools::TODO]
-            .contains(&public_name.as_str())
+        if [
+            crate::engine::kernel::tools::REWRITE,
+            crate::engine::kernel::tools::TODO,
+        ]
+        .contains(&public_name.as_str())
         {
             return Err(BundleError::InvalidManifest {
                 source_name: bundle_id.to_string(),

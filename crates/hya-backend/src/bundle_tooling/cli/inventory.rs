@@ -2,15 +2,15 @@
 
 use std::path::Path;
 
-use crate::project_install::{ProjectBundle, find_project_bundle};
-use hya_app::bundle_registry::BundleRegistryError;
+use crate::app::bundle_registry::BundleRegistryError;
+use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle};
+use crate::server::BundleListing;
 use hya_bundle::Bundle;
-use hya_server::BundleListing;
 
 use super::{
     Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir,
 };
-use crate::admin as bundle_admin;
+use crate::bundle_tooling::admin as bundle_admin;
 
 pub(super) fn info_file(package: &Path, json: bool) -> anyhow::Result<()> {
     if json {
@@ -347,7 +347,7 @@ async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
     println!("scope=user");
     println!(
         "trust_tier={}",
-        hya_app::bundle_registry::trust_tier_label(loaded.trust_tier)
+        crate::app::bundle_registry::trust_tier_label(loaded.trust_tier)
     );
     println!("format=public-v1");
     println!("state={state}");

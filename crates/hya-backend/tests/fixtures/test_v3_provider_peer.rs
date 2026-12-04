@@ -11,6 +11,8 @@ use std::{
     },
 };
 
+use hya_backend::tool_loader::{Attachment, decode_v3_message};
+use hya_native_v3_wire::domain::{Message, Part, context::current_turn_start};
 use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
     dispatch::{
@@ -23,9 +25,7 @@ use hya_native_v3_wire::{
     rpc::{Packet, WireMessage},
     wire::{self as w, bundle as b, handshake as hs, host as h, provider as p, stream},
 };
-use hya_proto::{Message, Part, context::current_turn_start};
 use hya_provider::{CompletionRequest, OpenAiChatProtocol, Protocol};
-use hya_tool_loader::{Attachment, decode_v3_message};
 use serde_json::{Value, json};
 
 const ID: &str = "test/provider-peer";
@@ -245,7 +245,7 @@ impl State {
                     Decoder {
                         session: packet.session,
                         message: packet.message_id,
-                        part: hya_proto::PartId::new().to_string(),
+                        part: hya_native_v3_wire::domain::PartId::new().to_string(),
                         reads: 0,
                         typed_text_started: false,
                         terminal: None,
@@ -707,7 +707,7 @@ impl State {
         let mut attachments = Vec::new();
         if request.eof {
             if let Some(reasoning) = state.terminal.take() {
-                let reasoning_part = hya_proto::PartId::new().to_string();
+                let reasoning_part = hya_native_v3_wire::domain::PartId::new().to_string();
                 if state.typed_text_started {
                     events.push(Payload::TextEnd(w::TextEnd {
                         message: state.message.clone(),
@@ -1089,8 +1089,8 @@ async fn rewrite(req: &Request<'_>, context: b::RewriteContext) -> bool {
         .as_ref()
         .map(|reference| String::from_utf8(bytes(&compact, reference)).unwrap())
         .expect("fixture route supports native compaction");
-    let summary = hya_proto::MessageId::new().to_string();
-    let text_part = hya_proto::PartId::new().to_string();
+    let summary = hya_native_v3_wire::domain::MessageId::new().to_string();
+    let text_part = hya_native_v3_wire::domain::PartId::new().to_string();
     let event = |payload| w::Event {
         payload: Some(payload),
     };

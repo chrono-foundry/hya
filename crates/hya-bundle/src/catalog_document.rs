@@ -2,7 +2,7 @@ use crate::{
     Bundle, PreparedApi, PreparedBundleApis, PreparedBundlePermissionModes, PreparedBundleProcess,
     PreparedBundleSchemas, PreparedPermissionMode, PreparedProcessExtension, PreparedSchema,
 };
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 
 /// Derived catalog index row; never persisted.
 #[derive(Clone, Debug, Eq, PartialEq)]

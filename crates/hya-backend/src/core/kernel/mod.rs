@@ -21,9 +21,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hya_proto::context::{ReasoningReplayPolicy, ToolImageReplay, current_turn_start};
-use hya_proto::event::ViewRef;
-use hya_proto::{
+use hya_native_v3_wire::domain::context::{
+    ReasoningReplayPolicy, ToolImageReplay, current_turn_start,
+};
+use hya_native_v3_wire::domain::event::ViewRef;
+use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
     TokenUsage, ToolCallId,
 };
@@ -36,7 +38,7 @@ use hya_tool::rewrite::SessionLog;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::CoreError;
+use crate::core::error::CoreError;
 use rewrite::Initiator;
 pub use rewrite::{before_round, before_round_cached, rewrite_now};
 pub use round::{CompleteText, DeadlineCut, Failure, Round, ToolCall};
@@ -137,7 +139,7 @@ fn deadline_cut_notice(cut: &DeadlineCut, stage_notice: Option<String>) -> Strin
          act on what you have worked out, with the next tool call or your final answer.";
     let mut notice = format!(
         "{} {explanation}",
-        hya_proto::context::REASONING_DEADLINE_NOTICE_PREFIX
+        hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX
     );
     if let Some(line) = stage_notice {
         notice.push_str("\n\n");
@@ -766,17 +768,18 @@ async fn model_todo(scope: &Scope<'_>, mut call: ToolCall) -> Result<(), CoreErr
     let projection = scope.store.read_projection_shared(session).await?;
     let current = projection.session.todos.as_deref().unwrap_or_default();
     let mut events = Vec::with_capacity(2);
-    let result =
-        match args.and_then(|args| args.apply(current.to_vec(), projection.session.todo_last_id)) {
-            Ok(todos) => {
-                let output = Value::String(hya_proto::context::render_todos(&todos));
-                if todos != current {
-                    events.push(Event::TodosUpdated { session, todos });
-                }
-                Ok(output)
+    let result = match args
+        .and_then(|args| args.apply(current.to_vec(), projection.session.todo_last_id))
+    {
+        Ok(todos) => {
+            let output = Value::String(hya_native_v3_wire::domain::context::render_todos(&todos));
+            if todos != current {
+                events.push(Event::TodosUpdated { session, todos });
             }
-            Err(error) => Err(error.to_string()),
-        };
+            Ok(output)
+        }
+        Err(error) => Err(error.to_string()),
+    };
     let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     events.insert(
         0,

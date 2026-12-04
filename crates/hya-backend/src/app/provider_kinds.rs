@@ -128,7 +128,8 @@ pub async fn load(
     selection: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let active = crate::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
+    let active =
+        crate::app::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
     let mut kinds = ProviderKinds::core();
     register_installed(&mut kinds, &active.installed)?;
     Ok(Arc::new(kinds))
@@ -166,7 +167,7 @@ pub async fn load_for_selection(
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let selection = crate::builtin_selection_for(bare, bundles)?;
+    let selection = crate::app::builtin_selection_for(bare, bundles)?;
     load(&selection, pure).await
 }
 
@@ -191,9 +192,9 @@ fn register_installed(
             continue;
         }
         #[cfg(unix)]
-        crate::native_v3::model_provider::register(kinds, bundle)?;
+        crate::app::native_v3::model_provider::register(kinds, bundle)?;
         #[cfg(not(unix))]
-        hya_tool_loader::load_bundle_v3(bundle)?;
+        crate::tool_loader::load_bundle_v3(bundle)?;
     }
     Ok(())
 }
@@ -209,7 +210,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
         );
-        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
             "provider-demo",
             vec![
                 hya_bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),

@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{dispatch, wire};
-use hya_proto::SessionId;
 use hya_tool::deadline::{self, RunDeadline, Stage};
 use prost::Message;
 use tokio::sync::Notify;

@@ -13,15 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use crate::child_io::io_tasks;
+use crate::child_io::rpc::{METHOD_INITIALIZE, PendingReplies};
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
-use hya_child_io::io_tasks;
-use hya_child_io::rpc::{METHOD_INITIALIZE, PendingReplies};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::client::{McpError, Pending};
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
+use crate::mcp::client::{McpError, Pending};
+use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 /// `Accept` header value required by the Streamable HTTP spec.
 const STREAMABLE_ACCEPT: &str = "application/json, text/event-stream";

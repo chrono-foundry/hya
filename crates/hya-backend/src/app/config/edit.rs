@@ -102,7 +102,7 @@ fn write_rendered(path: &Path, rendered: &str) -> Result<(), ConfigEditError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(anyhow::Error::from(error).into()),
     };
-    crate::agent_model_config::atomic_replace(path, rendered, permissions)?;
+    crate::app::agent_model_config::atomic_replace(path, rendered, permissions)?;
     Ok(())
 }
 
@@ -174,7 +174,7 @@ pub fn upsert_provider_entry(
     base_url: &str,
 ) -> Result<bool, ConfigEditError> {
     let path = provider_file_path(config_path)?;
-    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let _lock = crate::app::agent_model_config::lock_for(&path)?;
     let mut doc = read_models_document(&path)?;
     let providers = table_at(doc.as_table_mut(), "providers")?;
     let created = !providers.contains_key(provider_id);
@@ -255,7 +255,7 @@ pub fn set_model_entry(
     metadata: &ModelEntryOverride,
 ) -> Result<(), ConfigEditError> {
     let path = provider_file_path(config_path)?;
-    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let _lock = crate::app::agent_model_config::lock_for(&path)?;
     let mut doc = read_models_document(&path)?;
     let provider = provider_at(&mut doc, provider_id)?;
     if !provider.contains_key("models") {
@@ -316,7 +316,7 @@ pub fn remove_model_entry(
     model_id: &str,
 ) -> Result<bool, ConfigEditError> {
     let path = provider_file_path(config_path)?;
-    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let _lock = crate::app::agent_model_config::lock_for(&path)?;
     let mut doc = read_models_document(&path)?;
     let Some(models) = provider_at(&mut doc, provider_id)?.get_mut("models") else {
         return Ok(false);
@@ -357,7 +357,7 @@ pub fn remove_provider_entry(
     provider_id: &str,
 ) -> Result<bool, ConfigEditError> {
     let path = provider_file_path(config_path)?;
-    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let _lock = crate::app::agent_model_config::lock_for(&path)?;
     let mut doc = read_models_document(&path)?;
     let removed = doc
         .get_mut("providers")
@@ -382,7 +382,7 @@ pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEd
             "default_model must not be empty".to_owned(),
         ));
     }
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
+    let _lock = crate::app::agent_model_config::lock_for(config_path)?;
     let mut doc = read_document(config_path)?;
     doc["default_model"] = value(model);
     write_document(config_path, &doc)

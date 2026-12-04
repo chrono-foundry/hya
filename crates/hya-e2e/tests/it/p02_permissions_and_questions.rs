@@ -11,7 +11,7 @@ use hya_api::v2 as pb;
 use hya_e2e::{
     E2eEnv, E2eEnvBuilder, E2eError, fake_requests_from, text_step, tool_step, unique_temp_dir,
 };
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);

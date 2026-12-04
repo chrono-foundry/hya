@@ -7,11 +7,11 @@
 
 use std::io::Cursor;
 
+use hya_bundle::prepare::package_closure_with_prepared;
 use hya_bundle::{
     BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile, has_source_preparer,
     read_public_package,
 };
-use hya_bundle_prepare::package_closure_with_prepared;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 
 fn copy_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {

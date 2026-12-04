@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use smallvec::SmallVec;
 
 use super::*;

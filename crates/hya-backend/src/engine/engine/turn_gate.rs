@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hya_proto::{FinishCause, FinishReason, MessageId, SessionId};
+use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId};
 use hya_store::{ProjectionPinGuard, SessionStore};
 use hya_tool::host_runtime::TurnStart;
 use tokio::sync::{Notify, watch};
@@ -37,8 +37,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
-use crate::error::CoreError;
-use crate::{EventBus, SessionActivity, SessionActivityObserver};
+use crate::engine::error::CoreError;
+use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
 
 tokio::task_local! {
     /// Sessions whose turn lease the current task already holds, innermost
@@ -62,7 +62,7 @@ struct ActiveTurn {
     /// The catalog/runtime binding pinned for this active turn so child spawns
     /// admitted during the turn inherit the caller's catalog binding even if a
     /// newer catalog is published concurrently.
-    binding: Option<crate::TurnBinding>,
+    binding: Option<crate::engine::TurnBinding>,
 }
 
 #[derive(Default)]
@@ -575,8 +575,8 @@ impl TurnLease {
         }
     }
 
-    /// Pin the turn's resolved [`crate::TurnBinding`] on the active lease.
-    pub(crate) fn set_binding(&self, binding: crate::TurnBinding) {
+    /// Pin the turn's resolved [`crate::engine::TurnBinding`] on the active lease.
+    pub(crate) fn set_binding(&self, binding: crate::engine::TurnBinding) {
         let mut state = self.gate.state();
         if let Some(turn) = state.active.get_mut(&self.session)
             && turn.id == self.id
@@ -637,7 +637,7 @@ impl AdmittedTurn {
     }
 
     /// The claim and the prompt, for a turn that decides itself whether it
-    /// answers the prompt ([`crate::DrivenTurn`]).
+    /// answers the prompt ([`crate::engine::DrivenTurn`]).
     pub fn into_parts(self) -> (TurnLease, MessageId) {
         (self.lease, self.prompt)
     }
@@ -708,9 +708,9 @@ impl SessionEngine {
             .map(|turn| turn.id)
     }
 
-    /// The [`crate::TurnBinding`] pinned by `session`'s active turn, if any.
+    /// The [`crate::engine::TurnBinding`] pinned by `session`'s active turn, if any.
     #[must_use]
-    pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::TurnBinding> {
+    pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::engine::TurnBinding> {
         self.turn_gate
             .state()
             .active
@@ -777,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_admission_reopens_when_projection_pin_is_released() {
-        use hya_proto::Event;
+        use hya_native_v3_wire::domain::Event;
         use std::num::NonZeroUsize;
 
         let store = SessionStore::connect_memory()

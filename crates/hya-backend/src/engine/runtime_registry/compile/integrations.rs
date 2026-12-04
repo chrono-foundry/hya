@@ -5,9 +5,9 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct BoundAgentHook {
     /// What to dispatch to (possibly a per-agent filter over `source`).
-    pub(crate) dispatcher: crate::hooks::HookEntry,
+    pub(crate) dispatcher: crate::engine::hooks::HookEntry,
     /// The source hook: its pointer identifies the process.
-    pub(crate) source: Arc<dyn crate::hooks::NativeHook>,
+    pub(crate) source: Arc<dyn crate::engine::hooks::NativeHook>,
     /// Hook ids the filter admits; `None` for an unfiltered entry.
     pub(crate) hook_ids: Option<Arc<[String]>>,
 }
@@ -17,14 +17,14 @@ impl TurnBinding {
     /// (its scope's view: a Project binding sees the Project's bundles).
     /// `None` when the bundle is not in the catalog or declares no endpoints.
     #[must_use]
-    pub fn bundle_apis(&self, bundle_id: &str) -> Option<crate::bundle_apis::SourceApis> {
+    pub fn bundle_apis(&self, bundle_id: &str) -> Option<crate::engine::bundle_apis::SourceApis> {
         snapshot_bundle_apis(&self.snapshot, bundle_id)
     }
 
     /// Every bundle's declared endpoints in this binding's generation,
     /// sorted by bundle id.
     #[must_use]
-    pub fn published_bundle_apis(&self) -> Vec<crate::bundle_apis::PublishedBundleApis> {
+    pub fn published_bundle_apis(&self) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
         snapshot_published_bundle_apis(&self.snapshot)
     }
 
@@ -33,7 +33,7 @@ impl TurnBinding {
     #[must_use]
     pub fn published_permission_modes(
         &self,
-    ) -> Vec<crate::permission_mode::PublishedPermissionMode> {
+    ) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
         published_permission_modes(&self.snapshot)
     }
 
@@ -45,7 +45,7 @@ impl TurnBinding {
         &self,
         bundle_id: &str,
         mode: &str,
-    ) -> Option<Arc<crate::hooks::HookChain>> {
+    ) -> Option<Arc<crate::engine::hooks::HookChain>> {
         let source = self
             .snapshot
             .sources
@@ -58,18 +58,18 @@ impl TurnBinding {
             return None;
         }
         let hooks = self.bundle_hook_entries(bundle_id);
-        (!hooks.is_empty()).then(|| Arc::new(crate::hooks::HookChain::new(hooks.to_vec())))
+        (!hooks.is_empty()).then(|| Arc::new(crate::engine::hooks::HookChain::new(hooks.to_vec())))
     }
 
     /// Retain the first dispatcher for an explicitly selected bundle.
     #[must_use]
-    pub fn bundle_hooks(&self, bundle_id: &str) -> Option<crate::hooks::HookEntry> {
+    pub fn bundle_hooks(&self, bundle_id: &str) -> Option<crate::engine::hooks::HookEntry> {
         self.bundle_hook_entries(bundle_id).first().cloned()
     }
 
     /// Borrow the registered hook entries for an explicitly selected bundle.
     #[must_use]
-    pub fn bundle_hook_entries(&self, bundle_id: &str) -> &[crate::hooks::HookEntry] {
+    pub fn bundle_hook_entries(&self, bundle_id: &str) -> &[crate::engine::hooks::HookEntry] {
         if !self
             .snapshot
             .catalog
@@ -105,11 +105,12 @@ impl TurnBinding {
     pub fn sidecar_hook_view(
         &self,
         stable_agent_id: &str,
-        hook: Arc<dyn crate::hooks::NativeHook>,
-    ) -> Result<Option<crate::hooks::HookEntry>, BundleError> {
+        hook: Arc<dyn crate::engine::hooks::NativeHook>,
+    ) -> Result<Option<crate::engine::hooks::HookEntry>, BundleError> {
         let policy = self.agent_resource_policy(stable_agent_id)?;
         Ok((!policy.canonical_hook_ids.is_empty()).then(|| {
-            crate::hooks::HookEntry::scoped(hook, &policy.canonical_hook_ids).with_live_events()
+            crate::engine::hooks::HookEntry::scoped(hook, &policy.canonical_hook_ids)
+                .with_live_events()
         }))
     }
 
@@ -125,7 +126,10 @@ impl TurnBinding {
     /// source dispatchers, so callers can deduplicate them by pointer. No live
     /// registry read occurs.
     #[must_use]
-    pub fn bundle_hooks_for_agent(&self, stable_agent_id: &str) -> Vec<crate::hooks::HookEntry> {
+    pub fn bundle_hooks_for_agent(
+        &self,
+        stable_agent_id: &str,
+    ) -> Vec<crate::engine::hooks::HookEntry> {
         self.bound_hooks_for_agent(stable_agent_id)
             .into_iter()
             .map(|hook| hook.dispatcher)
@@ -180,7 +184,7 @@ impl TurnBinding {
 
     /// User-global hooks retained by this immutable turn binding.
     #[must_use]
-    pub fn global_plugin_hooks(&self) -> Vec<crate::hooks::HookEntry> {
+    pub fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
         self.snapshot
             .sources
             .values()
@@ -208,7 +212,7 @@ impl TurnBinding {
     /// plugins, each in stable ascending
     /// source-id order, excluding bundle `exclude` so an owner is never
     /// dispatched twice.
-    fn plugin_bundle_hooks(&self, exclude: Option<&str>) -> Vec<crate::hooks::HookEntry> {
+    fn plugin_bundle_hooks(&self, exclude: Option<&str>) -> Vec<crate::engine::hooks::HookEntry> {
         let mut sources = self.snapshot.sources.values().collect::<Vec<_>>();
         sources.sort_by_key(|source| match source.id.kind() {
             RuntimeSourceKind::Plugin if !source.project_plugin => 0,

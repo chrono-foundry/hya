@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
 
-use hya_proto::bench::phase::{self, TOKEN_ESTIMATE, Timer};
-use hya_proto::context::{
+use hya_native_v3_wire::domain::bench::phase::{self, TOKEN_ESTIMATE, Timer};
+use hya_native_v3_wire::domain::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
     tool_result_text,
 };
-use hya_proto::context_tokens::{
+use hya_native_v3_wire::domain::context_tokens::{
     CalibratedTokenizer, TokenAccounting, TokenAccountingMode, Tokenizer,
 };
-use hya_proto::{Message, MessageId, Part, PartId, ToolPartState};
+use hya_native_v3_wire::domain::{Message, MessageId, Part, PartId, ToolPartState};
 use hya_provider::CompletionRequest;
 use hya_tool::rewrite::ModelWindow;
 
-use crate::kernel::request::part_id;
+use crate::core::kernel::request::part_id;
 use serde_json::Value;
 
 // Matches the ABI estimator's charge for a replayed image.
@@ -476,7 +476,9 @@ pub(super) fn uncached_tokens(
     window: ModelWindow,
     stale: bool,
 ) -> usize {
-    let _timer = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
+    let _timer = hya_native_v3_wire::domain::bench::phase::Timer::new(
+        hya_native_v3_wire::domain::bench::phase::TOKEN_ESTIMATE,
+    );
     if stale {
         return accounting.estimate_with_reasoning_policy(messages, window.reasoning_replay);
     }
@@ -671,7 +673,7 @@ mod tests {
 
     #[test]
     fn last_message_tool_patch_reuses_prefix_except_for_image_aliases_on_vision_routes() {
-        use hya_proto::{ModelRef, ToolCallId};
+        use hya_native_v3_wire::domain::{ModelRef, ToolCallId};
         use serde_json::json;
 
         fn assistant(id: MessageId, parts: Vec<Part>) -> Message {
@@ -730,7 +732,7 @@ mod tests {
         for (tool_id, aliases_image) in [(ordinary_id, false), (image_id, true)] {
             let mut messages = history.clone();
             messages[1] = assistant(latest, vec![tool(tool_id, json!("edited"))]);
-            let request = crate::kernel::request::request_with_messages(
+            let request = crate::core::kernel::request::request_with_messages(
                 "",
                 vec![],
                 &ModelRef::new("provider/model"),

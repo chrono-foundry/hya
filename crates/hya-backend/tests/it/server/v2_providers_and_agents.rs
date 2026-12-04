@@ -11,8 +11,18 @@ use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use futures::FutureExt as _;
 use hya_api::v2 as pb;
-use hya_engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine, TurnBinding};
-use hya_proto::{
+use hya_backend::engine::{
+    AgentModelConfiguration, AgentSpec, EventBus, SessionEngine, TurnBinding,
+};
+use hya_backend::server::{
+    AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_UNAVAILABLE,
+    AGENT_MODEL_UNKNOWN_AGENT, AgentModelControl, AgentModelControlError, AgentModelControlFuture,
+    AgentModelEffective, AgentModelIdentity, AgentModelSource, AgentModelState, AppState,
+    PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
+    ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
+    ProviderProtocol, ProviderSettings, ProviderUpsert, router,
+};
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
 use hya_provider::{
@@ -21,24 +31,16 @@ use hya_provider::{
     ProviderError, ProviderModel, ProviderRouter, ReasoningEffort,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{
-    AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_UNAVAILABLE,
-    AGENT_MODEL_UNKNOWN_AGENT, AgentModelControl, AgentModelControlError, AgentModelControlFuture,
-    AgentModelEffective, AgentModelIdentity, AgentModelSource, AgentModelState, AppState,
-    PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
-    ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
-    ProviderProtocol, ProviderSettings, ProviderUpsert, router,
-};
 use hya_store::{OwnerRunId, SessionStore};
 use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 
-use crate::harness::{
+use crate::server::harness::{
     assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel, grpc_code, grpc_json,
     id_str, ok_del, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
     state_with_provider,
 };
-use crate::support;
+use crate::server::support;
 
 // ---- Providers & Models API ----
 

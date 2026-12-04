@@ -7,9 +7,11 @@
 //! In a budgeted run the deadline bounds this: past the grace no turn starts,
 //! and in the final window one ignored notice ends the run.
 
+use crate::engine::{AdmittedTurn, AgentSpec, CoreError, SessionEngine};
 use anyhow::Context as _;
-use hya_engine::{AdmittedTurn, AgentSpec, CoreError, SessionEngine};
-use hya_proto::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
+use hya_native_v3_wire::domain::{
+    FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
+};
 use hya_tool::deadline::{RunDeadline, Stage};
 use hya_tool::host_runtime::{HeadlessRunPhase, TurnStart};
 use tokio_util::sync::CancellationToken;
@@ -110,7 +112,7 @@ async fn run_lead(
                     row.role == Role::System
                         && row.parts.iter().any(|part| {
                             matches!(part, PartProjection::Text { text, .. }
-                        if hya_engine::kernel::is_completion_check(text))
+                        if crate::engine::kernel::is_completion_check(text))
                         })
                 })
                 && !cancel.is_cancelled()
@@ -119,7 +121,7 @@ async fn run_lead(
                 engine
                     .inject_system_message(
                         session,
-                        hya_engine::kernel::COMPLETION_CHECK.to_string(),
+                        crate::engine::kernel::COMPLETION_CHECK.to_string(),
                     )
                     .await?;
                 ignored = 0;
@@ -533,7 +535,7 @@ fn called_any_tool(projection: &Projection, since: MessageId) -> bool {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_proto::{
+    use hya_native_v3_wire::domain::{
         MessageProjection, PartId, TodoItem, TodoStatus, ToolCallId, ToolName, ToolPartState,
     };
 
@@ -831,7 +833,7 @@ mod tests {
             "merge-diff-arc-agi-task__KLnZG3a",
             "model-extraction-relu-logits__WoxXbPL",
         ];
-        let corpus = include_str!("../testdata/final_texts.jsonl");
+        let corpus = include_str!("../../testdata/final_texts.jsonl");
         let mut passing = 0;
         let mut unexpected = Vec::new();
         let mut hit = Vec::new();
@@ -863,10 +865,10 @@ mod tests {
     }
 
     fn apply_step(projection: &mut Projection, message: MessageId, step: u32) {
-        projection.apply(&hya_proto::Envelope {
-            seq: hya_proto::EventSeq(0),
+        projection.apply(&hya_native_v3_wire::domain::Envelope {
+            seq: hya_native_v3_wire::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_proto::Event::StepStarted {
+            event: hya_native_v3_wire::domain::Event::StepStarted {
                 session: SessionId::new(),
                 message,
                 step,

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use hya_app::config::schema::published_schema;
+use hya_backend::app::config::schema::published_schema;
 use serde_json::Value;
 
 const KINDS: [&str; 5] = ["config", "models", "profile", "tui", "permissions"];
@@ -358,9 +358,9 @@ fn documented_samples_parse_and_validate() -> anyhow::Result<()> {
             let file = dir.path().join(format!("{kind}.toml"));
             std::fs::write(&file, sample)?;
             match *kind {
-                "config" => hya_app::config::validate_base_config(&file),
-                "models" => hya_app::config::validate_models_file(&file),
-                "tui" => hya_app::config::validate_tui_file(&file),
+                "config" => hya_backend::app::config::validate_base_config(&file),
+                "models" => hya_backend::app::config::validate_models_file(&file),
+                "tui" => hya_backend::app::config::validate_tui_file(&file),
                 _ => Ok(()),
             }
             .map_err(|err| anyhow::anyhow!("{at}: {err:#}"))?;

@@ -4,11 +4,11 @@
 
 use std::collections::BTreeSet;
 
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{
     Bundle, BundleCatalog, BundleError, BundleSource, PreparedCatalog, SourceFile,
     missing_prerequisites,
 };
-use hya_bundle_prepare::prepare_package;
 
 fn prepare(id: &str, body: &str) -> Result<PreparedCatalog, BundleError> {
     let manifest = format!(

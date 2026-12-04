@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub(super) struct Rewrite;
 
 /// Check a `rewrite` call's input: `summary` must be a string.
-pub(in crate::kernel) fn check(input: &Value) -> Result<(), ToolError> {
+pub(in crate::core::kernel) fn check(input: &Value) -> Result<(), ToolError> {
     match input.get("summary") {
         Some(Value::String(_)) => Ok(()),
         _ => Err(ToolError::Input(

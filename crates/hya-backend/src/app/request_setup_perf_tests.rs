@@ -1,53 +1,20 @@
 //! E4 paired round preparation with an active assistant and an actual
 //! workspace-files chat.params hook.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::hint::black_box;
 use std::time::Instant;
 
-use hya_core::kernel::request::{
+use crate::core::kernel::request::{
     AttachmentData, RenderedTranscriptCache, projection_to_messages, request_with_messages,
 };
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, PartId, Projection, Role, SessionId,
     ToolSchema,
 };
 use hya_provider::router::CompletionRequestView;
 use hya_store::TranscriptChange;
 
-struct Counting;
-
-thread_local! {
-    static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-fn count(bytes: usize) {
-    let _ = BYTES.try_with(|counter| {
-        if let Some(previous) = counter.get() {
-            counter.set(Some(previous + bytes));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+use crate::test_alloc::REQUESTED as BYTES;
 
 fn fixture(
     bytes: usize,

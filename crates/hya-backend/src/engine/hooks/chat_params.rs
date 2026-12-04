@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use hya_proto::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_native_v3_wire::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use hya_provider::{CompletionRequest, ReasoningEffort};
 use hya_tool::host_runtime::HostError;
 use serde::Serialize;
@@ -324,10 +324,10 @@ mod tests {
             input_schema: json!({"type": "object"}),
             output_schema: None,
         }];
-        let mut request = hya_core::kernel::request::request_with_messages(
+        let mut request = crate::core::kernel::request::request_with_messages(
             "system",
             tools,
-            &hya_proto::ModelRef::new("test/model"),
+            &hya_native_v3_wire::domain::ModelRef::new("test/model"),
             original.clone(),
             None,
         );

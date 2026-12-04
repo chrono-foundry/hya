@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_proto::{Event, SessionId};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use hya_store::{SessionStore, StoreError, append_event_in_transaction};
 use serde_json::json;
 

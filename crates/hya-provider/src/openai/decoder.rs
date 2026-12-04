@@ -6,12 +6,14 @@ use serde::de::value::{BorrowedStrDeserializer, StrDeserializer};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use hya_proto::{Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName,
+};
 use serde_json::{Value, json};
 
 use crate::{Decoder, ProviderError};
 
-use hya_proto::context::REASONING_CONTENT_TYPE;
+use hya_native_v3_wire::domain::context::REASONING_CONTENT_TYPE;
 
 use crate::wire::{BatchCoalescer, ChunkDecoder, DeltaKind, ToolAsm};
 

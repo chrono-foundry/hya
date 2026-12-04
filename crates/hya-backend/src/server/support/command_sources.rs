@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::support::command_catalog::{CommandInfo, SKILL_COMMAND_PREFIX};
+use crate::server::support::command_catalog::{CommandInfo, SKILL_COMMAND_PREFIX};
 
 #[derive(Default, Deserialize)]
 struct CommandFrontmatter {
@@ -38,7 +38,7 @@ const FIRST_LINE_DESCRIPTION_CHARS: usize = 100;
 
 /// The singular and plural command directories under the Hya config root.
 pub(super) fn user_command_roots() -> Vec<PathBuf> {
-    hya_paths::config_dir()
+    hya_version::paths::config_dir()
         .map(|dir| vec![dir.join("command"), dir.join("commands")])
         .unwrap_or_default()
 }
@@ -234,8 +234,10 @@ mod tests {
     fn repository_commands_skip_symlinks_outside_the_trusted_directory() -> std::io::Result<()> {
         use std::os::unix::fs::symlink;
 
-        let temp =
-            std::env::temp_dir().join(format!("hya-command-links-{}", hya_proto::SessionId::new()));
+        let temp = std::env::temp_dir().join(format!(
+            "hya-command-links-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         let root = temp.join("project");
         let outside = temp.join("outside");
         let commands = root.join(".hya/commands");

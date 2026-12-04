@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{ToolCallId, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{ToolCallId, ToolName, ToolSchema};
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use serde_json::Value;
 

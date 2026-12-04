@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use hya_child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
-use hya_child_io::writer::{self, WriterLane};
-use hya_child_io::{codec, io_tasks};
+use crate::child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
+use crate::child_io::writer::{self, WriterLane};
+use crate::child_io::{codec, io_tasks};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -20,8 +20,8 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::http::{ClassicSseTransport, StreamableHttpTransport};
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
+use crate::mcp::http::{ClassicSseTransport, StreamableHttpTransport};
+use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 /// Default timeout for ordinary MCP method calls (`tools/list`, `tools/call`, …).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -516,7 +516,7 @@ mod tests {
                 let server = tokio::spawn(async move {
                     let mut lines = BufReader::new(peer_read).lines();
                     for _ in 0..concurrency * CALLS {
-                        let request: crate::protocol::JsonRpcRequest =
+                        let request: crate::mcp::protocol::JsonRpcRequest =
                             serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
                                 .unwrap();
                         assert_eq!(request.method, method);
@@ -661,9 +661,9 @@ mod tests {
         let client = McpClient::new(r, w);
         let server = tokio::spawn(async move {
             let mut lines = BufReader::new(sr).lines();
-            let first: crate::protocol::JsonRpcRequest =
+            let first: crate::mcp::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let second: crate::protocol::JsonRpcRequest =
+            let second: crate::mcp::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             let (big, peer) = if first.method == "big" {
                 (first, second)
@@ -686,7 +686,7 @@ mod tests {
             .await
             .unwrap();
 
-            let next: crate::protocol::JsonRpcRequest =
+            let next: crate::mcp::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             codec::write_frame(
                 &mut sw,
@@ -850,7 +850,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn full_reply_queue_fails_pending_calls_without_waiting_for_stdin() {
-        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use crate::child_io::rpc::REQUEST_CAPACITY;
         use tokio::io::AsyncReadExt;
 
         let (writer, peer_read) = duplex(256);
@@ -912,7 +912,7 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_client_admits_controls_and_reclaims_cancelled_requests() {
-        use hya_child_io::rpc::{METHOD_SHUTDOWN, REQUEST_CAPACITY, scope_reverse_rpc};
+        use crate::child_io::rpc::{METHOD_SHUTDOWN, REQUEST_CAPACITY, scope_reverse_rpc};
 
         tokio::time::timeout(Duration::from_secs(5), async {
             let (client_io, server_io) = duplex(4096);
@@ -985,7 +985,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slower_child_has_bounded_backpressure_and_cancellation_reclaims_pending() {
-        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use crate::child_io::rpc::REQUEST_CAPACITY;
 
         let (client_io, peer_io) = duplex(1024);
         let (reader, writer) = tokio::io::split(client_io);

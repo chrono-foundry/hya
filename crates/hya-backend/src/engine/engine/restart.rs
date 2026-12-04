@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use hya_proto::FinishCause;
+use hya_native_v3_wire::domain::FinishCause;
 
 use super::{SessionEngine, TurnDrainReport};
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 impl SessionEngine {
     /// Inject a queued restore once and return the restore prompt the next
@@ -13,8 +13,8 @@ impl SessionEngine {
     /// that died before its assistant turn started. `None`: nothing to restore.
     pub async fn inject_restart_prompt(
         &self,
-        session: hya_proto::SessionId,
-    ) -> Result<Option<hya_proto::MessageId>, CoreError> {
+        session: hya_native_v3_wire::domain::SessionId,
+    ) -> Result<Option<hya_native_v3_wire::domain::MessageId>, CoreError> {
         // Bundles that answer `session.restore` append their lines to the
         // one restore message.
         let suffix: String = match self.session_hook_dispatcher(session) {

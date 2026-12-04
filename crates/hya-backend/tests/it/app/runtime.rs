@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use axum::{body::Body, http::Request};
-use hya_app::{HyaRuntime, OfflineNotice, RuntimeOptions, builtin_agent_catalog};
+use hya_backend::app::{HyaRuntime, OfflineNotice, RuntimeOptions, builtin_agent_catalog};
 use std::path::PathBuf;
 use tower::ServiceExt;
 
@@ -11,7 +11,10 @@ use tower::ServiceExt;
 fn core_catalog_starts_with_the_bare_agent() {
     let catalog = builtin_agent_catalog().expect("core agent catalog");
     assert!(catalog.bundles().bundles().is_empty());
-    assert_eq!(catalog.default_agent_id(), hya_engine::BARE_AGENT_ID);
+    assert_eq!(
+        catalog.default_agent_id(),
+        hya_backend::engine::BARE_AGENT_ID
+    );
 }
 
 #[test]
@@ -32,7 +35,7 @@ fn offline_notice_names_path_offline_mode_and_the_fix() {
 
 #[tokio::test]
 async fn hya_runtime_starts_and_shuts_down_an_offline_server() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let mut runtime = HyaRuntime::start(RuntimeOptions {
         model: None,
         db: String::new(),
@@ -55,7 +58,7 @@ async fn hya_runtime_starts_and_shuts_down_an_offline_server() {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let state = runtime.app_state();
     let store = state.engine.store();
-    let owner = hya_proto::OwnerRunId::new();
+    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     assert!(matches!(
         store.claim_runtime_owner(owner),
         Err(hya_store::StoreError::RuntimeOwnerBusy)
@@ -63,7 +66,7 @@ async fn hya_runtime_starts_and_shuts_down_an_offline_server() {
     runtime.shutdown().await.unwrap();
     assert_eq!(
         state.streams().reason(),
-        Some(hya_server::ShutdownReason::Stop)
+        Some(hya_backend::server::ShutdownReason::Stop)
     );
     store.claim_runtime_owner(owner).unwrap();
     store.release_runtime_owner(owner).unwrap();

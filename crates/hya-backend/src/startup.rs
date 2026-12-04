@@ -1,16 +1,16 @@
 //! Runtime composition for headless CLI commands.
 
+use crate::app::BuiltSessionEngine;
+use crate::engine::{AgentSpec, CreateSession};
 use anyhow::Context as _;
-use hya_app::BuiltSessionEngine;
-use hya_engine::{AgentSpec, CreateSession};
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 
 /// The model and runtime flags a headless command composes its engine with.
 pub(crate) struct RunFlags {
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,
-    pub(crate) runtime: hya_app::RuntimeFlags,
+    pub(crate) runtime: crate::app::RuntimeFlags,
 }
 
 pub(crate) struct StartedEngine {
@@ -27,7 +27,7 @@ pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Resul
             .await;
         return Err(error);
     }
-    let runtime = match hya_app::resolve_runtime(flags.model, flags.runtime).await {
+    let runtime = match crate::app::resolve_runtime(flags.model, flags.runtime).await {
         Ok(runtime) => runtime,
         Err(error) => {
             exit_store
@@ -36,7 +36,7 @@ pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Resul
             return Err(error);
         }
     };
-    hya_app::startup_trace::mark("runtime_resolved", None);
+    crate::app::startup_trace::mark("runtime_resolved", None);
     start_with(store, runtime, flags.yolo, true).await
 }
 
@@ -44,13 +44,13 @@ pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Resul
 /// false loads no `<root>/.hya/plugins` manifests.
 async fn start_with(
     store: SessionStore,
-    runtime: hya_app::RuntimeConfig,
+    runtime: crate::app::RuntimeConfig,
     yolo: bool,
     project_plugins: bool,
 ) -> anyhow::Result<StartedEngine> {
     let exit_store = store.clone();
     let runtime = runtime.with_yolo(yolo);
-    let agent = match hya_app::agent_for_runtime(&runtime, None) {
+    let agent = match crate::app::agent_for_runtime(&runtime, None) {
         Ok(agent) => agent,
         Err(error) => {
             exit_store
@@ -61,7 +61,7 @@ async fn start_with(
     };
     let tool_config = (runtime.permission, runtime.settings);
     let built_res = if runtime.pure {
-        hya_app::build_session_engine_pure(
+        crate::app::build_session_engine_pure(
             store,
             runtime.router,
             &agent,
@@ -71,7 +71,7 @@ async fn start_with(
         )
         .await
     } else if !project_plugins {
-        hya_app::build_session_engine_without_project_plugins(
+        crate::app::build_session_engine_without_project_plugins(
             store,
             runtime.router,
             &agent,
@@ -81,7 +81,7 @@ async fn start_with(
         )
         .await
     } else {
-        hya_app::build_session_engine(
+        crate::app::build_session_engine(
             store,
             runtime.router,
             &agent,
@@ -134,10 +134,12 @@ impl HeadlessRuntime {
         flags: RunFlags,
     ) -> anyhow::Result<Self> {
         let explicit_model = flags.model.is_some();
-        let selection =
-            hya_app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
-        let kinds = std::sync::Arc::new(hya_app::provider_kinds::ProviderKinds::core());
-        let mut runtime = hya_app::offline_runtime(flags.model, false, kinds)
+        let selection = crate::app::builtin_selection_for(
+            flags.runtime.bare,
+            flags.runtime.bundles.as_deref(),
+        )?;
+        let kinds = std::sync::Arc::new(crate::app::provider_kinds::ProviderKinds::core());
+        let mut runtime = crate::app::offline_runtime(flags.model, false, kinds)
             .with_active_permissions()?
             .with_flags(flags.runtime);
         runtime.settings.set_builtin_bundles(selection);
@@ -155,7 +157,7 @@ impl HeadlessRuntime {
             default_agent,
         } = started;
         let responder = match built.take_asks().context("asks receiver missing") {
-            Ok(asks) => RejectResponder(hya_app::permission::spawn_reject_responder(asks)),
+            Ok(asks) => RejectResponder(crate::app::permission::spawn_reject_responder(asks)),
             Err(error) => {
                 shutdown(&mut built).await?;
                 return Err(error);
@@ -191,12 +193,12 @@ impl HeadlessRuntime {
             session
         } else {
             let agent = &mut self.agent;
-            agent.workdir = hya_engine::catalog_scope::canonical_project_path(&agent.workdir)?;
+            agent.workdir = crate::engine::catalog_scope::canonical_project_path(&agent.workdir)?;
             engine.validate_scope_trust(&agent.workdir, &[])?;
             let store = engine.store();
             // Ensure before resolving agent/model so new Projects get their catalog.
             let project =
-                match hya_engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
+                match crate::engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
                     Some(project) => project,
                     None => {
                         store
@@ -211,7 +213,7 @@ impl HeadlessRuntime {
                 .map(Into::into)
                 .collect::<Vec<_>>();
             engine.validate_scope_trust(&agent.workdir, &roots)?;
-            agent.name = hya_app::resolve_headless_agent_name(
+            agent.name = crate::app::resolve_headless_agent_name(
                 &engine,
                 &agent.workdir,
                 None,
@@ -233,7 +235,7 @@ impl HeadlessRuntime {
                     model,
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: Some(project.id),
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 })
                 .await
                 .context("create session")?
@@ -337,12 +339,12 @@ async fn shutdown(built: &mut BuiltSessionEngine) -> anyhow::Result<()> {
     built.shutdown().await.context("shutdown headless runtime")
 }
 
-pub(crate) fn apply_trust_override(cli: &crate::Cli) -> hya_app::config::ProjectTrustStatus {
+pub(crate) fn apply_trust_override(cli: &crate::Cli) -> crate::app::config::ProjectTrustStatus {
     let trust = cli
         .trust
         .as_deref()
-        .and_then(hya_app::config::ProjectTrust::parse);
-    hya_app::config::set_cli_trust_override(trust);
+        .and_then(crate::app::config::ProjectTrust::parse);
+    crate::app::config::set_cli_trust_override(trust);
     trust
 }
 
@@ -354,7 +356,7 @@ pub(crate) fn preflight_project_trust(cli: &crate::Cli) -> anyhow::Result<()> {
 mod tests {
     #[tokio::test]
     async fn headless_command_errors_still_stop_the_responder_and_runtime() -> anyhow::Result<()> {
-        hya_bundle_tooling::install_source_preparer();
+        crate::bundle_tooling::install_source_preparer();
         if std::env::var_os("HYA_TEST_SHUTDOWN_CHILD").is_none() {
             let root =
                 std::env::temp_dir().join(format!("hya-headless-shutdown-{}", std::process::id()));
@@ -386,7 +388,7 @@ mod tests {
             super::RunFlags {
                 model: Some("hya/offline".into()),
                 yolo: false,
-                runtime: hya_app::RuntimeFlags {
+                runtime: crate::app::RuntimeFlags {
                     pure: true,
                     ..Default::default()
                 },

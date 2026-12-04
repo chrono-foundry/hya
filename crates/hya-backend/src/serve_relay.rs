@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 use anyhow::Context as _;
-use hya_server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 use serde_json::{Value, json};
 
 use crate::cli_args::{RelayCommand, RelayFlags};
@@ -193,7 +193,7 @@ pub(crate) fn status_lines(status: &Value) -> Vec<String> {
     let text = |key: &str| {
         status[key]
             .as_str()
-            .map(|value| hya_server::display_text(value).replace('\n', " "))
+            .map(|value| crate::server::display_text(value).replace('\n', " "))
             .filter(|value| !value.is_empty())
     };
     let mut lines = vec![format!("relay {state}")];
@@ -338,7 +338,7 @@ pub(crate) async fn run(action: RelayCommand, db: &str) -> anyhow::Result<()> {
     if let Err(error) = outcome {
         eprintln!(
             "hya relay: {}",
-            hya_server::display_text(&format!("{error:#}"))
+            crate::server::display_text(&format!("{error:#}"))
         );
         std::process::exit(EXIT_RELAY_FAILED);
     }

@@ -102,7 +102,7 @@ impl Client {
 type Frames = Pin<Box<dyn Stream<Item = pb::StreamFrame> + Send>>;
 
 async fn connect(
-    app: crate::AppState,
+    app: crate::server::AppState,
     session: &str,
     grpc: bool,
 ) -> (
@@ -114,7 +114,7 @@ async fn connect(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stop = CancellationToken::new();
-    let server = crate::build(app);
+    let server = crate::server::build(app);
     let task = {
         let shutdown = stop.clone().cancelled_owned();
         tokio::spawn(async move { server.serve(listener, shutdown).await })
@@ -720,7 +720,7 @@ async fn malformed_group_requests_match_http_and_grpc() {
     let (app, engine, agent, session) =
         fixture(vec!["park sample 0".into()], PermissionModel::Default, None).await;
     let session_text = session.to_string();
-    let http = crate::router(app.clone());
+    let http = crate::server::router(app.clone());
     let (Client::Grpc(mut grpc), mut stream, stop, task) = connect(app, &session_text, true).await
     else {
         unreachable!();

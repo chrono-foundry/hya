@@ -2,7 +2,7 @@ use super::*;
 use hya_tool::{ToolViewFlags, ToolViewInject};
 
 impl TurnBinding {
-    pub(in crate::runtime_registry::compile) fn collect_resource_candidates(
+    pub(in crate::engine::runtime_registry::compile) fn collect_resource_candidates(
         &self,
         policy: &AgentResourcePolicy,
     ) -> Result<CandidatePartitions, BundleError> {
@@ -85,7 +85,7 @@ impl TurnBinding {
 }
 
 #[derive(Clone)]
-pub(in crate::runtime_registry::compile) enum ResourceCandidate {
+pub(in crate::engine::runtime_registry::compile) enum ResourceCandidate {
     BundleLocal {
         short_name: String,
         qualified_name: String,
@@ -119,7 +119,7 @@ pub(in crate::runtime_registry::compile) enum ResourceCandidate {
 }
 
 impl ResourceCandidate {
-    pub(in crate::runtime_registry::compile) fn short_name(&self) -> &str {
+    pub(in crate::engine::runtime_registry::compile) fn short_name(&self) -> &str {
         match self {
             Self::BundleLocal { short_name, .. }
             | Self::BundleLocalSkill { short_name, .. }
@@ -129,7 +129,7 @@ impl ResourceCandidate {
         }
     }
 
-    pub(in crate::runtime_registry::compile) fn qualified_name(&self) -> &str {
+    pub(in crate::engine::runtime_registry::compile) fn qualified_name(&self) -> &str {
         match self {
             Self::BundleLocal { qualified_name, .. }
             | Self::BundleLocalSkill { qualified_name, .. }
@@ -139,7 +139,7 @@ impl ResourceCandidate {
         }
     }
 
-    pub(in crate::runtime_registry::compile) fn is_bundle_local(&self) -> bool {
+    pub(in crate::engine::runtime_registry::compile) fn is_bundle_local(&self) -> bool {
         matches!(
             self,
             Self::BundleLocal { .. } | Self::BundleLocalSkill { .. }
@@ -154,7 +154,7 @@ impl ResourceCandidate {
         }
     }
 
-    pub(in crate::runtime_registry::compile) fn aliases(&self) -> &[String] {
+    pub(in crate::engine::runtime_registry::compile) fn aliases(&self) -> &[String] {
         match self {
             Self::BundleLocal { aliases, .. }
             | Self::BundleLocalSkill { aliases, .. }
@@ -165,27 +165,27 @@ impl ResourceCandidate {
     }
 }
 
-pub(in crate::runtime_registry::compile) struct CandidatePartitions {
-    pub(in crate::runtime_registry::compile) tool: BTreeMap<String, ResourceCandidate>,
-    pub(in crate::runtime_registry::compile) skill: BTreeMap<String, ResourceCandidate>,
-    pub(in crate::runtime_registry::compile) mcp: BTreeMap<String, ResourceCandidate>,
+pub(in crate::engine::runtime_registry::compile) struct CandidatePartitions {
+    pub(in crate::engine::runtime_registry::compile) tool: BTreeMap<String, ResourceCandidate>,
+    pub(in crate::engine::runtime_registry::compile) skill: BTreeMap<String, ResourceCandidate>,
+    pub(in crate::engine::runtime_registry::compile) mcp: BTreeMap<String, ResourceCandidate>,
     /// Tool ids the host's known bundles declare.
     known_bundle_tools: Arc<BTreeSet<String>>,
     /// The bound catalog, whose bundles are known too.
     catalog: Arc<BundleCatalog>,
 }
 
-pub(in crate::runtime_registry::compile) struct SelectedIds {
-    pub(in crate::runtime_registry::compile) tool: BTreeSet<String>,
-    pub(in crate::runtime_registry::compile) skill: BTreeSet<String>,
-    pub(in crate::runtime_registry::compile) mcp: BTreeSet<String>,
+pub(in crate::engine::runtime_registry::compile) struct SelectedIds {
+    pub(in crate::engine::runtime_registry::compile) tool: BTreeSet<String>,
+    pub(in crate::engine::runtime_registry::compile) skill: BTreeSet<String>,
+    pub(in crate::engine::runtime_registry::compile) mcp: BTreeSet<String>,
 }
 
-pub(in crate::runtime_registry::compile) fn harness_id(kind: &str, short: &str) -> String {
+pub(in crate::engine::runtime_registry::compile) fn harness_id(kind: &str, short: &str) -> String {
     format!("harness:{kind}/{short}")
 }
 
-pub(in crate::runtime_registry::compile) fn namespace_qualified(
+pub(in crate::engine::runtime_registry::compile) fn namespace_qualified(
     namespace: &str,
     kind: &str,
     local_id: &str,
@@ -514,7 +514,7 @@ fn collect_harness_mcp_candidates(
     }
 }
 
-pub(in crate::runtime_registry::compile) fn select_candidates_globally(
+pub(in crate::engine::runtime_registry::compile) fn select_candidates_globally(
     policy: &AgentResourcePolicy,
     partitions: &CandidatePartitions,
 ) -> Result<SelectedIds, BundleError> {
@@ -688,12 +688,12 @@ fn injected_tool_ids(
         .collect()
 }
 
-pub(in crate::runtime_registry::compile) struct ResolvedReference {
-    pub(in crate::runtime_registry::compile) kind: &'static str,
-    pub(in crate::runtime_registry::compile) canonical: String,
+pub(in crate::engine::runtime_registry::compile) struct ResolvedReference {
+    pub(in crate::engine::runtime_registry::compile) kind: &'static str,
+    pub(in crate::engine::runtime_registry::compile) canonical: String,
 }
 
-pub(in crate::runtime_registry::compile) fn resolve_global_reference(
+pub(in crate::engine::runtime_registry::compile) fn resolve_global_reference(
     policy: &AgentResourcePolicy,
     reference: &str,
     partitions: &CandidatePartitions,
@@ -797,7 +797,7 @@ pub(in crate::runtime_registry::compile) fn resolve_global_reference(
 /// Extract the resource kind from a qualified harness or bundle reference.
 /// Bundle IDs may themselves contain kind-like path segments, so parse
 /// structurally from the rightmost `/{kind}/{local}` pair.
-pub(in crate::runtime_registry::compile) fn kind_from_qualified_reference(
+pub(in crate::engine::runtime_registry::compile) fn kind_from_qualified_reference(
     reference: &str,
 ) -> Option<&'static str> {
     if let Some(rest) = reference.strip_prefix("harness:") {

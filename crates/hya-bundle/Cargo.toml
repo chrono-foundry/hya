@@ -11,7 +11,9 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
-hya-proto = { workspace = true }
+base64 = { workspace = true }
+hya-native-v3-wire = { workspace = true }
+hya-version = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
@@ -20,7 +22,5 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-hya-bundle-prepare = { workspace = true }
-hya-version = { workspace = true }
 # The tests encode archives the way the bundle tooling writer does.
 sevenz-rust2 = { workspace = true, features = ["compress"] }

@@ -6,15 +6,15 @@
 mod ensure;
 mod models_catalog;
 
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hya_provider::OAuthLoginRequest;
 
-use crate::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
-use crate::config;
+use crate::app::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
+use crate::app::config;
 
 pub use ensure::{
     OAuthStatus, ensure_access_token, ensure_access_token_in, force_refresh_access_token,
@@ -147,9 +147,9 @@ pub async fn login(
     let auth_path = options
         .auth_dir
         .as_deref()
-        .map(crate::auth::auth_file_in)
-        .or_else(crate::auth::auth_file_path)
-        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
+        .map(crate::app::auth::auth_file_in)
+        .or_else(crate::app::auth::auth_file_path)
+        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
     let store = JsonFileCredentialStore::new(auth_path.clone());
     // An issued client id belongs to one user and workspace, so only a named
     // account reuses it; any other login is a new registration.
@@ -174,7 +174,7 @@ pub async fn login(
                 oauth.client_id.clone(),
                 oauth.id_token.as_deref().and_then(id_token_email),
                 oauth.id_token.clone().map(hya_provider::SecretString::new),
-                crate::auth::account_identity(oauth),
+                crate::app::auth::account_identity(oauth),
             ),
             AuthCredential::SignedOut(saved) if saved.oauth_type == flow.oauth_type() => (
                 Some(saved.client_id.clone()),
@@ -220,7 +220,7 @@ pub async fn login(
             // Signing in again must return the selected account's identity;
             // only an account saved without one cannot be checked.
             if let Some(was) = identity {
-                let now = crate::auth::account_identity(&credential);
+                let now = crate::app::auth::account_identity(&credential);
                 if now.as_ref() != Some(&was) {
                     let now = now.unwrap_or_else(|| "an unidentified account".to_owned());
                     return Err(OAuthError::Protocol(format!(
@@ -311,7 +311,7 @@ pub async fn login(
 
 /// Attempt remote revocation, then finish local sign-out and return any warning.
 pub async fn logout(
-    account: crate::auth::AccountLogout<'_>,
+    account: crate::app::auth::AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,
 ) -> std::io::Result<Option<&'static str>> {
@@ -319,7 +319,7 @@ pub async fn logout(
 }
 
 pub(crate) async fn logout_with_http(
-    account: crate::auth::AccountLogout<'_>,
+    account: crate::app::auth::AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,
     http: impl FnOnce() -> Result<Arc<dyn hya_provider::OAuthHttpClient>, OAuthError>,
@@ -347,7 +347,8 @@ pub(crate) async fn logout_with_http(
 }
 
 fn validate_provider_id(provider: &str) -> Result<(), OAuthError> {
-    crate::auth::validate_provider_id(provider).map_err(|e| OAuthError::Protocol(e.to_string()))
+    crate::app::auth::validate_provider_id(provider)
+        .map_err(|e| OAuthError::Protocol(e.to_string()))
 }
 
 /// Parse stored RFC3339 expiry.
@@ -402,8 +403,8 @@ mod tests {
         }
         fn decoder(
             &self,
-            s: hya_proto::SessionId,
-            m: hya_proto::MessageId,
+            s: hya_native_v3_wire::domain::SessionId,
+            m: hya_native_v3_wire::domain::MessageId,
             r: Option<hya_provider::ReasoningEffort>,
         ) -> Box<dyn hya_provider::Decoder> {
             hya_provider::OpenAiChatProtocol.decoder(s, m, r)
@@ -537,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn oauth_login_reuses_the_client_id_of_the_named_account_only() {
         let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
         for (oauth_type, account_id) in [("acme-sso", "alice"), ("other-sso", "bob")] {
             store
                 .save(
@@ -596,7 +597,7 @@ mod tests {
     async fn saved_login_supplies_hints_according_to_sign_in_state_and_checks_identity() {
         const TOKEN: &str = "e30.eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuaW52YWxpZCJ9.sig";
         let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
         let mut alice = acme_credential("alice", Some("client-alice".into()));
         alice.id_token = Some(TOKEN.into());
         store.save("acme", &AuthCredential::OAuth(alice)).unwrap();
@@ -668,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn named_account_login_rejects_a_different_identity_and_keeps_the_account() {
         let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
         let alice = AuthCredential::OAuth(acme_credential("alice", Some("client-alice".into())));
         store.save("acme", &alice).unwrap();
         let err = login(

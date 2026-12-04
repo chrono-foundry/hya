@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     ActorClaim, Envelope, Event, EventSeq, FinishCause, OwnerRunId, ProjectChanges, ProjectId,
     Projection, SESSION_FENCE_CLAIMS, SessionId,
 };
@@ -700,8 +700,8 @@ mod tests {
     };
     use super::*;
     use crate::{AgentDef, SkillCatalogEntry};
-    use hya_proto::bundle::{Bundle, PreparedAgent};
-    use hya_proto::{AgentName, EventSeq, ModelRef};
+    use hya_native_v3_wire::domain::bundle::{Bundle, PreparedAgent};
+    use hya_native_v3_wire::domain::{AgentName, EventSeq, ModelRef};
     use serde_json::json;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -963,7 +963,7 @@ mod tests {
         async fn compact_window(
             &self,
             _: &ModelRef,
-            _: &[hya_proto::Message],
+            _: &[hya_native_v3_wire::domain::Message],
         ) -> Result<Option<String>, HostError> {
             Ok(None)
         }
@@ -1305,7 +1305,7 @@ mod tests {
             scoped
                 .bundle_storage()
                 .acquire_claim(BundleClaimRequest {
-                    bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+                    bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                     resource_key: session.to_string(),
                     owner_id: "o".into(),
                     ttl_millis: 1000,
@@ -1317,7 +1317,7 @@ mod tests {
         let fence_lease = scoped
             .bundle_storage()
             .acquire_claim(BundleClaimRequest {
-                bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+                bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 resource_key: session.to_string(),
                 owner_id: "o".into(),
                 ttl_millis: 1000,
@@ -1380,7 +1380,7 @@ mod tests {
                 .session_store()
                 .append_batch(AppendBatch {
                     release: vec![BundleClaimLease {
-                        bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+                        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                         resource_key: session.to_string(),
                         owner_id: "o".into(),
                         epoch: 1,
@@ -1399,7 +1399,7 @@ mod tests {
             .extension_registry()
             .invoke_bundle_api(BundleApiInvocation {
                 bundle: "acme/beta".into(),
-                method: hya_proto::bundle::ApiMethod::Post,
+                method: hya_native_v3_wire::domain::bundle::ApiMethod::Post,
                 session: Some(session),
                 path: "/prepare".into(),
                 query: Default::default(),
@@ -1512,7 +1512,7 @@ mod tests {
         let alpha_claim = ActorClaim {
             actor_id: session,
             owner_run_id: OwnerRunId::new(),
-            epoch: hya_proto::ActorEpoch::from_storage(active_alpha.epoch),
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(active_alpha.epoch),
         };
         assert!(matches!(
             scoped_beta

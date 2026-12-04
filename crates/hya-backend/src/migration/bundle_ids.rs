@@ -131,7 +131,7 @@ pub fn remap_bundle_id_list(ids: &[String]) -> (Vec<String>, bool, Vec<String>) 
 }
 
 /// Encode a bundle identity into its canonical percent-encoded leaf directory name,
-/// matching `hya_app::bundle_config::bundle_config_location`.
+/// matching `crate::app::bundle_config::bundle_config_location`.
 #[must_use]
 pub fn encode_bundle_leaf(bundle_id: &str) -> String {
     let special_dot = matches!(bundle_id, "." | "..");

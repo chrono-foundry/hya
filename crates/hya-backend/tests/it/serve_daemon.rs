@@ -281,7 +281,7 @@ fn strict_open_rejects_unopenable_database_across_serve_and_short_commands() -> 
     );
     assert!(det_err.contains("open store") || log.contains("open store"));
 
-    let sid = hya_proto::SessionId::new().to_string();
+    let sid = hya_native_v3_wire::domain::SessionId::new().to_string();
     {
         let args = ["session", "archive", &sid];
         let out = run_bounded(

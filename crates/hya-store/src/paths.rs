@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-pub use hya_paths::*;
+pub use hya_version::paths::*;
 
 /// Hya's cache directory, which holds the model cache and session scratch data.
 #[must_use]
 pub fn user_cache_dir() -> Option<PathBuf> {
-    hya_paths::cache_dir()
+    hya_version::paths::cache_dir()
 }

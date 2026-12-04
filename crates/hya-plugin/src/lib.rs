@@ -8,6 +8,7 @@
 //! The host spawns each configured binary, runs `initialize`, then dispatches
 //! tools and hooks over newline-delimited JSON on the child's stdio.
 
+pub mod child_io;
 pub mod client;
 /// Newline-delimited frame reader/writer over async stdio.
 pub mod codec;
@@ -20,6 +21,7 @@ pub mod host;
 /// `plugin.toml` parse and hook resolution for directory-scanned plugins.
 pub mod manifest;
 /// Handshake, hook, and tool wire types plus method/protocol constants.
+pub mod mcp;
 pub mod messages;
 mod native_capability;
 /// `permission.ask` bridge onto `hya_tool::PermissionInterceptor`.

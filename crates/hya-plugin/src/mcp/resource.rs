@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::client::{McpClient, McpError};
+use crate::mcp::client::{McpClient, McpError};
 
 pub(crate) type ResourceMap = BTreeMap<String, Value>;
 

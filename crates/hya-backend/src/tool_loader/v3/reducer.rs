@@ -2,13 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use hya_native_v3_wire::domain::{Envelope, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::reducer,
     ffi::MEDIA_JSON,
     rpc::{Method, Packet, WireMessage},
     wire::{bundle as b, handshake::registration::Descriptor},
 };
-use hya_proto::{Envelope, SessionId};
 use hya_store::{ReducerBatch, ReducerState, StateHandle, StatefulReducer, StoreError};
 use serde_json::value::RawValue;
 

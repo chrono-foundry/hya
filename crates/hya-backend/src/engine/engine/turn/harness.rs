@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
@@ -27,17 +27,19 @@ use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
 use super::tool_gate::{ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
-use crate::TurnBinding;
-use crate::error::CoreError;
-use crate::hooks::chat_params::ChatParamsEdits;
-use crate::hooks::{
+use crate::engine::TurnBinding;
+use crate::engine::error::CoreError;
+use crate::engine::hooks::chat_params::ChatParamsEdits;
+use crate::engine::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
     activation_hook_for, replace_activation_hooks,
 };
-use crate::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
-use crate::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
-use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
-use crate::runtime_registry::CompiledResourceView;
+use crate::engine::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
+use crate::engine::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
+use crate::engine::prompt::{
+    PromptEnv, discover_context_files, render_environment_and_context, today,
+};
+use crate::engine::runtime_registry::CompiledResourceView;
 
 impl SessionEngine {
     /// Admit a step, redeeming the reservation a client turn took before
@@ -477,14 +479,14 @@ impl RoundPrompt {
         initial_context: Option<String>,
         system: String,
         tools: Vec<ToolSchema>,
-        accounting: &hya_proto::context_tokens::TokenAccounting,
+        accounting: &hya_native_v3_wire::domain::context_tokens::TokenAccounting,
     ) -> Result<Self, CoreError> {
         let digests = prompt_digests(&system, &tools)?;
         let overhead_tokens = accounting.estimate_request(
             &[],
             Some(&system),
             &tools,
-            hya_proto::context::ReasoningReplayPolicy::None,
+            hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
         );
         Ok(Self {
             generation,
@@ -671,7 +673,11 @@ impl EngineHarness<'_> {
 
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
-    fn begin_step(&mut self, step: u32, mixed_order: Option<Vec<hya_proto::ToolCallId>>) {
+    fn begin_step(
+        &mut self,
+        step: u32,
+        mixed_order: Option<Vec<hya_native_v3_wire::domain::ToolCallId>>,
+    ) {
         self.tool_gate().begin_step(step, mixed_order);
     }
 
@@ -946,7 +952,7 @@ impl Harness for EngineHarness<'_> {
                     &[],
                     Some(&self.prompt.system),
                     &request.tools,
-                    hya_proto::context::ReasoningReplayPolicy::None,
+                    hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
                 );
             }
         } else {
@@ -1215,7 +1221,10 @@ impl Harness for EngineHarness<'_> {
     fn served_route(
         &self,
         model: &ModelRef,
-    ) -> Option<(hya_proto::context::ReasoningReplayPolicy, bool)> {
+    ) -> Option<(
+        hya_native_v3_wire::domain::context::ReasoningReplayPolicy,
+        bool,
+    )> {
         self.routes
             .resolved
             .get(model)?

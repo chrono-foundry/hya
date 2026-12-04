@@ -8,7 +8,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
-use crate::support::pty_runtime::{kill_pid, replay_from, spawn_output_reader, spawn_waiter};
+use crate::server::support::pty_runtime::{
+    kill_pid, replay_from, spawn_output_reader, spawn_waiter,
+};
 
 const CONNECT_TICKET_TTL: Duration = Duration::from_secs(60);
 

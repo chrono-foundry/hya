@@ -226,7 +226,7 @@ pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) use hya_engine::catalog_scope::canonical_project_path as canonical_path;
+pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical_path;
 
 fn project_key(path: &Path) -> anyhow::Result<String> {
     canonical_path(path)?
@@ -715,7 +715,7 @@ fn edit(
     edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<bool>,
 ) -> anyhow::Result<(PathBuf, bool)> {
     let path = path_for_config(config_path)?;
-    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let _lock = crate::app::agent_model_config::lock_for(&path)?;
     let (_, raw) = read(&path)?;
     validate(&parse(&raw)?)?;
     let mut document: DocumentMut = raw
@@ -725,7 +725,7 @@ fn edit(
     if changed {
         let rendered = document.to_string();
         validate(&parse(&rendered)?)?;
-        crate::agent_model_config::atomic_replace(&path, &rendered, None)?;
+        crate::app::agent_model_config::atomic_replace(&path, &rendered, None)?;
     }
     Ok((path, changed))
 }
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn schema_one_permission_snapshots_match_legacy_decisions() -> anyhow::Result<()> {
-        use hya_proto::SessionId;
+        use hya_native_v3_wire::domain::SessionId;
         use hya_tool::{Invocation, Mode, PermissionPlane, PermissionRules};
 
         let root = tempfile::tempdir()?;
@@ -1152,7 +1152,7 @@ trust = '{trust}'
 
     #[test]
     fn locked_edits_keep_comments_and_use_canonical_project_keys() -> anyhow::Result<()> {
-        let _env = crate::test_env::StableEnvGuard::new();
+        let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
         let project = dir.path().join("project");
@@ -1249,7 +1249,7 @@ trust = '{trust}'
 
     #[test]
     fn inherited_permissions_file_resolves_relative_to_declaring_profile() -> anyhow::Result<()> {
-        let _env = crate::test_env::StableEnvGuard::new();
+        let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
         let profiles = dir.path().join("profiles");

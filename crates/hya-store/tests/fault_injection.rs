@@ -26,7 +26,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_arguments)]
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, FinishReason, MessageId, ModelRef, PartId, Projection,
     Role, SessionId, SessionKind,
 };

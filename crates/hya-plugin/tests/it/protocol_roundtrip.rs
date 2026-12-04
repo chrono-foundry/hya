@@ -3,6 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(deprecated, reason = "exercise legacy adapter contributions")]
 
+use hya_native_v3_wire::domain::{
+    Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId,
+};
 use hya_plugin::PluginError;
 use hya_plugin::messages::{
     EventNotificationParams, HookName, HookRegistration, InitializeResult, PluginContributionSet,
@@ -10,7 +13,6 @@ use hya_plugin::messages::{
     WorkspaceAdapterInfo,
 };
 use hya_plugin::protocol::{Frame, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
-use hya_proto::{Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use serde_json::json;
 
 fn reparse<T>(value: &T) -> T

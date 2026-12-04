@@ -10,7 +10,7 @@ mod event_script;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_proto::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
+use hya_native_v3_wire::domain::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
 use hya_store::SessionStore;
 
 struct TempDb(String);
@@ -331,7 +331,7 @@ async fn real_database_cached_reads_equal_full_replay() {
 
 #[tokio::test]
 async fn legacy_envelopes_decode_and_replay_from_sqlite() {
-    use hya_proto::{Envelope, MessageId};
+    use hya_native_v3_wire::domain::{Envelope, MessageId};
     use serde_json::json;
 
     let db = TempDb::new();
@@ -442,7 +442,7 @@ async fn shared_snapshots_are_isolated_while_unique_cache_advances_in_place() {
 #[tokio::test]
 async fn pluggable_projection_reducer_folds_known_bundles_and_invalidates_snapshot_on_registry_change()
  {
-    use hya_proto::{ProjectionReducer, ProjectionReducerRegistry};
+    use hya_native_v3_wire::domain::{ProjectionReducer, ProjectionReducerRegistry};
     use std::sync::Arc;
 
     struct CounterReducer;
@@ -495,9 +495,9 @@ async fn pluggable_projection_reducer_folds_known_bundles_and_invalidates_snapsh
                 session,
                 parent: None,
                 project: None,
-                kind: hya_proto::SessionKind::Project,
-                agent: hya_proto::AgentName::new("test"),
-                model: hya_proto::ModelRef::new("test/model"),
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                agent: hya_native_v3_wire::domain::AgentName::new("test"),
+                model: hya_native_v3_wire::domain::ModelRef::new("test/model"),
                 workdir: "/tmp".into(),
             },
         )

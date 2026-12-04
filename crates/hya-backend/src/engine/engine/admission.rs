@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
-use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId};
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId,
+};
 use hya_tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
-use crate::error::CoreError;
-use crate::hooks::{
+use crate::engine::error::CoreError;
+use crate::engine::hooks::{
     NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeMessageUserBeforeInput,
     activation_hook_for,
 };
-use crate::{HookChain, TurnBinding};
+use crate::engine::{HookChain, TurnBinding};
 
 fn map_admission_error(error: HostError) -> CoreError {
     match error {
@@ -82,7 +84,7 @@ impl SessionEngine {
             .as_ref()
             .map_or(
                 binding.agent_catalog().default_agent_id(),
-                hya_proto::AgentName::as_str,
+                hya_native_v3_wire::domain::AgentName::as_str,
             )
             .to_string();
         Ok((binding, stable_id))
@@ -99,7 +101,7 @@ impl SessionEngine {
         if hooks.is_empty() {
             return text;
         }
-        crate::HookChain::new(hooks)
+        crate::engine::HookChain::new(hooks)
             .message_user_before(NativeMessageUserBeforeInput { session, text })
             .await
     }
@@ -120,7 +122,7 @@ impl SessionEngine {
         if hooks.is_empty() {
             return NativeCommandBeforeOutcome::Continue { text };
         }
-        crate::HookChain::new(hooks)
+        crate::engine::HookChain::new(hooks)
             .command_execute_before(NativeCommandBeforeInput { text, ..input })
             .await
     }
@@ -301,7 +303,7 @@ impl SessionEngine {
             .as_ref()
             .map_or(
                 binding.agent_catalog().default_agent_id(),
-                hya_proto::AgentName::as_str,
+                hya_native_v3_wire::domain::AgentName::as_str,
             )
             .to_string();
         Ok(self
@@ -326,7 +328,7 @@ impl SessionEngine {
             .await
     }
 
-    /// Admit a user prompt with image attachments (see [`crate::attachments`])
+    /// Admit a user prompt with image attachments (see [`crate::engine::attachments`])
     /// under the caller-supplied `message` id.
     ///
     /// The images are stored in the session's blob table and the user
@@ -338,20 +340,20 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`CoreError::Invalid`] when the attachments fail
-    /// [`crate::attachments::validate_prompt_attachments`] (callers validate
+    /// [`crate::engine::attachments::validate_prompt_attachments`] (callers validate
     /// first to map the error); store failures.
     pub async fn admit_user_prompt_with_attachments(
         &self,
         session: SessionId,
         message: MessageId,
         text: String,
-        mut attachments: Vec<crate::attachments::PromptAttachment>,
+        mut attachments: Vec<crate::engine::attachments::PromptAttachment>,
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         if attachments.is_empty() {
             return self.admit_user_prompt_with_id(session, message, text).await;
         }
-        crate::attachments::validate_prompt_attachments(&mut attachments)
+        crate::engine::attachments::validate_prompt_attachments(&mut attachments)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         let (binding, stable_id) = self.admission_binding(session).await?;
         let text = self
@@ -361,8 +363,8 @@ impl SessionEngine {
         let mut blobs = Vec::with_capacity(attachments.len());
         let mut files = Vec::with_capacity(attachments.len());
         for attachment in attachments {
-            let hash = crate::attachments::blob_hash(&attachment.data);
-            files.push(crate::attachments::file_entry(
+            let hash = crate::engine::attachments::blob_hash(&attachment.data);
+            files.push(crate::engine::attachments::file_entry(
                 PartId::new(),
                 &attachment,
                 &hash,
@@ -558,12 +560,12 @@ mod tests {
 
     use std::sync::Arc;
 
-    use hya_proto::{AgentName, ModelRef};
+    use hya_native_v3_wire::domain::{AgentName, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
 
     use super::*;
-    use crate::{CreateSession, EventBus};
+    use crate::engine::{CreateSession, EventBus};
     use hya_tool::host_runtime::{NativeHook, NativeTurnAdmitOutcome};
 
     struct TestAdmissionHook {
@@ -606,7 +608,7 @@ mod tests {
         let engine = SessionEngine::new(
             store,
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(crate::test_support::stand_in_registry()),
+            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );
@@ -618,7 +620,7 @@ mod tests {
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -681,7 +683,7 @@ mod tests {
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(crate::test_support::stand_in_registry()),
+            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );
@@ -692,7 +694,7 @@ mod tests {
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();

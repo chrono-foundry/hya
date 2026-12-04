@@ -17,12 +17,12 @@ use axum::routing::{get, post};
 
 use super::Json;
 
-use crate::ServerState;
-use crate::runs::{CompletionResult, RunGuard, TurnCompletion};
+use crate::engine::attachments::PromptAttachment;
+use crate::server::ServerState;
+use crate::server::runs::{CompletionResult, RunGuard, TurnCompletion};
 use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
-use hya_engine::attachments::PromptAttachment;
-use hya_proto::{FinishReason, MessageId, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_tool::host_runtime::TurnStart;
 
 use super::V2Error;
@@ -32,7 +32,7 @@ use super::session::parse_session;
 /// fallible a turn needs runs before anything is admitted, so a failure
 /// admits nothing and a stop never waits on it.
 struct PreparedTurn {
-    agent: hya_engine::AgentSpec,
+    agent: crate::engine::AgentSpec,
     guidance: Option<Arc<str>>,
     external_dirs: Vec<PathBuf>,
     explicit_model: Option<ModelRef>,
@@ -44,7 +44,8 @@ async fn prepare_turn(
     explicit_model: Option<ModelRef>,
 ) -> Result<PreparedTurn, V2Error> {
     let agent =
-        crate::support::session_turn::session_agent(st, session, explicit_model.as_ref()).await?;
+        crate::server::support::session_turn::session_agent(st, session, explicit_model.as_ref())
+            .await?;
     Ok(PreparedTurn {
         agent,
         guidance: None,
@@ -220,8 +221,8 @@ async fn complete_prompt_turn(
     prompt: MessageId,
     run: RunGuard,
     completion: TurnCompletion,
-    outcomes: hya_engine::TurnOutcomeWatch,
-    result: Result<FinishReason, hya_engine::CoreError>,
+    outcomes: crate::engine::TurnOutcomeWatch,
+    result: Result<FinishReason, crate::engine::CoreError>,
 ) {
     drop(run);
     let settle = async {
@@ -237,7 +238,7 @@ async fn complete_prompt_turn(
             }
         }
     };
-    let outcome: Result<_, hya_engine::CoreError> = tokio::select! {
+    let outcome: Result<_, crate::engine::CoreError> = tokio::select! {
         biased;
         () = completion.deleted() => return,
         result = settle => result,
@@ -256,7 +257,7 @@ async fn complete_prompt_turn(
     completion.publish(info);
 }
 
-impl crate::AppState {
+impl crate::server::AppState {
     /// Restore interrupted roots through the ordinary server turn context and
     /// run registry. A failed session is logged and does not block startup.
     pub async fn resume_interrupted_turns(&self) -> Vec<SessionId> {
@@ -298,7 +299,7 @@ pub(crate) fn router() -> Router<ServerState> {
         // default 2 MB extractor limit for this route only.
         .route(
             "/v2/sessions/{id}/turns",
-            post(create_turn).layer(DefaultBodyLimit::max(crate::MAX_TURN_REQUEST_BYTES)),
+            post(create_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES)),
         )
         .route("/v2/sessions/{id}/turns/{turn}", get(get_turn))
         .route("/v2/sessions/{id}/turns/{turn}/wait", post(wait_turn))
@@ -322,7 +323,7 @@ pub(crate) fn turn_info(
     st: &ServerState,
     session: SessionId,
     turn: &str,
-    projection: &hya_proto::Projection,
+    projection: &hya_native_v3_wire::domain::Projection,
 ) -> pb::TurnInfo {
     projected_turn_info(st, session, turn, projection, st.is_busy(session))
 }
@@ -331,10 +332,10 @@ fn projected_turn_info(
     st: &ServerState,
     session: SessionId,
     turn: &str,
-    projection: &hya_proto::Projection,
+    projection: &hya_native_v3_wire::domain::Projection,
     busy: bool,
 ) -> pb::TurnInfo {
-    use hya_proto::Role;
+    use hya_native_v3_wire::domain::Role;
     let turn_id = turn.parse::<MessageId>().ok();
     let messages = &projection.session.messages;
     let start = turn_id.and_then(|id| messages.iter().position(|message| message.id == id));
@@ -365,7 +366,7 @@ fn projected_turn_info(
     // A failed turn reports the error the engine recorded on the failed
     // assistant message (`Event::Error { failed_message }`).
     let (error_code, error_message) = assistant
-        .filter(|message| message.finish == Some(hya_proto::FinishReason::Error))
+        .filter(|message| message.finish == Some(hya_native_v3_wire::domain::FinishReason::Error))
         .and_then(|message| message.error.as_ref())
         .map(|error| (error.code.clone(), error.message.clone()))
         .unwrap_or_default();
@@ -446,8 +447,9 @@ async fn create_turn(
                 command.text.clone()
             } else {
                 let place =
-                    crate::support::catalog_place::CatalogPlace::for_session(&st, session).await?;
-                crate::support::command_catalog::expand_session_prompt(
+                    crate::server::support::catalog_place::CatalogPlace::for_session(&st, session)
+                        .await?;
+                crate::server::support::command_catalog::expand_session_prompt(
                     &st,
                     session,
                     &place,
@@ -481,12 +483,13 @@ async fn create_turn(
                 .engine
                 .claim_shell_command(session, shell.command.clone())
                 .await?;
-            let mut agent = crate::support::session_turn::session_agent(&st, session, None).await?;
+            let mut agent =
+                crate::server::support::session_turn::session_agent(&st, session, None).await?;
             let explicit_agent = shell.agent.trim();
             let agent_override = if explicit_agent.is_empty() {
                 None
             } else {
-                let name = hya_proto::AgentName::new(explicit_agent);
+                let name = hya_native_v3_wire::domain::AgentName::new(explicit_agent);
                 agent.name = name.clone();
                 Some(name)
             };
@@ -501,7 +504,8 @@ async fn create_turn(
                 let outcome = async {
                     refuse_if_stopping(&task)?;
                     let lease = task.engine.try_begin_turn(session)?;
-                    crate::support::session_turn::keep_shell_model(&task, session, &shell).await?;
+                    crate::server::support::session_turn::keep_shell_model(&task, session, &shell)
+                        .await?;
                     super::session::unarchive_for_turn(&task, session).await?;
                     Ok::<_, V2Error>(
                         task.engine
@@ -551,7 +555,7 @@ async fn create_turn(
     }
 }
 
-/// Validate a prompt's attachments ([`hya_engine::attachments`]): image types
+/// Validate a prompt's attachments ([`crate::engine::attachments`]): image types
 /// only, 10 MiB each, 20 MiB per turn. Any failure is `invalid_argument`.
 fn prompt_attachments(
     attachments: Vec<pb::PromptAttachment>,
@@ -565,7 +569,7 @@ fn prompt_attachments(
             path: Some(attachment.path),
         })
         .collect::<Vec<_>>();
-    hya_engine::attachments::validate_prompt_attachments(&mut attachments)
+    crate::engine::attachments::validate_prompt_attachments(&mut attachments)
         .map_err(|error| V2Error::invalid_argument(error.to_string()))?;
     Ok(attachments)
 }
@@ -575,7 +579,7 @@ fn prompt_attachments(
 async fn ensure_image_input(
     st: &ServerState,
     session: SessionId,
-    agent: &hya_engine::AgentSpec,
+    agent: &crate::engine::AgentSpec,
 ) -> Result<(), V2Error> {
     let (model, capabilities) = st
         .engine
@@ -733,14 +737,19 @@ async fn cancel_turn(
 mod admission_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use hya_engine::{
+    use crate::engine::{
         AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
     };
-    use hya_proto::{AgentName, Event, ModelRef};
+    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
 
-    async fn fixture() -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
+    async fn fixture() -> (
+        crate::server::AppState,
+        ServerState,
+        Arc<AgentSpec>,
+        SessionId,
+    ) {
         fixture_with_store(
             hya_store::SessionStore::connect_memory().await.unwrap(),
             None,
@@ -751,7 +760,12 @@ mod admission_tests {
     async fn fixture_with_store(
         store: hya_store::SessionStore,
         stop_hook: Option<Arc<dyn hya_tool::host_runtime::NativeHook>>,
-    ) -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
+    ) -> (
+        crate::server::AppState,
+        ServerState,
+        Arc<AgentSpec>,
+        SessionId,
+    ) {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
@@ -770,7 +784,7 @@ mod admission_tests {
             None => engine,
         });
         let agent = Arc::new(AgentSpec {
-            name: AgentName::new(hya_engine::BARE_AGENT_ID),
+            name: AgentName::new(crate::engine::BARE_AGENT_ID),
             model: ModelRef::new("hya/offline"),
             workdir: std::env::temp_dir(),
             system_prompt: String::new(),
@@ -780,7 +794,7 @@ mod admission_tests {
             .store()
             .claim_runtime_owner(engine.runtime_owner())
             .unwrap();
-        let app = crate::AppState::new(engine.clone(), agent.clone());
+        let app = crate::server::AppState::new(engine.clone(), agent.clone());
         let (st, _) = ServerState::new(app.clone());
         let session = engine
             .create(CreateSession {
@@ -789,7 +803,7 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -859,7 +873,7 @@ mod admission_tests {
         let stop_hook = Arc::new(SlowStop(tokio::sync::Notify::new()));
         let (app, st, agent, first) = fixture_with_store(store, Some(stop_hook.clone())).await;
         let engine = st.engine.clone();
-        let mut policy = hya_engine::StreamGovernorPolicy::default();
+        let mut policy = crate::engine::StreamGovernorPolicy::default();
         policy.depths[0].steps = 1;
         policy.depths[0].streams = 1;
         policy.queue_capacity = 1;
@@ -875,8 +889,8 @@ mod admission_tests {
         let (plane, requests) = PermissionPlane::new(PermissionRules::default());
         let app = app.with_permission_requests(requests);
         let state = app.server_state();
-        let http = crate::router(app.clone());
-        let grpc = crate::V2Grpc::new(app.clone());
+        let http = crate::server::router(app.clone());
+        let grpc = crate::server::V2Grpc::new(app.clone());
 
         let start = |session: SessionId| {
             create_turn(
@@ -898,11 +912,11 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
         };
         let engine_ref = &engine;
-        let poll = |stage, ready: fn(hya_engine::DepthAdmissionMetrics) -> bool| async move {
+        let poll = |stage, ready: fn(crate::engine::DepthAdmissionMetrics) -> bool| async move {
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready(engine_ref.stream_governor_metrics()[0]) {
                     tokio::task::yield_now().await;
@@ -961,8 +975,8 @@ mod admission_tests {
                 .iter()
                 .any(|envelope| matches!(
                     envelope.event,
-                    hya_proto::Event::MessageStarted {
-                        role: hya_proto::Role::User,
+                    hya_native_v3_wire::domain::Event::MessageStarted {
+                        role: hya_native_v3_wire::domain::Role::User,
                         ..
                     }
                 )),
@@ -977,7 +991,7 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1148,7 +1162,7 @@ mod admission_tests {
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 })
                 .await
                 .unwrap();
@@ -1195,7 +1209,11 @@ mod admission_tests {
         .unwrap();
     }
 
-    fn message(session: SessionId, message: MessageId, role: hya_proto::Role) -> [Event; 2] {
+    fn message(
+        session: SessionId,
+        message: MessageId,
+        role: hya_native_v3_wire::domain::Role,
+    ) -> [Event; 2] {
         [
             Event::MessageStarted {
                 session,
@@ -1208,7 +1226,7 @@ mod admission_tests {
                 session,
                 message,
                 role,
-                finish: hya_proto::FinishReason::Stop,
+                finish: hya_native_v3_wire::domain::FinishReason::Stop,
                 tokens: None,
                 cause: None,
             },
@@ -1220,7 +1238,7 @@ mod admission_tests {
 
     #[tokio::test]
     async fn resident_wake_keeps_the_turn_running_until_a_later_admission() {
-        use hya_proto::Role;
+        use hya_native_v3_wire::domain::Role;
         let (app, st, _, session) = fixture().await;
         let engine = st.engine.clone();
         let (turn, later) = (MessageId::new(), MessageId::new());
@@ -1236,7 +1254,7 @@ mod admission_tests {
         engine.store().append_events(session, events).await.unwrap();
         let run = st.start_run(session).unwrap();
         run.admitted(turn);
-        let state = |projection: &hya_proto::Projection| {
+        let state = |projection: &hya_native_v3_wire::domain::Projection| {
             turn_info(&st, session, &turn.to_string(), projection).state
         };
         let projection = engine.read_projection_shared(session).await.unwrap();

@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support;
+use crate::engine::support;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_engine::{AgentSpec, CoreError, CreateSession, EventBus, SessionEngine};
-use hya_proto::{
+use hya_backend::engine::{AgentSpec, CoreError, CreateSession, EventBus, SessionEngine};
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
     Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
     TodoStatus, TokenUsage, ToolPartState,
@@ -319,7 +319,10 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let (marker_id, strategy, from_msg, to_msg, folded_count, threshold) = records[0];
     assert_eq!(
         (strategy, threshold),
-        (hya_proto::CompactionStrategy::Rewrite, 32_000)
+        (
+            hya_native_v3_wire::domain::CompactionStrategy::Rewrite,
+            32_000
+        )
     );
 
     let proj = Projection::from_events(&envelopes);
@@ -433,7 +436,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
             session: SessionId,
             message: MessageId,
         ) -> Result<EventStream, ProviderError> {
-            let tokenizer = hya_engine::tokens::TokenAccounting::default();
+            let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
             let estimated = tokenizer.estimate_with_reasoning_policy(
                 &req.messages,
                 hya_provider::ReasoningReplayPolicy::ProviderData,
@@ -469,7 +472,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     let file = dir.path().join("small.txt");
     tokio::fs::write(&file, "ok").await.unwrap();
     let path = file.to_string_lossy().into_owned();
-    let tokenizer = hya_engine::tokens::TokenAccounting::default();
+    let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
     let unit = "lorem ipsum dolor sit amet ".repeat(100);
     let blob = unit.repeat(20_000 / tokenizer.tokenizer().count_text(&unit) + 1);
     let item_tokens = tokenizer.tokenizer().count_text(&blob);
@@ -551,9 +554,9 @@ async fn invalid_tool_argument_json_fails_without_running() {
         fn name(&self) -> &str {
             "optional"
         }
-        fn schema(&self) -> hya_proto::ToolSchema {
-            hya_proto::ToolSchema {
-                name: hya_proto::ToolName::new("optional"),
+        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+            hya_native_v3_wire::domain::ToolSchema {
+                name: hya_native_v3_wire::domain::ToolName::new("optional"),
                 description: "optional args".into(),
                 input_schema: json!({"type": "object", "properties": {"note": {"type": "string"}}}),
                 output_schema: None,
@@ -810,7 +813,7 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     let message = MessageId::new();
     let part = PartId::new();
     let lifecycle = Envelope {
-        seq: hya_proto::EventSeq(1),
+        seq: hya_native_v3_wire::domain::EventSeq(1),
         ts_millis: 0,
         event: Event::TextStart {
             session,
@@ -836,14 +839,14 @@ async fn live_delta_flood_does_not_lag_host_observers() {
             session,
             message,
             part,
-            call: hya_proto::ToolCallId::new(),
+            call: hya_native_v3_wire::domain::ToolCallId::new(),
             name: "read".into(),
             delta: "{}".into(),
         },
     ];
     for i in 0..engine.bus().capacity() * 2 {
         engine.publish_envelopes(vec![Envelope {
-            seq: hya_proto::EventSeq(0),
+            seq: hya_native_v3_wire::domain::EventSeq(0),
             ts_millis: 0,
             event: deltas[i % deltas.len()].clone(),
         }]);
@@ -1290,7 +1293,7 @@ async fn make_team_session(
             model: ModelRef::new("hya/offline"),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap()
@@ -1497,14 +1500,14 @@ async fn slow_event_observer_does_not_block_append_events() {
     }
 
     #[async_trait]
-    impl hya_engine::NativeHook for BlockingObserver {
+    impl hya_backend::engine::NativeHook for BlockingObserver {
         fn id(&self) -> &str {
             "blocking-observer"
         }
         fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
             &[hya_tool::host_runtime::HookPoint::EventObserve]
         }
-        fn on_event(&self, envelope: &hya_proto::Envelope) {
+        fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
             if matches!(envelope.event, Event::Extension { .. })
                 && let Some(tx) = self.entered_tx.lock().unwrap().take()
             {
@@ -1635,7 +1638,7 @@ async fn active_sessions_keeps_known_native_work_when_persistence_or_listing_is_
                 model: "fake".into(),
                 workdir: dir.path().display().to_string(),
                 project: None,
-                kind: hya_proto::SessionKind::Temporary,
+                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
             }],
         ),
     )
@@ -1664,7 +1667,7 @@ async fn active_sessions_keeps_known_native_work_when_persistence_or_listing_is_
                 model: "fake".into(),
                 workdir: dir.path().display().to_string(),
                 project: None,
-                kind: hya_proto::SessionKind::Temporary,
+                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
             }],
         )
         .await

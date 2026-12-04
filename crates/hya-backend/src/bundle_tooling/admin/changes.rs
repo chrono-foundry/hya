@@ -2,16 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::project_install::{find_project_bundle, install_project_bundle, remove_project_bundle};
-use hya_app::bundle_registry::{
+use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallOutcome, BundleInstallProvenance, BundleRegistry,
     BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
 };
-use hya_server::BundleControlError;
+use crate::bundle_tooling::project_install::{
+    find_project_bundle, install_project_bundle, remove_project_bundle,
+};
+use crate::server::BundleControlError;
 
 use super::check::{install_candidate, reserved_agent_ids};
 use super::{existing_registry, open_registry, project_error, store_error};
-use crate::PublicPackageInspection;
+use crate::bundle_tooling::PublicPackageInspection;
 
 /// Where an install writes.
 pub enum InstallTarget<'a> {
@@ -164,7 +166,7 @@ pub async fn remove(
 pub fn project_bundle(
     dir: &Path,
     bundle_id: &str,
-) -> Result<crate::project_install::ProjectBundle, BundleControlError> {
+) -> Result<crate::bundle_tooling::project_install::ProjectBundle, BundleControlError> {
     find_project_bundle(dir, bundle_id).map_err(project_error)
 }
 

@@ -65,7 +65,7 @@ pub(crate) async fn run(
 
     // 2. Auth credentials
     let auth_check = match auth::auth_dir() {
-        Some(dir) => match hya_app::oauth::oauth_status_in(&dir, None) {
+        Some(dir) => match crate::app::oauth::oauth_status_in(&dir, None) {
             Ok(statuses) => {
                 let expired: Vec<String> = statuses
                     .iter()
@@ -112,14 +112,14 @@ pub(crate) async fn run(
     checks.push(auth_check);
 
     // 3. Bundles selection & CLI contributions
-    let bundle_check = match hya_app::builtin_selection_for(bare, bundles) {
+    let bundle_check = match crate::app::builtin_selection_for(bare, bundles) {
         Ok(selection) => {
             let mode = if bare || selection.is_bare() {
                 "bare"
             } else {
                 "installed"
             };
-            match hya_app::cli_contributions_for(bare, bundles, pure).await {
+            match crate::app::cli_contributions_for(bare, bundles, pure).await {
                 Ok(contribs) => DoctorCheck {
                     name: "bundles",
                     ok: true,
@@ -164,7 +164,7 @@ pub(crate) async fn run(
     checks.push(daemon_check);
 
     // 5. Bun / TUI / WebUI availability (informational if headless-only)
-    let bun_check = match frontend::check_bun(hya_app::plugins::find_bun()) {
+    let bun_check = match frontend::check_bun(crate::app::plugins::find_bun()) {
         Ok(path) => DoctorCheck {
             name: "frontend",
             ok: true,

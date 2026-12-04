@@ -12,7 +12,7 @@ macro_rules! fixture {
         let source = BundleSource::new(id, vec![
             $(SourceFile::new($file, include_bytes!(concat!("catalogs/", $name, "/", $file)).as_slice())),+
         ]);
-        let mut prepared = hya_bundle_prepare::prepare_package(source)
+        let mut prepared = hya_bundle::prepare::prepare_package(source)
             .unwrap_or_else(|error| panic!("prepare {id}: {error}"));
         prepared.set_verified_trust(hya_bundle::TrustTier::Official);
         (id, prepared)

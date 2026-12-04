@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_code_mode::{CodeModeConfig, CodeModeTool};
-use hya_proto::{Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{
+    Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema,
+};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::effects::ToolCallEffects;
@@ -23,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::tests::{StagingHook, engine, root_session};
 use super::{ToolCall, ToolState, TurnToolGate};
-use crate::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
-use crate::{CoreError, EventBus};
+use crate::engine::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
+use crate::engine::{CoreError, EventBus};
 
 const BUNDLE: &str = "test/per-call";
 
@@ -147,7 +149,7 @@ async fn probe_engine(
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );
@@ -511,7 +513,7 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -612,7 +614,7 @@ async fn cancelled_and_aborted_after_hooks_drop_staging_and_callbacks() {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(finish, hya_proto::FinishReason::Cancelled);
+            assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Cancelled);
         }
         assert!(callbacks.lock().unwrap().is_empty());
         assert!(engine.staged_events.lock().unwrap().is_empty());
@@ -773,9 +775,9 @@ impl NativeHook for CommitObserver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_after_commit_submission_preserves_reservation_and_callback() {
-    use crate::engine::host_runtime::StagedEvent;
-    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
-    use crate::store_bridge::ToolResultBatch;
+    use crate::engine::engine::host_runtime::StagedEvent;
+    use crate::engine::engine::tool_reservation::{Reservation, WORKSPACE};
+    use crate::engine::store_bridge::ToolResultBatch;
     use hya_tool::effects::{EffectClass, Exclusivity};
 
     let observer = Arc::new(CommitObserver::default());
@@ -915,9 +917,9 @@ async fn after_hooks_in_one_parallel_step_see_staged_watermarks_in_result_order(
 
 #[tokio::test]
 async fn abort_after_ordinary_queue_submission_preserves_reservation_and_completion() {
-    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
-    use crate::hooks::{HookChain, HookEntry, scope_activation_hooks};
-    use crate::store_bridge::ToolResultBatch;
+    use crate::engine::engine::tool_reservation::{Reservation, WORKSPACE};
+    use crate::engine::hooks::{HookChain, HookEntry, scope_activation_hooks};
+    use crate::engine::store_bridge::ToolResultBatch;
     use hya_tool::effects::{EffectClass, Exclusivity};
     use sqlx::{Connection, Executor};
 
@@ -929,7 +931,7 @@ async fn abort_after_ordinary_queue_submission_preserves_reservation_and_complet
     let engine = SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new()),
-        crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+        crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );

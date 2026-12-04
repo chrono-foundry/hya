@@ -4,11 +4,13 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};
-use crate::config_v1_to_v2::ConfigCheckStatus;
-use crate::db_v1_to_v2::DbCheckStatus;
-use crate::tui_v1_to_v2::TuiCheckStatus;
-use crate::{
+use crate::migration::bundle_v1_to_v2::{
+    BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus,
+};
+use crate::migration::config_v1_to_v2::ConfigCheckStatus;
+use crate::migration::db_v1_to_v2::DbCheckStatus;
+use crate::migration::tui_v1_to_v2::TuiCheckStatus;
+use crate::migration::{
     CheckReport, MigrationTargets, RunOptions, RunReport, check_all, rollback, run_migration,
 };
 use clap::{Args, Parser, Subcommand};

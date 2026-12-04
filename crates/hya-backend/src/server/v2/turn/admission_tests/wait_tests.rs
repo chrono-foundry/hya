@@ -1,6 +1,6 @@
 use super::*;
 use hya_api::v2::turn_client::TurnClient;
-use hya_proto::Role;
+use hya_native_v3_wire::domain::Role;
 use hya_store::count_projection_reads;
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
@@ -115,7 +115,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -128,7 +128,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
     let run = st.start_run(session).unwrap();
     let claimed = st
         .engine
-        .admit_turn::<hya_engine::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
+        .admit_turn::<crate::engine::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
             Ok(Some(prompt))
         })
         .await
@@ -202,8 +202,8 @@ async fn wait_timeout_and_cancellation_match_over_http_and_grpc() {
         .unwrap()
     );
 
-    let grpc = crate::V2Grpc::new(app.clone());
-    let router = crate::router(app.clone());
+    let grpc = crate::server::V2Grpc::new(app.clone());
+    let router = crate::server::router(app.clone());
     let request = |timeout_ms| {
         tonic::Request::new(pb::WaitTurnRequest {
             session: session.to_string(),
@@ -405,7 +405,7 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
 struct HandoffOnIdleCheck {
     engine: std::sync::Weak<SessionEngine>,
     checks: std::sync::atomic::AtomicUsize,
-    lease: std::sync::Mutex<Option<hya_engine::TurnLease>>,
+    lease: std::sync::Mutex<Option<crate::engine::TurnLease>>,
     release_inline: bool,
 }
 
@@ -508,7 +508,7 @@ async fn wait_turn_loopback_completion_latency() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stop = tokio_util::sync::CancellationToken::new();
-    let server = crate::build(app.clone());
+    let server = crate::server::build(app.clone());
     let serving = tokio::spawn({
         let stop = stop.clone();
         async move { server.serve(listener, stop.cancelled_owned()).await }
@@ -631,7 +631,7 @@ async fn historical_wait_uses_its_own_prompt_boundary_over_http_and_grpc() {
         )
         .await;
     }
-    let response = crate::router(app.clone())
+    let response = crate::server::router(app.clone())
         .oneshot(
             axum::http::Request::post(format!("/v2/sessions/{session}/turns/{first}/wait"))
                 .body(axum::body::Body::empty())
@@ -644,7 +644,7 @@ async fn historical_wait_uses_its_own_prompt_boundary_over_http_and_grpc() {
         .await
         .unwrap();
     let http: pb::TurnInfo = serde_json::from_slice(&bytes).unwrap();
-    let grpc = TurnClient::new(crate::V2Grpc::new(app.clone()))
+    let grpc = TurnClient::new(crate::server::V2Grpc::new(app.clone()))
         .wait_turn(tonic::Request::new(pb::WaitTurnRequest {
             session: session.to_string(),
             turn: first.to_string(),
@@ -730,7 +730,7 @@ async fn live_timeout_and_cancel_count_reads_across_completion_and_waiters() {
                 run,
                 completion,
                 outcomes,
-                Err(hya_engine::CoreError::Cancelled),
+                Err(crate::engine::CoreError::Cancelled),
             )
             .await;
         };

@@ -11,7 +11,7 @@ use std::process::{ExitCode, Termination as _};
 fn main() -> ExitCode {
     let argv0 = std::env::args_os().next().unwrap_or_default();
     if Path::new(&argv0).file_name() == Some("hya-migration".as_ref()) {
-        return hya_migration::main();
+        return hya_backend::migration::main();
     }
     hya_backend::cli_main().report()
 }

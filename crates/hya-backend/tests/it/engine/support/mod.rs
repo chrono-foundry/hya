@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+use hya_backend::engine::{
+    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
+};
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
-use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
-use hya_engine::{
-    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
-};
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use hya_provider::{Provider, ProviderRouter};
@@ -26,33 +26,33 @@ use hya_tool::{
 };
 use serde_json::{Value, json};
 
-#[path = "../../../src/test_support/stand_ins.rs"]
+#[path = "../../../../src/engine/test_support/stand_ins.rs"]
 mod stand_ins;
 pub use stand_ins::stand_in_registry;
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-/// Zero-delay retry schedule matching [`hya_engine::kernel::ROUND_RETRY_WAITS`] length
+/// Zero-delay retry schedule matching [`hya_backend::engine::kernel::ROUND_RETRY_WAITS`] length
 /// so retry/fallback integration tests run without wall-clock sleeps.
 pub const ZERO_RETRY_WAITS: [Duration; 8] = [Duration::ZERO; 8];
 
 /// Discover skills only from `workdir` and `roots` (plus bundled builtins),
 /// never reading `$HOME`, so tests never mutate process-global env vars.
 pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    let project_dirs = hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots);
+    let project_dirs = hya_backend::engine::catalog_scope::inert_catalog_dirs(workdir, roots);
     let mut dirs = Vec::new();
     dirs.extend(project_dirs.iter().map(|d| d.join(".hya/skills")));
     dirs.extend(project_dirs.iter().map(|d| d.join(".agents/skills")));
     let mut discovery =
-        hya_engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs);
-    discovery.skills = hya_engine::skill_catalog::merge_skill_catalog(discovery.skills);
+        hya_backend::engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs);
+    discovery.skills = hya_backend::engine::skill_catalog::merge_skill_catalog(discovery.skills);
     discovery
 }
 
 /// Load a first-party bundle catalog with source preparation registered for
 /// isolated test processes (e.g. `cargo-nextest`).
 pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     stand_ins::fixture_catalog(identity)
 }
 
@@ -167,7 +167,7 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
 }
 
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let multi_agent = stand_ins::fixture_catalog("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
         .expect("multi-agent catalog");
@@ -301,14 +301,20 @@ pub async fn user_bash(
     agent: &AgentSpec,
     command: String,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<(hya_proto::MessageId, hya_proto::FinishReason), hya_engine::CoreError> {
+) -> Result<
+    (
+        hya_native_v3_wire::domain::MessageId,
+        hya_native_v3_wire::domain::FinishReason,
+    ),
+    hya_backend::engine::CoreError,
+> {
     engine
         .run_claimed_shell(
             session,
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
             agent,
             None,
-            hya_engine::ClaimedUserTool {
+            hya_backend::engine::ClaimedUserTool {
                 tool: ToolName::new("bash"),
                 input: json!({ "command": command }),
             },
@@ -325,7 +331,7 @@ pub async fn run_fenced_child(
     engine: &SessionEngine,
     parent: SessionId,
     agent: &AgentSpec,
-    binding: hya_engine::TurnBinding,
+    binding: hya_backend::engine::TurnBinding,
     prompt: &str,
 ) -> SessionId {
     let child = engine
@@ -339,11 +345,11 @@ pub async fn run_fenced_child(
         })
         .await
         .expect("create child session");
-    let owner = hya_proto::OwnerRunId::new();
+    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_proto::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -351,9 +357,9 @@ pub async fn run_fenced_child(
         )
         .await
         .expect("fence child");
-    let claim = hya_proto::ActorClaim {
+    let claim = hya_native_v3_wire::domain::ActorClaim {
         actor_id: child,
-        epoch: hya_proto::ActorEpoch::from_storage(fence.epoch),
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
         owner_run_id: owner,
     };
     let stable = agent.name.as_str();
@@ -370,7 +376,7 @@ pub async fn run_fenced_child(
     engine
         .run_driven_turn(
             child,
-            hya_engine::DrivenTurn {
+            hya_backend::engine::DrivenTurn {
                 agent: agent.clone(),
                 binding,
                 resolved: Some((agents, resources)),
@@ -380,7 +386,7 @@ pub async fn run_fenced_child(
                 lease: None,
                 admitted_prompt: Some(admitted),
             },
-            &hya_engine::FencedSidecars::default(),
+            &hya_backend::engine::FencedSidecars::default(),
             tokio_util::sync::CancellationToken::new(),
         )
         .await

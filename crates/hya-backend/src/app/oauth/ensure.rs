@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
-use crate::auth::{AuthCredential, CachedAuth, OAuthCredential, cached_auth};
+use crate::app::auth::{AuthCredential, CachedAuth, OAuthCredential, cached_auth};
 
 use super::{OAuthError, is_expired};
 
@@ -55,8 +55,8 @@ pub async fn ensure_access_token(
     provider: &str,
     flow: &dyn ProviderAuthFlow,
 ) -> Result<SecretString, OAuthError> {
-    let dir = crate::auth::auth_dir()
-        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
+    let dir = crate::app::auth::auth_dir()
+        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
     ensure_access_token_in(&dir, provider, flow).await
 }
 
@@ -112,8 +112,8 @@ pub async fn force_refresh_access_token(
     stale_access_token: &str,
     flow: &dyn ProviderAuthFlow,
 ) -> Result<SecretString, OAuthError> {
-    let dir = crate::auth::auth_dir()
-        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
+    let dir = crate::app::auth::auth_dir()
+        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
     force_refresh_access_token_in(&dir, provider, stale_access_token, flow).await
 }
 
@@ -284,11 +284,11 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
     let providers = if let Some(p) = provider {
         vec![p.to_string()]
     } else {
-        crate::auth::list_tokens_in(dir)?
+        crate::app::auth::list_tokens_in(dir)?
     };
     let mut out = Vec::new();
     for p in providers {
-        for account in crate::auth::accounts_in(dir, &p)? {
+        for account in crate::app::auth::accounts_in(dir, &p)? {
             let mut status = OAuthStatus {
                 provider: p.clone(),
                 account: account.id,
@@ -329,7 +329,7 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::auth::{load_credential_in, save_credential_in, save_token_in};
+    use crate::app::auth::{load_credential_in, save_credential_in, save_token_in};
     use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -756,8 +756,8 @@ mod tests {
 
         save_token_in(replacement.path(), "api", "second").unwrap();
         std::fs::rename(
-            crate::auth::auth_file_in(replacement.path()),
-            crate::auth::auth_file_in(dir.path()),
+            crate::app::auth::auth_file_in(replacement.path()),
+            crate::app::auth::auth_file_in(dir.path()),
         )
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -886,7 +886,7 @@ mod tests {
                 .all(|token| token.expose_secret() == "rotated-stale-t0")
         );
         writer.await.unwrap();
-        assert_eq!(crate::auth::list_tokens_in(&dir).unwrap().len(), 25);
+        assert_eq!(crate::app::auth::list_tokens_in(&dir).unwrap().len(), 25);
         assert_eq!(network_calls.load(Ordering::SeqCst), 1);
         match load_credential_in(&dir, "codex").unwrap() {
             Some(AuthCredential::OAuth(stored)) => {
@@ -900,7 +900,7 @@ mod tests {
     async fn stored_json_credentials_load_and_refresh_through_registered_flow() {
         let dir = tempdir();
         std::fs::write(
-            crate::auth::auth_file_in(&dir),
+            crate::app::auth::auth_file_in(&dir),
             br#"{
                 "api": {"type":"api","token":"sk-051"},
                 "codex": {"type":"oauth","oauth_type":"chatgpt-plan","access_token":"codex-access",
@@ -922,7 +922,7 @@ mod tests {
         // A refresh dispatches to the flow registered under the credential's
         // type (the bundles' `registers_kind_*` tests pin that they register
         // these two types).
-        let mut kinds = crate::provider_kinds::ProviderKinds::core();
+        let mut kinds = crate::app::provider_kinds::ProviderKinds::core();
         for oauth_type in ["chatgpt-plan", "grok-build"] {
             let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow::new(oauth_type));
             kinds

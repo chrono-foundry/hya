@@ -1,7 +1,7 @@
 //! `/v2` provider management: upsert a provider, refresh its remote model
 //! list, write or remove config model overrides, and test a model.
 //!
-//! Mutations go through the app-owned [`crate::ProviderControl`], which
+//! Mutations go through the app-owned [`crate::server::ProviderControl`], which
 //! writes `config.yaml` / the auth directory / the model cache, rebuilds the
 //! provider's route and the catalog, and publishes them on the engine before
 //! returning. The handler then answers from the live catalog and emits
@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use super::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use hya_api::v2 as pb;
-use hya_proto::{FinishReason, ModelRef};
+use hya_native_v3_wire::domain::{FinishReason, ModelRef};
 use hya_provider::{ProviderError, valid_provider_id};
 
-use crate::ServerState;
-use crate::provider_control::{
+use crate::server::ServerState;
+use crate::server::provider_control::{
     PROVIDER_CONTROL_UNAVAILABLE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
     ProviderControlError, ProviderDiscoveryReport, ProviderModelOverride, ProviderUpsert,
 };

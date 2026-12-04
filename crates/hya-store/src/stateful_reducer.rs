@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use hya_proto::{Envelope, Event, PartId, PartProjection, Projection, SessionId};
+use hya_native_v3_wire::domain::{Envelope, Event, PartId, PartProjection, Projection, SessionId};
 use serde_json::value::RawValue as RawJson;
 
 use crate::{StoreError, projection_size};

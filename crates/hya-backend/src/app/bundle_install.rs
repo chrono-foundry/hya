@@ -2,7 +2,7 @@
 
 use hya_bundle::{Bundle, BundleCatalog, PreparedRuntimeKind};
 
-use crate::bundle_registry::BundleRegistryError;
+use crate::app::bundle_registry::BundleRegistryError;
 
 /// How an install reacts when the incoming bundle's namespace is contested.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,8 +17,8 @@ pub enum NamespaceInstallPolicy {
     OverwriteConflicts,
 }
 
-/// What [`crate::bundle_registry::BundleRegistry::install`] would do with a candidate, as reported by
-/// [`crate::bundle_registry::BundleRegistry::plan_install`] without writing anything.
+/// What [`crate::app::bundle_registry::BundleRegistry::install`] would do with a candidate, as reported by
+/// [`crate::app::bundle_registry::BundleRegistry::plan_install`] without writing anything.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundleInstallPlan {
     /// Effect on the candidate's own bundle id.

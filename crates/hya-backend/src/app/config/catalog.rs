@@ -1,4 +1,4 @@
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -94,7 +94,7 @@ pub(super) struct ProviderPlanResult {
 #[derive(Clone, Debug)]
 enum CacheAction {
     /// Replace the rows with a fresh remote list (possibly empty).
-    Replace(Vec<crate::model_cache::CachedModel>),
+    Replace(Vec<crate::app::model_cache::CachedModel>),
     /// Keep the existing rows (transient failure: stale beats nothing).
     Keep,
 }
@@ -180,9 +180,9 @@ async fn discover_provider(
     protocol: Arc<dyn Protocol>,
 ) -> DiscoveryResult {
     let current = if credential.saved
-        && let Some(dir) = crate::auth::auth_dir()
+        && let Some(dir) = crate::app::auth::auth_dir()
     {
-        match crate::auth::cached_auth(&dir).credential(&provider.id, true) {
+        match crate::app::auth::cached_auth(&dir).credential(&provider.id, true) {
             Ok(saved) => saved.map(|saved| {
                 RouteCredential::new(
                     saved.credential().access_token(),
@@ -208,7 +208,7 @@ async fn discover_provider(
         AuthPresence::Credentialed => ProviderAuthState::Credentialed,
         AuthPresence::Unauthenticated => ProviderAuthState::Unauthenticated,
     };
-    let fetched_at = crate::model_cache::now_ms();
+    let fetched_at = crate::app::model_cache::now_ms();
     let request = CatalogDiscoveryRequest::new(
         provider.id.clone(),
         protocol.clone(),
@@ -243,7 +243,9 @@ async fn discover_provider(
             let rows = models
                 .iter()
                 .filter(|model| provider.id != "hya" || model.id != "offline")
-                .map(|model| crate::model_cache::CachedModel::from_discovered(model, fetched_at))
+                .map(|model| {
+                    crate::app::model_cache::CachedModel::from_discovered(model, fetched_at)
+                })
                 .collect::<Vec<_>>();
             DiscoveryResult {
                 auth: presence(auth),
@@ -293,12 +295,12 @@ async fn discover_provider(
 /// replacement, and return the rows to plan with.
 async fn apply_discovery(
     provider_id: &str,
-    cached: Vec<crate::model_cache::CachedModel>,
+    cached: Vec<crate::app::model_cache::CachedModel>,
     discovery: &DiscoveryResult,
-) -> Vec<crate::model_cache::CachedModel> {
+) -> Vec<crate::app::model_cache::CachedModel> {
     match &discovery.cache {
         CacheAction::Replace(rows) => {
-            crate::model_cache::store_provider_or_warn(provider_id, rows).await;
+            crate::app::model_cache::store_provider_or_warn(provider_id, rows).await;
             rows.clone()
         }
         CacheAction::Keep => cached,
@@ -357,7 +359,7 @@ pub async fn probe_provider(
 #[must_use]
 pub fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
     if kind == "openai-codex" {
-        return crate::oauth::legacy_codex_hint("<provider>");
+        return crate::app::oauth::legacy_codex_hint("<provider>");
     }
     format!(
         "unknown provider kind `{kind}` (expected one of {}{})",
@@ -379,7 +381,7 @@ pub async fn store_discovery(provider_id: &str, discovery: &DiscoveryResult) {
 pub(super) fn plan_for_provider(
     provider: &ParsedProvider,
     credential: &ProviderCredential,
-    cached: &[crate::model_cache::CachedModel],
+    cached: &[crate::app::model_cache::CachedModel],
     discovery: Option<&DiscoveryResult>,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderPlanResult> {
@@ -416,7 +418,7 @@ fn plan_supported(
     provider: &ParsedProvider,
     credential: &ProviderCredential,
     support: &ProviderSupport,
-    cached: &[crate::model_cache::CachedModel],
+    cached: &[crate::app::model_cache::CachedModel],
     discovery: Option<&DiscoveryResult>,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderPlanResult> {
@@ -573,7 +575,7 @@ async fn sync_registry(
     if !force && !has_providers {
         return None;
     }
-    crate::model_cache::synced_registry(
+    crate::app::model_cache::synced_registry(
         models.catalog.models_dev,
         models.catalog.refresh_ttl_hours,
         force,
@@ -584,7 +586,7 @@ async fn sync_registry(
 
 fn startup_registry_families<'a>(
     providers: &'a [ParsedProvider],
-    cache: &'a BTreeMap<String, Vec<crate::model_cache::CachedModel>>,
+    cache: &'a BTreeMap<String, Vec<crate::app::model_cache::CachedModel>>,
     kinds: &'a ProviderKinds,
     implicit_local: &BTreeSet<String>,
     local: bool,
@@ -663,11 +665,11 @@ pub async fn resolve(
     let mut cache = if parsed.is_empty() {
         BTreeMap::new()
     } else {
-        crate::model_cache::read_all_or_empty().await
+        crate::app::model_cache::read_all_or_empty().await
     };
     if parsed.iter().any(|provider| !is_local_preset(&provider.id)) {
         let families = startup_registry_families(&parsed, &cache, kinds, &implicit_local, local);
-        let registry = crate::model_cache::startup_registry(
+        let registry = crate::app::model_cache::startup_registry(
             models.catalog.models_dev,
             models.catalog.refresh_ttl_hours,
             families.as_ref(),
@@ -790,7 +792,7 @@ pub async fn resolve(
         Some(value) if value.starts_with('@') => {
             let role = value.trim_start_matches('@');
             let categories = super::file::resolve_categories(&file)?;
-            let is_servable = |model: &hya_proto::ModelRef| {
+            let is_servable = |model: &hya_native_v3_wire::domain::ModelRef| {
                 let base = model
                     .as_str()
                     .split_once('#')
@@ -802,9 +804,9 @@ pub async fn resolve(
             categories
                 .resolve_servable(role, is_servable)
                 .map(|resolved| resolved.model)
-                .or_else(|| Some(hya_proto::ModelRef::new(value)))
+                .or_else(|| Some(hya_native_v3_wire::domain::ModelRef::new(value)))
         }
-        Some(value) => Some(hya_proto::ModelRef::new(value)),
+        Some(value) => Some(hya_native_v3_wire::domain::ModelRef::new(value)),
         None => None,
     };
     let catalog = Arc::new(ProviderCatalogSnapshot::build(
@@ -901,7 +903,7 @@ fn splice_catalog(
 /// Force network discovery for the queued providers, update the model
 /// cache, and return rebuilt routes plus a replacement snapshot.
 ///
-/// Callers swap the result onto the live [`hya_engine::SessionEngine`] and notify
+/// Callers swap the result onto the live [`crate::engine::SessionEngine`] and notify
 /// the TUI (`catalog.updated`) after this future completes.
 ///
 /// # Errors
@@ -915,7 +917,7 @@ pub async fn refresh_pending_catalogs(
         .iter()
         .map(|entry| entry.provider_id.clone())
         .collect::<BTreeSet<_>>();
-    let mut cache = crate::model_cache::read_all_or_empty().await;
+    let mut cache = crate::app::model_cache::read_all_or_empty().await;
     let mut plans = Vec::with_capacity(pending.len());
     for entry in pending {
         let credential = resolve_provider_credential(&entry.provider)?;
@@ -1026,7 +1028,7 @@ pub async fn rebuild_providers(
                 .map(|state| state.provider_id.clone()),
         );
     }
-    let mut cache = crate::model_cache::read_all_or_empty().await;
+    let mut cache = crate::app::model_cache::read_all_or_empty().await;
     let mut plans = Vec::with_capacity(selected.len());
     let mut discovery = BTreeMap::new();
     for mut provider in selected {

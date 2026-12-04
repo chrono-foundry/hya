@@ -5,20 +5,23 @@ use super::sidecar::{
     bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources, validate_bundle_sidecar_hooks,
 };
 use super::*;
-use crate::bundle_registry::{
+use crate::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
 };
-use crate::bundle_runtime::sidecar::environment::validate_bundle_sidecar_skills;
-use crate::test_env::{EnvGuard, StableEnvGuard};
+use crate::app::bundle_runtime::sidecar::environment::validate_bundle_sidecar_skills;
+use crate::app::test_env::{EnvGuard, StableEnvGuard};
+use crate::engine::CategoryEntry;
+use crate::engine::CreateSession;
+use crate::engine::{SidecarEnvironment, SidecarLifecycle, SidecarStart};
 use async_trait::async_trait;
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
     ResourceView, SourceFile,
 };
-use hya_bundle_prepare::prepare_package;
-use hya_engine::CategoryEntry;
-use hya_engine::CreateSession;
-use hya_engine::{SidecarEnvironment, SidecarLifecycle, SidecarStart};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema,
+};
 use hya_plugin::PluginContributionSet;
 use hya_plugin::config::ProcessLaunch;
 use hya_plugin::messages::{
@@ -27,7 +30,6 @@ use hya_plugin::messages::{
 };
 use hya_plugin::protocol::Frame;
 use hya_plugin::{PluginHost, PreparedPlugin};
-use hya_proto::{Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema};
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::{
@@ -623,7 +625,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
     runtime
         .refresh(|candidate| {
             candidate.remove_sources(&std::collections::BTreeSet::from([
-                hya_engine::RuntimeSourceId::plugin("owned"),
+                crate::engine::RuntimeSourceId::plugin("owned"),
             ]));
             Ok(())
         })
@@ -634,7 +636,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
     runtime
         .refresh(|candidate| {
             candidate.remove_sources(&std::collections::BTreeSet::from([
-                hya_engine::RuntimeSourceId::mcp("owned"),
+                crate::engine::RuntimeSourceId::mcp("owned"),
             ]));
             Ok(())
         })
@@ -763,7 +765,7 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
             &Event::MessageStarted {
                 session: open_session,
                 message: MessageId::new(),
-                role: hya_proto::Role::Assistant,
+                role: hya_native_v3_wire::domain::Role::Assistant,
                 agent: None,
                 model: None,
             },
@@ -1265,20 +1267,20 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
     let control = built.mcp_control();
     assert_eq!(
         control.status().await.get("slow"),
-        Some(&hya_mcp::McpStatus::Connecting)
+        Some(&hya_plugin::mcp::McpStatus::Connecting)
     );
     let binding = built.engine().runtime_registry().bind_turn(&root).unwrap();
     assert!(binding.resolve_tool("source-hooks__plugin_ping").is_some());
     assert_eq!(
         binding
-            .bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID)
+            .bundle_hooks_for_agent(crate::engine::BARE_AGENT_ID)
             .len(),
         1
     );
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if control.status().await.get("ready") == Some(&hya_mcp::McpStatus::Connected) {
+            if control.status().await.get("ready") == Some(&hya_plugin::mcp::McpStatus::Connected) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -1340,7 +1342,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     let manifest = engine.runtime_registry().effective_manifest();
     assert_eq!(
         manifest.generation.get(),
-        hya_proto::ConfigGeneration::INITIAL.get() + 2
+        hya_native_v3_wire::domain::ConfigGeneration::INITIAL.get() + 2
     );
     assert!(manifest.sources.contains_key(&SourceId::mcp("mixed")));
     assert!(
@@ -1376,7 +1378,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     assert!(connected.resolve_tool("mcp__dynamic__ping").is_some());
     assert_eq!(
         control.status().await.get("dynamic"),
-        Some(&hya_mcp::McpStatus::Connected)
+        Some(&hya_plugin::mcp::McpStatus::Connected)
     );
     assert_eq!(
         control.tools().await.get("dynamic"),
@@ -1389,7 +1391,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     assert!(connected.resolve_tool("mcp__dynamic__ping").is_some());
     assert_eq!(
         control.status().await.get("dynamic"),
-        Some(&hya_mcp::McpStatus::Disabled)
+        Some(&hya_plugin::mcp::McpStatus::Disabled)
     );
     assert_eq!(control.tools().await.get("dynamic"), None);
     built.shutdown().await.unwrap();
@@ -1421,7 +1423,7 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
                     model: agent.model.clone(),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
@@ -1764,7 +1766,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
             .collect(),
         ..PluginContributionSet::default()
     };
-    let src = crate::bundle_runtime::source::prepared_static_bundle_source(
+    let src = crate::app::bundle_runtime::source::prepared_static_bundle_source(
         "hya/materialized",
         &[selected.clone(), unselected],
         &full,
@@ -2062,7 +2064,7 @@ async fn bundle_sidecar_lifecycle_staging_cleanup_and_tool_cancellation() {
 
     // 4. Tool cancellation returns ToolError::Cancelled without waiting for RPC reply.
     let session = SessionId::new();
-    let call = hya_proto::ToolCallId::new();
+    let call = hya_native_v3_wire::domain::ToolCallId::new();
     let canonical = "bundle:hya/materialized/tool/echo".to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2215,15 +2217,15 @@ for line in sys.stdin:
     let runtime = Arc::new(RuntimeRegistry::new(full_tools(), catalog));
     let bundle = &prepared.bundles()[0];
     let process_extension = prepared.bundle_process("test/disjoint-turns");
-    let cfg = crate::bundle_config::bundle_config_location(
+    let cfg = crate::app::bundle_config::bundle_config_location(
         &root.join("config.toml"),
         "test/disjoint-turns",
-        crate::bundle_config::BundleConfigScope::User,
+        crate::app::bundle_config::BundleConfigScope::User,
     )
     .unwrap();
-    let source = crate::bundle_runtime::prepare_source(
+    let source = crate::app::bundle_runtime::prepare_source(
         bundle,
-        crate::bundle_runtime::BundleRuntimeParts {
+        crate::app::bundle_runtime::BundleRuntimeParts {
             process: process_extension,
             schemas: &[],
             apis: &[],
@@ -2233,7 +2235,7 @@ for line in sys.stdin:
             startup_native_hooks: None,
             project_native_hooks: false,
         },
-        &crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
+        &crate::app::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )
     .await
     .unwrap();
@@ -2289,7 +2291,7 @@ for line in sys.stdin:
                 model: ModelRef::new("fake"),
                 workdir: root.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -2454,7 +2456,7 @@ export default {
             model: ModelRef::new("fake"),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -2568,7 +2570,7 @@ export default {
         model: ModelRef::new("fake"),
         workdir: workdir.to_string_lossy().into_owned(),
         project: None,
-        kind: hya_proto::SessionKind::Project,
+        kind: hya_native_v3_wire::domain::SessionKind::Project,
     };
     let lead = engine.create(create(None)).await.unwrap();
     let child = engine.create(create(Some(lead))).await.unwrap();
@@ -2576,7 +2578,7 @@ export default {
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_proto::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -2584,9 +2586,9 @@ export default {
         )
         .await
         .unwrap();
-    let claim = hya_proto::ActorClaim {
+    let claim = hya_native_v3_wire::domain::ActorClaim {
         actor_id: child,
-        epoch: hya_proto::ActorEpoch::from_storage(fence.epoch),
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
         owner_run_id: owner,
     };
     let base = AgentSpec {
@@ -2596,7 +2598,7 @@ export default {
         workdir: workdir.clone(),
         reasoning: None,
     };
-    let sidecars = hya_engine::FencedSidecars::default();
+    let sidecars = crate::engine::FencedSidecars::default();
     // Two fenced turns of one member, as `hya/multi-agent` drives two wakes.
     for prompt in ["resident mail one", "resident mail two"] {
         let binding = engine.bind_runtime(&workdir).unwrap();
@@ -2614,7 +2616,7 @@ export default {
         engine
             .run_driven_turn(
                 child,
-                hya_engine::DrivenTurn {
+                crate::engine::DrivenTurn {
                     agent,
                     binding,
                     resolved: Some((agents, resources)),
@@ -2666,22 +2668,22 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
             permission,
             EventBus::default(),
         )
-        .with_catalog_scope_cache(hya_engine::CatalogScopeCacheConfig {
+        .with_catalog_scope_cache(crate::engine::CatalogScopeCacheConfig {
             max_directory_scopes: 32,
             max_project_scopes: 32,
             idle_ttl: Duration::ZERO,
         }),
     );
     let root = std::env::temp_dir();
-    let scope = hya_engine::CatalogScope::Project {
-        id: hya_proto::ProjectId::new(),
+    let scope = crate::engine::CatalogScope::Project {
+        id: hya_native_v3_wire::domain::ProjectId::new(),
         roots: vec![root.clone()],
     };
     let binding = engine.bind_scope_runtime(&scope, &root).await.unwrap();
     runtime
         .publish_scope(
             scope.key(),
-            hya_engine::ScopeOverlay::new(builtin_agent_catalog().unwrap()),
+            crate::engine::ScopeOverlay::new(builtin_agent_catalog().unwrap()),
         )
         .unwrap();
     drop(binding);
@@ -2745,7 +2747,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
     .await
     .unwrap();
     let resolved_agent = agent_base_for_runtime(&rt, None).unwrap();
-    assert_eq!(resolved_agent.name.as_str(), hya_engine::BARE_AGENT_ID);
+    assert_eq!(resolved_agent.name.as_str(), crate::engine::BARE_AGENT_ID);
     assert!(!resolved_agent.system_prompt.is_empty());
     assert!(!resolved_agent.system_prompt.contains("hya-main"));
 
@@ -2758,7 +2760,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         requests: Arc::clone(&requests),
     };
     let agent = AgentSpec {
-        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        name: AgentName::new(crate::engine::BARE_AGENT_ID),
         model: ModelRef::new("fake/model"),
         system_prompt: String::new(),
         workdir: workdir.clone(),
@@ -2803,7 +2805,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -2845,7 +2847,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -3023,9 +3025,9 @@ async fn builtin_selection_precedence_and_bundles_flag() {
 
 #[tokio::test]
 async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> anyhow::Result<()> {
+    use crate::engine::{CatalogScope, CoreError};
+    use crate::server::PermissionsControl as _;
     use config::{ProjectTrust, RuleBucket, add_permission_rule, set_project_trust};
-    use hya_engine::{CatalogScope, CoreError};
-    use hya_server::PermissionsControl as _;
     use hya_tool::{Action, Invocation};
 
     let home = tempdir();
@@ -3084,7 +3086,7 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
         id: project.id,
         roots: vec![first.clone(), second.clone()],
     };
-    let manager = crate::permissions_control::PermissionsManager::new(
+    let manager = crate::app::permissions_control::PermissionsManager::new(
         engine.clone(),
         built.catalog_refresh.clone(),
     );
@@ -3189,7 +3191,7 @@ mod native_v3 {
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+        "/tests/fixtures/build_v3.rs"
     ));
 
     #[tokio::test]
@@ -3204,9 +3206,9 @@ mod native_v3 {
         let home = tempdir();
         let workdir = tempdir();
         let _env = EnvGuard::with_home(&home, &workdir);
-        let prepared = crate::native_v3::conformance::prepare();
+        let prepared = crate::app::native_v3::conformance::prepare();
         let id = "acme/v3-demo";
-        let registry_path = crate::bundle_registry_path();
+        let registry_path = crate::app::bundle_registry_path();
         std::fs::create_dir_all(registry_path.parent().unwrap())?;
         let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
         registry
@@ -3223,7 +3225,7 @@ mod native_v3 {
             .await?;
         let value = serde_json::json!({"unsigned": u64::MAX, "signed": i64::MIN});
         let exact = serde_json::to_vec(&value)?;
-        let cli = crate::invoke_read_only_bundle_api(
+        let cli = crate::app::invoke_read_only_bundle_api(
             id,
             "echo",
             value.clone(),
@@ -3235,7 +3237,7 @@ mod native_v3 {
         .await?
         .unwrap();
         assert_eq!((cli.status, cli.body), (207, value.clone()));
-        let cli = crate::invoke_read_only_bundle_api(
+        let cli = crate::app::invoke_read_only_bundle_api(
             id,
             "echo",
             serde_json::Value::Null,
@@ -3247,7 +3249,7 @@ mod native_v3 {
         .await?
         .unwrap();
         assert_eq!((cli.status, cli.body), (204, serde_json::Value::Null));
-        let stateless = crate::invoke_stateless_bundle_api_for(
+        let stateless = crate::app::invoke_stateless_bundle_api_for(
             id,
             "echo",
             value.clone(),
@@ -3262,7 +3264,7 @@ mod native_v3 {
         // The fixture’s database: false command targets the Session-scoped
         // busy endpoint. The backend must fall through and open a session.
         assert!(
-            crate::invoke_stateless_bundle_api_for(
+            crate::app::invoke_stateless_bundle_api_for(
                 id,
                 "busy",
                 serde_json::Value::Null,
@@ -3274,7 +3276,7 @@ mod native_v3 {
             .await?
             .is_none()
         );
-        let error = crate::invoke_read_only_bundle_api(
+        let error = crate::app::invoke_read_only_bundle_api(
             id,
             "busy",
             serde_json::Value::Null,
@@ -3287,8 +3289,8 @@ mod native_v3 {
         .unwrap_err();
         assert!(error.to_string().contains("database: read route"));
         let oversized =
-            serde_json::Value::String("x".repeat(hya_engine::MAX_BUNDLE_API_BODY_BYTES));
-        let error = crate::invoke_read_only_bundle_api(
+            serde_json::Value::String("x".repeat(crate::engine::MAX_BUNDLE_API_BODY_BYTES));
+        let error = crate::app::invoke_read_only_bundle_api(
             id,
             "echo",
             oversized,
@@ -3324,18 +3326,18 @@ mod native_v3 {
             .create_project("v3 conformance", &[workdir.to_string_lossy().into_owned()])
             .await?;
         let session = engine
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: workdir.to_string_lossy().into_owned(),
                 project: Some(project.id),
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await?;
-        let state = hya_server::AppState::new(engine.clone(), Arc::new(agent));
-        let router = hya_server::router(state.clone());
-        let mut grpc = BundleApiClient::new(hya_server::V2Grpc::new(state.clone()));
+        let state = crate::server::AppState::new(engine.clone(), Arc::new(agent));
+        let router = crate::server::router(state.clone());
+        let mut grpc = BundleApiClient::new(crate::server::V2Grpc::new(state.clone()));
         let http = |method: &'static str, path: String, body: Vec<u8>| {
             let router = router.clone();
             async move {
@@ -3385,7 +3387,7 @@ mod native_v3 {
             (reply.status, reply.body_json, reply.body),
             (204, None, None)
         );
-        let large = vec![b' '; hya_engine::MAX_BUNDLE_API_BODY_BYTES + 1];
+        let large = vec![b' '; crate::engine::MAX_BUNDLE_API_BODY_BYTES + 1];
         assert_eq!(http("POST", echo_path.into(), large.clone()).await.0, 400);
         assert_eq!(
             grpc.invoke_global_bundle_api(grpc_request(Some(large)))
@@ -3425,7 +3427,7 @@ mod native_v3 {
             model: Some("unqualified".into()),
             ..request.clone()
         };
-        let error = crate::headless::prepare_driver(
+        let error = crate::app::headless::prepare_driver(
             &built,
             "acme/v3-demo:fixture",
             invalid,
@@ -3437,7 +3439,7 @@ mod native_v3 {
             error,
             hya_tool::host_runtime::HostError::InvalidInput(_)
         ));
-        let report = crate::headless::prepare_driver(
+        let report = crate::app::headless::prepare_driver(
             &built,
             "acme/v3-demo:fixture",
             request,
@@ -3451,7 +3453,9 @@ mod native_v3 {
 
         assert_eq!(http("POST", session_api("busy"), vec![]).await.0, 204);
         let service = service.clone();
-        service.stop(hya_proto::FinishCause::Shutdown).await?;
+        service
+            .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+            .await?;
         assert_eq!(service.health().await?.status, "stopped");
         assert!(!busy().await, "stop must retire unreleased leases");
         state.shutdown().await;
@@ -3468,13 +3472,13 @@ mod native_v3 {
 
     #[tokio::test]
     async fn bootstraps_v3_in_startup_cli_and_trusted_project_refresh() -> anyhow::Result<()> {
-        use hya_engine::CatalogScope;
+        use crate::engine::CatalogScope;
 
         let home = tempdir();
         let workdir = tempdir();
         let binaries = tempfile::tempdir()?;
         let _env = EnvGuard::with_home(&home, &workdir);
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let id = "acme/v3-demo";
         let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\ntool_plane: full\nruntime: { kind: native, abi_version: 3, library: libfixture.so, capabilities: [providers, apis], optional_interfaces: [{ interface_id: 6, min_revision: 2 }] }\n";
         let library = compile_v3_fixture(binaries.path(), 12);
@@ -3485,7 +3489,7 @@ mod native_v3 {
                 SourceFile::new("libfixture.so", library.clone()),
             ],
         ))?;
-        let registry_path = crate::bundle_registry_path();
+        let registry_path = crate::app::bundle_registry_path();
         std::fs::create_dir_all(registry_path.parent().unwrap())?;
         let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
         registry
@@ -3508,7 +3512,7 @@ mod native_v3 {
             (workdir.clone(), Vec::new()),
             (binaries.path().to_path_buf(), vec![workdir.clone()]),
         ] {
-            let error = crate::invoke_read_only_bundle_api(
+            let error = crate::app::invoke_read_only_bundle_api(
                 id,
                 "demo",
                 serde_json::Value::Null,
@@ -3529,7 +3533,7 @@ mod native_v3 {
             );
         }
         config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All)?;
-        let cli_error = crate::invoke_read_only_bundle_api(
+        let cli_error = crate::app::invoke_read_only_bundle_api(
             id,
             "demo",
             serde_json::Value::Null,
@@ -3548,7 +3552,8 @@ mod native_v3 {
             marker.is_file(),
             "trusted CLI invocation should load the library"
         );
-        crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false).await?;
+        crate::app::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false)
+            .await?;
 
         let (router, model) = offline_router(None);
         let agent = agent_with_model(&model, None);
@@ -3645,7 +3650,7 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
             ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)));
         ServerEngine::build(SessionStore::connect_memory().await?, runtime)
             .await?
-            .assemble(hya_server::HostPolicy::loopback())
+            .assemble(crate::server::HostPolicy::loopback())
     };
     let write = |content| {
         vec![
@@ -3672,7 +3677,7 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
     let mut runtime = build(scripts).await?;
     let engine = runtime.built.engine();
     let mut agent = agent_base_with_model("fake", None);
-    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
+    agent.name = AgentName::new(crate::engine::BARE_AGENT_ID);
     agent.workdir = workspace;
     let create = || CreateSession {
         parent: None,
@@ -3680,13 +3685,13 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
         model: agent.model.clone(),
         workdir: agent.workdir.display().to_string(),
         project: None,
-        kind: hya_proto::SessionKind::Project,
+        kind: hya_native_v3_wire::domain::SessionKind::Project,
     };
     let session = engine.create(create()).await?;
     engine
         .admit_user_prompt(session, "run fixture".into())
         .await?;
-    let router = hya_server::router(runtime.app_state().clone());
+    let router = crate::server::router(runtime.app_state().clone());
     let approvals = async {
         let mut ready = tokio::time::interval(Duration::from_millis(10));
         for (scope, label) in [
@@ -3780,7 +3785,9 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
     assert!(rules.iter().any(|row| row.rule == "Bash(echo persist *)"));
     assert!(rules.iter().any(|row| row.rule == external_rule));
     assert_eq!(std::fs::read_to_string(&destination)?, "first");
-    runtime.drain(hya_server::ShutdownReason::Stop, || {}).await;
+    runtime
+        .drain(crate::server::ShutdownReason::Stop, || {})
+        .await;
     runtime.finish_shutdown().await?;
     let mut reopened = build(vec![write("after reload")]).await?;
     let engine = reopened.built.engine();
@@ -3795,7 +3802,7 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
     .await??;
     assert_eq!(std::fs::read_to_string(&destination)?, "after reload");
     reopened
-        .drain(hya_server::ShutdownReason::Stop, || {})
+        .drain(crate::server::ShutdownReason::Stop, || {})
         .await;
     reopened.finish_shutdown().await?;
     Ok(())

@@ -62,7 +62,7 @@ pub(super) fn validate_url(url: &Url) -> anyhow::Result<()> {
 }
 
 fn config_path() -> PathBuf {
-    hya_app::config::expected_config_path().with_file_name("bundle-registries.json")
+    crate::app::config::expected_config_path().with_file_name("bundle-registries.json")
 }
 
 fn default_official() -> RegistryEntry {

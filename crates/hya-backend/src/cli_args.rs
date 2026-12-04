@@ -4,12 +4,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::agent_cmd::AgentCommand;
 use crate::auth_cmd::AuthCommand;
+use crate::bundle_tooling::cli::BundleCommand;
 use crate::models_cmd::ModelCommand;
 use crate::provider_cmd::ProviderCommand;
 use crate::proxy_cmd::ProxyArgs;
 use crate::relay_doctor::RelayDoctorArgs;
 use crate::sessions_cmd::SessionCommand;
-use hya_bundle_tooling::cli::BundleCommand;
 
 /// Default WebUI port of bare `hya` and `hya attach` (`--web-port` overrides it).
 pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
@@ -562,7 +562,7 @@ pub(crate) fn bare_allow_hosts(cli: &Cli) -> anyhow::Result<Vec<String>> {
 /// `--allow-host` values checked and normalized (lowercase, IPv6 in
 /// brackets), loopback names dropped.
 pub(crate) fn allow_host_names(names: &[String]) -> anyhow::Result<Vec<String>> {
-    hya_server::HostPolicy::with_hosts(names)
+    crate::server::HostPolicy::with_hosts(names)
         .map(|policy| policy.extra_hosts())
         .map_err(anyhow::Error::msg)
 }
@@ -573,7 +573,7 @@ pub(crate) fn allow_host_names(names: &[String]) -> anyhow::Result<Vec<String>> 
 pub(crate) fn serve_host_policy(
     bind: &str,
     allow_hosts: &[String],
-) -> anyhow::Result<hya_server::HostPolicy> {
+) -> anyhow::Result<crate::server::HostPolicy> {
     let host = bind
         .rsplit_once(':')
         .map_or(bind, |(host, _port)| host)
@@ -588,10 +588,10 @@ pub(crate) fn serve_host_policy(
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_unspecified());
     let mut names = allow_hosts.to_vec();
-    if !wildcard && hya_server::HostPolicy::with_hosts([bare]).is_ok() {
+    if !wildcard && crate::server::HostPolicy::with_hosts([bare]).is_ok() {
         names.push(bare.to_owned());
     }
-    hya_server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
+    crate::server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
 }
 
 /// Convert `continue_session` + `resume` flags into [`crate::frontend::Resume`].

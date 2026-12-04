@@ -6,6 +6,7 @@ mod connect_all_observed_in;
 mod hook_wire_golden;
 mod kind_wire;
 mod manifest_config;
+mod mcp;
 mod permission_identity;
 mod protocol_roundtrip;
 mod respawn_declaration_drift;

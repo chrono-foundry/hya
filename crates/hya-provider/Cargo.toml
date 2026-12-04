@@ -22,7 +22,7 @@ http-client = [
 ]
 
 [dependencies]
-hya-proto = { workspace = true }
+hya-native-v3-wire = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 futures = { workspace = true }

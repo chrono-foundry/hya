@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedAgent};
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
     ProjectChanges, ProjectId, Projection, SessionId, now_millis,
 };
@@ -31,8 +31,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::turn_gate::TurnGate;
-use crate::bus::EventBus;
-use crate::store_bridge::SessionStoreExt as _;
+use crate::engine::bus::EventBus;
+use crate::engine::store_bridge::SessionStoreExt as _;
 
 type TransientKey = (SessionId, String, String);
 pub(super) type TransientState = Arc<RwLock<HashMap<TransientKey, watch::Sender<Option<Value>>>>>;
@@ -43,7 +43,7 @@ pub(crate) struct StagedEvent {
     pub(crate) on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
-pub(super) type StagedCallKey = hya_proto::ToolCallId;
+pub(super) type StagedCallKey = hya_native_v3_wire::domain::ToolCallId;
 pub(super) type StagedEvents = Arc<Mutex<HashMap<(SessionId, StagedCallKey), Vec<StagedEvent>>>>;
 
 tokio::task_local! {
@@ -399,7 +399,9 @@ impl StoreHostAdapter {
         let (envelopes, acquired) = self
             .store
             .append_guarded(GuardedAppend {
-                fence: fence.as_ref().map(crate::store_bridge::claim_to_bundle),
+                fence: fence
+                    .as_ref()
+                    .map(crate::engine::store_bridge::claim_to_bundle),
                 expect,
                 events,
                 acquire: acquire
@@ -1105,14 +1107,17 @@ fn lease_to_claim(lease: &BundleClaimLease) -> BundleClaim {
     }
 }
 
-/// The [`FinishCause`](hya_proto::FinishCause) a `cancel_turn` reason names
+/// The [`FinishCause`](hya_native_v3_wire::domain::FinishCause) a `cancel_turn` reason names
 /// on the wire (`archived`, `leader_failed`, …); other text records `other`
 /// and no reason records `user_cancel`.
-pub(crate) fn finish_cause(reason: Option<&str>) -> hya_proto::FinishCause {
-    reason.map_or(hya_proto::FinishCause::UserCancel, |reason| {
-        serde_json::from_value(Value::String(reason.to_string()))
-            .unwrap_or(hya_proto::FinishCause::Other)
-    })
+pub(crate) fn finish_cause(reason: Option<&str>) -> hya_native_v3_wire::domain::FinishCause {
+    reason.map_or(
+        hya_native_v3_wire::domain::FinishCause::UserCancel,
+        |reason| {
+            serde_json::from_value(Value::String(reason.to_string()))
+                .unwrap_or(hya_native_v3_wire::domain::FinishCause::Other)
+        },
+    )
 }
 
 fn map_store_err(error: StoreError) -> HostError {
@@ -1128,11 +1133,13 @@ fn map_store_err(error: StoreError) -> HostError {
     }
 }
 
-fn map_core_err(error: crate::CoreError) -> HostError {
+fn map_core_err(error: crate::engine::CoreError) -> HostError {
     match error {
-        crate::CoreError::Store(store) => map_store_err(store),
-        crate::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
-        crate::CoreError::Tool(error) if matches!(&*error, hya_tool::ToolError::Overloaded(_)) => {
+        crate::engine::CoreError::Store(store) => map_store_err(store),
+        crate::engine::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
+        crate::engine::CoreError::Tool(error)
+            if matches!(&*error, hya_tool::ToolError::Overloaded(_)) =>
+        {
             HostError::Unavailable(error.to_string())
         }
         other => HostError::Internal(other.to_string()),
@@ -1150,21 +1157,21 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let (permission, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        let engine = crate::SessionEngine::new(
+        let engine = crate::engine::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         );
         let create = |parent| {
-            engine.create(crate::CreateSession {
+            engine.create(crate::engine::CreateSession {
                 parent,
                 agent: AgentName::new("build"),
                 model: ModelRef::new("fake"),
                 project: None,
                 workdir: "/tmp".into(),
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
         };
         let root = create(None).await.unwrap();
@@ -1215,13 +1222,13 @@ mod tests {
         }
     }
 
-    fn test_engine(store: SessionStore) -> crate::SessionEngine {
+    fn test_engine(store: SessionStore) -> crate::engine::SessionEngine {
         let (permission, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        crate::SessionEngine::new(
+        crate::engine::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         )
@@ -1250,7 +1257,7 @@ mod tests {
         let a_last = first[0].seq;
         let owner = OwnerRunId::new();
         let request = |session: SessionId| hya_tool::host_runtime::BundleClaimRequest {
-            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: session.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -1269,7 +1276,10 @@ mod tests {
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 0);
         assert!(
             claims
-                .read_claim(hya_proto::SESSION_FENCE_CLAIMS, &c.to_string())
+                .read_claim(
+                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                    &c.to_string()
+                )
                 .await
                 .unwrap()
                 .is_none(),
@@ -1279,11 +1289,11 @@ mod tests {
         let lease = claims.acquire_claim(request(b)).await.unwrap();
         let fence = ActorClaim {
             actor_id: b,
-            epoch: hya_proto::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
             owner_run_id: owner,
         };
         let superseded = ActorClaim {
-            epoch: hya_proto::ActorEpoch::from_storage(lease.epoch + 1),
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch + 1),
             ..fence
         };
         let refused = store
@@ -1315,7 +1325,10 @@ mod tests {
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 1);
         let held = |session: SessionId| async move {
             claims
-                .read_claim(hya_proto::SESSION_FENCE_CLAIMS, &session.to_string())
+                .read_claim(
+                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                    &session.to_string(),
+                )
                 .await
         };
         assert!(held(b).await.unwrap().is_none(), "the fence was released");
@@ -1346,11 +1359,11 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert_eq!(
             engine.turn_gate.cancel_cause(session),
-            Some(hya_proto::FinishCause::Archived)
+            Some(hya_native_v3_wire::domain::FinishCause::Archived)
         );
         assert_eq!(
             finish_cause(Some("no such cause")),
-            hya_proto::FinishCause::Other
+            hya_native_v3_wire::domain::FinishCause::Other
         );
     }
 
@@ -1365,10 +1378,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Deny,
             }]));
-        let deny_engine = crate::SessionEngine::new(
+        let deny_engine = crate::engine::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
             deny_plane,
             EventBus::default(),
         );
@@ -1395,10 +1408,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Ask,
             }]));
-        let ask_engine = crate::SessionEngine::new(
+        let ask_engine = crate::engine::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
             ask_plane,
             EventBus::default(),
         );
@@ -1425,10 +1438,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Allow,
             }]));
-        let allow_engine = crate::SessionEngine::new(
+        let allow_engine = crate::engine::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
             allow_plane,
             EventBus::default(),
         );
@@ -1527,13 +1540,13 @@ mod tests {
         assert_eq!((ok_v1, conflict), (1, 1));
 
         // 2. Session tree: list_child_sessions returns direct children (incl. archived, excl. grandchildren).
-        let create = |parent| crate::CreateSession {
+        let create = |parent| crate::engine::CreateSession {
             parent,
-            agent: hya_proto::AgentName::new("hya-bare"),
-            model: hya_proto::ModelRef::new("fake"),
+            agent: hya_native_v3_wire::domain::AgentName::new("hya-bare"),
+            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: ".".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         };
         let root = engine.create(create(None)).await.unwrap();
         let child_a = engine.create(create(Some(root))).await.unwrap();
@@ -1591,11 +1604,11 @@ mod tests {
         assert!(page2[0].seq > page1[1].seq);
 
         // 4. commit_fenced rejects claim.actor_id != session.
-        let owner = hya_proto::OwnerRunId::new();
+        let owner = hya_native_v3_wire::domain::OwnerRunId::new();
         let lease = host
             .bundle_storage()
             .acquire_claim(BundleClaimRequest {
-                bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+                bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 resource_key: child_a.to_string(),
                 owner_id: owner.as_uuid().to_string(),
                 ttl_millis: 60_000,
@@ -1605,7 +1618,7 @@ mod tests {
             .unwrap();
         let claim_for_a = ActorClaim {
             actor_id: child_a,
-            epoch: hya_proto::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
             owner_run_id: owner,
         };
         let mismatched = host
@@ -1646,7 +1659,8 @@ mod tests {
 
         // 6. StagedEventsGuard cleans up staged slots on drop without take().
         {
-            let guard = engine.open_staged_events(root, hya_proto::ToolCallId::new());
+            let guard =
+                engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
             guard
                 .scope(async {
                     host.session_store()

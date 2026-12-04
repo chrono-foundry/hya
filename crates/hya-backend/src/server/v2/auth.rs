@@ -1,7 +1,7 @@
 //! `/v2` auth domain: provider credential storage.
 //!
-//! Keys are written by the app-owned [`crate::ProviderControl`] through
-//! `hya_app::auth` (atomic, mode 0600, `type: api`), which then rebuilds the
+//! Keys are written by the app-owned [`crate::server::ProviderControl`] through
+//! `crate::app::auth` (atomic, mode 0600, `type: api`), which then rebuilds the
 //! provider's route and the catalog live — no restart. Provider OAuth flows
 //! are performed by the launcher auth command.
 
@@ -11,7 +11,7 @@ use axum::routing::{get, put};
 
 use super::Json;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
 
 use super::V2Error;

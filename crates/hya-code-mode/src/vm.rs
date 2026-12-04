@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::{
     NAMESPACE_SEPARATOR, NestedToolPlane, ToolError, ToolNamespace,
     declaration::identifier as tool_identifier,

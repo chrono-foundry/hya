@@ -2,19 +2,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use hya_proto::{MessageId, ModelRef, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId, ToolCallId};
 use hya_provider::{ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
 use hya_tool::handle::{ArtifactPlane, UriSchemaPlane};
 use hya_tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
 use serde_json::Value;
 
-use crate::agent_catalog::AgentDefinition;
-use crate::bus::EventBus;
-use crate::error::CoreError;
-use crate::sidecar::SidecarEnvironment;
-use crate::tokens::TokenAccounting;
-use crate::{CategoryRegistry, RuntimeRegistry};
+use crate::engine::agent_catalog::AgentDefinition;
+use crate::engine::bus::EventBus;
+use crate::engine::error::CoreError;
+use crate::engine::sidecar::SidecarEnvironment;
+use crate::engine::tokens::TokenAccounting;
+use crate::engine::{CategoryRegistry, RuntimeRegistry};
 
 mod admission;
 mod agent_binding;
@@ -129,7 +129,7 @@ pub(crate) struct CodeTool {
 ///
 /// Clones share execution handles and live provider publications.
 pub struct SessionEngine {
-    workspace_watches: hya_core::kernel::WorkspaceWatches,
+    workspace_watches: crate::core::kernel::WorkspaceWatches,
     store: SessionStore,
     pure_context: bool,
     providers: ProviderSnapshots,
@@ -149,8 +149,8 @@ pub struct SessionEngine {
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
-    push_services: Vec<Arc<dyn crate::PushService>>,
-    service_leases: Arc<crate::service_activity::ServiceActivity>,
+    push_services: Vec<Arc<dyn crate::engine::PushService>>,
+    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
@@ -166,7 +166,7 @@ pub struct SessionEngine {
     rewriters: Arc<[Arc<dyn hya_tool::rewrite::Rewriter>]>,
     /// Process-wide hook chain: entries from every enabled source, in
     /// registration order. Per-binding bundle and plugin entries follow it.
-    hooks: Arc<crate::hooks::HookChain>,
+    hooks: Arc<crate::engine::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
@@ -174,9 +174,9 @@ pub struct SessionEngine {
     staged_events: host_runtime::StagedEvents,
     tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
-    fenced_sidecars: Arc<crate::FencedSidecars>,
+    fenced_sidecars: Arc<crate::engine::FencedSidecars>,
     /// Runtime-owner claim used for durable stop/start records.
-    runtime_owner: hya_proto::OwnerRunId,
+    runtime_owner: hya_native_v3_wire::domain::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
     stream_governor: Arc<stream_governor::StreamGovernor>,
@@ -233,7 +233,11 @@ impl Clone for SessionEngine {
 impl SessionEngine {
     /// Set transient MCP sources for this session alone. Pass an empty list
     /// when the owning transport closes.
-    pub fn set_session_mcp_sources(&self, session: SessionId, sources: Vec<crate::RuntimeSource>) {
+    pub fn set_session_mcp_sources(
+        &self,
+        session: SessionId,
+        sources: Vec<crate::engine::RuntimeSource>,
+    ) {
         self.runtime.set_session_sources(session, sources);
     }
 
@@ -249,7 +253,7 @@ impl SessionEngine {
         bus: EventBus,
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
-        let runtime_owner = hya_proto::OwnerRunId::new();
+        let runtime_owner = hya_native_v3_wire::domain::OwnerRunId::new();
         let session_permissions = Arc::<permissions::SessionPermissions>::default();
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
             store.clone(),
@@ -283,7 +287,7 @@ impl SessionEngine {
             bus,
             token_accounting: TokenAccounting::default(),
             rewriters: Arc::from([]),
-            hooks: Arc::new(crate::hooks::HookChain::default()),
+            hooks: Arc::new(crate::engine::hooks::HookChain::default()),
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
@@ -294,7 +298,7 @@ impl SessionEngine {
             turn_gate,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
-            round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
+            round_retry_waits: &crate::engine::kernel::ROUND_RETRY_WAITS,
             event_observers,
         }
     }
@@ -318,13 +322,13 @@ impl SessionEngine {
 
     /// Record the id claimed with `SessionStore::claim_runtime_owner`.
     #[must_use]
-    pub fn with_runtime_owner(mut self, owner: hya_proto::OwnerRunId) -> Self {
+    pub fn with_runtime_owner(mut self, owner: hya_native_v3_wire::domain::OwnerRunId) -> Self {
         self.runtime_owner = owner;
         self
     }
     /// The owner identity associated with this engine's store claim.
     #[must_use]
-    pub fn runtime_owner(&self) -> hya_proto::OwnerRunId {
+    pub fn runtime_owner(&self) -> hya_native_v3_wire::domain::OwnerRunId {
         self.runtime_owner
     }
 
@@ -391,26 +395,26 @@ impl SessionEngine {
     /// Append a hook to the process-wide chain.
     #[must_use]
     pub fn with_hooks(mut self, hook: Arc<dyn hya_tool::host_runtime::NativeHook>) -> Self {
-        Arc::make_mut(&mut self.hooks).push(crate::hooks::HookEntry::new(hook));
+        Arc::make_mut(&mut self.hooks).push(crate::engine::hooks::HookEntry::new(hook));
         self
     }
 
     /// Replace the process-wide chain with the hooks of the enabled sources.
     #[must_use]
     pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_tool::host_runtime::NativeHook>>) -> Self {
-        self.with_hook_chain(crate::hooks::HookChain::of_hooks(hooks))
+        self.with_hook_chain(crate::engine::hooks::HookChain::of_hooks(hooks))
     }
 
     /// Replace the process-wide chain with prepared hook entries.
     #[must_use]
-    pub fn with_hook_chain(mut self, hooks: crate::hooks::HookChain) -> Self {
+    pub fn with_hook_chain(mut self, hooks: crate::engine::hooks::HookChain) -> Self {
         self.hooks = Arc::new(hooks);
         self
     }
 
     /// The process-wide hook chain.
     #[must_use]
-    pub fn process_hooks(&self) -> &Arc<crate::hooks::HookChain> {
+    pub fn process_hooks(&self) -> &Arc<crate::engine::hooks::HookChain> {
         &self.hooks
     }
 
@@ -513,7 +517,7 @@ impl SessionEngine {
         session: SessionId,
     ) -> Option<
         impl Fn(
-            hya_proto::Event,
+            hya_native_v3_wire::domain::Event,
             hya_tool::tool_host::OnCommit,
         ) -> Result<(), hya_tool::host_runtime::HostError>
         + Send
@@ -554,7 +558,7 @@ impl SessionEngine {
 
     /// Share the bundle-driven sidecar table with the host runtime so session
     /// lifecycle operations can close its entries.
-    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::FencedSidecars>) -> Self {
+    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::engine::FencedSidecars>) -> Self {
         self.fenced_sidecars = sidecars;
         self
     }
@@ -601,13 +605,16 @@ impl SessionEngine {
     }
 
     /// Install async background service controls before the engine is published.
-    pub fn with_push_services(mut self, services: Vec<Arc<dyn crate::PushService>>) -> Self {
+    pub fn with_push_services(
+        mut self,
+        services: Vec<Arc<dyn crate::engine::PushService>>,
+    ) -> Self {
         self.push_services = services;
         self
     }
 
     /// Hold a busy reference from acquisition until the service releases it.
-    pub fn acquire_service_lease(&self, session: SessionId) -> crate::ServiceLease {
+    pub fn acquire_service_lease(&self, session: SessionId) -> crate::engine::ServiceLease {
         self.service_leases.acquire(self.bus.clone(), session)
     }
 
@@ -636,7 +643,7 @@ impl SessionEngine {
     /// Observe activity without the client ring's lag semantics. The caller
     /// retains the observer and must only enqueue updates in the callback:
     /// turn updates run under the gate lock to preserve lease order.
-    pub fn observe_session_activity(&self, observer: &Arc<crate::SessionActivityObserver>) {
+    pub fn observe_session_activity(&self, observer: &Arc<crate::engine::SessionActivityObserver>) {
         self.service_leases
             .observe(observer, || self.turn_gate.observe_activity(observer));
     }
@@ -739,7 +746,7 @@ impl SessionEngine {
 
     /// Choose how window occupancy is measured for compaction decisions.
     ///
-    /// Defaults to [`crate::tokens::TokenAccountingMode::Auto`], which believes
+    /// Defaults to [`crate::engine::tokens::TokenAccountingMode::Auto`], which believes
     /// a route's reported usage only while it stays plausible and otherwise
     /// falls back to the local tokenizer.
     #[must_use]
@@ -750,7 +757,7 @@ impl SessionEngine {
 
     /// Override the per-retry backoff schedule for provider round retries.
     ///
-    /// Defaults to [`crate::kernel::ROUND_RETRY_WAITS`].
+    /// Defaults to [`crate::engine::kernel::ROUND_RETRY_WAITS`].
     #[must_use]
     pub fn with_round_retry_waits(mut self, waits: &'static [Duration]) -> Self {
         self.round_retry_waits = waits;
@@ -790,14 +797,18 @@ pub(crate) fn side_call_options_from_definition(
 ) -> SideCallOptions {
     SideCallOptions {
         system: definition.prompt.map(str::to_string),
-        model: crate::category::resolve_configured_agent_model(
+        model: crate::engine::category::resolve_configured_agent_model(
             &definition.model_policy,
             categories,
             is_servable,
         )
         .or_else(|| {
-            crate::category::eligible_agent_model_preference(definition, preference, is_servable)
-                .cloned()
+            crate::engine::category::eligible_agent_model_preference(
+                definition,
+                preference,
+                is_servable,
+            )
+            .cloned()
         }),
         reasoning: definition
             .model_policy

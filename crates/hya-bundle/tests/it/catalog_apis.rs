@@ -2,11 +2,11 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{
     ApiMethod, ApiScope, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
     PreparedResource, SourceFile,
 };
-use hya_bundle_prepare::prepare_package;
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#;

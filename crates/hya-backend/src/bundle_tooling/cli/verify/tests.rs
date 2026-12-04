@@ -49,14 +49,14 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         "native-package",
         vec![
             SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libexample.so }\n".to_vec()),
-            SourceFile::new("libexample.so", crate::package::native_library_fixture(hya_version::TARGET)),
+            SourceFile::new("libexample.so", crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET)),
         ],
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native.hyabundle");
-    let bytes = crate::write_public_package(&source).unwrap();
+    let bytes = crate::bundle_tooling::write_public_package(&source).unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    let inspection = crate::stage_package(&path, dir.path())
+    let inspection = crate::bundle_tooling::stage_package(&path, dir.path())
         .unwrap()
         .inspect()
         .unwrap();
@@ -68,28 +68,30 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
     assert!(artifact.abi_digest.is_empty());
 
     let mutated = [SourceFile::new("libexample.so", {
-        let mut bytes = crate::package::native_library_fixture(hya_version::TARGET);
+        let mut bytes = crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET);
         bytes.push(1);
         bytes
     })];
-    let error = crate::package::validate_packaged_native(bundle, &mutated).unwrap_err();
+    let error =
+        crate::bundle_tooling::package::validate_packaged_native(bundle, &mutated).unwrap_err();
     assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
 
     for invalid in [
         b"fixture bytes".to_vec(),
-        crate::package::native_library_fixture(if TARGET.starts_with("aarch64-") {
+        crate::bundle_tooling::package::native_library_fixture(if TARGET.starts_with("aarch64-") {
             "x86_64-unknown-linux-gnu"
         } else {
             "aarch64-unknown-linux-gnu"
         }),
     ] {
         let invalid = source.clone().with_file("libexample.so", invalid);
-        let error = crate::write_public_package(&invalid).unwrap_err();
+        let error = crate::bundle_tooling::write_public_package(&invalid).unwrap_err();
         assert!(
             error.to_string().contains("native dynamic library"),
             "{error}"
         );
-        let (catalog, files) = crate::package_closure_with_prepared(&invalid).unwrap();
+        let (catalog, files) =
+            crate::bundle_tooling::package_closure_with_prepared(&invalid).unwrap();
         let mut metadata = artifact.clone();
         use sha2::{Digest as _, Sha256};
         metadata.library_sha256 = hex::encode(Sha256::digest(
@@ -102,17 +104,17 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         let catalog = catalog.with_native_artifact(metadata).unwrap();
         std::fs::write(
             &path,
-            crate::package::encode_public_package(&catalog, &files).unwrap(),
+            crate::bundle_tooling::package::encode_public_package(&catalog, &files).unwrap(),
         )
         .unwrap();
-        let error = crate::admin::inspect_installable(&path).unwrap_err();
+        let error = crate::bundle_tooling::admin::inspect_installable(&path).unwrap_err();
         assert!(
             error.to_string().contains("native dynamic library"),
             "{error}"
         );
     }
 
-    let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
+    let prepared = hya_bundle::prepare::prepare_package(source).unwrap();
     let mut wrong_target = artifact.clone();
     wrong_target.target = if TARGET == "aarch64-unknown-linux-musl" {
         "x86_64-unknown-linux-gnu"
@@ -127,7 +129,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
 
 #[test]
 fn mach_o_headers_require_a_matching_dylib_slice() {
-    use crate::package::{native_library_fixture, validate_native_library_bytes};
+    use crate::bundle_tooling::package::{native_library_fixture, validate_native_library_bytes};
     let arm = "aarch64-apple-darwin";
     let intel = "x86_64-apple-darwin";
     let library = native_library_fixture(arm);
@@ -170,13 +172,17 @@ async fn native_v3_packages_verify_requirements_without_loading_the_library() {
                 // This has a valid object header but cannot be dlopened.
                 SourceFile::new(
                     "libfixture.so",
-                    crate::package::native_library_fixture(hya_version::TARGET),
+                    crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET),
                 ),
             ],
         );
         let path = dir.path().join("v3.hyabundle");
-        std::fs::write(&path, crate::write_public_package(&source).unwrap()).unwrap();
-        let public = crate::stage_package(&path, dir.path())
+        std::fs::write(
+            &path,
+            crate::bundle_tooling::write_public_package(&source).unwrap(),
+        )
+        .unwrap();
+        let public = crate::bundle_tooling::stage_package(&path, dir.path())
             .unwrap()
             .inspect()
             .unwrap();
@@ -184,10 +190,13 @@ async fn native_v3_packages_verify_requirements_without_loading_the_library() {
         let artifact = bundle.runtime().unwrap().native_artifact.as_ref().unwrap();
         assert_eq!(artifact.abi_version, 3);
         assert!(artifact.abi_digest.is_empty());
-        let checked = crate::admin::run_self_check(&public).await;
+        let checked = crate::bundle_tooling::admin::run_self_check(&public).await;
         let verified = super::verify_native_artifact(bundle);
         if revision == 1 {
-            assert_eq!(checked.unwrap(), crate::admin::SelfCheck::None);
+            assert_eq!(
+                checked.unwrap(),
+                crate::bundle_tooling::admin::SelfCheck::None
+            );
             verified.unwrap();
         } else {
             for diagnostic in [
@@ -207,7 +216,7 @@ async fn native_v3_packages_verify_requirements_without_loading_the_library() {
 mod directory_handshake {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+        "/tests/fixtures/build_v3.rs"
     ));
 
     #[tokio::test]
@@ -229,7 +238,7 @@ mod directory_handshake {
             .unwrap();
             let error = super::super::verify_directory(
                 dir.path(),
-                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
                 super::super::Scope::User,
                 false,
                 false,

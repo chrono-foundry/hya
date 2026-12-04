@@ -8,7 +8,7 @@ fn listing(
     agents: &[&str],
     skills: &[&str],
 ) -> super::SearchEntry {
-    use hya_server::{BundleListing, BundleListingComponents};
+    use crate::server::{BundleListing, BundleListingComponents};
     let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).into()).collect();
     super::search_entry(BundleListing {
         id: id.into(),
@@ -29,7 +29,10 @@ fn listing(
 
 #[test]
 fn info_file_formats_declarations_and_rejects_bad_suffix_and_private_format() {
-    let dir = std::env::temp_dir().join(format!("hya-bundle-info-{}", hya_proto::SessionId::new()));
+    let dir = std::env::temp_dir().join(format!(
+        "hya-bundle-info-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let source = hya_bundle::BundleSource::new(
         "decl-demo",
@@ -63,7 +66,7 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
         ],
     );
     let pkg = dir.join("decl-demo.hyabundle");
-    let bytes = crate::write_public_package(&source).unwrap();
+    let bytes = crate::bundle_tooling::write_public_package(&source).unwrap();
     std::fs::write(&pkg, &bytes).unwrap();
 
     let info = super::format_info_file(&pkg).unwrap();

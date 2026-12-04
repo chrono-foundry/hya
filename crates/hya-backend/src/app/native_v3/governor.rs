@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(test)]
 use super::AppHostRuntime;
-use hya_engine::{CoreError, SessionEngine, StreamGovernorPolicy};
+use crate::engine::{CoreError, SessionEngine, StreamGovernorPolicy};
+use crate::tool_loader::Attachment;
+#[cfg(test)]
+use crate::tool_loader::{CallOptions, LoadedV3, V3LoadError};
 #[cfg(test)]
 use hya_native_v3_wire::{dispatch::bundle::service, rpc::Encoded, wire::bundle as b};
 use hya_native_v3_wire::{
@@ -13,9 +16,6 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, host as h},
 };
-use hya_tool_loader::Attachment;
-#[cfg(test)]
-use hya_tool_loader::{CallOptions, LoadedV3, V3LoadError};
 
 const INTERFACE: &str = "hya.native.v3.host.StreamGovernor";
 
@@ -59,8 +59,8 @@ impl Control {
     pub(crate) fn offer(
         self: &Arc<Self>,
         bundle_id: &str,
-        mut rpc: hya_tool_loader::HostRpc,
-    ) -> hya_tool_loader::HostRpc {
+        mut rpc: crate::tool_loader::HostRpc,
+    ) -> crate::tool_loader::HostRpc {
         let id = bundle_id.to_owned();
         let dispatch = rpc.dispatch.take();
         rpc.interfaces
@@ -73,8 +73,8 @@ impl Control {
             Box::pin(async move {
                 let options = call.options;
                 if options.interface_id == stream_governor::ID {
-                    if packet.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
-                        return hya_tool_loader::Reply::new(STATUS_RESOURCE_EXHAUSTED, vec![]);
+                    if packet.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+                        return crate::tool_loader::Reply::new(STATUS_RESOURCE_EXHAUSTED, vec![]);
                     }
                     return stream_governor::dispatch(
                         &Configurator { control, id },
@@ -89,7 +89,7 @@ impl Control {
                 }
                 match dispatch {
                     Some(dispatch) => dispatch(call, packet).await,
-                    None => hya_tool_loader::Reply::new(STATUS_UNIMPLEMENTED, vec![]),
+                    None => crate::tool_loader::Reply::new(STATUS_UNIMPLEMENTED, vec![]),
                 }
             })
         }));
@@ -104,7 +104,7 @@ impl Control {
     ) -> Result<LoadedV3, V3LoadError> {
         let id = bundle.identity().id.clone();
         let events = Arc::clone(host);
-        let rpc = hya_tool_loader::runtime_host_rpc_with_events(
+        let rpc = crate::tool_loader::runtime_host_rpc_with_events(
             &id,
             host.clone(),
             Some(host.clone()),
@@ -112,7 +112,7 @@ impl Control {
                 events.subscribe_native_events(interest)
             })),
         );
-        hya_tool_loader::load_bundle_v3_with_host(bundle, self.offer(&id, rpc))
+        crate::tool_loader::load_bundle_v3_with_host(bundle, self.offer(&id, rpc))
     }
 
     fn configure(&self, owner: &str, req: h::ConfigureRequest) -> Result<(), CallError> {
@@ -180,10 +180,10 @@ struct Configurator {
     id: String,
 }
 
-impl stream_governor::Handler<hya_tool_loader::Incoming, Attachment> for Configurator {
+impl stream_governor::Handler<crate::tool_loader::Incoming, Attachment> for Configurator {
     async fn configure(
         &self,
-        _: &hya_tool_loader::Incoming,
+        _: &crate::tool_loader::Incoming,
         packet: Packet<h::ConfigureRequest, Attachment>,
     ) -> Result<Packet<w::Empty, Attachment>, CallError> {
         self.control.configure(&self.id, packet.message)?;

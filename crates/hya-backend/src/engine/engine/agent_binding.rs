@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_proto::{AgentName, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionId};
 use hya_provider::ReasoningEffort;
 use hya_tool::{AgentDef, ResolvedTool};
 
 use super::{
     SessionEngine, SideCallOptions, projection_workdir, side_call_options_from_definition,
 };
-use crate::agent_catalog::AgentDefinition;
-use crate::runtime_registry::CompiledResourceView;
-use crate::{AgentResourcePolicy, CoreError, TurnBinding};
+use crate::engine::agent_catalog::AgentDefinition;
+use crate::engine::runtime_registry::CompiledResourceView;
+use crate::engine::{AgentResourcePolicy, CoreError, TurnBinding};
 
 /// Turn-time agent identity: name, model, prompt, workdir, and reasoning effort.
 #[derive(Clone)]

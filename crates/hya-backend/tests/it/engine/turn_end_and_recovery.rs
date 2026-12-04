@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support;
+use crate::engine::support;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
-use hya_engine::{
+use hya_backend::engine::{
     AgentSpec, BoundSidecarFactory, CoreError, CreateSession, DrivenTurn, EventBus, FencedSidecars,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
     ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
     ToolSchema,
@@ -350,7 +350,7 @@ struct BoundaryHooks {
 }
 
 #[async_trait]
-impl hya_engine::NativeHook for BoundaryHooks {
+impl hya_backend::engine::NativeHook for BoundaryHooks {
     fn id(&self) -> &str {
         "BoundaryHooks"
     }
@@ -363,7 +363,7 @@ impl hya_engine::NativeHook for BoundaryHooks {
 
     async fn session_start(
         &self,
-        _: hya_engine::hooks::NativeSessionLifecycleInput,
+        _: hya_backend::engine::hooks::NativeSessionLifecycleInput,
     ) -> Result<(), hya_tool::host_runtime::HostError> {
         if let Some((entered, release)) = &self.bind_pause {
             entered.notify_one();
@@ -373,15 +373,18 @@ impl hya_engine::NativeHook for BoundaryHooks {
     }
     async fn tool_execute_after(
         &self,
-        _: hya_engine::hooks::NativeToolAfterInput,
-    ) -> Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
+        _: hya_backend::engine::hooks::NativeToolAfterInput,
+    ) -> Result<hya_backend::engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError>
+    {
         self.after_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
-            result: hya_engine::hooks::NativeToolResult::Ok {
-                output: json!({"rewritten": true}),
-                time_ms: 0,
+        Ok(
+            hya_backend::engine::hooks::NativeToolAfterOutcome::Continue {
+                result: hya_backend::engine::hooks::NativeToolResult::Ok {
+                    output: json!({"rewritten": true}),
+                    time_ms: 0,
+                },
             },
-        })
+        )
     }
 }
 
@@ -440,7 +443,7 @@ async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: 
             model: ModelRef::new("hya/offline"),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap()
@@ -1349,7 +1352,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
                     _ => None,
                 })
                 .unwrap();
-            let hya_proto::FileState::Stored { hash, .. } = before else {
+            let hya_native_v3_wire::domain::FileState::Stored { hash, .. } = before else {
                 panic!("{before:?}")
             };
             assert_eq!(
@@ -1402,7 +1405,7 @@ async fn acquire_fence(store: &SessionStore, session: SessionId) -> ActorClaim {
     let owner = OwnerRunId::new();
     let claim = store
         .acquire_bundle_claim(
-            hya_proto::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -1425,7 +1428,7 @@ async fn take_over_fence(
 ) -> ActorClaim {
     let (claim, _) = store
         .takeover_bundle_claim(
-            hya_proto::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             owner,
@@ -1732,7 +1735,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
                 role: Role::Assistant,
                 finish: FinishReason::Stop,
                 cause: None,
-                tokens: Some(hya_proto::TokenUsage {
+                tokens: Some(hya_native_v3_wire::domain::TokenUsage {
                     input: 11,
                     output: 7,
                     ..Default::default()

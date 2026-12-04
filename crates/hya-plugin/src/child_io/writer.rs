@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::codec::{FrameError, encode_frame};
-use crate::rpc::REQUEST_CAPACITY;
+use crate::child_io::codec::{FrameError, encode_frame};
+use crate::child_io::rpc::REQUEST_CAPACITY;
 
 const BATCH_BYTES: usize = 8 * 1024;
 
@@ -148,7 +148,7 @@ where
     let (priority_tx, mut priority_rx) = mpsc::channel(REQUEST_CAPACITY);
     let failure = Arc::new(OnceLock::new());
     let writer_failure = failure.clone();
-    let task = crate::io_tasks::spawn(async move {
+    let task = crate::child_io::io_tasks::spawn(async move {
         let result = tokio::select! {
             biased;
             () = stop.cancelled() => return,

@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
-use hya_bundle::validation::{normalize_js_entry, normalize_source_path, validate_process};
-use hya_bundle::{
+use crate::validation::{normalize_js_entry, normalize_source_path, validate_process};
+use crate::{
     BundleError, PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessExtension,
     PreparedProcessKind, PreparedRuntime, PreparedRuntimeKind,
 };
 
-use crate::source::{
+use crate::prepare::source::{
     SourceJsRuntimeMode, SourceNativeCapability, SourceResource, SourceRuntime, SourceRuntimeKind,
 };
 
@@ -225,7 +225,7 @@ pub(super) fn resolve_runtime(
                         .to_string(),
                 ));
             }
-            hya_bundle::require_native_abi(bundle_id, runtime.abi_version)?;
+            crate::require_native_abi(bundle_id, runtime.abi_version)?;
             let crate_dir = runtime
                 .crate_dir
                 .as_deref()
@@ -283,8 +283,8 @@ pub(super) fn resolve_runtime(
     }
 }
 
-pub(super) fn native_v3_metadata(runtime: &SourceRuntime) -> hya_bundle::NativeV3Metadata {
-    hya_bundle::NativeV3Metadata {
+pub(super) fn native_v3_metadata(runtime: &SourceRuntime) -> crate::NativeV3Metadata {
+    crate::NativeV3Metadata {
         encoding: runtime.encoding,
         required_interfaces: runtime.required_interfaces.clone(),
         optional_interfaces: runtime.optional_interfaces.clone(),

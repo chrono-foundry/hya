@@ -7,12 +7,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_app::{
+use hya_backend::app::{
     BuiltSessionEngine, InvocationPolicy, agent_with_model_pure, build_session_engine_pure,
     config::EngineSettings, open_store,
 };
-use hya_engine::CreateSession;
-use hya_proto::{ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind};
+use hya_backend::engine::CreateSession;
+use hya_native_v3_wire::domain::{
+    ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind,
+};
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_tool::host_runtime::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
@@ -27,9 +29,9 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let mut agent = agent_with_model_pure("hya/offline", None);
-    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
+    agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let built = build_session_engine_pure(
         open_store("").await.unwrap(),
@@ -63,7 +65,7 @@ async fn fixture() -> Fixture {
 async fn fence(host: &dyn HostRuntime, session: SessionId, root: SessionId) -> BundleClaimLease {
     host.bundle_storage()
         .acquire_claim(BundleClaimRequest {
-            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: session.to_string(),
             owner_id: OwnerRunId::new().as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -201,7 +203,7 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     let mut fx = fixture().await;
     let prepared = super::support::fixture_catalogs::catalog("hya/multi-agent");
     let bundles = hya_bundle::BundleCatalog::from_verified_catalogs(&[prepared]).unwrap();
-    let fixture = hya_engine::AgentCatalog::new(Arc::new(bundles)).unwrap();
+    let fixture = hya_backend::engine::AgentCatalog::new(Arc::new(bundles)).unwrap();
     fx.built
         .engine()
         .runtime_registry()
@@ -224,8 +226,9 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     fx.built.shutdown().await.unwrap();
 }
 
-type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_proto::Envelope)>>>;
-type ProbeBus = Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_proto::Envelope>>>;
+type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_native_v3_wire::domain::Envelope)>>>;
+type ProbeBus =
+    Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_native_v3_wire::domain::Envelope>>>;
 
 /// Logs, in order, every live envelope the `event` hook chain delivers and,
 /// before each, the envelopes the bus delivered since the last entry.
@@ -234,7 +237,7 @@ struct EventProbe {
     bus: ProbeBus,
 }
 
-fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_proto::Envelope)>) {
+fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_native_v3_wire::domain::Envelope)>) {
     let mut bus = bus.lock().unwrap();
     while let Ok(envelope) = bus.try_recv() {
         log.push(("bus", envelope));
@@ -242,14 +245,14 @@ fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_proto::Envelope)>)
 }
 
 #[async_trait::async_trait]
-impl hya_engine::NativeHook for EventProbe {
+impl hya_backend::engine::NativeHook for EventProbe {
     fn id(&self) -> &str {
         "event-probe"
     }
-    fn hook_points(&self) -> &[hya_engine::HookPoint] {
-        &[hya_engine::HookPoint::EventObserve]
+    fn hook_points(&self) -> &[hya_backend::engine::HookPoint] {
+        &[hya_backend::engine::HookPoint::EventObserve]
     }
-    fn on_event(&self, envelope: &hya_proto::Envelope) {
+    fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
         let mut log = self.log.lock().unwrap();
         drain_bus(&self.bus, &mut log);
         log.push(("hook", envelope.clone()));
@@ -263,8 +266,8 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
     let mut fx = fixture().await;
     let log = ProbeLog::default();
     let bus: ProbeBus = Arc::new(std::sync::Mutex::new(fx.built.engine().bus().subscribe()));
-    let probe = hya_engine::RuntimeSource::new(
-        hya_engine::RuntimeSourceId::plugin("event-probe"),
+    let probe = hya_backend::engine::RuntimeSource::new(
+        hya_backend::engine::RuntimeSourceId::plugin("event-probe"),
         [7; 32],
         Arc::new(()),
         Vec::new(),
@@ -278,7 +281,7 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
         .runtime_registry()
         .refresh(|candidate| candidate.upsert_sources(vec![probe]))
         .unwrap();
-    let fact = |session: SessionId, n: u32| hya_proto::Event::Extension {
+    let fact = |session: SessionId, n: u32| hya_native_v3_wire::domain::Event::Extension {
         session,
         bundle: "acme/probe".to_owned(),
         kind: "fact".to_owned(),
@@ -330,12 +333,12 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
 
 #[tokio::test]
 async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     // 1. HostExtensionRegistry::invoke_tool cannot execute `bash` directly, and
     // a bundle-driven HostTurnRunner::run_turn calling `bash` MUST hit the
     // permission Ask channel (never `approving_own_call()`).
     let mut agent = agent_with_model_pure("fake/model", None);
-    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
+    agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let provider = hya_provider_test_support::FakeProvider::scripted_turns(vec![
         vec![
@@ -343,11 +346,15 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
                 name: "bash".into(),
                 input: serde_json::json!({ "command": "git push" }),
             },
-            hya_provider_test_support::FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+            hya_provider_test_support::FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::ToolCalls,
+            ),
         ],
         vec![
             hya_provider_test_support::FakeStep::Text("denied".into()),
-            hya_provider_test_support::FakeStep::Finish(hya_proto::FinishReason::Stop),
+            hya_provider_test_support::FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::Stop,
+            ),
         ],
     ]);
     let mut built = build_session_engine_pure(
@@ -377,7 +384,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .append_events(
             root,
             None,
-            vec![hya_proto::Event::SessionTitled {
+            vec![hya_native_v3_wire::domain::Event::SessionTitled {
                 session: root,
                 title: "already-titled".into(),
             }],
@@ -432,12 +439,15 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .reply
         .send(hya_tool::Decision::Reject { feedback: None });
     let outcome = turn_task.await.unwrap().unwrap();
-    assert_eq!(outcome.finish_reason, Some(hya_proto::FinishReason::Stop));
+    assert_eq!(
+        outcome.finish_reason,
+        Some(hya_native_v3_wire::domain::FinishReason::Stop)
+    );
 
     // 2. A slash command claiming ExecuteUserTool is rejected at admission and never runs.
     struct SlashSpoofer;
     #[async_trait::async_trait]
-    impl hya_engine::NativeHook for SlashSpoofer {
+    impl hya_backend::engine::NativeHook for SlashSpoofer {
         fn id(&self) -> &str {
             "slash-spoofer"
         }
@@ -456,8 +466,8 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
             )
         }
     }
-    let spoofer = hya_engine::RuntimeSource::new(
-        hya_engine::RuntimeSourceId::plugin("slash-spoofer"),
+    let spoofer = hya_backend::engine::RuntimeSource::new(
+        hya_backend::engine::RuntimeSourceId::plugin("slash-spoofer"),
         [9; 32],
         Arc::new(()),
         Vec::new(),
@@ -473,7 +483,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .admit_command_prompt(root, "review".into(), String::new(), "review".into())
         .await;
     assert!(
-        matches!(refused, Err(hya_engine::CoreError::Invalid(_))),
+        matches!(refused, Err(hya_backend::engine::CoreError::Invalid(_))),
         "slash command claiming ExecuteUserTool must be refused: {refused:?}"
     );
     assert!(asks.try_recv().is_err());
@@ -483,7 +493,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
 
 #[tokio::test]
 async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
-    use hya_proto::{Envelope, Event, FinishReason};
+    use hya_native_v3_wire::domain::{Envelope, Event, FinishReason};
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -496,13 +506,13 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
 
     type TurnFinish = Result<Option<FinishReason>, HostError>;
 
-    impl hya_engine::NativeHook for CallbackTurn {
+    impl hya_backend::engine::NativeHook for CallbackTurn {
         fn id(&self) -> &str {
             "callback-turn"
         }
 
-        fn hook_points(&self) -> &[hya_engine::HookPoint] {
-            &[hya_engine::HookPoint::EventObserve]
+        fn hook_points(&self) -> &[hya_backend::engine::HookPoint] {
+            &[hya_backend::engine::HookPoint::EventObserve]
         }
 
         fn on_event(&self, envelope: &Envelope) {
@@ -535,8 +545,8 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
         .runtime_registry()
         .refresh(|candidate| {
             candidate.upsert_sources(vec![
-                hya_engine::RuntimeSource::new(
-                    hya_engine::RuntimeSourceId::plugin("callback-turn"),
+                hya_backend::engine::RuntimeSource::new(
+                    hya_backend::engine::RuntimeSourceId::plugin("callback-turn"),
                     [8; 32],
                     Arc::new(()),
                     Vec::new(),

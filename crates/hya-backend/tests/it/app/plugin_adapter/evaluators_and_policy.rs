@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use hya_app::plugin_adapter::PluginHostAdapter;
-use hya_engine::hooks::{
+use hya_backend::app::plugin_adapter::PluginHostAdapter;
+use hya_backend::engine::hooks::{
     ModelFailureClass, NativeHook, NativeModelFallbackInput, NativePermissionApproveInput,
 };
+use hya_native_v3_wire::domain::{AgentName, MessageId, ModelRef, SessionId};
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
-use hya_proto::{AgentName, MessageId, ModelRef, SessionId};
 use hya_tool::{Action, Decision, Resource};
 use serde_json::json;
 

@@ -1,21 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
-use hya_engine::{
+use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
+use crate::engine::{
     RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
     RuntimeSourceKind, RuntimeSourceOwner,
 };
-use hya_mcp::McpServerConfig;
+use hya_native_v3_wire::domain::ConfigGeneration;
 use hya_plugin::config::PluginSpec;
-use hya_proto::ConfigGeneration;
+use hya_plugin::mcp::McpServerConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(test)]
-use crate::bundle_runtime::source::{adapt_prepared_bundle_skills, prepared_static_bundle_source};
-use crate::runtime_mcp_source::normalize_mcp;
+use crate::app::bundle_runtime::source::{
+    adapt_prepared_bundle_skills, prepared_static_bundle_source,
+};
+use crate::app::runtime_mcp_source::normalize_mcp;
 
 pub(crate) type SourceId = RuntimeSourceId;
 
@@ -100,7 +102,7 @@ pub(crate) struct PreparedSource {
     skills: Vec<RuntimeSourceSkill>,
     resources: BTreeMap<String, Value>,
     schemas: Vec<SourceSchema>,
-    pub(crate) hooks: Option<Arc<dyn hya_engine::NativeHook>>,
+    pub(crate) hooks: Option<Arc<dyn crate::engine::NativeHook>>,
 }
 
 pub(crate) struct PreparedFailure {
@@ -280,7 +282,7 @@ impl RuntimeReconciler {
         let mut tasks = BTreeMap::new();
         for source in plan.sources().iter().cloned() {
             let id = source.id().clone();
-            let handle = set.spawn(hya_child_io::io_tasks::scope(
+            let handle = set.spawn(hya_plugin::child_io::io_tasks::scope(
                 self.io_tasks.clone(),
                 async move { prepare_desired_source(source).await },
             ));
@@ -658,8 +660,8 @@ impl RuntimeReconciler {
 async fn prepare_desired_source(source: DesiredSource) -> PreparedResult {
     let id = source.id().clone();
     match source.spec {
-        DesiredSpec::Mcp(config) => crate::runtime_mcp_source::prepare(id, config).await,
-        DesiredSpec::Plugin(spec) => crate::plugin_adapter::source::prepare(id, spec).await,
+        DesiredSpec::Mcp(config) => crate::app::runtime_mcp_source::prepare(id, config).await,
+        DesiredSpec::Plugin(spec) => crate::app::plugin_adapter::source::prepare(id, spec).await,
     }
 }
 
@@ -737,21 +739,21 @@ pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_env::StableEnvGuard;
+    use crate::app::test_env::StableEnvGuard;
 
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::engine::{AgentCatalog, RuntimeRegistry};
     use async_trait::async_trait;
     use hya_bundle::{
         AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
     };
-    use hya_engine::{AgentCatalog, RuntimeRegistry};
-    use hya_mcp::McpServerConfig;
+    use hya_native_v3_wire::domain::{AgentName, ToolName, ToolSchema};
     use hya_plugin::config::PluginSpec;
+    use hya_plugin::mcp::McpServerConfig;
     use hya_plugin::messages::PluginKindWire;
-    use hya_proto::{AgentName, ToolName, ToolSchema};
     use hya_tool::{Tool, ToolCtx, ToolError, ToolPermission};
     use serde_json::{Value, json};
     use sha2::{Digest as _, Sha256};
@@ -784,7 +786,7 @@ mod tests {
     }
 
     struct CloseCounter(Arc<AtomicUsize>);
-    impl hya_engine::RuntimeSourceOwner for CloseCounter {}
+    impl crate::engine::RuntimeSourceOwner for CloseCounter {}
 
     impl Drop for CloseCounter {
         fn drop(&mut self) {
@@ -859,7 +861,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::app::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
 
@@ -976,7 +978,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::app::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let workdir = std::env::temp_dir().join("hya-reconcile-test");
@@ -1109,7 +1111,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::app::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let mcp = SourceId::mcp("mixed-mcp");
@@ -1339,7 +1341,7 @@ mod tests {
         let source = super::prepared_static_bundle_source(bundle_id, &[prepared], &valid)?
             .into_runtime_source();
         registry.refresh(|c| {
-            c.replace_sources_of_kind(hya_engine::RuntimeSourceKind::Bundle, vec![source])
+            c.replace_sources_of_kind(crate::engine::RuntimeSourceKind::Bundle, vec![source])
         })?;
         let manifest = registry
             .effective_manifest()

@@ -5,9 +5,9 @@
 
 use std::io::Read as _;
 
+use crate::app::oauth::{self, OAuthLoginOptions};
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_app::oauth::{self, OAuthLoginOptions};
 
 use crate::provider_cmd::{SyncAction, sync_running_backend};
 use crate::{auth, config, prompt};
@@ -101,7 +101,7 @@ pub(crate) async fn run(
             api_key_stdin: _,
         } => {
             let browser = (browser || no_browser).then_some(browser);
-            let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
+            let kinds = crate::app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
             let result = oauth::login(
                 OAuthLoginOptions {
                     provider: provider.clone(),
@@ -224,7 +224,7 @@ pub(crate) async fn run(
             let credential = logout.credential();
             let label = credential_label(credential);
             let kinds = if credential.oauth().is_some() {
-                hya_app::provider_kinds::load_for_selection(bare, bundles, pure)
+                crate::app::provider_kinds::load_for_selection(bare, bundles, pure)
                     .await
                     .ok()
             } else {

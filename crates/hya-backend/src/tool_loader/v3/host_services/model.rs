@@ -1,6 +1,6 @@
 use super::*;
+use hya_native_v3_wire::domain as p;
 use hya_native_v3_wire::wire::stream;
-use hya_proto as p;
 use tokio_util::sync::CancellationToken;
 
 fn model_call(req: &Request<h::ModelCall>) -> Result<abi::ModelCallRequest> {

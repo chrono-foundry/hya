@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use hya_proto::{Projection, SessionId, event::FileStamp};
+use hya_native_v3_wire::domain::{Projection, SessionId, event::FileStamp};
 use hya_store::SessionStore;
 
 use super::{Emit, file_snapshot};
-use crate::error::CoreError;
+use crate::core::error::CoreError;
 
 #[cfg(target_os = "linux")]
 mod native;

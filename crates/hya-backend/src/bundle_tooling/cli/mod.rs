@@ -3,12 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
 use anyhow::Context as _;
 use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
-use hya_app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
 
-use crate::admin as bundle_admin;
+use crate::bundle_tooling::admin as bundle_admin;
 
 mod claude;
 pub(crate) mod install;
@@ -363,7 +363,7 @@ async fn run_inner(
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<()> {
-    crate::install_source_preparer();
+    crate::bundle_tooling::install_source_preparer();
     match command {
         BundleCommand::Install {
             package,
@@ -406,7 +406,11 @@ async fn run_inner(
                     registry.is_some()
                         || (!target.ends_with(".hyabundle") && !Path::new(target).exists())
                 })
-                .and_then(|target| target.parse::<crate::registry::BundleSpec>().ok());
+                .and_then(|target| {
+                    target
+                        .parse::<crate::bundle_tooling::registry::BundleSpec>()
+                        .ok()
+                });
             if profile.is_some() || remote.is_some() || registry.is_some() {
                 anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
                 anyhow::ensure!(
@@ -467,10 +471,12 @@ async fn run_inner(
             out,
             registry,
         } => {
-            let mut selection = crate::registry::ArtifactTarget::current()?;
+            let mut selection = crate::bundle_tooling::registry::ArtifactTarget::current()?;
             selection.target = target;
-            let clients = crate::registry::RegistryConfig::load()?.clients(registry.as_deref())?;
-            crate::registry::mirror_profile(&clients, &profile, &selection, &out).await
+            let clients = crate::bundle_tooling::registry::RegistryConfig::load()?
+                .clients(registry.as_deref())?;
+            crate::bundle_tooling::registry::mirror_profile(&clients, &profile, &selection, &out)
+                .await
         }
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
@@ -535,11 +541,11 @@ async fn run_inner(
                 match info(&target, scope.filter(), json).await {
                     Err(err)
                         if scope.filter().is_none()
-                            && crate::registry::qualified_id(&target).is_ok()
+                            && crate::bundle_tooling::registry::qualified_id(&target).is_ok()
                             && matches!(
                                 err.downcast_ref(),
                                 Some(
-                                    hya_app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
+                                    crate::app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
                                 )
                             ) =>
                     {
@@ -633,7 +639,7 @@ fn policy(overwrite: bool) -> NamespaceInstallPolicy {
 /// `$CWD/.hya/bundles`. `hya bundle install|remove --scope project` legitimately
 /// uses the caller's cwd directly (unlike the runtime, which loads project
 /// bundles per registered Project from every Project root — see
-/// `hya_app::ProjectScopeRefresh`).
+/// `crate::app::ProjectScopeRefresh`).
 fn project_bundles_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     Some(cwd.join(".hya/bundles"))

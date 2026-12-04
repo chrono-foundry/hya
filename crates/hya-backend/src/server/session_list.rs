@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::engine::{SessionActivity, SessionActivityObserver};
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
-use hya_engine::{SessionActivity, SessionActivityObserver};
-use hya_proto::{ProjectId, SessionId};
+use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use hya_store::{SessionPlacementChange, SessionPlacementObserver};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::{ApiError, ServerState};
+use crate::server::{ApiError, ServerState};
 
 /// A live change of the root-session list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl BusyIndex {
     }
 }
 
-type IdleResult = Result<(), hya_engine::CoreError>;
+type IdleResult = Result<(), crate::engine::CoreError>;
 type IdleWait<'a> = Abortable<BoxFuture<'a, (SessionId, IdleResult)>>;
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ struct ServiceWaits<'a> {
 }
 
 impl<'a> ServiceWaits<'a> {
-    fn enqueue(&mut self, session: SessionId, engine: &'a hya_engine::SessionEngine) {
+    fn enqueue(&mut self, session: SessionId, engine: &'a crate::engine::SessionEngine) {
         self.handles.entry(session).or_insert_with(|| {
             let (handle, registration) = AbortHandle::new_pair();
             let future: BoxFuture<'a, _> =

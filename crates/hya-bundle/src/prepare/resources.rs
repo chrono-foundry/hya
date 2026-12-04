@@ -1,17 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_bundle::validation::{
+use crate::validation::{
     RESERVED_OVERRIDE_TOOLS, digest_bytes, normalize_source_path, resource_order,
     set_bundle_digest, validate_hook_local_id, validate_override_target,
 };
-use hya_bundle::{
+use crate::{
     AgentRole, Bundle, BundleError, PreparedAgent, PreparedJsRuntimeMode, PreparedNativeCapability,
     PreparedProcessExtension, PreparedResource, PreparedRuntime, PreparedRuntimeKind,
 };
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 
-use crate::parse::{read_text_reference, split_markdown};
-use crate::source::{
+use crate::prepare::parse::{read_text_reference, split_markdown};
+use crate::prepare::source::{
     SourceAgent, SourceAgentEntry, SourceAgentFile, SourceHookCommand, SourceHookFailureMode,
     SourceHookHandler, SourceHooksDescriptor, SourceMcpServer, SourceResource, SourceResources,
     SourceToolDescriptor, SourceToolDescriptorAlias, SourceToolDescriptorCollection,
@@ -727,7 +727,7 @@ fn prepare_hook_resources(
                 ));
             }
             if tool_point && matches!(entry.handler, SourceHookHandler::Native { .. }) {
-                hya_proto::hook_matcher::HookMatcher::parse(
+                hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
                     entry.matcher.as_deref().unwrap_or("*"),
                     entry.event == "tool.execute.after",
                 )
@@ -986,15 +986,15 @@ pub(super) fn resolve_source_agent_entry(
             || entry.role.is_some()
             || entry.color.is_some()
             || entry.prompt.is_some()
-            || entry.model_policy != hya_bundle::ModelPolicy::default()
+            || entry.model_policy != crate::ModelPolicy::default()
             || entry.workdir.is_some()
             || entry.spawn_lifecycle.is_some()
             || entry.resource_profile.is_some()
-            || entry.resource_view != hya_bundle::ResourceView::default()
+            || entry.resource_view != crate::ResourceView::default()
             || !entry.can_spawn.is_empty()
             || entry.private
             || !entry.advertise.is_empty()
-            || entry.handoff != hya_bundle::HandoffPolicy::Model
+            || entry.handoff != crate::HandoffPolicy::Model
             || !entry.hook_refs.is_empty()
             || entry.harness_access.is_some();
         if has_inline_fields {

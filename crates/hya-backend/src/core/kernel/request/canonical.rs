@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use hya_proto::{Message, Part, TokenUsage, ToolPartState, ToolSchema};
+use hya_native_v3_wire::domain::{Message, Part, TokenUsage, ToolPartState, ToolSchema};
 use hya_provider::CompletionRequest;
 use serde::Serialize;
 use serde_json::Value;
@@ -495,7 +495,7 @@ impl HashCheckpoint {
             unreachable!("the prefix was initialized above")
         };
         if prefix.messages != 0 {
-            use hya_proto::bench::phase;
+            use hya_native_v3_wire::domain::bench::phase;
             phase::count(phase::REQUEST_HASH_PREFIX_HITS, 1);
         }
         append(

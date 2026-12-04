@@ -1,5 +1,5 @@
 use super::*;
-use crate::CallOptions;
+use crate::tool_loader::CallOptions;
 use hya_native_v3_wire::rpc::Packet;
 
 #[tokio::test]

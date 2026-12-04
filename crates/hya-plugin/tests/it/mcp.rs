@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use hya_mcp::McpServerConfig;
+use hya_plugin::mcp::McpServerConfig;
 use serde_json::json;
 
 const STREAMABLE_FIXTURE: &str = "tests/fixtures/mcp_streamable_http.py";
@@ -84,7 +84,7 @@ fn ctx_allowing_mcp() -> hya_tool::ToolCtx {
 }
 
 async fn call_tool_result(
-    server: &hya_mcp::PreparedMcpServer,
+    server: &hya_plugin::mcp::PreparedMcpServer,
     tool_suffix: &str,
     input: serde_json::Value,
 ) -> Result<serde_json::Value, hya_tool::ToolError> {
@@ -97,7 +97,7 @@ async fn call_tool_result(
 }
 
 async fn call_tool(
-    server: &hya_mcp::PreparedMcpServer,
+    server: &hya_plugin::mcp::PreparedMcpServer,
     tool_suffix: &str,
     input: serde_json::Value,
 ) -> serde_json::Value {
@@ -109,7 +109,7 @@ async fn call_tool(
 #[tokio::test]
 async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     let (port, _server) = spawn_fixture(STREAMABLE_FIXTURE, &[]);
-    let prepared = hya_mcp::prepare("http".into(), url_config(port))
+    let prepared = hya_plugin::mcp::prepare("http".into(), url_config(port))
         .await
         .expect("streamable http server connects");
 
@@ -141,9 +141,11 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     assert!(err.to_string().contains("deliberate failure"));
 
     // Raw client skipping initialize has no Mcp-Session-Id -> server returns 404.
-    let raw =
-        hya_mcp::McpClient::connect_streamable_http(format!("http://127.0.0.1:{port}/mcp"), &[])
-            .expect("client builds");
+    let raw = hya_plugin::mcp::McpClient::connect_streamable_http(
+        format!("http://127.0.0.1:{port}/mcp"),
+        &[],
+    )
+    .expect("client builds");
     let err = raw
         .call("tools/list", json!({}), Duration::from_secs(5))
         .await
@@ -155,7 +157,7 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
         timeout_ms: Some(80),
         ..url_config(port)
     };
-    let timed = hya_mcp::prepare("http".into(), short_timeout)
+    let timed = hya_plugin::mcp::prepare("http".into(), short_timeout)
         .await
         .expect("connects");
     let err = call_tool_result(&timed, "__slow", json!({ "seconds": 5 }))
@@ -167,7 +169,7 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
 #[tokio::test]
 async fn streamable_http_stateless_server_connects_without_sessions() {
     let (port, _server) = spawn_fixture(STREAMABLE_FIXTURE, &["--stateless"]);
-    let prepared = hya_mcp::prepare("http".into(), url_config(port))
+    let prepared = hya_plugin::mcp::prepare("http".into(), url_config(port))
         .await
         .expect("stateless server connects");
 
@@ -182,7 +184,7 @@ async fn streamable_http_surfaces_http_500_and_malformed_json() {
         ("--malformed", &["json"][..]),
     ] {
         let (port, _server) = spawn_fixture(STREAMABLE_FIXTURE, &[flag]);
-        let err = match hya_mcp::prepare("http".into(), url_config(port)).await {
+        let err = match hya_plugin::mcp::prepare("http".into(), url_config(port)).await {
             Err(error) => error,
             Ok(_) => panic!("{flag} must fail prepare"),
         };
@@ -205,7 +207,7 @@ async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
         timeout_ms: Some(5000),
         ..McpServerConfig::default()
     };
-    let prepared = hya_mcp::prepare("sse".into(), config)
+    let prepared = hya_plugin::mcp::prepare("sse".into(), config)
         .await
         .expect("classic http+sse server connects");
 
@@ -235,7 +237,7 @@ async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
 #[tokio::test]
 async fn http_transports_connection_refused_fail_with_io_error() {
     let port = free_port();
-    let streamable_err = match hya_mcp::prepare("http".into(), url_config(port)).await {
+    let streamable_err = match hya_plugin::mcp::prepare("http".into(), url_config(port)).await {
         Err(error) => error,
         Ok(_) => panic!("no listener on port, prepare must fail"),
     };
@@ -244,19 +246,21 @@ async fn http_transports_connection_refused_fail_with_io_error() {
         "got: {streamable_err}"
     );
 
-    let sse_err =
-        match hya_mcp::McpClient::connect_classic_sse(&format!("http://127.0.0.1:{port}/sse"), &[])
-            .await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("no listener on port, connect must fail"),
-        };
+    let sse_err = match hya_plugin::mcp::McpClient::connect_classic_sse(
+        &format!("http://127.0.0.1:{port}/sse"),
+        &[],
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("no listener on port, connect must fail"),
+    };
     assert!(sse_err.to_string().contains("io"), "got: {sse_err}");
 }
 
 #[tokio::test]
 async fn stdio_server_exit_mid_call_surfaces_closed() {
-    use hya_mcp::McpClient;
+    use hya_plugin::mcp::McpClient;
     use tokio::process::Command as AsyncCommand;
 
     // The child exits without answering: the reader sees EOF while a request
@@ -343,7 +347,7 @@ async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
     };
     let client = async {
         let headers = [("Authorization".into(), "Bearer fixture".into())];
-        let client = hya_mcp::McpClient::connect_classic_sse(&url, &headers)
+        let client = hya_plugin::mcp::McpClient::connect_classic_sse(&url, &headers)
             .await
             .unwrap();
         assert_eq!(client.initialize().await.unwrap(), json!({"ok": true}));
@@ -374,8 +378,8 @@ async fn classic_sse_rejects_endpoint_at_another_origin() {
     };
     let client = async {
         let headers = [("Authorization".into(), "Bearer fixture".into())];
-        let result = hya_mcp::McpClient::connect_classic_sse(&url, &headers).await;
-        assert!(matches!(result, Err(hya_mcp::McpError::Io(message))
+        let result = hya_plugin::mcp::McpClient::connect_classic_sse(&url, &headers).await;
+        assert!(matches!(result, Err(hya_plugin::mcp::McpError::Io(message))
             if message == "cross-origin SSE endpoint rejected"));
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -410,9 +414,9 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
     };
     let client = async {
         let headers = [("Authorization".into(), "Bearer fixture".into())];
-        let client = hya_mcp::McpClient::connect_streamable_http(url, &headers).unwrap();
+        let client = hya_plugin::mcp::McpClient::connect_streamable_http(url, &headers).unwrap();
         assert!(
-            matches!(client.initialize().await, Err(hya_mcp::McpError::Io(message))
+            matches!(client.initialize().await, Err(hya_plugin::mcp::McpError::Io(message))
             if message.contains("redirect"))
         );
     };

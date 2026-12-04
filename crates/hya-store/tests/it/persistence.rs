@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_proto::{Event, ModelRef, Projection, Role, SessionId, TokenUsage, UsagePurpose};
+use hya_native_v3_wire::domain::{
+    Event, ModelRef, Projection, Role, SessionId, TokenUsage, UsagePurpose,
+};
 use hya_store::{SavedPermission, SessionStore};
 
 struct TempDb(String);
@@ -56,7 +58,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                     model: "fake".into(),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
@@ -66,7 +68,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                 session,
                 &Event::MessageStarted {
                     session,
-                    message: hya_proto::MessageId::new(),
+                    message: hya_native_v3_wire::domain::MessageId::new(),
                     role: Role::Assistant,
                     agent: None,
                     model: None,
@@ -222,7 +224,7 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
                 model: "fake".into(),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             },
         )
         .await

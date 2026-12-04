@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use hya_proto::{ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};

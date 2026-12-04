@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_server::ShutdownReason;
+use crate::server::ShutdownReason;
 pub(crate) use hya_store::DatabasePaths as DbPaths;
 use serde::{Deserialize, Serialize};
 
@@ -362,8 +362,10 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("hya-dblock-{name}-{}", hya_proto::SessionId::new()));
+            let dir = std::env::temp_dir().join(format!(
+                "hya-dblock-{name}-{}",
+                hya_native_v3_wire::domain::SessionId::new()
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir.canonicalize().unwrap())
         }

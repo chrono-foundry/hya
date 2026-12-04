@@ -10,7 +10,7 @@ use axum::routing::get;
 use super::Json;
 use serde_json::Value;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
 
 use super::{V2Error, catalog_scope, request_scope};
@@ -142,7 +142,7 @@ async fn bootstrap(
     let tools = super::catalog::tool_rows(&st);
     // What a full-mode session here reads into its initial context (`--pure` reads none).
     let context_files = match place.workdir() {
-        Some(workdir) if !st.pure_guidance => hya_engine::context_file_entries(workdir)
+        Some(workdir) if !st.pure_guidance => crate::engine::context_file_entries(workdir)
             .into_iter()
             .map(|entry| pb::ContextFile {
                 path: entry.path.to_string_lossy().into_owned(),

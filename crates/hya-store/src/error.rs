@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use hya_proto::{ProjectId, SessionId};
+use hya_native_v3_wire::domain::{ProjectId, SessionId};
 
 /// All errors returned by [`crate::SessionStore`].
 #[derive(Clone, Error, Debug)]

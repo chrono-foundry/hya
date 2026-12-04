@@ -5,8 +5,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use hya_engine::AgentSpec;
-use hya_proto::{AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind};
+use hya_backend::engine::AgentSpec;
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind,
+};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
@@ -25,7 +27,7 @@ fn env_list(name: &str, default: &str) -> Vec<usize> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "perf-verify harness"]
 async fn perf_fanout() {
-    let scratch = crate::support::TestDir::new("perf-fanout");
+    let scratch = crate::engine::support::TestDir::new("perf-fanout");
     let dir = std::env::var_os("PERF_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| scratch.path().to_owned());
@@ -34,9 +36,9 @@ async fn perf_fanout() {
     // counts: SQLite trace + projection clone counting (slows the run); timing: phase timers only.
     let counts_mode = std::env::var("PERF_MODE").as_deref() == Ok("counts");
     let _bench = counts_mode.then(hya_store::bench::enable);
-    hya_proto::bench::phase::set_enabled(!counts_mode);
+    hya_native_v3_wire::domain::bench::phase::set_enabled(!counts_mode);
     let bash = std::env::var("PERF_TOOL").as_deref() == Ok("bash");
-    let git_fixture = crate::support::TestDir::new("perf-git");
+    let git_fixture = crate::engine::support::TestDir::new("perf-git");
     let gitdir = if bash {
         Some(if let Some(path) = std::env::var_os("PERF_GITDIR") {
             std::path::PathBuf::from(path)
@@ -113,7 +115,7 @@ async fn perf_fanout() {
                     vec![Event::SessionCreated {
                         session,
                         parent: None,
-                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                        agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
                         model: model.clone(),
                         workdir: workdir.display().to_string(),
                         project: None,
@@ -122,17 +124,17 @@ async fn perf_fanout() {
                 )
                 .await
                 .unwrap();
-            let engine = crate::support::kernel_engine(
+            let engine = crate::engine::support::kernel_engine(
                 store.clone(),
                 router,
                 permission,
                 &[if bash {
-                    hya_core::kernel::tools::builtin()
+                    hya_backend::core::kernel::tools::builtin()
                         .into_iter()
                         .find(|tool| tool.name() == "bash")
                         .unwrap()
                 } else {
-                    crate::support::MarkerTool::new("noop")
+                    crate::engine::support::MarkerTool::new("noop")
                 }],
             );
             engine
@@ -140,14 +142,14 @@ async fn perf_fanout() {
                 .await
                 .unwrap();
             let agent = AgentSpec {
-                name: AgentName::new(hya_engine::BARE_AGENT_ID),
+                name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
                 model,
                 system_prompt: String::new(),
                 workdir: workdir.clone(),
                 reasoning: None,
             };
             let counts0 = hya_store::bench::snapshot();
-            let phases0 = hya_proto::bench::phase::snapshot();
+            let phases0 = hya_native_v3_wire::domain::bench::phase::snapshot();
             let started = Instant::now();
             let finish = engine
                 .run_turn(session, &agent, CancellationToken::new())
@@ -155,7 +157,7 @@ async fn perf_fanout() {
                 .unwrap();
             let wall = started.elapsed();
             let counts = hya_store::bench::snapshot();
-            let phases = hya_proto::bench::phase::snapshot();
+            let phases = hya_native_v3_wire::domain::bench::phase::snapshot();
             assert_eq!(finish, FinishReason::Stop);
             let log = store.replay(session).await.unwrap();
             let requested: Vec<i64> = log
@@ -172,7 +174,7 @@ async fn perf_fanout() {
             let dispatch = *requested.last().unwrap();
             // Completion time of results at quartiles, ms after dispatch: shape within one run.
             let q = |f: f64| results[((n as f64 * f) as usize).min(n - 1)] - dispatch;
-            let phase_txt = hya_proto::bench::phase::NAMES
+            let phase_txt = hya_native_v3_wire::domain::bench::phase::NAMES
                 .iter()
                 .enumerate()
                 .map(|(i, name)| {

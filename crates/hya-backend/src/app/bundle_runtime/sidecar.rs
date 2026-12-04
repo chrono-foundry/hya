@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::{CoreError, TurnBinding};
+use crate::engine::{CoreError, TurnBinding};
 use hya_plugin::PreparedPlugin;
 use hya_plugin::messages::{HookId, HookName, HookRegistration};
 use hya_tool::{ResolvedTool, ToolPermission};
@@ -259,7 +259,7 @@ pub fn bind_bundle_sidecar_tools(
             })?;
     }
     for resource in selected {
-        let effects = hya_tool_loader::tool_effect_selector(resource)
+        let effects = crate::tool_loader::tool_effect_selector(resource)
             .map_err(CoreError::Invalid)?
             .or_else(|| {
                 declarations

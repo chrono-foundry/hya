@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_engine::skill_catalog::{
+use hya_backend::engine::skill_catalog::{
     discover_skills, discover_skills_from_dirs, discover_skills_with_builtins,
     skill_dirs_for_workdir,
 };
@@ -17,7 +17,7 @@ use hya_tool::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::support::{EnvVarGuard, env_lock};
+use crate::app::support::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +61,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
         "Use short sentences.\n",
     );
     std::fs::write(dir.join("scripts/run.sh"), "#!/bin/sh\n").unwrap();
-    let tool = hya_core::kernel::tools::skill_tool();
+    let tool = hya_backend::core::kernel::tools::skill_tool();
     let snapshot = Arc::new(discover_skills_from_dirs(&[root]));
 
     let out = tool
@@ -121,7 +121,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
         "Writes concise text",
         "Second root content.\n",
     );
-    let tool = hya_core::kernel::tools::skill_tool();
+    let tool = hya_backend::core::kernel::tools::skill_tool();
 
     // Falls back to second root when first root lacks the skill.
     let out = tool
@@ -203,7 +203,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
 
 #[tokio::test]
 async fn skill_catalog_directory_order_uses_first_match() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();
@@ -278,6 +278,6 @@ async fn skill_catalog_directory_order_uses_first_match() {
 
 #[test]
 fn bare_runtime_registers_the_core_skill_tool() {
-    let registry = hya_app::bare_tool_registry();
+    let registry = hya_backend::app::bare_tool_registry();
     assert!(registry.resolve("skill").is_some());
 }

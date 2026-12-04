@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_proto::{Event, SessionId, now_millis};
+use hya_native_v3_wire::domain::{Event, SessionId, now_millis};
 use hya_store::SessionStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,10 +20,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection as _, Row as _};
 use uuid::Uuid;
 
-use crate::backup::{
+use crate::migration::backup::{
     atomic_swap_file, remove_sqlite_sidecars, sqlite_sidecar_paths, unique_temp_path,
 };
-use crate::error::{MigrationError, Result};
+use crate::migration::error::{MigrationError, Result};
 
 /// Bundle owning the v2 mail and channel events.
 const BUNDLE_CHANNELS: &str = "hya/agent-channels";
@@ -174,7 +174,7 @@ pub fn rewrite_event_payload(
             source: err,
         })?;
 
-    // Sanity-check that v2 `hya_proto::Event` deserializes the rewritten payload cleanly.
+    // Sanity-check that v2 `hya_native_v3_wire::domain::Event` deserializes the rewritten payload cleanly.
     let decoded: Event = serde_json::from_str(&encoded).map_err(|err| MigrationError::Json {
         context: format!("validate rewritten v2 Event::Extension `{tag}`"),
         source: err,
@@ -827,7 +827,7 @@ async fn run_db_migration(
                 "INSERT OR REPLACE INTO bundle_claim (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state)
                  VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
             )
-            .bind(hya_proto::SESSION_FENCE_CLAIMS)
+            .bind(hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS)
             .bind(&claim_key)
             .bind(&owner)
             .bind(epoch)
@@ -1149,7 +1149,7 @@ async fn run_db_migration(
     if claims_migrated > 0 {
         notes.push(format!(
             "migrated {claims_migrated} `resident_actor_claim` row(s) to `bundle_claim` (`{}`)",
-            hya_proto::SESSION_FENCE_CLAIMS
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS
         ));
     }
 

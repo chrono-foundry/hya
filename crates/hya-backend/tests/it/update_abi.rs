@@ -10,7 +10,7 @@ use std::{
     process::{Command, Output},
 };
 
-use hya_app::bundle_registry::BundleRegistry;
+use hya_backend::app::bundle_registry::BundleRegistry;
 use hya_bundle::{
     BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile,
     validation::{digest_bytes, set_bundle_digest},
@@ -122,9 +122,10 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
             SourceFile::new("libfixture.so", library_fixture()),
         ],
     );
-    let (catalog, files) = hya_bundle_tooling::package_closure_with_prepared(&source).unwrap();
+    let (catalog, files) =
+        hya_backend::bundle_tooling::package_closure_with_prepared(&source).unwrap();
     let catalog = catalog
-        .with_native_artifact(hya_proto::bundle::PreparedNativeArtifact {
+        .with_native_artifact(hya_native_v3_wire::domain::bundle::PreparedNativeArtifact {
             target: hya_version::TARGET.into(),
             abi_version: 3,
             abi_digest: String::new(),

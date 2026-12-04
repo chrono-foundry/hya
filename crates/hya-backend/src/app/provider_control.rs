@@ -9,20 +9,20 @@
 //! async mutex serializes mutations and the startup background refresh so
 //! concurrent rebuilds never lose each other's routes.
 
-use crate::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::ProviderKinds;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Context as _;
-use hya_engine::SessionEngine;
-use hya_server::{
+use crate::engine::SessionEngine;
+use crate::server::{
     PROVIDER_CONTROL_FAILURE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
     ProviderControl, ProviderControlError, ProviderControlFuture, ProviderDiscoveryReport,
     ProviderKeySource, ProviderModelOverride, ProviderProtocol, ProviderSettings, ProviderUpsert,
 };
+use anyhow::Context as _;
 
-use crate::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
+use crate::app::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
 
 #[derive(Clone, PartialEq, Eq)]
 struct ModelsRevision {
@@ -108,10 +108,11 @@ pub async fn persist_provider_upsert(
     match key {
         SavedProviderKey::Keep => {}
         SavedProviderKey::Set(key) => {
-            crate::auth::save_token(id, key).with_context(|| format!("save the key of `{id}`"))?;
+            crate::app::auth::save_token(id, key)
+                .with_context(|| format!("save the key of `{id}`"))?;
         }
         SavedProviderKey::Remove => {
-            crate::auth::remove_token(id)
+            crate::app::auth::remove_token(id)
                 .with_context(|| format!("remove the old key of `{id}`"))?;
         }
     }
@@ -206,7 +207,7 @@ impl ProviderManager {
         inline_api_key: bool,
     ) -> Result<ProviderKeySource, ProviderControlError> {
         Ok(
-            match crate::auth::load_credential(provider_id).map_err(failure)? {
+            match crate::app::auth::load_credential(provider_id).map_err(failure)? {
                 Some(credential) if !credential.signed_in() => ProviderKeySource::None,
                 Some(credential) if credential.oauth().is_some() => ProviderKeySource::Oauth,
                 Some(_) => ProviderKeySource::Saved,
@@ -248,7 +249,7 @@ impl ProviderControl for ProviderManager {
     }
 
     fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>> {
-        Box::pin(async { crate::auth::list_tokens().map_err(failure) })
+        Box::pin(async { crate::app::auth::list_tokens().map_err(failure) })
     }
 
     fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
@@ -289,7 +290,7 @@ impl ProviderControl for ProviderManager {
     ) -> ProviderControlFuture<'_, ProviderChange> {
         Box::pin(async move {
             let _guard = self.lock.lock().await;
-            crate::auth::save_token(&provider_id, &key).map_err(failure)?;
+            crate::app::auth::save_token(&provider_id, &key).map_err(failure)?;
             self.engine.invalidate_catalog_inputs();
             self.rebuild(&provider_id, DiscoverMode::IfUncached).await
         })
@@ -298,7 +299,7 @@ impl ProviderControl for ProviderManager {
     fn remove_key(&self, provider_id: String) -> ProviderControlFuture<'_, (bool, ProviderChange)> {
         Box::pin(async move {
             let _guard = self.lock.lock().await;
-            let removed = crate::auth::remove_token(&provider_id).map_err(failure)?;
+            let removed = crate::app::auth::remove_token(&provider_id).map_err(failure)?;
             if removed {
                 self.engine.invalidate_catalog_inputs();
             }

@@ -2,12 +2,12 @@
 
 #![allow(clippy::unwrap_used)]
 
-#[path = "it/support/mod.rs"]
+#[path = "it/engine/support/mod.rs"]
 mod support;
 
 use std::sync::Arc;
 
-use hya_proto::{FinishReason, bench::phase};
+use hya_native_v3_wire::domain::{FinishReason, bench::phase};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::oauth_round_retry_route;
 use tokio_util::sync::CancellationToken;

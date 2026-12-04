@@ -29,12 +29,14 @@ pub(crate) async fn run(
 
 async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Result<()> {
     if json {
-        let catalog =
-            hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
-                .await?;
+        let catalog = crate::app::installed_agent_catalog(
+            &crate::app::builtin_selection_for(bare, bundles)?,
+            pure,
+        )
+        .await?;
         let mut ordinary = catalog.selectable();
         if pure {
-            ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+            ordinary.retain(|agent| matches!(agent.origin, crate::engine::AgentOrigin::Builtin));
         }
         ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
         let rows: Vec<serde_json::Value> = ordinary
@@ -44,8 +46,8 @@ async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyh
                     "id": agent.stable_id,
                     "mode": agent.selector_mode(),
                     "origin": match agent.origin {
-                        hya_engine::AgentOrigin::Builtin => "builtin",
-                        hya_engine::AgentOrigin::Bundle { .. } => "bundle",
+                        crate::engine::AgentOrigin::Builtin => "builtin",
+                        crate::engine::AgentOrigin::Bundle { .. } => "bundle",
                     },
                     "description": agent.description,
                 })
@@ -70,12 +72,14 @@ async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyh
 /// its origin, then the description when it has one. Private agents (such as
 /// the `hya-title` system agent) are excluded; so is anything from disk.
 async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<String> {
-    let catalog =
-        hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
-            .await?;
+    let catalog = crate::app::installed_agent_catalog(
+        &crate::app::builtin_selection_for(bare, bundles)?,
+        pure,
+    )
+    .await?;
     let mut ordinary = catalog.selectable();
     if pure {
-        ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+        ordinary.retain(|agent| matches!(agent.origin, crate::engine::AgentOrigin::Builtin));
     }
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
     let mut text = String::new();
@@ -85,8 +89,8 @@ async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Res
         text.push_str(agent.selector_mode());
         text.push(')');
         text.push_str(match agent.origin {
-            hya_engine::AgentOrigin::Builtin => " [builtin]\n",
-            hya_engine::AgentOrigin::Bundle { .. } => " [bundle]\n",
+            crate::engine::AgentOrigin::Builtin => " [builtin]\n",
+            crate::engine::AgentOrigin::Bundle { .. } => " [bundle]\n",
         });
         if let Some(description) = agent.description.filter(|text| !text.is_empty()) {
             text.push_str("  ");
@@ -114,7 +118,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_shows_the_catalog_and_never_disk_agents() {
-        hya_bundle_tooling::install_source_preparer();
+        crate::bundle_tooling::install_source_preparer();
         // Disk agents must never appear: the listing is catalog-only.
         let dir = std::env::temp_dir().join(format!("hya-agent-list-{}", std::process::id()));
         let agents = dir.join(".claude/agents");

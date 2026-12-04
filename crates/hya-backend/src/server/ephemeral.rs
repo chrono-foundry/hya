@@ -36,10 +36,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use hya_proto::{EventSeq, SessionId};
+use hya_native_v3_wire::domain::{EventSeq, SessionId};
 use tokio::sync::mpsc;
 
-use crate::ServerState;
+use crate::server::ServerState;
 
 /// Session metadata key marking a temp chat.
 pub(crate) const TEMP_CHAT: &str = "tempChat";
@@ -339,7 +339,7 @@ async fn sweep(state: &ServerState) {
                 .await
                 .is_ok_and(|head| {
                     head.iter().any(|envelope| {
-                        matches!(&envelope.event, hya_proto::Event::SessionMetadataSet { metadata, .. }
+                        matches!(&envelope.event, hya_native_v3_wire::domain::Event::SessionMetadataSet { metadata, .. }
                             if is_temp_chat(Some(metadata)))
                     })
                 })
@@ -364,7 +364,7 @@ enum Discard {
     TempChat,
 }
 
-fn discardable(projection: &hya_proto::Projection) -> Option<Discard> {
+fn discardable(projection: &hya_native_v3_wire::domain::Projection) -> Option<Discard> {
     if is_temp_chat(projection.session.metadata.as_ref()) {
         Some(Discard::TempChat)
     } else if projection.session.ephemeral {

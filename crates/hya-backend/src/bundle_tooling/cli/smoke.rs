@@ -41,18 +41,18 @@ pub(super) async fn run_protocol_smoke(
     match process.kind {
         PreparedProcessKind::Bun => {
             if command.first().is_some_and(|program| program == "bun")
-                && let Some(bun) = hya_app::plugins::find_bun()
+                && let Some(bun) = crate::app::plugins::find_bun()
             {
                 command[0] = bun.to_string_lossy().into_owned();
             }
         }
         PreparedProcessKind::Claude => {
-            let bun = hya_app::plugins::find_bun()
+            let bun = crate::app::plugins::find_bun()
                 .context("protocol smoke for Claude bundle requires Bun")?;
             let mut runner = vec![
                 bun.to_string_lossy().into_owned(),
                 "run".to_string(),
-                hya_app::plugins::claude_adapter_dir()
+                crate::app::plugins::claude_adapter_dir()
                     .join("src/main.ts")
                     .to_string_lossy()
                     .into_owned(),

@@ -6,7 +6,16 @@ use std::{
     time::Duration,
 };
 
+use crate::tool_loader::{
+    Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Payload, Reply, decode_v3_event,
+    encode_v3_message,
+};
 use async_trait::async_trait;
+use hya_native_v3_wire::domain::{
+    Event, Message, MessageId, Part, PartId, Role, ToolPartState,
+    context::ReasoningReplayPolicy,
+    context_tokens::{TokenAccounting, TokenAccountingMode},
+};
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{post_write, rewriter},
@@ -16,20 +25,11 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, bundle as b, host as h},
 };
-use hya_proto::{
-    Event, Message, MessageId, Part, PartId, Role, ToolPartState,
-    context::ReasoningReplayPolicy,
-    context_tokens::{TokenAccounting, TokenAccountingMode},
-};
 use hya_tool::{
     ToolError,
     handle::ArtifactPlane,
     post_write::{PostWriteNormalizer, PostWriteOutcome},
     rewrite::{RewriteCtx, Rewriter},
-};
-use hya_tool_loader::{
-    Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Payload, Reply, decode_v3_event,
-    encode_v3_message,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -136,7 +136,7 @@ impl NativeRewriter {
         let context = Some(b::RewriteContext {
             session: cx.session.to_string(),
             message_id: cx.message.to_string(),
-            model: Some(hya_tool_loader::wire_model_ref(cx.model)),
+            model: Some(crate::tool_loader::wire_model_ref(cx.model)),
             max_context: cx.window.map(|window| u64::from(window.max_context)),
             usage_reporting: cx.window.is_some_and(|window| window.usage_reporting),
             sends_tool_images: cx.window.is_some_and(|window| window.sends_tool_images),
@@ -278,7 +278,7 @@ impl RewriteState<'_> {
 
     fn check_session(&self, session: &str) -> Result<(), CallError> {
         if !session
-            .parse::<hya_proto::SessionId>()
+            .parse::<hya_native_v3_wire::domain::SessionId>()
             .is_ok_and(|id| id == self.cx.session)
         {
             return Err(STATUS_PERMISSION_DENIED.into());
@@ -556,7 +556,7 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
 
 ",
                     );
-                    marker.push_str(&hya_proto::context::render_todos(todos));
+                    marker.push_str(&hya_native_v3_wire::domain::context::render_todos(todos));
                 }
                 packet.message.marker_body = Some(packet.attach(Attachment::Bytes {
                     media: MEDIA_TEXT,

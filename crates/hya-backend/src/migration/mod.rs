@@ -25,21 +25,23 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backup::{
+use crate::migration::backup::{
     ArtifactKind, BackupManifest, BackupTarget, RollbackReport, create_backup_snapshot,
     rollback_from_backup,
 };
-use crate::bundle_v1_to_v2::{
+use crate::migration::bundle_v1_to_v2::{
     BundlesCheckReport, BundlesMigrationReport, apply_bundles_plan, check_bundles,
     plan_bundles_migration,
 };
-use crate::config_v1_to_v2::{
+use crate::migration::config_v1_to_v2::{
     ConfigCheckReport, ConfigCheckStatus, ConfigMigrationReport, check_config,
     plan_config_migration,
 };
-use crate::db_v1_to_v2::{DbCheckReport, DbCheckStatus, DbMigrationReport, check_db, migrate_db};
-use crate::error::Result;
-use crate::tui_v1_to_v2::{
+use crate::migration::db_v1_to_v2::{
+    DbCheckReport, DbCheckStatus, DbMigrationReport, check_db, migrate_db,
+};
+use crate::migration::error::Result;
+use crate::migration::tui_v1_to_v2::{
     TuiCheckReport, TuiCheckStatus, TuiMigrationReport, check_tui, plan_tui_migration,
 };
 
@@ -111,7 +113,7 @@ impl MigrationTargets {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state_dir.join("tui-state.json")),
-            model_cache_db: hya_paths::cache_dir()
+            model_cache_db: hya_version::paths::cache_dir()
                 .unwrap_or_else(|| PathBuf::from(".cache/hya"))
                 .join("model_cache.db"),
             registry,
@@ -191,7 +193,7 @@ pub async fn check_all(targets: &MigrationTargets) -> Result<CheckReport> {
         .try_exists()
         .map_err(|e| error::MigrationError::io(&config_toml, "inspect config.toml", e))?
     {
-        hya_app::config::validate_base_config(&config_toml).map_err(|_| {
+        crate::app::config::validate_base_config(&config_toml).map_err(|_| {
             error::MigrationError::InvalidArtifact {
                 path: config_toml.clone(),
                 detail: "configuration does not match the v3 schema".into(),
@@ -323,18 +325,18 @@ fn default_backup_dir(config_path: &Path) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_dir);
-    let ts = hya_proto::now_millis();
+    let ts = hya_native_v3_wire::domain::now_millis();
     base.join("migration-backups").join(format!("offline-{ts}"))
 }
 
 fn default_config_dir() -> PathBuf {
-    hya_paths::config_dir().unwrap_or_else(|| PathBuf::from(".config/hya"))
+    hya_version::paths::config_dir().unwrap_or_else(|| PathBuf::from(".config/hya"))
 }
 
 fn default_state_dir() -> PathBuf {
-    hya_paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"))
+    hya_version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"))
 }
 
 fn default_data_dir() -> PathBuf {
-    hya_paths::data_dir().unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+    hya_version::paths::data_dir().unwrap_or_else(|| PathBuf::from(".local/share/hya"))
 }

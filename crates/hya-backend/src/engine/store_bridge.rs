@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
+use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
 use hya_store::{
     BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
     append_event_in_transaction,
@@ -12,11 +12,11 @@ use hya_store::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {
-        bundle: hya_proto::SESSION_FENCE_CLAIMS.to_owned(),
+        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.to_owned(),
         claim_key: claim.actor_id.to_string(),
         owner: owner_to_string(claim.owner_run_id),
         epoch: claim.epoch.get(),
@@ -236,10 +236,10 @@ fn tool_result_events(
 
 fn flush_tool_observations(
     session: SessionId,
-    observations: &mut BTreeMap<String, hya_proto::event::FileStamp>,
+    observations: &mut BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
     events: &mut Vec<(SessionId, Event)>,
 ) {
-    if let Some(event) = hya_core::kernel::file_snapshot::observation(
+    if let Some(event) = crate::core::kernel::file_snapshot::observation(
         session,
         false,
         std::mem::take(observations).into_values().collect(),
@@ -267,9 +267,9 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
         })
         .collect();
     let (tx, envelopes) = prepare_durable(store, claim, session, Vec::new(), events).await?;
-    let activation = crate::hooks::activation_hook_for(session);
+    let activation = crate::engine::hooks::activation_hook_for(session);
     Ok(tx
-        .commit_then(crate::hooks::scope_optional_activation_hooks(
+        .commit_then(crate::engine::hooks::scope_optional_activation_hooks(
             session,
             activation,
             async move { on_commit(envelopes) },
@@ -380,7 +380,9 @@ mod tests {
 
     #[test]
     fn tool_batch_folds_observations_and_preserves_staged_order_and_change_attribution() {
-        use hya_proto::{FileChange, FileState, MessageId, ToolCallId, event::FileStamp};
+        use hya_native_v3_wire::domain::{
+            FileChange, FileState, MessageId, ToolCallId, event::FileStamp,
+        };
 
         let session = SessionId::new();
         let message = MessageId::new();
@@ -544,7 +546,7 @@ mod tests {
         let owner = OwnerRunId::new();
         let lease = store
             .acquire_bundle_claim(
-                hya_proto::SESSION_FENCE_CLAIMS,
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
                 &session.to_string(),
                 &owner_to_string(owner),
                 None,
@@ -555,7 +557,7 @@ mod tests {
         let claim = ActorClaim {
             actor_id: session,
             owner_run_id: owner,
-            epoch: hya_proto::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
         };
 
         const ROUNDS: usize = 12;

@@ -4,14 +4,14 @@
 //! This crate owns:
 //! - **[`SessionEngine`]** — create/delete sessions, admit prompts, run turns,
 //!   compact/summarize, and emit canonical events through the store and bus.
-//! - **[`EventBus`]** — in-process broadcast of [`hya_proto::Envelope`] for SSE/TUI.
+//! - **[`EventBus`]** — in-process broadcast of [`hya_native_v3_wire::domain::Envelope`] for SSE/TUI.
 //! - **Extension traits** implemented by the app/plugin layers:
 //!   [`HookChain`], [`RuntimeCatalogRefresh`], and [`RuntimeSourceOwner`].
 //!
 //! Downstream crates wire planes (permission, tools) and plugins; this
 //! crate stays free of terminal UI and HTTP routing.
 
-pub use hya_core::{error, kernel};
+pub use crate::core::{error, kernel};
 
 /// Built-ins plus installed bundles resolved as one agent namespace.
 pub mod agent_catalog;
@@ -31,6 +31,10 @@ pub mod category;
 /// Effective reasoning effort resolution shared by request and display layers.
 pub mod effort;
 /// Session engine, agent specs, and turn admission.
+#[expect(
+    clippy::module_inception,
+    reason = "kept from the former hya-engine crate"
+)]
 pub mod engine;
 /// Plugin/host hook dispatch contract and native payload types.
 pub mod hooks;
@@ -48,7 +52,7 @@ pub mod skill_catalog;
 /// Fenced session appends over `hya-store` v2 claims.
 pub mod store_bridge;
 /// Token accounting: local estimation and provider-usage reliability.
-pub use hya_proto::context_tokens as tokens;
+pub use hya_native_v3_wire::domain::context_tokens as tokens;
 
 #[cfg(test)]
 mod test_support;
@@ -101,17 +105,19 @@ pub use tokens::{
 
 /// Render a simple role-tagged transcript string from a session projection.
 #[must_use]
-pub fn render_transcript(projection: &hya_proto::Projection) -> String {
+pub fn render_transcript(projection: &hya_native_v3_wire::domain::Projection) -> String {
     let mut s = String::new();
     for m in &projection.session.messages {
         let mut text = String::new();
         for p in &m.parts {
             match p {
-                hya_proto::PartProjection::Text { text: t, .. } => text.push_str(t),
-                hya_proto::PartProjection::Tool { name, state, .. } => {
+                hya_native_v3_wire::domain::PartProjection::Text { text: t, .. } => {
+                    text.push_str(t)
+                }
+                hya_native_v3_wire::domain::PartProjection::Tool { name, state, .. } => {
                     text.push_str(&format!("[tool:{name}:{state:?}]"));
                 }
-                hya_proto::PartProjection::Reasoning { .. } => {}
+                hya_native_v3_wire::domain::PartProjection::Reasoning { .. } => {}
             }
         }
         s.push_str(&format!("[{:?}] {}\n", m.role, text));

@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use toml::{Table, Value as Toml};
 
-use crate::MigrationTargets;
-use crate::backup::{
+use crate::migration::MigrationTargets;
+use crate::migration::backup::{
     ArtifactKind, BackupTarget, atomic_write_bytes_with_mode, file_mode, sqlite_sidecar_paths,
     sync_parent_dir,
 };
-use crate::config_v1_to_v2::ConfigMigrationPlan;
-use crate::error::{MigrationError, Result};
-use crate::tui_v1_to_v2::TuiMigrationPlan;
+use crate::migration::config_v1_to_v2::ConfigMigrationPlan;
+use crate::migration::error::{MigrationError, Result};
+use crate::migration::tui_v1_to_v2::TuiMigrationPlan;
 
 #[derive(Default)]
 pub(crate) struct Plan {
@@ -134,21 +134,19 @@ impl Plan {
                 return Err(invalid(path, "migrated file failed read-back verification"));
             }
             match kind {
-                ArtifactKind::ConfigToml => {
-                    hya_app::config::validate_base_config(path).map_err(|_| {
+                ArtifactKind::ConfigToml => crate::app::config::validate_base_config(path)
+                    .map_err(|_| {
                         invalid(path, "migrated configuration does not match the v3 schema")
-                    })?
-                }
-                ArtifactKind::ModelsToml => {
-                    hya_app::config::validate_models_file(path).map_err(|_| {
+                    })?,
+                ArtifactKind::ModelsToml => crate::app::config::validate_models_file(path)
+                    .map_err(|_| {
                         invalid(path, "migrated catalog does not match the models schema")
-                    })?
-                }
+                    })?,
                 ArtifactKind::PermissionsToml => {
                     permissions::validate(path)?;
                 }
                 ArtifactKind::AuthJson => {
-                    use hya_app::auth::{CredentialStore as _, JsonFileCredentialStore};
+                    use crate::app::auth::{CredentialStore as _, JsonFileCredentialStore};
                     JsonFileCredentialStore::new(path.clone())
                         .list()
                         .map_err(|_| {
@@ -296,7 +294,7 @@ impl Plan {
             if old != before || !exists(&models)? {
                 self.toml(&models, ArtifactKind::ModelsToml, "models", old)?;
             } else {
-                hya_app::config::validate_models_file(&models).map_err(|_| {
+                crate::app::config::validate_models_file(&models).map_err(|_| {
                     invalid(&models, "existing catalog does not match the models schema")
                 })?;
             }
@@ -382,7 +380,7 @@ impl Plan {
         }
         let path = &targets.auth_json;
         let mut auth: BTreeMap<String, Value> = read_json(path)?.unwrap_or_default();
-        let store = hya_app::auth::JsonFileCredentialStore::new(path.clone());
+        let store = crate::app::auth::JsonFileCredentialStore::new(path.clone());
         for id in auth.keys() {
             store
                 .accounts(id)
@@ -532,7 +530,7 @@ impl Credential {
 }
 
 fn validate_provider(path: &Path, id: &str) -> Result<()> {
-    hya_app::auth::validate_provider_id(id)
+    crate::app::auth::validate_provider_id(id)
         .map_err(|_| invalid(path, "invalid credential provider identifier"))
 }
 

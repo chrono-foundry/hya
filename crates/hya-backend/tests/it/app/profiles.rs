@@ -1,13 +1,15 @@
 use std::path::{Path, PathBuf};
 
-use hya_app::config::{ConfigSource, load_effective_config, show_profile};
+use hya_backend::app::config::{ConfigSource, load_effective_config, show_profile};
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> std::io::Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("hya-profiles-{}", hya_proto::SessionId::new()));
+        let path = std::env::temp_dir().join(format!(
+            "hya-profiles-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         std::fs::create_dir(&path)?;
         Ok(Self(path))
     }

@@ -8,10 +8,10 @@ use std::time::Duration;
 use hya_tool::Tool;
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::McpTool;
-use crate::client::{ChildGuard, DEFAULT_CALL_TIMEOUT, McpClient, McpError};
-use crate::protocol::ToolsListResult;
-use crate::resource::{ResourceMap, load as load_resources};
+use crate::mcp::bridge::McpTool;
+use crate::mcp::client::{ChildGuard, DEFAULT_CALL_TIMEOUT, McpClient, McpError};
+use crate::mcp::protocol::ToolsListResult;
+use crate::mcp::resource::{ResourceMap, load as load_resources};
 
 use hya_tool::effects::EffectSelector;
 
@@ -36,7 +36,7 @@ pub struct McpServerConfig {
     /// When `Some(false)`, the server is marked disabled and never spawned.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Per-call timeout in milliseconds; defaults to [`crate::client::DEFAULT_CALL_TIMEOUT`].
+    /// Per-call timeout in milliseconds; defaults to [`crate::mcp::client::DEFAULT_CALL_TIMEOUT`].
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// One-line summary of the server's tools, shown with its namespace.
@@ -469,8 +469,10 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn bundle_server_uses_private_cwd_and_minimal_environment() {
-        let root =
-            std::env::temp_dir().join(format!("hya-mcp-bundle-{}", hya_proto::SessionId::new()));
+        let root = std::env::temp_dir().join(format!(
+            "hya-mcp-bundle-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("sibling.txt"), "PACKAGED_SIBLING").unwrap();
         std::fs::write(

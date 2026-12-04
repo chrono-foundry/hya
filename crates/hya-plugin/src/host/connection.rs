@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use hya_proto::Envelope;
+use hya_native_v3_wire::domain::Envelope;
 use tokio::sync::mpsc;
 
 use crate::client::{DEFAULT_CALL_TIMEOUT, PluginClient};
@@ -36,7 +36,7 @@ pub(super) async fn connect_one(
     let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAP);
     let activation_loss = spec.is_activation().then(|| live.client.closed_token());
     let conn = Arc::new(PluginConn {
-        io_tasks: hya_child_io::io_tasks::current(),
+        io_tasks: crate::child_io::io_tasks::current(),
         id: spec.id.clone(),
         hooks,
         contributions,
@@ -114,7 +114,7 @@ fn spawn_event_drain(
     conn: Weak<PluginConn>,
     mut rx: mpsc::Receiver<Envelope>,
 ) -> tokio::task::JoinHandle<()> {
-    hya_child_io::io_tasks::spawn(async move {
+    crate::child_io::io_tasks::spawn(async move {
         while let Some(envelope) = rx.recv().await {
             let client = conn
                 .upgrade()

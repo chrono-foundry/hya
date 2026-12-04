@@ -86,11 +86,11 @@ pub(crate) async fn running(db: &str) -> Option<Discovery> {
 /// [`running`] as `hya bundle` looks it up.
 pub(crate) fn find_backend(
     db: &str,
-) -> futures::future::BoxFuture<'_, Option<hya_bundle_tooling::cli::RunningBackend>> {
+) -> futures::future::BoxFuture<'_, Option<crate::bundle_tooling::cli::RunningBackend>> {
     Box::pin(async move {
         running(db)
             .await
-            .map(|found| hya_bundle_tooling::cli::RunningBackend {
+            .map(|found| crate::bundle_tooling::cli::RunningBackend {
                 url: found.url,
                 pid: found.pid,
             })
@@ -220,12 +220,12 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     command
         .args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir);
-    if let Some(path) = hya_app::config::selected_config_path() {
+    if let Some(path) = crate::app::config::selected_config_path() {
         command
             .arg("--config")
             .arg(std::path::absolute(&path).unwrap_or(path));
     }
-    if let Some(profile) = hya_app::config::cli_profile() {
+    if let Some(profile) = crate::app::config::cli_profile() {
         command.args(["--profile", &profile]);
     }
     if let Some(model) = &spec.model {
@@ -355,7 +355,7 @@ pub(crate) async fn stop(
     db: &str,
     timeout: Duration,
     force: bool,
-    reason: hya_server::ShutdownReason,
+    reason: crate::server::ShutdownReason,
 ) -> anyhow::Result<Stopped> {
     let Some(busy) = db_lock::holder(db).context("check the database lock")? else {
         return Ok(Stopped::NotRunning);

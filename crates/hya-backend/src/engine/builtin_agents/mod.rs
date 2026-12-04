@@ -1,12 +1,12 @@
 //! The one compiled-in agent, `hya-bare`, and the well-known agent ids.
 //!
 //! Every other agent, `hya-main` included, comes from an enabled bundle through
-//! [`crate::AgentCatalog`]; nothing else is compiled into the binary.
+//! [`crate::engine::AgentCatalog`]; nothing else is compiled into the binary.
 
 use std::sync::OnceLock;
 
 use hya_bundle::{AgentRole, HandoffPolicy, ModelPolicy, PreparedAgent, ResourceView};
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 use sha2::{Digest, Sha256};
 
 /// Compiled-in primary agent: the default when no enabled bundle declares

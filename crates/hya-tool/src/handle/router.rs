@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, SessionId};
+use hya_native_v3_wire::domain::{ActorClaim, SessionId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 

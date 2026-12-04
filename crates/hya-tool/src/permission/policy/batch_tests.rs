@@ -1,5 +1,5 @@
 use super::*;
-use hya_proto::ToolCallId;
+use hya_native_v3_wire::domain::ToolCallId;
 
 fn file(tool: &str, action: Action, path: &str) -> Invocation {
     let fallback = if action == Action::Read {

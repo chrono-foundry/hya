@@ -87,13 +87,13 @@ fn write_json(path: &Path, json: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::agent_model_config::atomic_replace(path, json, None)
+    crate::app::agent_model_config::atomic_replace(path, json, None)
 }
 
 /// Read the last successful provider catalogs from the Hya cache root.
 pub async fn read_all_or_empty() -> BTreeMap<String, Vec<CachedModel>> {
     let mut catalogs = BTreeMap::new();
-    let Some(root) = hya_paths::cache_dir() else {
+    let Some(root) = hya_version::paths::cache_dir() else {
         return catalogs;
     };
     let mut entries = match tokio::fs::read_dir(root.join(DISCOVERY_DIR)).await {
@@ -144,7 +144,7 @@ pub async fn store_provider_or_warn(provider_id: &str, models: &[CachedModel]) {
         eprintln!("hya: invalid provider id for model discovery cache: {provider_id}");
         return;
     }
-    let Some(root) = hya_paths::cache_dir() else {
+    let Some(root) = hya_version::paths::cache_dir() else {
         return;
     };
     let path = root.join(DISCOVERY_DIR).join(format!("{provider_id}.json"));
@@ -168,7 +168,7 @@ fn registry_cache(enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> 
         return None;
     }
     Some((
-        hya_paths::cache_dir()?.join(REGISTRY_FILE),
+        hya_version::paths::cache_dir()?.join(REGISTRY_FILE),
         Duration::from_secs(ttl_hours.saturating_mul(3600)),
     ))
 }
@@ -285,8 +285,10 @@ mod tests {
 
     #[tokio::test]
     async fn registry_sync_respects_ttl_and_force() -> anyhow::Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("hya-registry-{}", hya_proto::SessionId::new()));
+        let root = std::env::temp_dir().join(format!(
+            "hya-registry-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         let path = root.join(REGISTRY_FILE);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);

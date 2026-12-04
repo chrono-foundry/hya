@@ -252,7 +252,11 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
     #[cfg(unix)]
     return load_bundle_v3_with_host(
         bundle,
-        runtime_host_rpc(&bundle.identity().id, crate::noop_host_runtime(), None),
+        runtime_host_rpc(
+            &bundle.identity().id,
+            crate::tool_loader::noop_host_runtime(),
+            None,
+        ),
     );
     #[cfg(not(unix))]
     Err(V3LoadError {

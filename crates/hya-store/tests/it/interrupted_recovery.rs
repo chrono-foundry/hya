@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     Event, FinishCause, FinishReason, MessageId, OwnerRunId, PartId, PartProjection, Role,
     SessionId, ToolCallId, ToolPartState,
 };
@@ -88,7 +88,9 @@ fn crashed_log(open: SessionId, done: SessionId) -> Vec<(SessionId, Event)> {
     ]
 }
 
-fn finish_events(events: &[hya_proto::Envelope]) -> Vec<(FinishReason, Option<FinishCause>)> {
+fn finish_events(
+    events: &[hya_native_v3_wire::domain::Envelope],
+) -> Vec<(FinishReason, Option<FinishCause>)> {
     events
         .iter()
         .filter_map(|envelope| match &envelope.event {
@@ -174,8 +176,8 @@ async fn recovery_requires_the_runtime_owner_claim() {
 
 #[tokio::test]
 async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
-    use hya_proto::Projection;
-    use hya_proto::permission::{
+    use hya_native_v3_wire::domain::Projection;
+    use hya_native_v3_wire::domain::permission::{
         PermissionBatch, PermissionGrant, PermissionGrantScope, PermissionGroup, PermissionSource,
     };
 
@@ -317,7 +319,7 @@ async fn recovery_replays_permission_state_and_expires_interrupted_scopes() {
     );
     let replay = store.replay(done).await.unwrap();
     assert!(replay.iter().any(|entry| matches!(&entry.event,
-        Event::PermissionGrantRevoked { grant, reason: hya_proto::permission::PermissionRevocation::Expired, .. }
+        Event::PermissionGrantRevoked { grant, reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Expired, .. }
         if grant.id == "turn"
     )));
     assert_eq!(

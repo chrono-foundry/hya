@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_app::bundle_registry::{
+use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_bundle::{BundleSource, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_engine::{
+use hya_backend::engine::{
     EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
 };
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{BundleSource, SourceFile};
 use hya_provider::ProviderRouter;
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules, ToolCtx};
@@ -41,7 +41,7 @@ fn process_tool_ctx(workdir: &std::path::Path) -> ToolCtx {
         PermissionPlane::new(PermissionRules::default()).0,
         tokio_util::sync::CancellationToken::new(),
     );
-    ctx.session = Some(hya_proto::SessionId::new());
+    ctx.session = Some(hya_native_v3_wire::domain::SessionId::new());
     ctx
 }
 
@@ -69,16 +69,16 @@ async fn install(
 /// its prepared document instead.
 #[tokio::test]
 async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
     let registry_path = temp_path("catalog-registry.db");
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    let refresh = Arc::new(hya_app::InstalledBundleRefresh::new(registry_path));
+    let refresh = Arc::new(hya_backend::app::InstalledBundleRefresh::new(registry_path));
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -95,7 +95,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     let old_gen = old_binding.generation();
     assert!(
         old_binding
-            .resolve_agent(hya_engine::BARE_AGENT_ID)
+            .resolve_agent(hya_backend::engine::BARE_AGENT_ID)
             .is_some()
     );
     assert!(old_binding.resolve_agent("installed-agent").is_none());
@@ -219,7 +219,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 
 #[tokio::test]
 async fn process_tools_and_retained_hooks_survive_uninstall() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let root = temp_path("process-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");
@@ -227,10 +227,10 @@ async fn process_tools_and_retained_hooks_survive_uninstall() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path);
+    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path);
     let script = r#"import json,sys
 for line in sys.stdin:
  r=json.loads(line)
@@ -266,7 +266,7 @@ for line in sys.stdin:
     refresh.refresh_if_changed(&runtime).await.unwrap();
     let old = runtime.bind_turn(&root).unwrap();
     assert!(old.resolve_tool("process-fixture__echo").is_some());
-    let retained_hooks = old.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID);
+    let retained_hooks = old.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID);
     assert_eq!(retained_hooks.len(), 1);
 
     registry.uninstall("acme/process-fixture").await.unwrap();
@@ -275,20 +275,20 @@ for line in sys.stdin:
     assert!(new.resolve_tool("process-fixture__echo").is_none());
     assert!(old.resolve_tool("process-fixture__echo").is_some());
 
-    match hya_engine::HookChain::new(retained_hooks)
-        .tool_execute_before(hya_engine::hooks::NativeToolBeforeInput {
-            session: hya_proto::SessionId::new(),
-            message: hya_proto::MessageId::new(),
-            call: hya_proto::ToolCallId::new(),
+    match hya_backend::engine::HookChain::new(retained_hooks)
+        .tool_execute_before(hya_backend::engine::hooks::NativeToolBeforeInput {
+            session: hya_native_v3_wire::domain::SessionId::new(),
+            message: hya_native_v3_wire::domain::MessageId::new(),
+            call: hya_native_v3_wire::domain::ToolCallId::new(),
             tool: "read".into(),
             input: serde_json::json!({}),
         })
         .await
     {
-        hya_engine::hooks::NativeToolBeforeOutcome::Continue { input } => {
+        hya_backend::engine::hooks::NativeToolBeforeOutcome::Continue { input } => {
             assert_eq!(input["marker"], "RETAINED_HOOK_FILES");
         }
-        hya_engine::hooks::NativeToolBeforeOutcome::Veto { reason } => {
+        hya_backend::engine::hooks::NativeToolBeforeOutcome::Veto { reason } => {
             panic!("retained hook lost packaged files: {reason}");
         }
     }
@@ -296,7 +296,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn failed_process_start_and_old_format_retain_healthy_sources() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     // 1. Failed replacement process retains prior healthy process source while publishing peers.
     let root = temp_path("failed-process-root");
     std::fs::create_dir_all(&root).unwrap();
@@ -305,10 +305,10 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone());
+    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path.clone());
     let good_source = || {
         BundleSource::new(
             "old-process",
@@ -372,7 +372,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     let error = refresh.refresh_if_changed(&runtime).await.unwrap_err();
     assert!(matches!(
         error,
-        hya_engine::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
+        hya_backend::engine::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
     ));
     assert!(!refresh.refresh_if_changed(&runtime).await.unwrap());
     assert!(refresh.refresh_explicit(&runtime).await.is_err());
@@ -445,24 +445,28 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     conn.close().await.unwrap();
 
     let rt2 = RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     );
-    let rf2 = hya_app::InstalledBundleRefresh::new(old_reg_path);
+    let rf2 = hya_backend::app::InstalledBundleRefresh::new(old_reg_path);
     let err = rf2.refresh_if_changed(&rt2).await.unwrap_err().to_string();
     assert!(
         err.contains("please reinstall") && err.contains("hya/old-fmt"),
         "{err}"
     );
     let binding = rt2.bind_turn(&std::env::temp_dir()).unwrap();
-    assert!(binding.resolve_agent(hya_engine::BARE_AGENT_ID).is_some());
+    assert!(
+        binding
+            .resolve_agent(hya_backend::engine::BARE_AGENT_ID)
+            .is_some()
+    );
     assert!(binding.resolve_agent("old-fmt-agent").is_none());
     assert!(!rf2.refresh_if_changed(&rt2).await.unwrap());
 }
 
 #[tokio::test]
 async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let root = temp_path("config-restart-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");
@@ -470,12 +474,12 @@ async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
     let config_file = root.join("config-home/hya/config.toml");
-    let refresh =
-        hya_app::InstalledBundleRefresh::new(registry_path).with_config_file(config_file.clone());
+    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path)
+        .with_config_file(config_file.clone());
     let script = r#"import json,os,sys
 path = os.environ.get('HYA_BUNDLE_CONFIG_FILE', '')
 content = open(path).read().strip() if path and os.path.exists(path) else 'absent'

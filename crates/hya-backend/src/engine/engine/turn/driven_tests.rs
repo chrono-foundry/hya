@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId};
+use hya_native_v3_wire::domain::{
+    ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId,
+};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::host_runtime::BundleClaimRequest;
@@ -12,10 +14,12 @@ use hya_tool::{PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;
 
 use super::{DrivenTurn, DrivenTurnEnd, FencedSidecars};
-use crate::engine::{AgentSpec, SessionEngine};
-use crate::error::CoreError;
-use crate::sidecar::{BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarStart};
-use crate::{CreateSession, EventBus};
+use crate::engine::engine::{AgentSpec, SessionEngine};
+use crate::engine::error::CoreError;
+use crate::engine::sidecar::{
+    BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarStart,
+};
+use crate::engine::{CreateSession, EventBus};
 
 #[derive(Default)]
 struct Counts {
@@ -60,7 +64,7 @@ impl BoundSidecarFactory for FakeSidecars {
     async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
         assert_eq!(
             start.lifecycle,
-            crate::sidecar::SidecarLifecycle::Persistent
+            crate::engine::sidecar::SidecarLifecycle::Persistent
         );
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeHandle {
@@ -76,7 +80,7 @@ struct FakeEnvironment(Arc<FakeSidecars>);
 impl SidecarEnvironment for FakeEnvironment {
     fn factory_for(
         &self,
-        _binding: &crate::TurnBinding,
+        _binding: &crate::engine::TurnBinding,
         _stable_id: &str,
     ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
         Ok(Some(Arc::clone(&self.0) as Arc<dyn BoundSidecarFactory>))
@@ -101,7 +105,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(crate::test_support::stand_in_registry()),
+        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -122,7 +126,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
         model: agent.model.clone(),
         workdir: ".".into(),
         project: None,
-        kind: hya_proto::SessionKind::Project,
+        kind: hya_native_v3_wire::domain::SessionKind::Project,
     };
     let root = engine.create(create(None)).await.unwrap();
     let child = engine.create(create(Some(root))).await.unwrap();
@@ -131,7 +135,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
         .host_runtime()
         .bundle_storage()
         .acquire_claim(BundleClaimRequest {
-            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: child.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -300,7 +304,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
     impl SidecarEnvironment for GatedEnv {
         fn factory_for(
             &self,
-            _: &crate::TurnBinding,
+            _: &crate::engine::TurnBinding,
             _: &str,
         ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
             Ok(Some(Arc::new(GatedEnv {
@@ -325,7 +329,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
                     FakeStep::Finish(FinishReason::Stop),
                 ]))),
             ),
-            crate::test_support::runtime(crate::test_support::stand_in_registry()),
+            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         )
@@ -349,7 +353,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -360,13 +364,13 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
     let lease = store
         .acquire_bundle_claim(
-            hya_proto::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,

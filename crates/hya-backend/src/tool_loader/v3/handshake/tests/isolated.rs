@@ -8,7 +8,7 @@ use wire::host::{
 };
 
 use super::*;
-use crate::{Attachment, CallOptions, Payload, Reply, Slab};
+use crate::tool_loader::{Attachment, CallOptions, Payload, Reply, Slab};
 
 const ID: &str = "acme/isolated";
 const VERSION: &str = "1.0.0";
@@ -240,10 +240,10 @@ impl<'call> uri_handler::Handler<Request<'call>, AttachmentData> for TypedBundle
 
 struct TypedHost;
 
-impl session_store::Handler<crate::Incoming, Attachment> for TypedHost {
+impl session_store::Handler<crate::tool_loader::Incoming, Attachment> for TypedHost {
     async fn read_events<'a>(
         &'a self,
-        call: &'a crate::Incoming,
+        call: &'a crate::tool_loader::Incoming,
         request: Packet<wire::host::ReadEventsRequest, Attachment>,
     ) -> Result<Packet<wire::host::ReadEventsResponse, Attachment>, CallError> {
         assert_eq!(request.message.session, "fixture:typed");
@@ -275,7 +275,7 @@ impl session_store::Handler<crate::Incoming, Attachment> for TypedHost {
 
     async fn append_extension_event<'a>(
         &'a self,
-        _: &'a crate::Incoming,
+        _: &'a crate::tool_loader::Incoming,
         mut request: Packet<wire::host::AppendExtensionEventRequest, Attachment>,
     ) -> Result<Packet<wire::host::AppendExtensionEventResponse, Attachment>, CallError> {
         let input = request.message.payload.as_ref().unwrap();
@@ -533,8 +533,8 @@ async fn tool_hook_and_driver_receive_clock_and_share_session_notices() {
         deadline::install_scoped_with_elapsed(Duration::from_secs(1000), Duration::from_secs(660));
     let loaded = load_isolated(HostRpc::default());
     let client = loaded.client();
-    let session = hya_proto::SessionId::new();
-    let other = hya_proto::SessionId::new();
+    let session = hya_native_v3_wire::domain::SessionId::new();
+    let other = hya_native_v3_wire::domain::SessionId::new();
     let tool = options(dispatch::INTERFACE_TOOL, dispatch::TOOL_SUBMIT_BATCH);
     let hook = options(dispatch::INTERFACE_HOOK, dispatch::HOOK_INTERCEPT);
     let driver = options(dispatch::INTERFACE_DRIVER, dispatch::DRIVER_RUN);

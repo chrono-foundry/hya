@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::{FutureExt, future::BoxFuture};
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{
     NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, PermissionPlane,
     PermissionRules, ToolOperation,
@@ -191,7 +191,8 @@ impl Fixture {
     }
 
     fn new_call(&mut self) {
-        self.ctx.operation = ToolOperation::from_tool_call(hya_proto::ToolCallId::new());
+        self.ctx.operation =
+            ToolOperation::from_tool_call(hya_native_v3_wire::domain::ToolCallId::new());
     }
 }
 
@@ -1688,7 +1689,7 @@ async fn nested_overload_retains_its_type_at_the_script_boundary() {
 fn all_seven_host_tools_declare_effects() {
     use hya_tool::effects::{EffectClass, Exclusivity};
 
-    let tools = hya_core::kernel::tools::standard_registry();
+    let tools = hya_backend::core::kernel::tools::standard_registry();
     register(
         &tools,
         Arc::new(CodeModeTool::new(CodeModeConfig::default())),

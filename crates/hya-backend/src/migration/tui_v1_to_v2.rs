@@ -20,8 +20,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use toml::Table as TomlTable;
 use toml::Value as TomlValue;
 
-use crate::bundle_ids::{BundleIdRemap, remap_bundle_id};
-use crate::error::{MigrationError, Result};
+use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
+use crate::migration::error::{MigrationError, Result};
 
 /// Target `tui.toml` schema version.
 pub const TUI_TOML_VERSION_V2: i64 = 2;

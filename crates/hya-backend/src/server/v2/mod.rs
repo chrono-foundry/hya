@@ -37,7 +37,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::error::Code;
 
 /// The removed directory scope header. The scope comes only from the
@@ -244,17 +244,17 @@ impl ApiError {
     }
 }
 
-impl From<hya_engine::CoreError> for V2Error {
-    fn from(error: hya_engine::CoreError) -> Self {
-        if let hya_engine::CoreError::Store(error) = error {
+impl From<crate::engine::CoreError> for V2Error {
+    fn from(error: crate::engine::CoreError) -> Self {
+        if let crate::engine::CoreError::Store(error) = error {
             return error.into();
         }
         let code = match &error {
-            hya_engine::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
-            hya_engine::CoreError::Invalid(_) => Code::InvalidArgument,
+            crate::engine::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
+            crate::engine::CoreError::Invalid(_) => Code::InvalidArgument,
             // A draining engine refuses new work.
-            hya_engine::CoreError::Cancelled => Code::Unavailable,
-            hya_engine::CoreError::Tool(error)
+            crate::engine::CoreError::Cancelled => Code::Unavailable,
+            crate::engine::CoreError::Tool(error)
                 if matches!(&**error, hya_tool::ToolError::Overloaded(_)) =>
             {
                 Code::Overloaded
@@ -331,26 +331,26 @@ pub(crate) fn request_scope(requested: &str) -> Result<Option<std::path::PathBuf
 /// only its own inert tiers (no Project bundle); no directory is the
 /// global view.
 pub(crate) async fn catalog_scope(
-    st: &crate::ServerState,
+    st: &crate::server::ServerState,
     requested: &str,
-) -> Result<crate::support::catalog_place::CatalogPlace, V2Error> {
+) -> Result<crate::server::support::catalog_place::CatalogPlace, V2Error> {
     let directory = request_scope(requested)?;
-    Ok(crate::support::catalog_place::CatalogPlace::for_directory(st, directory).await?)
+    Ok(crate::server::support::catalog_place::CatalogPlace::for_directory(st, directory).await?)
 }
 
 /// The session a catalog read is scoped to, if its `session` field names
 /// one: `invalid_argument` for a malformed id, `not_found` for an unknown
 /// session.
 pub(crate) async fn scope_session(
-    st: &crate::ServerState,
+    st: &crate::server::ServerState,
     session: &str,
-) -> Result<Option<hya_proto::SessionId>, V2Error> {
+) -> Result<Option<hya_native_v3_wire::domain::SessionId>, V2Error> {
     let session = session.trim();
     if session.is_empty() {
         return Ok(None);
     }
     let id = session
-        .parse::<hya_proto::SessionId>()
+        .parse::<hya_native_v3_wire::domain::SessionId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid session id: {session}")))?;
     if !st.engine.session_exists(id).await? {
         return Err(V2Error::session_not_found(session));

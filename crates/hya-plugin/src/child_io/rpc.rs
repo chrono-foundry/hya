@@ -77,7 +77,7 @@ impl<T> PendingReplies<T> {
 
     /// Register one unique request ID until reply, cancellation, or timeout.
     pub fn register(&self, id: u64, sender: oneshot::Sender<T>) -> Option<PendingReply<'_, T>> {
-        self.register_with_limit(id, sender, crate::codec::MAX_LINE_BYTES)
+        self.register_with_limit(id, sender, crate::child_io::codec::MAX_LINE_BYTES)
     }
 
     /// Register a request with its negotiated reply limit.
@@ -113,7 +113,7 @@ impl<T> PendingReplies<T> {
         self.lock()
             .as_ref()
             .and_then(|entries| entries.get(&id))
-            .map_or(crate::codec::MAX_LINE_BYTES, |(_, limit)| *limit)
+            .map_or(crate::child_io::codec::MAX_LINE_BYTES, |(_, limit)| *limit)
     }
 
     /// Largest pending reply limit, used to bound the connection's frame buffer.
@@ -121,7 +121,7 @@ impl<T> PendingReplies<T> {
         self.lock()
             .as_ref()
             .and_then(|entries| entries.values().map(|(_, limit)| *limit).max())
-            .unwrap_or(crate::codec::MAX_LINE_BYTES)
+            .unwrap_or(crate::child_io::codec::MAX_LINE_BYTES)
     }
 
     /// Close registration and wake all outstanding calls.

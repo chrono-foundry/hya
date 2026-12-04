@@ -1,11 +1,11 @@
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Message, MessageId, ModelRef, PartProjection, Projection, Role, SessionId,
 };
 use hya_tool::rewrite::RewriteCtx;
 
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 use hya_provider::COMPACT_CONTEXT_MARKER;
 
@@ -69,7 +69,7 @@ impl SessionEngine {
             models: Some(&models),
             hooks: Some(self),
         };
-        let changed = hya_core::kernel::rewrite_now(cx, &self.rewriters).await;
+        let changed = crate::core::kernel::rewrite_now(cx, &self.rewriters).await;
         if !changed.map_err(|error| errors.into_error(error))? {
             return Err(CoreError::Invalid("nothing to summarize".to_string()));
         }
@@ -91,7 +91,9 @@ impl SessionEngine {
 /// The messages of the current context window: everything after the last
 /// prior-handoff marker (a revived session starts a new window there),
 /// including the window's local compactions.
-pub(crate) fn window_messages(projection: &Projection) -> &[hya_proto::MessageProjection] {
+pub(crate) fn window_messages(
+    projection: &Projection,
+) -> &[hya_native_v3_wire::domain::MessageProjection] {
     let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
     let start = projection
         .session
@@ -112,7 +114,7 @@ pub(crate) fn summary_messages(projection: &Projection) -> Result<Vec<Message>, 
         .session
         .agent
         .clone()
-        .unwrap_or_else(|| AgentName::new(crate::MAIN_AGENT_ID));
+        .unwrap_or_else(|| AgentName::new(crate::engine::MAIN_AGENT_ID));
     let model = projection
         .session
         .model

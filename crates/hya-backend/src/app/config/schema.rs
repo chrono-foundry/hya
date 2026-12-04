@@ -8,11 +8,11 @@
 #[must_use]
 pub fn published_schema(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        "config" => include_str!("../../../../public/schema/v3/config.json"),
-        "models" => include_str!("../../../../public/schema/v3/models.json"),
-        "profile" => include_str!("../../../../public/schema/v3/profile.json"),
-        "tui" => include_str!("../../../../public/schema/v3/tui.json"),
-        "permissions" => include_str!("../../../../public/schema/v3/permissions.json"),
+        "config" => include_str!("../../../../../public/schema/v3/config.json"),
+        "models" => include_str!("../../../../../public/schema/v3/models.json"),
+        "profile" => include_str!("../../../../../public/schema/v3/profile.json"),
+        "tui" => include_str!("../../../../../public/schema/v3/tui.json"),
+        "permissions" => include_str!("../../../../../public/schema/v3/permissions.json"),
         _ => return None,
     })
 }

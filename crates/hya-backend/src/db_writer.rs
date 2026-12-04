@@ -13,18 +13,22 @@ pub(crate) enum Writer {
 /// Find out how `hya <command>` writes `db` with strict open (no in-memory
 /// fallback). Exits 75 when held by a process that serves no HTTP yet.
 pub(crate) async fn claim(db: &str, command: &str) -> anyhow::Result<Writer> {
-    claim_with(hya_app::open_runtime_store(db).await, db, command)
+    claim_with(crate::app::open_runtime_store(db).await, db, command)
 }
 
 /// Find out how a one-shot headless `hya <command>` writes `db`, falling back
 /// to an in-memory store on open timeout or storage fault. Exits 75 when held
 /// by a process that serves no HTTP yet.
 pub(crate) async fn claim_or_memory(db: &str, command: &str) -> anyhow::Result<Writer> {
-    claim_with(hya_app::open_runtime_store_or_memory(db).await, db, command)
+    claim_with(
+        crate::app::open_runtime_store_or_memory(db).await,
+        db,
+        command,
+    )
 }
 
 fn claim_with(
-    opened: Result<hya_store::SessionStore, hya_app::RuntimeStoreOpenError>,
+    opened: Result<hya_store::SessionStore, crate::app::RuntimeStoreOpenError>,
     db: &str,
     command: &str,
 ) -> anyhow::Result<Writer> {

@@ -20,11 +20,11 @@ use futures::StreamExt;
 use prost::{Message as _, bytes::Bytes};
 use tokio_stream::Stream;
 
-use crate::ServerState;
-use crate::ephemeral::WatchGuard;
-use crate::pending::PendingEvent;
+use crate::server::ServerState;
+use crate::server::ephemeral::WatchGuard;
+use crate::server::pending::PendingEvent;
 use hya_api::v2 as pb;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 
 use super::V2Error;
 use super::convert::stream_event;
@@ -232,8 +232,8 @@ fn resync_frame(last_seq: u64) -> pb::StreamFrame {
 }
 
 /// One live session-list notice as its frame (`seq` 0).
-fn session_list_frame(notice: crate::session_list::SessionListNotice) -> pb::StreamFrame {
-    use crate::session_list::SessionListNotice as N;
+fn session_list_frame(notice: crate::server::session_list::SessionListNotice) -> pb::StreamFrame {
+    use crate::server::session_list::SessionListNotice as N;
     let (session, payload) = match notice {
         N::Busy { session, busy } => (
             session,
@@ -270,7 +270,7 @@ fn now_timestamp() -> Option<hya_api::protobuf::Timestamp> {
 
 /// The live-only, process-wide `serverStopping` frame: the last frame of
 /// every stream when the server shuts down.
-fn server_stopping_frame(reason: crate::streams::ShutdownReason) -> pb::StreamFrame {
+fn server_stopping_frame(reason: crate::server::streams::ShutdownReason) -> pb::StreamFrame {
     pb::StreamFrame {
         frame: Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
             seq: 0,
@@ -286,7 +286,7 @@ fn server_stopping_frame(reason: crate::streams::ShutdownReason) -> pb::StreamFr
 }
 
 /// The live-only, process-wide `catalogUpdated` frame of one
-/// `catalog.updated` notice (`crate::state::publish_catalog_updated`): `projectId`
+/// `catalog.updated` notice (`crate::server::state::publish_catalog_updated`): `projectId`
 /// names the Project whose catalog changed, empty for a global change.
 fn catalog_updated_frame(notice: &serde_json::Value) -> pb::StreamFrame {
     let project_id = notice["properties"]["projectId"]
@@ -343,7 +343,7 @@ fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
             )
         }
         PendingEvent::SessionGrantChanged(event) => {
-            use hya_engine::engine::SessionGrantChangeKind;
+            use crate::engine::engine::SessionGrantChangeKind;
             let change = match event.kind {
                 SessionGrantChangeKind::Created => pb::SessionGrantChange::Created,
                 SessionGrantChangeKind::Revoked => pb::SessionGrantChange::Revoked,
@@ -381,7 +381,7 @@ fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
 
 fn counted_stream_event(
     st: &ServerState,
-    envelope: &hya_proto::Envelope,
+    envelope: &hya_native_v3_wire::domain::Envelope,
 ) -> Option<pb::StreamEvent> {
     #[cfg(test)]
     st.stream_conversions
@@ -400,23 +400,23 @@ mod events_perf;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod fanout_tests {
     use super::*;
-    use axum::{body::Body, http::Request};
-    use http_body_util::BodyExt as _;
-    use hya_engine::{
+    use crate::engine::{
         AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
     };
-    use hya_proto::{AgentName, Event, ModelRef};
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt as _;
+    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
     use std::sync::Barrier;
     use std::time::Duration;
     use tower::ServiceExt as _;
 
-    pub(crate) async fn state() -> crate::AppState {
+    pub(crate) async fn state() -> crate::server::AppState {
         state_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
     }
 
-    pub(crate) fn state_with_store(store: hya_store::SessionStore) -> crate::AppState {
+    pub(crate) fn state_with_store(store: hya_store::SessionStore) -> crate::server::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
@@ -430,7 +430,7 @@ pub(crate) mod fanout_tests {
             permission,
             EventBus::new(16),
         );
-        crate::AppState::new(
+        crate::server::AppState::new(
             Arc::new(engine),
             Arc::new(AgentSpec {
                 name: AgentName::new("test"),
@@ -471,7 +471,7 @@ pub(crate) mod fanout_tests {
     }
 
     async fn grpc_body(
-        routes: &crate::V2Grpc,
+        routes: &crate::server::V2Grpc,
         method: &str,
         request: &impl prost::Message,
     ) -> Body {
@@ -514,12 +514,12 @@ pub(crate) mod fanout_tests {
                         model: app.agent.model.clone(),
                         workdir: app.agent.workdir.display().to_string(),
                         project: None,
-                        kind: hya_proto::SessionKind::Project,
+                        kind: hya_native_v3_wire::domain::SessionKind::Project,
                     })
                     .await
                     .unwrap();
-                let router = crate::router(app.clone());
-                let routes = crate::V2Grpc::new(app.clone());
+                let router = crate::server::router(app.clone());
+                let routes = crate::server::V2Grpc::new(app.clone());
                 // Observe the very same frame without requesting either encoding.
                 let mut probe = Box::pin(frame_stream(
                     st.clone(),
@@ -566,13 +566,13 @@ pub(crate) mod fanout_tests {
                     grpc_bodies.push(body);
                 }
 
-                let envelope = hya_proto::Envelope {
-                    seq: hya_proto::EventSeq(0),
+                let envelope = hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(0),
                     ts_millis: 0,
                     event: Event::TextDelta {
                         session,
-                        message: hya_proto::MessageId::new(),
-                        part: hya_proto::PartId::new(),
+                        message: hya_native_v3_wire::domain::MessageId::new(),
+                        part: hya_native_v3_wire::domain::PartId::new(),
                         delta: "line 1\nline 2".into(),
                     },
                 };
@@ -629,14 +629,16 @@ pub(crate) mod fanout_tests {
                     ))
                 })
                 .collect::<Vec<_>>();
-            st.engine.bus().publish(hya_proto::Envelope {
-                seq: hya_proto::EventSeq(0),
-                ts_millis: 0,
-                event: Event::SessionTitled {
-                    session: SessionId::new(),
-                    title: "shared".into(),
-                },
-            });
+            st.engine
+                .bus()
+                .publish(hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::SessionTitled {
+                        session: SessionId::new(),
+                        title: "shared".into(),
+                    },
+                });
             let mut shared = None;
             for stream in &mut streams {
                 let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -670,7 +672,7 @@ pub(crate) mod fanout_tests {
         // and this ready HTTP handler. Both events stay queued until body polling.
         for since_seq in [0, 99] {
             let app = state().await;
-            let router = crate::router(app.clone());
+            let router = crate::server::router(app.clone());
             let st = app.server_state();
             let _existing = Box::pin(frame_stream(
                 st.clone(),
@@ -681,14 +683,16 @@ pub(crate) mod fanout_tests {
                 None,
             ));
             let publish = |title: &str| {
-                st.engine.bus().publish(hya_proto::Envelope {
-                    seq: hya_proto::EventSeq(0),
-                    ts_millis: 0,
-                    event: Event::SessionTitled {
-                        session: SessionId::new(),
-                        title: title.into(),
-                    },
-                })
+                st.engine
+                    .bus()
+                    .publish(hya_native_v3_wire::domain::Envelope {
+                        seq: hya_native_v3_wire::domain::EventSeq(0),
+                        ts_millis: 0,
+                        event: Event::SessionTitled {
+                            session: SessionId::new(),
+                            title: title.into(),
+                        },
+                    })
             };
             publish("before-subscribe");
             let response = router
@@ -723,7 +727,7 @@ pub(crate) mod fanout_tests {
     #[tokio::test]
     async fn subscriber_excludes_notices_queued_before_grpc_subscription() {
         let app = state().await;
-        let grpc = crate::V2Grpc::new(app.clone());
+        let grpc = crate::server::V2Grpc::new(app.clone());
         let st = app.server_state();
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"before-subscribe"}}))
@@ -776,16 +780,18 @@ pub(crate) mod fanout_tests {
         // The fixture's engine ring has 16 slots. Keep its input current while
         // overflowing only the slow subscriber's converted-frame ring.
         for _ in 0..33 {
-            st.engine.bus().publish(hya_proto::Envelope {
-                seq: hya_proto::EventSeq(0),
-                ts_millis: 0,
-                event: Event::TextDelta {
-                    session: SessionId::new(),
-                    message: hya_proto::MessageId::new(),
-                    part: hya_proto::PartId::new(),
-                    delta: "burst".into(),
-                },
-            });
+            st.engine
+                .bus()
+                .publish(hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::TextDelta {
+                        session: SessionId::new(),
+                        message: hya_native_v3_wire::domain::MessageId::new(),
+                        part: hya_native_v3_wire::domain::PartId::new(),
+                        delta: "burst".into(),
+                    },
+                });
             tokio::time::timeout(std::time::Duration::from_secs(5), fast.next())
                 .await
                 .unwrap()
@@ -833,8 +839,8 @@ pub(crate) mod fanout_tests {
                     agent: app.agent.name.clone(),
                     model: app.agent.model.clone(),
                     workdir: app.agent.workdir.display().to_string(),
-                    project: Some(hya_proto::ProjectId::new()),
-                    kind: hya_proto::SessionKind::Project,
+                    project: Some(hya_native_v3_wire::domain::ProjectId::new()),
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 }],
             )
             .await
@@ -844,8 +850,8 @@ pub(crate) mod fanout_tests {
                 session,
                 vec![Event::MessageStarted {
                     session,
-                    message: hya_proto::MessageId::new(),
-                    role: hya_proto::Role::Assistant,
+                    message: hya_native_v3_wire::domain::MessageId::new(),
+                    role: hya_native_v3_wire::domain::Role::Assistant,
                     agent: None,
                     model: None,
                 }],
@@ -859,20 +865,22 @@ pub(crate) mod fanout_tests {
         // Overflow the client ring before yielding to its receiver.
         app.engine.publish_envelopes(start);
         for _ in 0..app.engine.bus().capacity() {
-            app.engine.bus().publish(hya_proto::Envelope {
-                seq: hya_proto::EventSeq(0),
-                ts_millis: 0,
-                event: Event::SessionTitled {
-                    session,
-                    title: "unrelated".into(),
-                },
-            });
+            app.engine
+                .bus()
+                .publish(hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::SessionTitled {
+                        session,
+                        title: "unrelated".into(),
+                    },
+                });
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             projects.recv().await.unwrap();
             assert_eq!(
                 sessions.recv().await.unwrap(),
-                crate::session_list::SessionListNotice::Busy {
+                crate::server::session_list::SessionListNotice::Busy {
                     session,
                     busy: true
                 }
@@ -885,7 +893,7 @@ pub(crate) mod fanout_tests {
             projects.recv().await.unwrap();
             assert_eq!(
                 sessions.recv().await.unwrap(),
-                crate::session_list::SessionListNotice::Busy {
+                crate::server::session_list::SessionListNotice::Busy {
                     session,
                     busy: false
                 }
@@ -897,9 +905,9 @@ pub(crate) mod fanout_tests {
     }
 
     fn project_session(
-        app: &crate::AppState,
+        app: &crate::server::AppState,
         session: SessionId,
-        project: hya_proto::ProjectId,
+        project: hya_native_v3_wire::domain::ProjectId,
     ) -> Event {
         Event::SessionCreated {
             session,
@@ -908,7 +916,7 @@ pub(crate) mod fanout_tests {
             model: app.agent.model.clone(),
             workdir: app.agent.workdir.display().to_string(),
             project: Some(project),
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         }
     }
 
@@ -917,7 +925,7 @@ pub(crate) mod fanout_tests {
         use std::time::Duration;
         use tower::ServiceExt as _;
 
-        let dir = crate::test_support::tempdir("project-busy-ram");
+        let dir = crate::server::test_support::tempdir("project-busy-ram");
         let path = dir.join("events.db");
         let path = path.to_str().unwrap();
         let store =
@@ -950,7 +958,7 @@ pub(crate) mod fanout_tests {
         );
         let lease = app.engine.try_begin_turn(session).unwrap();
 
-        let response = crate::router(app.clone())
+        let response = crate::server::router(app.clone())
             .oneshot(
                 axum::http::Request::get("/v2/projects")
                     .body(axum::body::Body::empty())
@@ -996,8 +1004,8 @@ pub(crate) mod fanout_tests {
                 0,
                 Event::TextDelta {
                     session,
-                    message: hya_proto::MessageId::new(),
-                    part: hya_proto::PartId::new(),
+                    message: hya_native_v3_wire::domain::MessageId::new(),
+                    part: hya_native_v3_wire::domain::PartId::new(),
                     delta: "unobserved".into(),
                 },
             ),
@@ -1010,15 +1018,17 @@ pub(crate) mod fanout_tests {
                     model: app.agent.model.clone(),
                     workdir: app.agent.workdir.display().to_string(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             ),
         ] {
-            st.engine.bus().publish(hya_proto::Envelope {
-                seq: hya_proto::EventSeq(seq),
-                ts_millis: 0,
-                event,
-            });
+            st.engine
+                .bus()
+                .publish(hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(seq),
+                    ts_millis: 0,
+                    event,
+                });
         }
         // The root list event fences the preceding delta for this session.
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -1045,13 +1055,13 @@ pub(crate) mod fanout_tests {
         let app = app
             .with_permission_requests(asks)
             .with_question_requests(receiver);
-        let router = crate::router(app.clone());
+        let router = crate::server::router(app.clone());
         let st = app.server_state();
         let service_tasks = 8 + hub::ENGINE_WORKERS;
         let reaper_children = 3;
         for _ in 0..reaper_children {
             st.watchers
-                .schedule(SessionId::new(), crate::ephemeral::Wait::Startup);
+                .schedule(SessionId::new(), crate::server::ephemeral::Wait::Startup);
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while st.tasks.len() != service_tasks + reaper_children {
@@ -1102,7 +1112,7 @@ pub(crate) mod fanout_tests {
     #[tokio::test]
     async fn router_retains_owner_and_last_drop_cancels_services() {
         let app = state().await;
-        let router = crate::router(app.clone());
+        let router = crate::server::router(app.clone());
         let st = app.server_state();
         drop(app);
         assert!(!st.stop.is_cancelled(), "live router lost its task owner");

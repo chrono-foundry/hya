@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::mem::size_of;
 use std::sync::Arc;
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     Envelope, Event, MessageId, MessageProjection, PartId, PartProjection, Projection,
     ProjectionExtensionState, ProjectionReducerRegistry, SessionProjection,
 };
@@ -214,11 +214,12 @@ impl Overlay {
                         }
                     }
                     self.revert_files_in_base = false;
-                    self.scratch.session.revert = Some(hya_proto::RevertProjection {
-                        message: *message,
-                        files: merged,
-                        hidden: Vec::new(),
-                    });
+                    self.scratch.session.revert =
+                        Some(hya_native_v3_wire::domain::RevertProjection {
+                            message: *message,
+                            files: merged,
+                            hidden: Vec::new(),
+                        });
                     self.park_message();
                     self.scratch_bytes = projection_size::projection_bytes(&self.scratch);
                 }
@@ -601,11 +602,13 @@ pub(super) fn metadata(base: &Projection) -> Projection {
             forked_from: *forked_from,
             forked_before: *forked_before,
             files: files.clone(),
-            revert: revert.as_ref().map(|revert| hya_proto::RevertProjection {
-                message: revert.message,
-                hidden: Vec::new(),
-                files: Vec::new(),
-            }),
+            revert: revert
+                .as_ref()
+                .map(|revert| hya_native_v3_wire::domain::RevertProjection {
+                    message: revert.message,
+                    hidden: Vec::new(),
+                    files: Vec::new(),
+                }),
             usage: usage.clone(),
             todos: todos.clone(),
             todo_last_id: *todo_last_id,
@@ -620,7 +623,9 @@ pub(super) fn metadata(base: &Projection) -> Projection {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_proto::{CompactionStrategy, EventSeq, Role, SessionId, StepCut, ToolCallId};
+    use hya_native_v3_wire::domain::{
+        CompactionStrategy, EventSeq, Role, SessionId, StepCut, ToolCallId,
+    };
     use serde_json::{Value, json};
 
     fn envelope(seq: u64, event: Event) -> Envelope {
@@ -667,10 +672,10 @@ mod tests {
         let revert = |message, origin: &str| Event::SessionReverted {
             session,
             message,
-            files: vec![hya_proto::FileRestore {
+            files: vec![hya_native_v3_wire::domain::FileRestore {
                 path: "file".into(),
-                restored: hya_proto::FileState::Absent,
-                saved: hya_proto::FileState::Omitted {
+                restored: hya_native_v3_wire::domain::FileState::Absent,
+                saved: hya_native_v3_wire::domain::FileState::Omitted {
                     size: 0,
                     reason: origin.into(),
                 },
@@ -742,7 +747,7 @@ mod tests {
 
     struct ScopedReducer(PartId);
 
-    impl hya_proto::ProjectionReducer for ScopedReducer {
+    impl hya_native_v3_wire::domain::ProjectionReducer for ScopedReducer {
         fn bundle_id(&self) -> &str {
             "scoped"
         }
@@ -851,7 +856,7 @@ mod tests {
     #[test]
     fn sparse_deletion_masks_base_through_followup_updates_and_materialization() {
         struct Removing;
-        impl hya_proto::ProjectionReducer for Removing {
+        impl hya_native_v3_wire::domain::ProjectionReducer for Removing {
             fn bundle_id(&self) -> &str {
                 "state"
             }

@@ -7,17 +7,17 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
-use hya_engine::bundle_apis::{SessionUsageReport, UsageReport};
-use hya_engine::hooks::{NativeHook, NativeToolBeforeInput, NativeToolBeforeOutcome};
-use hya_engine::{
+use hya_backend::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
+use hya_backend::engine::bundle_apis::{SessionUsageReport, UsageReport};
+use hya_backend::engine::hooks::{NativeHook, NativeToolBeforeInput, NativeToolBeforeOutcome};
+use hya_backend::engine::{
     ApiMethod, BundleApiProvider, BundleApiRequest, CoreError, HostSessionReads, UsageScope,
 };
+use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_plugin::config::{PluginSpec, ProcessLaunch};
 use hya_plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
 use hya_plugin::protocol::codes;
 use hya_plugin::{PluginHost, PluginStatus};
-use hya_proto::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolError};
 use serde_json::{Value, json};
 

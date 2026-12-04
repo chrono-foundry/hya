@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use hya_proto::{Message, ModelRef};
+use hya_native_v3_wire::domain::{Message, ModelRef};
 
 use super::*;
 use crate::http::json_error;
@@ -238,7 +238,7 @@ fn write_key(out: &mut Vec<u8>, key: &str) -> Result<(), ProviderError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use hya_proto::{MessageId, PartId, ToolName, ToolSchema};
+    use hya_native_v3_wire::domain::{MessageId, PartId, ToolName, ToolSchema};
     use hya_provider_test_support::tool_images::{continuing, read_image, text};
 
     use super::*;
@@ -311,7 +311,9 @@ mod tests {
         let reasoning = Part::Reasoning {
             id: PartId::new(),
             text: "Observed the first image.".into(),
-            provider_data: Some(json!({"type": hya_proto::context::REASONING_CONTENT_TYPE})),
+            provider_data: Some(
+                json!({"type": hya_native_v3_wire::domain::context::REASONING_CONTENT_TYPE}),
+            ),
         };
         req.messages
             .extend(continuing(vec![vec![reasoning, read_image()]]).messages);
@@ -356,7 +358,7 @@ mod tests {
                 provider_data,
                 ..
             } = &mut parts[0]
-            && let hya_proto::ToolPartState::Completed { input, .. } = state
+            && let hya_native_v3_wire::domain::ToolPartState::Completed { input, .. } = state
         {
             *input = json!({"z": ["line\n", "\u{1f331}"], "n": 1.25, "null": null});
             *provider_data = Some(json!({"google_thought_signature": "signed"}));

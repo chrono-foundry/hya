@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::RuntimeSourceExport;
-use hya_engine::runtime_registry::RuntimeSourceSkill;
+use crate::engine::RuntimeSourceExport;
+use crate::engine::runtime_registry::RuntimeSourceSkill;
 use hya_plugin::PreparedPlugin;
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::SkillContribution;
@@ -10,13 +10,14 @@ use hya_tool::{SkillCatalogEntry, ToolPermission};
 use sha2::{Digest, Sha256};
 
 use super::PluginHostAdapter;
-use crate::runtime_reconcile::{
+use crate::app::runtime_reconcile::{
     PreparedFailure, PreparedResult, PreparedSource, ReconcileError, SourceId, update_bytes,
 };
 
 pub(crate) async fn prepare(id: SourceId, spec: PluginSpec) -> PreparedResult {
     let (host, failures) =
-        hya_plugin::PluginHost::connect_all_observed(vec![spec], crate::runtime::host_info()).await;
+        hya_plugin::PluginHost::connect_all_observed(vec![spec], crate::app::runtime::host_info())
+            .await;
     let prepared = match failures.into_values().next() {
         Some(error) => Err(format!("PLUGIN_START_FAILED: {error}")),
         None => prepared_plugin_host(host).map_err(|error| error.to_string()),
@@ -33,7 +34,7 @@ pub(crate) fn parse_skill_contribution(
     path: PathBuf,
 ) -> Result<SkillCatalogEntry, ReconcileError> {
     let parsed =
-        hya_engine::skill_catalog::parse_skill(&contribution.content).ok_or_else(|| {
+        crate::engine::skill_catalog::parse_skill(&contribution.content).ok_or_else(|| {
             ReconcileError::InvalidPrepared(format!(
                 "Skill contribution `{}` has invalid SKILL.md frontmatter",
                 contribution.id

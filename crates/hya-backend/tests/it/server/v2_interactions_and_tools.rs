@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
-use hya_engine::{EventBus, SessionEngine};
-use hya_proto::{
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::server::router;
+use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
 };
@@ -20,7 +21,6 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::router;
 use hya_store::{SavedPermission, SessionStore};
 use hya_tool::interaction::{
     QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
@@ -33,13 +33,13 @@ use hya_tool::{PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::harness::{
+use crate::server::harness::{
     assert_err, b64_encode, base_state, collect_sse, create_session, create_session_id,
     grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch, ok_post, open_sse, patch,
     post, sse_frames_until_stream, start_turn, state_of, state_with_rules, wait_not_busy,
     wait_turn,
 };
-use crate::support;
+use crate::server::support;
 
 fn bash_ask(
     id: PermissionRequestId,
@@ -1393,7 +1393,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let mut turns = pb::turn_client::TurnClient::new(ch.clone())
-        .max_encoding_message_size(hya_server::MAX_TURN_GRPC_MESSAGE_BYTES);
+        .max_encoding_message_size(hya_backend::server::MAX_TURN_GRPC_MESSAGE_BYTES);
     let mut messages = pb::messages_client::MessagesClient::new(ch);
 
     let (grpc_s, http_s) = (
@@ -1469,8 +1469,8 @@ impl hya_tool::Tool for NestedRead {
         "nested_read"
     }
 
-    fn schema(&self) -> hya_proto::ToolSchema {
-        hya_proto::ToolSchema {
+    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+        hya_native_v3_wire::domain::ToolSchema {
             name: self.name().into(),
             description: "Read a file through the nested tool plane".into(),
             input_schema: json!({"type": "object"}),

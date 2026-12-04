@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::tool_loader::{Conduit, Slab};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
-use hya_proto::{Event, SessionId};
-use hya_tool_loader::{Conduit, Slab};
 use serde::Serialize;
 
-pub(in crate::native_v3) struct ObservationSink {
+pub(in crate::app::native_v3) struct ObservationSink {
     conduit: Conduit,
     dropped: AtomicU64,
     key: AtomicU64,
@@ -14,7 +14,7 @@ pub(in crate::native_v3) struct ObservationSink {
 }
 
 impl ObservationSink {
-    pub(in crate::native_v3) fn new(conduit: Conduit, encoding: u32) -> Self {
+    pub(in crate::app::native_v3) fn new(conduit: Conduit, encoding: u32) -> Self {
         let max_record_bytes =
             conduit.config().session_byte_cap as usize - size_of::<ConduitRecordHeader>();
         Self {
@@ -27,7 +27,7 @@ impl ObservationSink {
     }
 
     #[cfg(test)]
-    pub(in crate::native_v3) fn dropped(&self) -> u64 {
+    pub(in crate::app::native_v3) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
@@ -35,7 +35,7 @@ impl ObservationSink {
         self.key.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(in crate::native_v3) fn send(
+    pub(in crate::app::native_v3) fn send(
         &self,
         key: u64,
         handle: u64,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hya_proto::{Envelope, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId};
 use hya_tool::{Tool, ToolCtx};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -512,7 +512,7 @@ impl PluginConn {
             tracing::warn!(plugin = %self.id, "plugin disabled after exceeding restart budget");
             return Err(PluginError::Disabled);
         }
-        let (mut started, init) = hya_child_io::io_tasks::scope(
+        let (mut started, init) = crate::child_io::io_tasks::scope(
             self.io_tasks.clone(),
             connection::start_client(&self.spec, &self.host_info),
         )
@@ -749,8 +749,8 @@ impl PluginHost {
         for (index, spec) in specs.into_iter().enumerate() {
             let host = host.clone();
             let id = spec.id.clone();
-            set.spawn(hya_child_io::io_tasks::scope(
-                hya_child_io::io_tasks::current(),
+            set.spawn(crate::child_io::io_tasks::scope(
+                crate::child_io::io_tasks::current(),
                 async move { (index, id, connection::connect_one(spec, host, None).await) },
             ));
         }
@@ -873,7 +873,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
-    use hya_proto::WorkspaceAdapterInfo;
+    use hya_native_v3_wire::domain::WorkspaceAdapterInfo;
     use serde_json::json;
 
     use super::canonical_initialize;
@@ -977,11 +977,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = hya_proto::Envelope {
-            seq: hya_proto::EventSeq(0),
+        let envelope = hya_native_v3_wire::domain::Envelope {
+            seq: hya_native_v3_wire::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_proto::Event::SessionTitled {
-                session: hya_proto::SessionId::new(),
+            event: hya_native_v3_wire::domain::Event::SessionTitled {
+                session: hya_native_v3_wire::domain::SessionId::new(),
                 title: "queued".into(),
             },
         };

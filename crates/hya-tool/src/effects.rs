@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-pub use hya_proto::effects::{EffectClass, EffectSelector, Exclusivity};
+pub use hya_native_v3_wire::domain::effects::{EffectClass, EffectSelector, Exclusivity};
 use serde_json::Value;
 
 use crate::ToolPermission;

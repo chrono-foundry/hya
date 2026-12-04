@@ -11,10 +11,13 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
-hya-child-io = { workspace = true }
-hya-proto = { workspace = true }
+hya-native-v3-wire = { workspace = true }
+hya-version = { workspace = true }
 hya-tool = { workspace = true }
 async-trait = { workspace = true }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

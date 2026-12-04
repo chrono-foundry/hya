@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{Action, Decision, PermissionInterceptor, Resource};
 use sha2::{Digest, Sha256};
 

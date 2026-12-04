@@ -1,4 +1,4 @@
-use hya_proto::{Message, MessageId, Part, SessionId};
+use hya_native_v3_wire::domain::{Message, MessageId, Part, SessionId};
 use serde_json::{Value, json};
 
 use crate::media::image_url;
@@ -148,7 +148,7 @@ fn emit_message(
             out.push(json!({"role": "user", "content": user_content(parts)?}));
         }
         Message::Assistant { model, parts, .. } => {
-            let same_model = hya_proto::context::same_model_id(model, &req.model);
+            let same_model = hya_native_v3_wire::domain::context::same_model_id(model, &req.model);
             emit_assistant(out, parts, reasoning_field, same_model, images)?;
         }
     }

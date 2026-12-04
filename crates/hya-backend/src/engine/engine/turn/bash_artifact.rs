@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use hya_tool::ToolError;
 use serde_json::Value;
 
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// One validated private Bash artifact held until its durable result publishes.
 struct OwnedBashArtifact {

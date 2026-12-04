@@ -170,7 +170,7 @@ pub(super) async fn run(
     pure: bool,
     temp: bool,
 ) -> anyhow::Result<()> {
-    let _ = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
+    let _ = crate::app::builtin_selection_for(bare, bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
         db,
         model: model.clone(),

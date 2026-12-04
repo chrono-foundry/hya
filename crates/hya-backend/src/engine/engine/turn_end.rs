@@ -13,13 +13,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     ActorClaim, Event, FinishCause, FinishReason, MessageId, PartProjection, Role, SessionId,
     ToolPartState,
 };
 
 use super::SessionEngine;
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// How long a graceful stop waits for cancelled turns to end on their own
 /// before closing whatever is still open itself.
@@ -47,7 +47,8 @@ pub(crate) fn error_cause(error: &CoreError) -> Option<FinishCause> {
 pub(crate) fn error_code(error: &CoreError) -> &'static str {
     match error {
         CoreError::Provider(error)
-            if crate::ModelFailureClass::of(error) == crate::ModelFailureClass::Auth =>
+            if crate::engine::ModelFailureClass::of(error)
+                == crate::engine::ModelFailureClass::Auth =>
         {
             "provider_auth"
         }
@@ -188,7 +189,7 @@ impl SessionEngine {
         let mut cancelled = match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
-                    .turn_stop(crate::hooks::NativeTurnStopInput {
+                    .turn_stop(crate::engine::hooks::NativeTurnStopInput {
                         session,
                         cause: FinishCause::UserCancel,
                     })
@@ -239,12 +240,12 @@ impl SessionEngine {
     pub async fn headless_run_lines(
         &self,
         session: SessionId,
-        phase: crate::hooks::HeadlessRunPhase,
+        phase: crate::engine::hooks::HeadlessRunPhase,
     ) -> Vec<String> {
         match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
-                    .headless_run(crate::hooks::NativeHeadlessRunInput { session, phase })
+                    .headless_run(crate::engine::hooks::NativeHeadlessRunInput { session, phase })
                     .await
             }
             None => Vec::new(),
@@ -380,7 +381,7 @@ impl SessionEngine {
         message: MessageId,
         finish: FinishReason,
         cause: Option<FinishCause>,
-        tokens: Option<hya_proto::TokenUsage>,
+        tokens: Option<hya_native_v3_wire::domain::TokenUsage>,
     ) -> Result<(), CoreError> {
         self.end_turn_message(actor_claim, session, message, finish, cause, tokens, None)
             .await
@@ -394,7 +395,7 @@ impl SessionEngine {
         message: MessageId,
         finish: FinishReason,
         cause: Option<FinishCause>,
-        tokens: Option<hya_proto::TokenUsage>,
+        tokens: Option<hya_native_v3_wire::domain::TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
         let message_guard = self.turn_gate.message_guard(session).await;

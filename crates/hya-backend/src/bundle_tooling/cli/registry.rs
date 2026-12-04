@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
 use hya_bundle::TrustTier;
 use semver::Version;
 
 use super::{
     FindBackend, Scope, ScopeFilter, bundle_admin, install::install_inspected, project_dir,
 };
-use crate::registry::{
+use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, ResolvedBundle,
     find_bundle, find_profile, resolve, resolve_selected, select,
     source_build::{self, BuildOptions},
@@ -96,7 +96,7 @@ pub(super) async fn search(
     }
     if matches!(scope, None | Some(ScopeFilter::Project)) {
         let project = project_dir()?;
-        for entry in crate::project_install::try_project_bundles(&project)?
+        for entry in crate::bundle_tooling::project_install::try_project_bundles(&project)?
             .into_iter()
             .flatten()
         {
@@ -358,7 +358,7 @@ pub(super) async fn upgrade(
                 &record.prepared_bytes,
                 &record.prepared_digest,
             )?;
-            hya_app::bundle_registry::native_abi_major(&prepared.bundles()[0])
+            crate::app::bundle_registry::native_abi_major(&prepared.bundles()[0])
                 .is_some_and(|installed| matches!(installed, 1 | 2))
         } else {
             false
@@ -394,7 +394,7 @@ pub(super) async fn upgrade(
 
 fn bundle_requires_official(
     require_official: bool,
-    registry: &crate::registry::RegistryClient,
+    registry: &crate::bundle_tooling::registry::RegistryClient,
     installed_trust: Option<TrustTier>,
 ) -> bool {
     require_official || registry.is_official() || installed_trust == Some(TrustTier::Official)
@@ -413,8 +413,8 @@ async fn inspect_resolved(
     require_official: bool,
 ) -> anyhow::Result<
     Option<(
-        crate::package::PublicPackageInspection,
-        Option<hya_app::bundle_registry::BundleInstallProvenance>,
+        crate::bundle_tooling::package::PublicPackageInspection,
+        Option<crate::app::bundle_registry::BundleInstallProvenance>,
     )>,
 > {
     let id = &bundle.manifest.id;
@@ -444,8 +444,8 @@ async fn inspect_resolved(
 }
 
 async fn install_package(
-    public: crate::package::PublicPackageInspection,
-    provenance: Option<hya_app::bundle_registry::BundleInstallProvenance>,
+    public: crate::bundle_tooling::package::PublicPackageInspection,
+    provenance: Option<crate::app::bundle_registry::BundleInstallProvenance>,
     options: &InstallOptions<'_>,
 ) -> anyhow::Result<()> {
     install_inspected(
@@ -465,7 +465,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::registry::RegistryClient;
+    use crate::bundle_tooling::registry::RegistryClient;
 
     #[test]
     fn per_bundle_strictness_does_not_force_community_bundle_to_official() {

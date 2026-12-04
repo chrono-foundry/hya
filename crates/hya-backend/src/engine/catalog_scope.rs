@@ -1,6 +1,6 @@
 //! Catalog scopes: which catalog tier a turn binds.
 //!
-//! The [`crate::RuntimeRegistry`] keeps one process-wide base snapshot. A
+//! The [`crate::engine::RuntimeRegistry`] keeps one process-wide base snapshot. A
 //! [`CatalogScope`] names the view a turn wants on top of it: the base alone
 //! ([`CatalogScope::Global`] and [`CatalogScope::Directory`] without an
 //! overlay) or the base plus one published [`ScopeOverlay`] (typically a
@@ -12,14 +12,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_proto::{ModelRef, ProjectId};
+use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 
 pub(crate) mod cache;
 
 pub use cache::{CatalogScopeCacheConfig, ScopePin};
 
-use crate::agent_catalog::AgentCatalog;
-use crate::runtime_registry::RuntimeSource;
+use crate::engine::agent_catalog::AgentCatalog;
+use crate::engine::runtime_registry::RuntimeSource;
 
 /// The catalog tier one turn or catalog read binds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -114,9 +114,9 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
 pub async fn resolve_project(
     store: &hya_store::SessionStore,
     workdir: &Path,
-) -> Result<Option<hya_store::Project>, crate::CoreError> {
+) -> Result<Option<hya_store::Project>, crate::engine::CoreError> {
     let workdir = canonical_project_path(workdir).map_err(|error| {
-        crate::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
+        crate::engine::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
     })?;
     let mut best = None;
     let mut depth = 0;
@@ -222,7 +222,7 @@ pub struct ScopeOverlay {
     /// the user-scope model configuration of the same bundle id.
     pub project_bundle_dirs: BTreeMap<String, PathBuf>,
     /// Caller-defined digest of the inputs this overlay was built from;
-    /// compare it with [`crate::RuntimeRegistry::scope_overlay`] to skip a
+    /// compare it with [`crate::engine::RuntimeRegistry::scope_overlay`] to skip a
     /// rebuild. The registry never interprets it.
     pub fingerprint: [u8; 32],
     /// Trusted roots for repository skill discovery. Absent preserves the host's default.

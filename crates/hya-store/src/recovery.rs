@@ -9,8 +9,8 @@
 //! turn runs. `open_assistant_message` and the temporary-grant partial
 //! indexes identify candidates without scanning historical event rows.
 
-use hya_proto::permission::{PermissionGrantScope, PermissionRevocation};
-use hya_proto::{
+use hya_native_v3_wire::domain::permission::{PermissionGrantScope, PermissionRevocation};
+use hya_native_v3_wire::domain::{
     Envelope, Event, FinishCause, FinishReason, OwnerRunId, PartProjection, Projection, Role,
     SessionId, ToolPartState,
 };

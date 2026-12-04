@@ -1,4 +1,4 @@
-use hya_proto::{EventSeq, Projection};
+use hya_native_v3_wire::domain::{EventSeq, Projection};
 
 /// The session log prefix a model round reads.
 pub struct View<'a> {

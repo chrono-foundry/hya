@@ -1,12 +1,14 @@
 use super::*;
-use crate::v3::tool::{Reservation, ToolScope};
+use crate::tool_loader::v3::tool::{Reservation, ToolScope};
 use hya_tool::{
     Action, NestedAgentRunRequest, PostWritePlane, ProjectScope, QuestionAnswer, QuestionInfo,
     QuestionKind, QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
 };
 
 impl ToolScope {
-    pub(in crate::v3) fn active(&self) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
+    pub(in crate::tool_loader::v3) fn active(
+        &self,
+    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken> {
         // Count admission before testing expiry so terminal drain sees every
         // reverse call that can still access the tool context.
         let task = self.reverse_calls.token();
@@ -116,7 +118,7 @@ impl ToolScope {
                 "nested tool is outside the calling view",
             ));
         }
-        crate::v3::rpc::lock(&self.permit).take();
+        crate::tool_loader::v3::rpc::lock(&self.permit).take();
         let output = self
             .ctx
             .nested
@@ -242,7 +244,7 @@ impl tool_host::Handler<Incoming, Attachment> for Services {
         let scope = call.tool_scope()?;
         let _active = scope.active()?;
         let input = request.message;
-        crate::v3::rpc::lock(&scope.permit).take();
+        crate::tool_loader::v3::rpc::lock(&scope.permit).take();
         let result = scope
             .ctx
             .nested

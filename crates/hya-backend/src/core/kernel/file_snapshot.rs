@@ -33,14 +33,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_proto::event::FileStamp;
-use hya_proto::{Event, FileChange, FileState, MessageId, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::event::FileStamp;
+use hya_native_v3_wire::domain::{Event, FileChange, FileState, MessageId, SessionId, ToolCallId};
 use hya_store::{FileBlob, SessionStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::ToolFileCheckpoint;
-use crate::error::CoreError;
+use crate::core::error::CoreError;
 
 /// Prepared blobs, revert event, and workspace observations for a completed tool.
 pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
@@ -1248,7 +1248,7 @@ mod tests {
         std::fs::create_dir(workdir.join("parent")).unwrap();
         symlink("parent", workdir.join("parent_alias")).unwrap();
 
-        let registry = crate::kernel::tools::standard_registry();
+        let registry = crate::core::kernel::tools::standard_registry();
         let write = registry.resolve("write").unwrap();
         let edit = registry.resolve("edit").unwrap();
         for (alias, target) in [
@@ -1278,7 +1278,7 @@ mod tests {
         std::fs::hard_link(workdir.join("src/lib.rs"), workdir.join("alias.txt")).unwrap();
         std::fs::write(workdir.join(".gitignore"), "").unwrap();
         std::os::unix::fs::symlink("src", workdir.join("linked")).unwrap();
-        let tools = crate::kernel::tools::standard_registry();
+        let tools = crate::core::kernel::tools::standard_registry();
         let effects = |name: &str, path: &str| {
             tools
                 .resolve(name)
@@ -1304,7 +1304,7 @@ mod tests {
     fn shell_effects_do_not_trust_path_resolved_builtins() {
         use hya_tool::effects::{EffectClass, Exclusivity};
 
-        let tools = crate::kernel::tools::standard_registry();
+        let tools = crate::core::kernel::tools::standard_registry();
         let bash = tools.resolve("bash").unwrap();
         for command in [
             "true",
@@ -1367,17 +1367,17 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_proto::AgentName::new("build"),
-                    model: hya_proto::ModelRef::new("fake"),
+                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
+                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
             .unwrap();
 
-        let registry = crate::kernel::tools::standard_registry();
+        let registry = crate::core::kernel::tools::standard_registry();
         for (name, input, expected) in [
             ("read", json!({"path":"source.txt"}), None),
             ("grep", json!({"pattern":"alpha"}), None),
@@ -1399,7 +1399,7 @@ mod tests {
             let expected_key = expected.and_then(|path| ResourceKey::for_path(workdir, path));
 
             // Use the repo-wide capture so an unexpected write elsewhere is visible.
-            let watches = crate::kernel::WorkspaceWatches::default();
+            let watches = crate::core::kernel::WorkspaceWatches::default();
             let capture = FileCapture::git(workdir, workdir, &watches).await;
             assert!(matches!(&capture.0, Capture::Shell(Some(_))));
             let output = resolved.tool.execute(&ctx, input).await.unwrap();
@@ -1469,7 +1469,7 @@ mod tests {
         } else {
             main.clone()
         };
-        let watches = crate::kernel::WorkspaceWatches::default();
+        let watches = crate::core::kernel::WorkspaceWatches::default();
         std::fs::write(root.join("tracked"), "new").unwrap();
         let initial = GitCapture::before(&root, &root, &watches).await.unwrap();
         let cut = initial.before.cut.expect("native Git worktree watch");
@@ -1558,7 +1558,7 @@ mod tests {
             "fixture",
         ]);
         for sample in 0..5 {
-            let watches = crate::kernel::WorkspaceWatches::default();
+            let watches = crate::core::kernel::WorkspaceWatches::default();
             let t = Instant::now();
             let capture = GitCapture::before(&root, &root, &watches).await.unwrap();
             let before = t.elapsed();
@@ -1718,7 +1718,7 @@ mod tests {
         let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
         let session = SessionId::new();
         let message = MessageId::new();
-        let watches = crate::kernel::WorkspaceWatches::default();
+        let watches = crate::core::kernel::WorkspaceWatches::default();
         let mut budget = BatchBlobBudget::default();
         let mut checkpoint = None;
         let mut blobs = Vec::new();
@@ -1815,11 +1815,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_proto::AgentName::new("build"),
-                    model: hya_proto::ModelRef::new("fake"),
+                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
+                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
@@ -1839,7 +1839,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::kernel::WorkspaceWatches::default(),
+                &crate::core::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             )
             .await
@@ -1943,11 +1943,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_proto::AgentName::new("build"),
-                    model: hya_proto::ModelRef::new("fake"),
+                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
+                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
@@ -1967,7 +1967,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::kernel::WorkspaceWatches::default(),
+                &crate::core::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             ),
         )
@@ -2010,11 +2010,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_proto::AgentName::new("build"),
-                    model: hya_proto::ModelRef::new("fake"),
+                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
+                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_proto::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await
@@ -2033,7 +2033,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::kernel::WorkspaceWatches::default(),
+                &crate::core::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             ),
         )

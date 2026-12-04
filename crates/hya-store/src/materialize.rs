@@ -3,7 +3,7 @@
 //! Migration 0005 adds SQLite insert triggers for Project activity so bulk
 //! inserts derive the same indexes as appends through this module.
 
-use hya_proto::{Event, MessageId, Role, SessionId};
+use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
 
 use crate::StoreError;
@@ -104,7 +104,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::SessionStore;
-    use hya_proto::{AgentName, Event, ModelRef};
+    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
     use sqlx::Row;
 
     #[tokio::test]
@@ -135,7 +135,7 @@ mod tests {
                         session,
                         message,
                         role: Role::Assistant,
-                        finish: hya_proto::FinishReason::Stop,
+                        finish: hya_native_v3_wire::domain::FinishReason::Stop,
                         tokens: None,
                         cause: None,
                     },
@@ -156,7 +156,7 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let root = SessionId::new();
         let child = SessionId::new();
-        let project = hya_proto::ProjectId::new();
+        let project = hya_native_v3_wire::domain::ProjectId::new();
         store
             .append_event(
                 root,
@@ -181,8 +181,12 @@ mod tests {
             "extension events must not create placeholder sessions"
         );
         for (session, parent, kind) in [
-            (root, None, hya_proto::SessionKind::Project),
-            (child, Some(root), hya_proto::SessionKind::Project),
+            (root, None, hya_native_v3_wire::domain::SessionKind::Project),
+            (
+                child,
+                Some(root),
+                hya_native_v3_wire::domain::SessionKind::Project,
+            ),
         ] {
             store
                 .append_event(
@@ -211,7 +215,7 @@ mod tests {
                     model: ModelRef::new("fake"),
                     workdir: "/scratch".into(),
                     project: None,
-                    kind: hya_proto::SessionKind::Temporary,
+                    kind: hya_native_v3_wire::domain::SessionKind::Temporary,
                 },
             )
             .await

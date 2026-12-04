@@ -8,11 +8,13 @@
 
 use std::path::PathBuf;
 
-use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
+use hya_backend::app::bundle_registry::{
+    BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
+};
+use hya_backend::engine::{RuntimeCatalogRefresh, RuntimeRegistry};
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{BundleError, BundleSource, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_engine::{RuntimeCatalogRefresh, RuntimeRegistry};
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 
 fn temp_path(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -42,10 +44,10 @@ async fn install(registry: &BundleRegistry, id: &str, manifest: &str, files: &[&
 
 #[tokio::test]
 async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let runtime = RuntimeRegistry::new(
-        hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     );
     let registry_path = temp_path("registry.db");
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
@@ -71,7 +73,7 @@ async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
         0x52,
     )
     .await;
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone());
+    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path.clone());
     RuntimeCatalogRefresh::refresh_if_changed(&refresh, &runtime)
         .await
         .unwrap();

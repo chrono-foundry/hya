@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_engine::{
+use crate::engine::{
     BoundSidecarFactory, CoreError, SidecarEnvironment, SidecarHandle, SidecarLifecycle,
     SidecarStart, TurnBinding,
 };
@@ -17,10 +17,10 @@ use super::{
     ActivationBindings, bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources,
     start_activation_sidecar, validate_bundle_sidecar_hooks,
 };
-use crate::bundle_runtime::source::adapt_prepared_bundle_skills;
-use crate::plugin_adapter::PluginHostAdapter;
-use crate::runtime::host_info;
-use crate::{bundle_registry_path, plugins};
+use crate::app::bundle_runtime::source::adapt_prepared_bundle_skills;
+use crate::app::plugin_adapter::PluginHostAdapter;
+use crate::app::runtime::host_info;
+use crate::app::{bundle_registry_path, plugins};
 
 pub(crate) struct BundleSidecarEnvironment {
     io_tasks: Option<tokio_util::task::TaskTracker>,
@@ -34,7 +34,7 @@ impl BundleSidecarEnvironment {
     #[cfg(test)]
     pub(crate) fn from_command(command: Vec<String>, staging_root: PathBuf) -> Self {
         Self {
-            io_tasks: hya_child_io::io_tasks::current(),
+            io_tasks: hya_plugin::child_io::io_tasks::current(),
             command: Some(command),
             staging_root,
             terminate_notify: None,
@@ -147,8 +147,8 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                 let bundle_id = definition.origin.bundle_id().ok_or_else(|| {
                     CoreError::Invalid("activation has no owning bundle".to_string())
                 })?;
-                let resolver = crate::bundle_config::BundleConfigResolver::new(
-                    crate::config::active_config_path(),
+                let resolver = crate::app::bundle_config::BundleConfigResolver::new(
+                    crate::app::config::active_config_path(),
                     self.binding.project_bundle_dirs().clone(),
                 );
                 let environment = resolver.location(bundle_id)
@@ -271,7 +271,7 @@ impl SidecarHandle for NotifySidecarHandle {
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
         self.inner.tool_bindings()
     }
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
         self.inner.hook_dispatcher()
     }
 }

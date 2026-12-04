@@ -16,7 +16,7 @@ use axum::{
 };
 use futures::StreamExt;
 use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     FinishReason, Message, ModelRef, Part, PartId, Projection, Role, ToolCallId, ToolPartState,
 };
 use hya_provider::{
@@ -49,7 +49,7 @@ fn bundle() -> &'static Bundle {
                 })
                 .find(|path| path.is_file())
                 .expect("Cargo must build the test peer example");
-            hya_bundle_prepare::prepare_package(BundleSource::new(
+            hya_bundle::prepare::prepare_package(BundleSource::new(
                 "test-provider-peer",
                 vec![
                     SourceFile::new(
@@ -455,7 +455,7 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
     drop(kinds);
     let mut persisted = hya_provider::format_responses_compact_system(&marker.items);
     persisted.push_str("\n\n");
-    persisted.push_str(hya_proto::context::TODO_LIST_HEADER);
+    persisted.push_str(hya_native_v3_wire::domain::context::TODO_LIST_HEADER);
     persisted.push_str("\n- [ ] carried");
     let items = hya_provider::parse_responses_compact_items(&persisted)
         .unwrap()
@@ -550,7 +550,7 @@ impl OAuthHttpClient for OAuthHttp {
 #[tokio::test]
 async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     let root = tempfile::tempdir().unwrap();
-    let mut env = crate::test_env::EnvGuard::new();
+    let mut env = crate::app::test_env::EnvGuard::new();
     env.set("HYA_HOME", root.path());
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
@@ -583,7 +583,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
 
 #[tokio::test]
 async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_on_failure() {
-    use crate::auth::{AuthCredential, CredentialStore as _, JsonFileCredentialStore};
+    use crate::app::auth::{AuthCredential, CredentialStore as _, JsonFileCredentialStore};
 
     let dir = tempfile::tempdir().unwrap();
     let store = JsonFileCredentialStore::new(dir.path().join("auth.json"));
@@ -613,7 +613,7 @@ async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_o
             ..Default::default()
         });
         let warning =
-            crate::oauth::logout_with_http(logout, false, Some(&kinds), || Ok(http.clone()))
+            crate::app::oauth::logout_with_http(logout, false, Some(&kinds), || Ok(http.clone()))
                 .await
                 .unwrap();
         assert_eq!(warning.is_none(), confirmed);
@@ -635,7 +635,7 @@ async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_o
 #[tokio::test]
 async fn oauth_revision_three_scopes_browser_hint_and_rejects_other_tokens() {
     let root = tempfile::tempdir().unwrap();
-    let mut env = crate::test_env::EnvGuard::new();
+    let mut env = crate::app::test_env::EnvGuard::new();
     env.set("HYA_HOME", root.path());
     use std::os::unix::fs::PermissionsExt as _;
     let opener = root.path().join(if cfg!(target_os = "macos") {
@@ -810,14 +810,14 @@ async fn rewrite_through_peer(tools: usize) {
                 model: model.clone(),
                 workdir: workdir.path().to_str().unwrap().to_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Temporary,
+                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
             },
             Event::TodosUpdated {
                 session,
-                todos: vec![hya_proto::TodoItem {
+                todos: vec![hya_native_v3_wire::domain::TodoItem {
                     id: "1".into(),
                     content: "carried criterion".into(),
-                    status: hya_proto::TodoStatus::Pending,
+                    status: hya_native_v3_wire::domain::TodoStatus::Pending,
                 }],
             },
             Event::MessageStarted {
@@ -839,19 +839,19 @@ async fn rewrite_through_peer(tools: usize) {
     .await
     .unwrap();
     let projection = log.projection(session).await.unwrap();
-    let host = Arc::new(crate::host_runtime::AppHostRuntime::new(
+    let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
         log.store.clone(),
-        hya_proto::OwnerRunId::new(),
+        hya_native_v3_wire::domain::OwnerRunId::new(),
         workdir.path().join("config.toml"),
         Arc::new(hya_provider::ProviderRouter::new()),
-        hya_engine::AgentSpec {
+        crate::engine::AgentSpec {
             name: "build".into(),
             model: model.clone(),
             workdir: workdir.path().into(),
             system_prompt: String::new(),
             reasoning: None,
         },
-        Arc::new(hya_engine::CategoryRegistry::default()),
+        Arc::new(crate::engine::CategoryRegistry::default()),
     ));
     let (_loaded, regs, _) = super::super::load(bundle(), &host).unwrap();
     assert!(
@@ -901,7 +901,7 @@ async fn rewrite_through_peer(tools: usize) {
 async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     let scopes = Arc::new(super::super::rewrite::Scopes::default());
     let loaded =
-        hya_tool_loader::load_bundle_v3_with_host(bundle(), scopes.offer(Default::default()))
+        crate::tool_loader::load_bundle_v3_with_host(bundle(), scopes.offer(Default::default()))
             .unwrap();
     let normalizer = Arc::new(super::super::rewrite::Normalizer {
         peer: Peer::new(&loaded),
@@ -917,7 +917,7 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     .0;
     let ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone())
         .with_extension(PostWritePlane::new(vec![normalizer]));
-    let registry = hya_core::kernel::tools::standard_registry();
+    let registry = crate::core::kernel::tools::standard_registry();
     let tool = registry.resolve("write").unwrap().tool;
     let output = tool
         .execute(&ctx, json!({"path":"normal.txt","content":"initial"}))

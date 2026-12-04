@@ -511,7 +511,7 @@ impl CallApproval {
                 key: key.clone(),
                 direct: direct.clone(),
                 request: AskRequest {
-                    id: hya_proto::PermissionRequestId::new(),
+                    id: hya_native_v3_wire::domain::PermissionRequestId::new(),
                     session: plane.session,
                     message_id: plane.message_id,
                     call_id: plane.call_id,

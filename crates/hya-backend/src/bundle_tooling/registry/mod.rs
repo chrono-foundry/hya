@@ -66,25 +66,26 @@ pub(crate) use resolve::{SelectedBundle, resolve_selected};
 /// source compilation or verification fails.
 pub async fn stage_native_replacement(
     clients: &[RegistryClient],
-    installed: &hya_app::bundle_registry::BundleRegistryRecord,
+    installed: &crate::app::bundle_registry::BundleRegistryRecord,
     options: &source_build::BuildOptions<'_>,
     from_source: bool,
     path: &std::path::Path,
 ) -> anyhow::Result<(
-    hya_app::bundle_registry::BundleInstallCandidate,
-    Option<hya_app::bundle_registry::BundleInstallProvenance>,
+    crate::app::bundle_registry::BundleInstallCandidate,
+    Option<crate::app::bundle_registry::BundleInstallProvenance>,
 )> {
-    let installed_versions = if let Some(user_registry) = crate::admin::existing_registry().await? {
-        let mut versions = std::collections::BTreeMap::new();
-        for record in user_registry.snapshot().await?.bundles {
-            if let Ok(parsed) = record.version.parse::<semver::Version>() {
-                versions.insert(record.bundle_id, parsed);
+    let installed_versions =
+        if let Some(user_registry) = crate::bundle_tooling::admin::existing_registry().await? {
+            let mut versions = std::collections::BTreeMap::new();
+            for record in user_registry.snapshot().await?.bundles {
+                if let Ok(parsed) = record.version.parse::<semver::Version>() {
+                    versions.insert(record.bundle_id, parsed);
+                }
             }
-        }
-        Some(versions)
-    } else {
-        None
-    };
+            Some(versions)
+        } else {
+            None
+        };
     let (registry, manifest) = find_bundle(clients, &installed.bundle_id).await?;
     let (version, artifact) =
         resolve::select_for_install(&manifest, None, options.target, from_source)?;
@@ -134,9 +135,9 @@ pub async fn stage_native_replacement(
         (bundle.build_source(options).await?, None)
     };
     std::fs::write(path, bytes)?;
-    let public = crate::admin::inspect_installable(path)?;
+    let public = crate::bundle_tooling::admin::inspect_installable(path)?;
     let replacement = &public.prepared.bundles()[0];
-    hya_tool_loader::check_bundle_v3_compatibility(replacement)?;
+    crate::tool_loader::check_bundle_v3_compatibility(replacement)?;
     check_replacement_prerequisites(
         &replacement.identity().id,
         &replacement.identity().version,
@@ -144,7 +145,10 @@ pub async fn stage_native_replacement(
         installed_versions.as_ref(),
         &installed.prepared_bytes,
     )?;
-    Ok((crate::admin::install_candidate(&public), provenance))
+    Ok((
+        crate::bundle_tooling::admin::install_candidate(&public),
+        provenance,
+    ))
 }
 
 fn check_replacement_prerequisites(

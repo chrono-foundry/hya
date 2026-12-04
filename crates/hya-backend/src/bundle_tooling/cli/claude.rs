@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
-use crate::write_public_package;
+mod emit;
+
+use crate::bundle_tooling::write_public_package;
 
 /// Translate a local Claude Code plugin directory or marketplace reference into a staged
 /// `.hyabundle` package via the bundled Claude adapter.
 ///
-/// The adapter prints one JSON envelope (`hya-plugin-claude::emit`) with the
+/// The adapter prints one JSON envelope ([`emit`]) with the
 /// standard `Plugin`/`Bundle` manifest and its translated files; they are prepared through
 /// the canonical `hya_bundle` pipeline, so namespace and digest validation is
 /// shared with every other install path.
@@ -29,13 +31,13 @@ pub(super) async fn stage_claude_source(source: &Path) -> anyhow::Result<PathBuf
         "--claude source must be a local plugin directory or <marketplace-root>#<entry>: {}",
         source.display()
     );
-    let Some(bun) = hya_app::plugins::find_bun() else {
+    let Some(bun) = crate::app::plugins::find_bun() else {
         anyhow::bail!(
             "BUN_REQUIRED: installing `{}` needs Bun on PATH (or `BUN`) to run the Claude adapter",
             source.display()
         );
     };
-    let adapter_main = hya_app::plugins::claude_adapter_dir().join("src/main.ts");
+    let adapter_main = crate::app::plugins::claude_adapter_dir().join("src/main.ts");
     anyhow::ensure!(
         adapter_main.is_file(),
         "claude adapter not found at {} (set HYA_CLAUDE_ADAPTER_DIR)",
@@ -68,9 +70,8 @@ pub(super) async fn stage_claude_source(source: &Path) -> anyhow::Result<PathBuf
             stderr.trim()
         );
     }
-    let emit =
-        hya_plugin_claude::emit::parse_manifest_emit(&String::from_utf8_lossy(&output.stdout))
-            .map_err(|error| anyhow::anyhow!("parse claude adapter manifest envelope: {error}"))?;
+    let emit = emit::parse_manifest_emit(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|error| anyhow::anyhow!("parse claude adapter manifest envelope: {error}"))?;
     let mut files = Vec::with_capacity(emit.files.len() + 1);
     files.push(hya_bundle::SourceFile::new(
         "bundle.yaml",
@@ -87,7 +88,7 @@ pub(super) async fn stage_claude_source(source: &Path) -> anyhow::Result<PathBuf
     // digest, and identity validation is shared with every other install path.
     let bytes = write_public_package(&bundle_source).context("prepare claude plugin bundle")?;
 
-    let registry_path = hya_app::bundle_registry_path();
+    let registry_path = crate::app::bundle_registry_path();
     let registry_parent = registry_path
         .parent()
         .context("bundle registry path has no parent")?;

@@ -65,7 +65,7 @@ fn skill_dirs(workdir: Option<&Path>) -> Vec<PathBuf> {
         .map(PathBuf::from);
     let mut dirs = Vec::new();
     dirs.extend(workdir.map(|workdir| workdir.join(".hya/skills")));
-    dirs.extend(hya_paths::config_dir().map(|dir| dir.join("skills")));
+    dirs.extend(hya_version::paths::config_dir().map(|dir| dir.join("skills")));
     if let Some(home) = &home {
         dirs.push(home.join(".claude/skills"));
     }
@@ -99,9 +99,9 @@ pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
         .map(PathBuf::from);
     let mut dirs = Vec::new();
 
-    let project_dirs = crate::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
+    let project_dirs = crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
     dirs.extend(project_dirs.iter().map(|dir| dir.join(".hya/skills")));
-    dirs.extend(hya_paths::config_dir().map(|dir| dir.join("skills")));
+    dirs.extend(hya_version::paths::config_dir().map(|dir| dir.join("skills")));
     if let Some(home) = &home {
         dirs.push(home.join(".claude/skills"));
     }
@@ -126,7 +126,7 @@ pub fn discover_skills_for_roots_with_diagnostics(
     workdir: &Path,
     roots: &[PathBuf],
 ) -> SkillDiscovery {
-    let project_dirs = crate::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
+    let project_dirs = crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
     let mut discovery = discover_skill_dirs(&skill_dirs_for(workdir, roots), &project_dirs);
     discovery.skills = merge_skill_catalog(discovery.skills);
     discovery
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn frontmatter_parsing_naming_and_model_invocation_visibility() {
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let full = parse_skill("---\nname: reviewer\ndescription: reviews code\nallowed-tools: [read, grep]\nmodel: anthropic/claude-sonnet-4-6\nlicense: MIT\n---\nBODY TEXT\n").unwrap();
         assert_eq!(
             (
@@ -510,7 +510,7 @@ mod tests {
             ]
         );
         let idx = |needle: &PathBuf| dirs.iter().position(|d| d == needle).unwrap();
-        if let Some(config) = hya_paths::config_dir() {
+        if let Some(config) = hya_version::paths::config_dir() {
             let user_idx = idx(&config.join("skills"));
             assert!(user_idx > idx(&PathBuf::from("/root-b/.hya/skills")));
             assert!(user_idx < idx(&PathBuf::from("/work/.agents/skills")));

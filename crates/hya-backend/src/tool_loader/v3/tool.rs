@@ -4,13 +4,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 use hya_bundle::{Bundle, PreparedNativeCapability};
+use hya_native_v3_wire::domain::{ActorClaim, ToolSchema};
 use hya_native_v3_wire::{
     dispatch::bundle::tool,
     ffi::*,
     rpc::{CallError, Encoded, Packet},
     wire::{self as w, bundle as b},
 };
-use hya_proto::{ActorClaim, ToolSchema};
 use hya_tool::{
     AgentDef, Notices, ParentSession, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy,
 };
@@ -94,7 +94,7 @@ pub fn register_v3_tools(
             )
         })
         .collect();
-    crate::tool_descriptors::register_native_tools(
+    crate::tool_loader::tool_descriptors::register_native_tools(
         registry,
         bundle,
         tools
@@ -147,7 +147,7 @@ fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, 
             .iter()
             .find(|tool| tool.local_id == schema.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", schema.name))?;
-        let descriptor = crate::tool_descriptors::descriptor_value(resource)?;
+        let descriptor = crate::tool_loader::tool_descriptors::descriptor_value(resource)?;
         let schema = ToolSchema {
             name: schema.name.clone().into(),
             description: schema.description.clone(),

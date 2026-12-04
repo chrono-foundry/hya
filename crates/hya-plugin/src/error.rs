@@ -1,6 +1,6 @@
 //! Errors surfaced by the plugin host and per-plugin client.
 //!
-//! Modeled on `hya_mcp::client::McpError` (the in-repo stdio JSON-RPC
+//! Modeled on `crate::mcp::client::McpError` (the in-repo stdio JSON-RPC
 //! precedent) so the two crates can later share a transport helper.
 
 use thiserror::Error;

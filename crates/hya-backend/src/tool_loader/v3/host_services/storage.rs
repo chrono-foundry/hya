@@ -1,7 +1,7 @@
 use super::*;
 use abi::HostBundleStorage as _;
+use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
 use hya_native_v3_wire::wire::stream;
-use hya_proto::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
 
 const FENCE_NAMESPACE: &str = "hya.session.turn_fence";
 
@@ -17,8 +17,8 @@ impl Services {
     pub(super) fn check_claim_request(&self, request: &abi::BundleClaimRequest) -> Result<()> {
         self.check_claim_namespace(&request.bundle, &request.metadata)?;
         if request.bundle == SESSION_FENCE_CLAIMS {
-            let _: hya_proto::SessionId = parse(&request.resource_key)?;
-            let _: hya_proto::OwnerRunId = decode_owner(&request.owner_id)?;
+            let _: hya_native_v3_wire::domain::SessionId = parse(&request.resource_key)?;
+            let _: hya_native_v3_wire::domain::OwnerRunId = decode_owner(&request.owner_id)?;
         }
         Ok(())
     }
@@ -77,12 +77,14 @@ impl Services {
             ));
         }
         // The ABI v2 store keys fences by the actor's session ID.
-        let actor_id: hya_proto::SessionId = parse(if fence.actor.is_empty() {
+        let actor_id: hya_native_v3_wire::domain::SessionId = parse(if fence.actor.is_empty() {
             &fence.session
         } else {
             &fence.actor
         })?;
-        if !fence.session.is_empty() && parse::<hya_proto::SessionId>(&fence.session)? != actor_id {
+        if !fence.session.is_empty()
+            && parse::<hya_native_v3_wire::domain::SessionId>(&fence.session)? != actor_id
+        {
             return Err(invalid("fence session and actor differ"));
         }
         let live = self.check_stored_holder(&actor_id.to_string()).await?;
@@ -98,7 +100,7 @@ impl Services {
     }
 }
 
-fn decode_owner(value: &str) -> Result<hya_proto::OwnerRunId> {
+fn decode_owner(value: &str) -> Result<hya_native_v3_wire::domain::OwnerRunId> {
     serde_json::from_value(Value::String(value.to_owned())).map_err(|err| invalid(err.to_string()))
 }
 

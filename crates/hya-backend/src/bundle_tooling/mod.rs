@@ -15,7 +15,7 @@ mod package;
 pub mod project_install;
 pub mod registry;
 
-pub use hya_bundle_prepare::{
+pub use hya_bundle::prepare::{
     install_source_preparer, package_closure, package_closure_with_prepared, prepare_package,
     read_bundle_identity,
 };

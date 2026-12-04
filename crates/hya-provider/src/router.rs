@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use futures::{StreamExt as _, stream::BoxStream};
-use hya_proto::{Event, Message, MessageId, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId};
 
 use crate::{
     CompactedWindow, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot,

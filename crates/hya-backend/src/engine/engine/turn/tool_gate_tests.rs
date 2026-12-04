@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_proto::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::host_runtime::{
@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::append_steer_notice;
-use crate::engine::{AgentSpec, SessionEngine};
-use crate::{CreateSession, EventBus};
+use crate::engine::engine::{AgentSpec, SessionEngine};
+use crate::engine::{CreateSession, EventBus};
 
 pub(super) const BUNDLE: &str = "test/staged";
 
@@ -117,7 +117,7 @@ pub(super) async fn engine(
     SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(provider.into())),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         PermissionPlane::new(rules).0,
         EventBus::default(),
     )
@@ -126,7 +126,7 @@ pub(super) async fn engine(
 pub(super) async fn root_session(
     engine: &SessionEngine,
     agent: &str,
-) -> (hya_proto::SessionId, AgentSpec) {
+) -> (hya_native_v3_wire::domain::SessionId, AgentSpec) {
     let agent = AgentSpec {
         name: AgentName::new(agent),
         model: ModelRef::new("fake"),
@@ -240,7 +240,7 @@ async fn tool_calls_carry_the_turns_guidance() {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );
@@ -282,10 +282,10 @@ async fn shell_tool_after_hooks_see_no_notices() {
     engine
         .run_claimed_shell(
             session,
-            hya_proto::MessageId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
             &agent,
             None,
-            crate::ClaimedUserTool {
+            crate::engine::ClaimedUserTool {
                 tool: ToolName::new("bash"),
                 input: json!({ "command": "true" }),
             },
@@ -417,7 +417,7 @@ async fn paging_engine(provider: FakeProvider) -> SessionEngine {
     SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -517,15 +517,15 @@ struct RefreshProbe {
 }
 
 #[async_trait]
-impl crate::RuntimeCatalogRefresh for RefreshProbe {
+impl crate::engine::RuntimeCatalogRefresh for RefreshProbe {
     fn input_generation(&self) -> Option<u64> {
         Some(self.generation.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn watch_scope(
         &self,
-        _: &crate::RuntimeRegistry,
-        _: &crate::CatalogScope,
+        _: &crate::engine::RuntimeRegistry,
+        _: &crate::engine::CatalogScope,
         _: &std::path::Path,
     ) {
         self.binds
@@ -534,8 +534,8 @@ impl crate::RuntimeCatalogRefresh for RefreshProbe {
 
     async fn refresh_if_changed(
         &self,
-        _: &crate::RuntimeRegistry,
-    ) -> Result<bool, crate::CoreError> {
+        _: &crate::engine::RuntimeRegistry,
+    ) -> Result<bool, crate::engine::CoreError> {
         Ok(false)
     }
 }
@@ -589,7 +589,7 @@ async fn unchanged_project_rounds_skip_scope_discovery_and_binding() {
             .run_turn(session, &agent, CancellationToken::new())
             .await
             .unwrap(),
-        hya_proto::FinishReason::Stop,
+        hya_native_v3_wire::domain::FinishReason::Stop,
     );
     assert_eq!(provider.requests().len(), 4);
     assert_eq!(
@@ -636,8 +636,10 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
         }
     }
 
-    let outside =
-        std::env::temp_dir().join(format!("hya-hook-step-{}", hya_proto::SessionId::new()));
+    let outside = std::env::temp_dir().join(format!(
+        "hya-hook-step-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir(&outside).unwrap();
     let path = outside.join("rewritten.txt").to_string_lossy().into_owned();
     let before = json!({"path":"original.txt"});
@@ -679,7 +681,7 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         plane.with_policy(
             PermissionPolicy::compile(PermissionRuleSpec {
                 allow: vec!["Edit(original.txt)".into()],
@@ -727,8 +729,8 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
                 .any(|part| {
                     matches!(
                         part,
-                        hya_proto::PartProjection::Tool {
-                            call, state: hya_proto::ToolPartState::Running { input }, ..
+                        hya_native_v3_wire::domain::PartProjection::Tool {
+                            call, state: hya_native_v3_wire::domain::ToolPartState::Running { input }, ..
                         } if Some(*call) == id && input["path"] == path
                     )
                 })
@@ -776,8 +778,10 @@ struct TestDir(std::path::PathBuf);
 
 impl TestDir {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("hya-step-recheck-{}", hya_proto::SessionId::new()));
+        let path = std::env::temp_dir().join(format!(
+            "hya-step-recheck-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         std::fs::create_dir(&path).unwrap();
         Self(path.canonicalize().unwrap())
     }
@@ -800,7 +804,7 @@ async fn permission_fixture(
     spec: hya_tool::PermissionRuleSpec,
 ) -> (
     SessionEngine,
-    hya_proto::SessionId,
+    hya_native_v3_wire::domain::SessionId,
     AgentSpec,
     tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
 ) {
@@ -822,7 +826,7 @@ async fn permission_fixture_on(
     spec: hya_tool::PermissionRuleSpec,
 ) -> (
     SessionEngine,
-    hya_proto::SessionId,
+    hya_native_v3_wire::domain::SessionId,
     AgentSpec,
     tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
 ) {
@@ -831,7 +835,7 @@ async fn permission_fixture_on(
     let engine = SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(tools),
+        crate::engine::test_support::runtime(tools),
         plane.with_policy(hya_tool::PermissionPolicy::compile(spec).unwrap()),
         EventBus::default(),
     );
@@ -1252,7 +1256,7 @@ async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
     for i in 0..2 * READS {
         std::fs::write(root.join(format!("read-{i}")), "file contents").unwrap();
     }
-    let tools = hya_core::kernel::tools::standard_registry();
+    let tools = crate::core::kernel::tools::standard_registry();
     tools
         .register(Arc::new(WriteMarker(marker.clone())))
         .unwrap();
@@ -1371,7 +1375,7 @@ impl Tool for ConcurrentTool {
 }
 
 fn counted_tool(name: &str, capacity: usize) -> (hya_tool::ToolRegistry, Arc<Concurrency>) {
-    let resolved = hya_core::kernel::tools::standard_registry()
+    let resolved = crate::core::kernel::tools::standard_registry()
         .resolve(name)
         .unwrap();
     let counters = Arc::new(Concurrency::default());
@@ -1396,7 +1400,7 @@ fn counted_tool(name: &str, capacity: usize) -> (hya_tool::ToolRegistry, Arc<Con
 
 fn cap(engine: &SessionEngine, capacity: u32) {
     engine
-        .configure_stream_governor(crate::engine::StreamGovernorPolicy {
+        .configure_stream_governor(crate::engine::engine::StreamGovernorPolicy {
             session_tools: capacity,
             ..Default::default()
         })
@@ -1418,7 +1422,7 @@ impl NativeHook for ToolHookPoints {
 
 #[tokio::test]
 async fn parallel_wave_overlaps_before_and_after_interceptors() {
-    use crate::hooks::{
+    use crate::engine::hooks::{
         BeforeHookOutcome, HookChain, HookEntry, HookMatcher, HookMode, HostHook, HostToolHook,
         NativeToolBeforeInput, NativeToolResult,
     };
@@ -1503,18 +1507,18 @@ async fn parallel_wave_overlaps_before_and_after_interceptors() {
 struct AllowReadScope(std::sync::atomic::AtomicUsize);
 
 #[async_trait]
-impl crate::hooks::HostHook for AllowReadScope {
+impl crate::engine::hooks::HostHook for AllowReadScope {
     fn id(&self) -> &str {
         "allow-read-scope"
     }
 
     async fn before(
         &self,
-        _: Arc<crate::hooks::NativeToolBeforeInput>,
-    ) -> Result<crate::hooks::BeforeHookOutcome, HostError> {
+        _: Arc<crate::engine::hooks::NativeToolBeforeInput>,
+    ) -> Result<crate::engine::hooks::BeforeHookOutcome, HostError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::task::yield_now().await;
-        Ok(crate::hooks::BeforeHookOutcome::Grant {
+        Ok(crate::engine::hooks::BeforeHookOutcome::Grant {
             directory: Some(".".into()),
         })
     }
@@ -1545,7 +1549,7 @@ async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_or
         },
     )
     .await;
-    use crate::hooks::{HookChain, HookEntry, HookMatcher, HookMode, HostToolHook};
+    use crate::engine::hooks::{HookChain, HookEntry, HookMatcher, HookMode, HostToolHook};
     let grant = Arc::new(AllowReadScope::default());
     let registered = HostToolHook::new(
         HookPoint::ToolExecuteBefore,
@@ -1587,9 +1591,9 @@ async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_or
         .iter()
         .flat_map(|message| &message.parts)
         .filter_map(|part| match part {
-            hya_proto::PartProjection::Tool {
+            hya_native_v3_wire::domain::PartProjection::Tool {
                 call,
-                state: hya_proto::ToolPartState::Completed { .. },
+                state: hya_native_v3_wire::domain::ToolPartState::Completed { .. },
                 ..
             } => Some(*call),
             _ => None,
@@ -1703,7 +1707,7 @@ async fn post_write_normalizers_overlap_disjoint_files_and_serialize_same_file()
     let temp = TestDir::new();
     let (engine, session, agent, _) = permission_fixture(
         temp.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![
             model_call("write", json!({"path": "a", "content": "first"})),
             model_call("write", json!({"path": "b", "content": "second"})),
@@ -1762,8 +1766,8 @@ async fn post_write_normalizers_overlap_disjoint_files_and_serialize_same_file()
 
 #[tokio::test]
 async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches() {
-    use hya_core::kernel::file_snapshot::{MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
-    use hya_proto::FileState;
+    use crate::core::kernel::file_snapshot::{MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
+    use hya_native_v3_wire::domain::FileState;
     let temp = TestDir::new();
     let names = ["a", "b", "c", "d"];
     for (index, name) in names.iter().enumerate() {
@@ -1772,7 +1776,7 @@ async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches(
     let (tools, concurrency) = counted_tool("write", 4);
     tools
         .register_resolved(
-            hya_core::kernel::tools::standard_registry()
+            crate::core::kernel::tools::standard_registry()
                 .resolve("edit")
                 .unwrap(),
             &[],
@@ -1875,7 +1879,7 @@ async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches(
 
 #[tokio::test]
 async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
-    use hya_proto::ToolPartState;
+    use hya_native_v3_wire::domain::ToolPartState;
     use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
 
@@ -1908,7 +1912,7 @@ async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
                 .collect();
             let (engine, session, agent, mut asks) = permission_fixture(
                 root,
-                hya_core::kernel::tools::standard_registry(),
+                crate::core::kernel::tools::standard_registry(),
                 calls,
                 hya_tool::PermissionRuleSpec {
                     allow: vec!["Read(*)".into(), "Edit(*)".into(), "Write(*)".into()],
@@ -1940,13 +1944,15 @@ async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
                 .iter()
                 .flat_map(|message| &message.parts)
                 .filter_map(|part| match part {
-                    hya_proto::PartProjection::Tool { state, .. } => Some(match state {
-                        ToolPartState::Completed { output, .. } => {
-                            output.to_string().replace(root.to_str().unwrap(), "<root>")
-                        }
-                        ToolPartState::Error { message, .. } => message.clone(),
-                        _ => panic!("tool did not reach a terminal state: {state:?}"),
-                    }),
+                    hya_native_v3_wire::domain::PartProjection::Tool { state, .. } => {
+                        Some(match state {
+                            ToolPartState::Completed { output, .. } => {
+                                output.to_string().replace(root.to_str().unwrap(), "<root>")
+                            }
+                            ToolPartState::Error { message, .. } => message.clone(),
+                            _ => panic!("tool did not reach a terminal state: {state:?}"),
+                        })
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1970,7 +1976,10 @@ async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
             let read_files = || paths.map(|path| std::fs::read(root.join(path)).ok());
             let final_files = read_files();
             engine
-                .revert_session(session, crate::engine::RevertTarget::LastUserMessage)
+                .revert_session(
+                    session,
+                    crate::engine::engine::RevertTarget::LastUserMessage,
+                )
                 .await
                 .unwrap();
             let reverted = read_files();
@@ -2081,7 +2090,7 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
     let (engine, session, agent, mut asks) = permission_fixture_on(
         store,
         temp.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![
             model_call(
                 "bash",
@@ -2121,7 +2130,10 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
         tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(turn, pid) })
             .await
             .unwrap();
-    assert_eq!(outcome.unwrap(), hya_proto::FinishReason::Cancelled);
+    assert_eq!(
+        outcome.unwrap(),
+        hya_native_v3_wire::domain::FinishReason::Cancelled
+    );
     let (shell, child) = pid;
     assert!(!std::path::Path::new(&format!("/proc/{shell}")).exists());
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) {
@@ -2156,10 +2168,10 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
 async fn parallel_step_2560_noop_latency_and_commits() {
     use super::super::super::roots::SessionWorkspace;
     use super::{ToolState, TurnToolGate};
-    use crate::kernel::ToolCall;
-    use hya_proto::{MessageId, PartId, ToolCallId};
+    use crate::engine::kernel::ToolCall;
+    use hya_native_v3_wire::domain::{MessageId, PartId, ToolCallId};
 
-    use hya_proto::bench::phase;
+    use hya_native_v3_wire::domain::bench::phase;
     const CALLS: usize = 2560;
     phase::set_enabled(true);
     for run in 0..3 {
@@ -2176,7 +2188,7 @@ async fn parallel_step_2560_noop_latency_and_commits() {
             let engine = SessionEngine::new(
                 store,
                 Arc::new(ProviderRouter::new()),
-                crate::test_support::runtime(tools),
+                crate::engine::test_support::runtime(tools),
                 PermissionPlane::new(PermissionRules::default()).0,
                 EventBus::default(),
             );
@@ -2274,7 +2286,7 @@ async fn yielded_bash_allows_followup_tail_and_kill_in_its_workspace() {
     let temp = TestDir::new();
     let (engine, session, agent, mut asks) = permission_fixture(
         temp.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![
             model_call(
                 "bash",
@@ -2334,14 +2346,14 @@ async fn yielded_bash_allows_followup_tail_and_kill_in_its_workspace() {
 
 #[tokio::test]
 async fn parallel_step_runs_independent_read_before_approval_and_updates_parts_in_place() {
-    use hya_proto::PartProjection;
+    use hya_native_v3_wire::domain::PartProjection;
 
     let temp = TestDir::new();
     std::fs::write(temp.path().join("target"), "old").unwrap();
     std::fs::write(temp.path().join("independent"), "independent").unwrap();
     let (engine, session, agent, mut asks) = permission_fixture(
         temp.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![
             model_call("write", json!({"path": "target", "content": "updated"})),
             model_call("read", json!({"path": "target"})),
@@ -2415,7 +2427,7 @@ async fn parallel_step_runs_independent_read_before_approval_and_updates_parts_i
 
 #[tokio::test]
 async fn cancelled_blocking_write_finishes_before_conflicting_read() {
-    use hya_core::kernel::tools::blocking_mutation;
+    use crate::core::kernel::tools::blocking_mutation;
     use hya_tool::{
         ResolvedTool, ToolPermission,
         effects::{EffectClass, Exclusivity, ToolCallEffects},
@@ -2491,7 +2503,7 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
     .await;
     let (reader, reader_session, reader_agent, _) = permission_fixture(
         temp.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![model_call("read", json!({"path": "a"}))],
         hya_tool::PermissionRuleSpec {
             allow: vec!["Read(*)".into()],
@@ -2514,7 +2526,7 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut reading).await.is_err());
         release.send(()).unwrap();
         let (written, read) = tokio::join!(writing, reading);
-        assert_eq!(written.unwrap(), hya_proto::FinishReason::Cancelled);
+        assert_eq!(written.unwrap(), hya_native_v3_wire::domain::FinishReason::Cancelled);
         read.unwrap();
     }).await.unwrap();
     let replay = reader.replay(reader_session).await.unwrap();
@@ -2547,7 +2559,7 @@ async fn bounded_writer_can_delegate_reads_and_writes_on_its_own_path() {
     }
     let temp = TestDir::new();
     std::fs::write(temp.path().join("a"), "original").unwrap();
-    let tools = hya_core::kernel::tools::standard_registry();
+    let tools = crate::core::kernel::tools::standard_registry();
     let write = tools.resolve("write").unwrap();
     tools
         .register_resolved(
@@ -2651,7 +2663,7 @@ async fn cross_session_retarget_refreshes_parked_read_before_later_write() {
     )
     .await;
     let writer_waiting = Arc::new(tokio::sync::Notify::new());
-    let tools = hya_core::kernel::tools::standard_registry();
+    let tools = crate::core::kernel::tools::standard_registry();
     let write = tools.resolve("write").unwrap();
     tools.remove("write");
     let classified = std::sync::atomic::AtomicUsize::new(0);
@@ -2751,7 +2763,7 @@ async fn bash_reservation_does_not_block_an_unrelated_project() {
     std::fs::write(b.path().join("target"), "from project b").unwrap();
     let (first, sa, aa, mut asks_a) = permission_fixture(
         a.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![model_call(
             "bash",
             json!({
@@ -2763,7 +2775,7 @@ async fn bash_reservation_does_not_block_an_unrelated_project() {
     .await;
     let (second, sb, ab, mut asks_b) = permission_fixture(
         b.path(),
-        hya_core::kernel::tools::standard_registry(),
+        crate::core::kernel::tools::standard_registry(),
         vec![
             model_call("read", json!({"path": "target"})),
             model_call("grep", json!({"path": ".", "pattern": "project b"})),
@@ -2841,7 +2853,7 @@ async fn cross_parent_nested_reservation_cycle_fails_one_call_and_releases_the_o
     let temp = TestDir::new();
     std::fs::write(temp.path().join("a"), "a").unwrap();
     std::fs::write(temp.path().join("b"), "b").unwrap();
-    let tools = hya_core::kernel::tools::standard_registry();
+    let tools = crate::core::kernel::tools::standard_registry();
     tools
         .register_resolved(
             ResolvedTool::new(

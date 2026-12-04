@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
 };
 
 use super::{AgentSpec, SessionEngine};
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 impl SessionEngine {
     /// Record an agent switch event for the session.
@@ -164,7 +164,7 @@ impl SessionEngine {
             .map_or(0, |elapsed| {
                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
             });
-        let event = hya_proto::session_archive_event(&projection, archived, now)
+        let event = hya_native_v3_wire::domain::session_archive_event(&projection, archived, now)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         match event {
             Some(event) => {
@@ -385,7 +385,7 @@ impl SessionEngine {
             return Ok(());
         };
         hooks
-            .session_close(crate::hooks::NativeSessionCloseInput { session })
+            .session_close(crate::engine::hooks::NativeSessionCloseInput { session })
             .await
             .map_err(|error| CoreError::Invalid(error.to_string()))
     }

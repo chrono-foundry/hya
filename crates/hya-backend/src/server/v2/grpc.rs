@@ -30,17 +30,17 @@ use tonic::server::Grpc;
 use tonic::{Request as GrpcRequest, Response as GrpcResponse, Status};
 
 use super::events::{self, StreamScope};
-use crate::{AppState, Origin};
+use crate::server::{AppState, Origin};
 
 /// The `hya.v2` gRPC services over one application state: what
-/// [`crate::Server`] routes `application/grpc*` requests to (behind
-/// [`crate::GrpcHostLayer`]). Cheap to clone.
+/// [`crate::server::Server`] routes `application/grpc*` requests to (behind
+/// [`crate::server::GrpcHostLayer`]). Cheap to clone.
 #[derive(Clone)]
 pub struct V2Grpc(Arc<Binding>);
 
 struct Binding {
-    state: crate::ServerState,
-    hosts: crate::HostPolicy,
+    state: crate::server::ServerState,
+    hosts: crate::server::HostPolicy,
     router: axum::Router,
 }
 
@@ -76,14 +76,14 @@ include!("grpc_generated.rs");
 
 impl V2Grpc {
     /// Build the binding over the application state's one server state
-    /// and its `/v2` router: a router, binding, or [`crate::Server`] made
+    /// and its `/v2` router: a router, binding, or [`crate::server::Server`] made
     /// from the same `AppState` (or a clone) shares it.
     #[must_use]
     pub fn new(app: AppState) -> Self {
         Self(Arc::new(Binding {
             hosts: app.allowed_hosts(),
             state: app.server_state(),
-            router: crate::router(app),
+            router: crate::server::router(app),
         }))
     }
 }
@@ -132,7 +132,7 @@ impl Binding {
         // The Turn service accepts prompts with attachments.
         let limit = path
             .starts_with("/hya.v2.Turn/")
-            .then_some(crate::MAX_TURN_GRPC_MESSAGE_BYTES);
+            .then_some(crate::server::MAX_TURN_GRPC_MESSAGE_BYTES);
         fn grpc<C: Codec>(codec: C, limit: Option<usize>) -> Grpc<C> {
             Grpc::new(codec).apply_max_message_size_config(limit, None)
         }
@@ -268,7 +268,7 @@ impl Binding {
             extensions.insert(axum::extract::ConnectInfo(peer));
         }
         let uri = http::Uri::from_static("/v2/bundle-api");
-        crate::host::admit(&self.hosts, &ctx.headers, &uri, &extensions)
+        crate::server::host::admit(&self.hosts, &ctx.headers, &uri, &extensions)
             .map_err(|error| error.grpc_status())?;
         super::removed_directory_header(&ctx.headers).map_err(|error| error.grpc_status())
     }
@@ -329,7 +329,7 @@ impl Binding {
     /// `status`, and only host-side failures become a gRPC error.
     async fn invoke_bundle_api(
         &self,
-        call: Result<hya_engine::BundleApiCall, super::V2Error>,
+        call: Result<crate::engine::BundleApiCall, super::V2Error>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
         let call = call.map_err(|error| error.grpc_status())?;
         let bundle = call.bundle.clone();
@@ -381,7 +381,7 @@ impl Binding {
         &self,
         scope: StreamScope,
         since_seq: u64,
-        watching: Option<crate::ephemeral::WatchGuard>,
+        watching: Option<crate::server::ephemeral::WatchGuard>,
     ) -> GrpcResponse<BoxStream<Bytes>> {
         let frames = events::frame_stream(self.state.clone(), scope, since_seq, watching);
         GrpcResponse::new(Box::pin(
@@ -396,7 +396,7 @@ impl Binding {
         let inner = decode::<pb::StreamSessionEventsRequest>(request.get_ref())?;
         let session = inner
             .session
-            .parse::<hya_proto::SessionId>()
+            .parse::<hya_native_v3_wire::domain::SessionId>()
             .map_err(|_| Status::invalid_argument("invalid session id"))?;
         let watching = self
             .state
@@ -435,7 +435,7 @@ impl Binding {
         self: Arc<Self>,
         request: GrpcRequest<tonic::Streaming<pb::PtyClientFrame>>,
     ) -> Result<GrpcResponse<BoxStream<pb::PtyServerFrame>>, Status> {
-        use crate::support::pty_state::PtyEvent;
+        use crate::server::support::pty_state::PtyEvent;
         use hya_api::v2::pty_client_frame::Frame as F;
         let mut client = request.into_inner();
         // The first client frame must attach to a PTY session.
@@ -605,7 +605,7 @@ struct Call {
 /// The headers a gRPC call's dispatch forwards (besides `host`): the
 /// browser markers the relay guard and the relay-control rpcs check, and the
 /// removed `x-hya-directory` scope header, so the router's guard refuses it
-/// on a binding used without [`crate::GrpcHostLayer`] too.
+/// on a binding used without [`crate::server::GrpcHostLayer`] too.
 const FORWARDED_HEADERS: [&str; 5] = [
     "origin",
     "sec-fetch-site",
@@ -622,7 +622,7 @@ impl Call {
             .map(|axum::extract::ConnectInfo(peer)| *peer);
         let metadata = request.metadata().clone().into_headers();
         let mut headers = http::HeaderMap::new();
-        if let Some(authority) = extensions.get::<crate::host::GrpcAuthority>() {
+        if let Some(authority) = extensions.get::<crate::server::host::GrpcAuthority>() {
             headers.append(http::header::HOST, authority.0.clone());
         } else {
             for host in metadata.get_all(http::header::HOST) {
@@ -727,12 +727,12 @@ fn bundle_api_call(
     query: std::collections::HashMap<String, String>,
     body: Option<hya_api::protobuf::Value>,
     body_json: Option<Vec<u8>>,
-) -> Result<hya_engine::BundleApiCall, super::V2Error> {
+) -> Result<crate::engine::BundleApiCall, super::V2Error> {
     let session = session.map(super::session::parse_session).transpose()?;
     let method = super::bundle_api::parse_method(method)?;
     let body = match (body, body_json) {
         (Some(_), Some(_)) => {
-            return Err(hya_engine::BundleApiError::BadRequest(
+            return Err(crate::engine::BundleApiError::BadRequest(
                 "set only one of body and body_json".into(),
             )
             .into());
@@ -742,7 +742,7 @@ fn bundle_api_call(
             .map_err(|error| super::V2Error::internal(format!("decode body: {error}")))?,
         (None, None) => Value::Null,
     };
-    Ok(hya_engine::BundleApiCall {
+    Ok(crate::engine::BundleApiCall {
         bundle,
         method,
         session,

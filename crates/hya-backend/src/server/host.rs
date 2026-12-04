@@ -22,7 +22,7 @@
 //!
 //! [`GrpcHostGuard`] also refuses a gRPC call carrying the removed
 //! `x-hya-directory` metadata (`INVALID_ARGUMENT`), like the HTTP router's
-//! [`crate::v2::directory_header_guard`] answers `400 invalid_argument`.
+//! [`crate::server::v2::directory_header_guard`] answers `400 invalid_argument`.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -37,8 +37,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use hya_api::error::Code;
 
-use crate::Origin;
-use crate::v2::V2Error;
+use crate::server::Origin;
+use crate::server::v2::V2Error;
 
 /// The loopback names every server accepts.
 pub const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
@@ -250,7 +250,7 @@ pub(crate) async fn guard(policy: Arc<HostPolicy>, request: Request, next: Next)
 }
 
 /// A tower layer applying the request admission rules to gRPC calls (the
-/// gRPC side of [`crate::Server`], or a tonic `Server::layer`): a call
+/// gRPC side of [`crate::server::Server`], or a tonic `Server::layer`): a call
 /// whose `:authority` / `Host` is missing or not allowed, or a
 /// relay-origin call carrying browser headers, gets a trailers-only
 /// `PERMISSION_DENIED` answer.
@@ -332,9 +332,14 @@ where
         // Admitted, but still sending the removed scope header: refused as
         // `INVALID_ARGUMENT` (3), like the HTTP router answers 400.
         let refusal = refusal.map(|message| ("7", message)).or_else(|| {
-            crate::v2::removed_directory_header(request.headers())
+            crate::server::v2::removed_directory_header(request.headers())
                 .err()
-                .map(|_| ("3", crate::v2::REMOVED_DIRECTORY_HEADER_MESSAGE.to_owned()))
+                .map(|_| {
+                    (
+                        "3",
+                        crate::server::v2::REMOVED_DIRECTORY_HEADER_MESSAGE.to_owned(),
+                    )
+                })
         });
         if let Some((status, message)) = refusal {
             let mut response = axum::http::Response::new(RB::default());

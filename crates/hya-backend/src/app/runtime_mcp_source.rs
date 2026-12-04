@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_engine::{RuntimeSourceExport, RuntimeSourceOwner};
-use hya_mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
+use crate::engine::{RuntimeSourceExport, RuntimeSourceOwner};
+use hya_plugin::mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
 use hya_tool::{ToolNamespace, ToolPermission};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::runtime_reconcile::{
+use crate::app::runtime_reconcile::{
     PreparedFailure, PreparedResult, PreparedSource, SourceId, update_bytes,
 };
 
@@ -16,7 +16,7 @@ pub(crate) fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec.env = Some(spec.env.unwrap_or_default());
     spec.timeout_ms = Some(
         spec.timeout_ms
-            .unwrap_or(hya_mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64),
+            .unwrap_or(hya_plugin::mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64),
     );
     spec.transport = Some(match (spec.url.is_some(), spec.transport.as_deref()) {
         (false, _) => "stdio".to_string(),
@@ -28,14 +28,14 @@ pub(crate) fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
 
 pub(crate) async fn prepare(id: SourceId, mut config: McpServerConfig) -> PreparedResult {
     for value in config.env.iter_mut().flat_map(|env| env.values_mut()) {
-        match crate::config::resolve_secret(value) {
+        match crate::app::config::resolve_secret(value) {
             Ok(resolved) => *value = resolved,
             Err(error) => {
                 return PreparedFailure::new(id, format!("MCP_ENV_FAILED: {error:#}")).into();
             }
         }
     }
-    match hya_mcp::prepare(id.configured_id().to_string(), config.clone()).await {
+    match hya_plugin::mcp::prepare(id.configured_id().to_string(), config.clone()).await {
         Ok(server) => PreparedResult::Ready(prepared_mcp_source(id, &config, server)),
         Err(error) => PreparedResult::Failed(PreparedFailure::new(
             id,

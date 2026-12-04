@@ -40,12 +40,12 @@ pub struct RuntimeSourceId {
 /// Shutdown stops and joins connection tasks even while bindings retain the source.
 pub trait RuntimeSourceOwner: Send + Sync {
     /// Host-side chat-params dispatcher for retained process hooks.
-    fn chat_params_hook(&self) -> Option<&dyn crate::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
         None
     }
 
     /// Host registrations for this process's tool hooks.
-    fn tool_hooks(&self) -> Option<Arc<[crate::hooks::HostToolHook]>> {
+    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
         None
     }
 
@@ -81,9 +81,9 @@ pub struct RuntimeSource {
     pub(super) skills: Vec<RuntimeSourceSkill>,
     pub(super) resources: Arc<BTreeMap<String, Value>>,
     pub(super) schemas: Vec<SourceSchema>,
-    pub(super) hooks: Vec<crate::hooks::HookEntry>,
-    pub(super) apis: Option<crate::bundle_apis::SourceApis>,
-    pub(super) permission_modes: Vec<crate::permission_mode::RuntimePermissionMode>,
+    pub(super) hooks: Vec<crate::engine::hooks::HookEntry>,
+    pub(super) apis: Option<crate::engine::bundle_apis::SourceApis>,
+    pub(super) permission_modes: Vec<crate::engine::permission_mode::RuntimePermissionMode>,
 }
 
 /// One external URI-scheme claim a runtime source makes.
@@ -145,7 +145,7 @@ impl RuntimeCandidate {
         generation: ConfigGeneration,
         basic_tools: ToolRegistrySnapshot,
         native_bundle_apis: Arc<
-            std::sync::RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>,
+            std::sync::RwLock<BTreeMap<String, crate::engine::bundle_apis::SourceApis>>,
         >,
     ) -> RuntimeSnapshot {
         let Self {
@@ -567,7 +567,7 @@ impl RuntimeSource {
 
     /// The API endpoints attached with [`Self::with_apis`], if any.
     #[must_use]
-    pub fn apis(&self) -> Option<&crate::bundle_apis::SourceApis> {
+    pub fn apis(&self) -> Option<&crate::engine::bundle_apis::SourceApis> {
         self.apis.as_ref()
     }
 
@@ -580,15 +580,15 @@ impl RuntimeSource {
     #[must_use]
     pub fn with_apis(
         mut self,
-        mut apis: Vec<crate::bundle_apis::SourceApi>,
-        provider: Arc<dyn crate::bundle_apis::BundleApiProvider>,
+        mut apis: Vec<crate::engine::bundle_apis::SourceApi>,
+        provider: Arc<dyn crate::engine::bundle_apis::BundleApiProvider>,
     ) -> Self {
         if apis.is_empty() {
             self.apis = None;
             return self;
         }
         apis.sort_by(|left, right| left.id.cmp(&right.id));
-        self.apis = Some(crate::bundle_apis::SourceApis {
+        self.apis = Some(crate::engine::bundle_apis::SourceApis {
             apis,
             provider,
             _owner: Some(Arc::clone(&self.owner)),
@@ -605,8 +605,8 @@ impl RuntimeSource {
     pub fn with_native_apis(
         mut self,
         handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
-    ) -> Result<Self, crate::CoreError> {
-        let (apis, provider) = crate::bundle_apis::source_apis_from_native_handlers(
+    ) -> Result<Self, crate::engine::CoreError> {
+        let (apis, provider) = crate::engine::bundle_apis::source_apis_from_native_handlers(
             self.id.configured_id(),
             handlers,
         )?;
@@ -619,7 +619,7 @@ impl RuntimeSource {
     #[must_use]
     pub fn with_permission_modes(
         mut self,
-        mut modes: Vec<crate::permission_mode::RuntimePermissionMode>,
+        mut modes: Vec<crate::engine::permission_mode::RuntimePermissionMode>,
     ) -> Self {
         modes.sort_by(|left, right| left.id.cmp(&right.id));
         self.permission_modes = modes;
@@ -628,22 +628,23 @@ impl RuntimeSource {
 
     /// The session permission modes this source declares.
     #[must_use]
-    pub fn permission_modes(&self) -> &[crate::permission_mode::RuntimePermissionMode] {
+    pub fn permission_modes(&self) -> &[crate::engine::permission_mode::RuntimePermissionMode] {
         &self.permission_modes
     }
 
     /// Attach process hooks retained by this immutable runtime generation.
     #[must_use]
-    pub fn with_hooks(mut self, hooks: Arc<dyn crate::hooks::NativeHook>) -> Self {
+    pub fn with_hooks(mut self, hooks: Arc<dyn crate::engine::hooks::NativeHook>) -> Self {
         self.hooks = vec![
-            crate::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner)).with_live_events(),
+            crate::engine::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner))
+                .with_live_events(),
         ];
         self
     }
 
     /// Attach negotiated native hook entries to this runtime generation.
     #[must_use]
-    pub fn with_hook_entries(mut self, hooks: Vec<crate::hooks::HookEntry>) -> Self {
+    pub fn with_hook_entries(mut self, hooks: Vec<crate::engine::hooks::HookEntry>) -> Self {
         self.hooks.extend(
             hooks
                 .into_iter()

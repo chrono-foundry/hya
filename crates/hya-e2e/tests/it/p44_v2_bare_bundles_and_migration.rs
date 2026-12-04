@@ -10,7 +10,7 @@ use hya_api::v2 as pb;
 use hya_e2e::{
     E2eEnvBuilder, default_backend_bin, migration_bin, text_step, tool_step, unique_temp_dir,
 };
-use hya_proto::{FinishReason, MessageId, OwnerRunId, PartId, Role, SessionId};
+use hya_native_v3_wire::domain::{FinishReason, MessageId, OwnerRunId, PartId, Role, SessionId};
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};

@@ -102,7 +102,10 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
         ],
     );
     let pkg = root.join("tui-panel.hyabundle");
-    std::fs::write(&pkg, hya_bundle_tooling::write_public_package(&src)?)?;
+    std::fs::write(
+        &pkg,
+        hya_backend::bundle_tooling::write_public_package(&src)?,
+    )?;
 
     assert_eq!(
         api.status(

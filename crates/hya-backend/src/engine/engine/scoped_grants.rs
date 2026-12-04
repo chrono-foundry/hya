@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::permissions::LiveParentRoots;
-use hya_proto::permission::{
+use hya_native_v3_wire::domain::permission::{
     PermissionGrant, PermissionGrantBinding, PermissionGrantRef, PermissionGrantScope,
     PermissionSource,
 };
-use hya_proto::{PermissionRequestId, ProjectId, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{PermissionRequestId, ProjectId, SessionId, ToolCallId};
 use hya_tool::ProjectScope;
 use hya_tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
@@ -165,7 +165,7 @@ impl ScopedGrants {
         &self,
         session: SessionId,
         records: impl IntoIterator<Item = PermissionGrant>,
-    ) -> Result<(), crate::CoreError> {
+    ) -> Result<(), crate::engine::CoreError> {
         let mut entries = Vec::new();
         for record in records {
             if record.scope != PermissionGrantScope::Session || record.budget == Some(0) {
@@ -175,13 +175,16 @@ impl ScopedGrants {
                 continue;
             };
             let selector = serde_json::from_value(binding.selector.clone()).map_err(|error| {
-                crate::CoreError::Invalid(format!(
+                crate::engine::CoreError::Invalid(format!(
                     "grant {} has an invalid selector: {error}",
                     record.id
                 ))
             })?;
             let uuid = record.id.parse::<PermissionRequestId>().map_err(|error| {
-                crate::CoreError::Invalid(format!("grant {} has an invalid ID: {error}", record.id))
+                crate::engine::CoreError::Invalid(format!(
+                    "grant {} has an invalid ID: {error}",
+                    record.id
+                ))
             })?;
             let roots = binding
                 .roots
@@ -191,7 +194,7 @@ impl ScopedGrants {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| {
-                    crate::CoreError::Invalid(format!(
+                    crate::engine::CoreError::Invalid(format!(
                         "grant {} has an invalid root: {error}",
                         record.id
                     ))
@@ -358,7 +361,7 @@ impl ScopedGrants {
         ids: &[GrantId],
         session: SessionId,
         root: SessionId,
-    ) -> Option<Vec<hya_proto::Event>> {
+    ) -> Option<Vec<hya_native_v3_wire::domain::Event>> {
         let state = self.state();
         let owners = [Some(session), (root != session).then_some(root)];
         let mut available = 0;
@@ -372,10 +375,11 @@ impl ScopedGrants {
                 if entry.grant.remaining_budget == Some(1)
                     || entry.grant.scope == ApprovalScope::Call
                 {
-                    events.push(hya_proto::Event::PermissionGrantRevoked {
+                    events.push(hya_native_v3_wire::domain::Event::PermissionGrantRevoked {
                         session: owner,
                         grant: entry.audit(Some(0)),
-                        reason: hya_proto::permission::PermissionRevocation::Exhausted,
+                        reason:
+                            hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted,
                     });
                 }
             }
@@ -390,7 +394,7 @@ impl ScopedGrants {
     pub(super) fn budget_checkpoint(
         &self,
         session: SessionId,
-    ) -> (SessionId, Vec<hya_proto::Event>) {
+    ) -> (SessionId, Vec<hya_native_v3_wire::domain::Event>) {
         let state = self.state();
         let root = state
             .pending_budget
@@ -412,11 +416,13 @@ impl ScopedGrants {
                             .grant
                             .remaining_budget
                             .filter(|_| entry.budget_dirty)?;
-                        Some(hya_proto::Event::PermissionGrantBudgetChanged {
-                            session: owner,
-                            id: entry.audit_id.clone(),
-                            budget,
-                        })
+                        Some(
+                            hya_native_v3_wire::domain::Event::PermissionGrantBudgetChanged {
+                                session: owner,
+                                id: entry.audit_id.clone(),
+                                budget,
+                            },
+                        )
                     })
             })
             .collect();

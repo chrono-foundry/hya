@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use crate::{AgentDef, SkillCatalogEntry};
 use async_trait::async_trait;
-use hya_proto::bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
-use hya_proto::{
+use hya_native_v3_wire::domain::bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
+use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema, UsagePurpose,
@@ -669,7 +669,7 @@ pub trait HostTurnRunner: Send + Sync {
     /// The cause the host drains with once it began stopping (a failed
     /// headless lead, a user interrupt, a shutdown); `None` while it runs.
     /// Services read it in [`super::NativeService::stop`].
-    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
+    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
         None
     }
 }

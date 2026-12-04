@@ -3,7 +3,7 @@ use std::{env, ffi::OsStr, path::Path};
 use sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT;
 use sigstore_verify::Verifier;
 
-use crate::{TrustError, TrustedRoot};
+use crate::bundle_trust::{TrustError, TrustedRoot};
 
 const ROOT_FILE: &str = "trusted_root.json";
 const ROOT_OVERRIDE: &str = "HYA_SIGSTORE_TRUSTED_ROOT";
@@ -41,7 +41,7 @@ fn load_root(
 }
 
 fn validate(root: &TrustedRoot) -> Result<(), sigstore_verify::Error> {
-    crate::crypto::ensure_provider();
+    crate::bundle_trust::crypto::ensure_provider();
     if root.media_type != "application/vnd.dev.sigstore.trustedroot+json;version=0.1"
         || root.certificate_authorities.is_empty()
         || root.ctlogs.is_empty()

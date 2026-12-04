@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::engine::{PushService, ServiceLease};
+use crate::tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
 use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
-use hya_engine::{PushService, ServiceLease};
+use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{driver, post_write, rewriter, service, uri_handler},
@@ -14,17 +16,15 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, bundle as b, host as h},
 };
-use hya_proto::SessionId;
 use hya_tool::host_runtime::{
     DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, ServiceHealth, UriContent,
     UriResolveCtx, UriSchemaHandler,
 };
-use hya_tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Peer, attach_json, decode_json};
-use crate::host_runtime::AppHostRuntime;
+use crate::app::host_runtime::AppHostRuntime;
 
 #[derive(Default)]
 pub(super) struct Leases(Mutex<LeaseState>);
@@ -53,7 +53,7 @@ impl Leases {
                 if o.interface_id != busy_leases::ID {
                     return next(call, packet).await;
                 }
-                if packet.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+                if packet.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
                     return Reply::from(Err(CallError::from(
                         hya_native_v3_wire::ffi::STATUS_RESOURCE_EXHAUSTED,
                     )));
@@ -194,19 +194,22 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) async fn stop(&self, cause: hya_proto::FinishCause) -> Result<(), HostError> {
+    pub(crate) async fn stop(
+        &self,
+        cause: hya_native_v3_wire::domain::FinishCause,
+    ) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
         if !*started {
             return Ok(());
         }
         let cause = match cause {
-            hya_proto::FinishCause::UserCancel => w::FinishCause::UserCancel,
-            hya_proto::FinishCause::Shutdown => w::FinishCause::Shutdown,
-            hya_proto::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
-            hya_proto::FinishCause::Interrupted => w::FinishCause::Interrupted,
-            hya_proto::FinishCause::ProviderError => w::FinishCause::ProviderError,
-            hya_proto::FinishCause::Archived => w::FinishCause::Archived,
-            hya_proto::FinishCause::Other => w::FinishCause::Other,
+            hya_native_v3_wire::domain::FinishCause::UserCancel => w::FinishCause::UserCancel,
+            hya_native_v3_wire::domain::FinishCause::Shutdown => w::FinishCause::Shutdown,
+            hya_native_v3_wire::domain::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
+            hya_native_v3_wire::domain::FinishCause::Interrupted => w::FinishCause::Interrupted,
+            hya_native_v3_wire::domain::FinishCause::ProviderError => w::FinishCause::ProviderError,
+            hya_native_v3_wire::domain::FinishCause::Archived => w::FinishCause::Archived,
+            hya_native_v3_wire::domain::FinishCause::Other => w::FinishCause::Other,
         };
         let reply = self
             .peer
@@ -356,7 +359,7 @@ fn uri_context(ctx: &UriResolveCtx<'_>, bundle: &str) -> b::UriContext {
         session: ctx.session.map(|id| id.to_string()),
         fence: ctx
             .actor_claim
-            .map(|claim| hya_tool_loader::wire_actor_claim(claim, bundle)),
+            .map(|claim| crate::tool_loader::wire_actor_claim(claim, bundle)),
         workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
     }
 }

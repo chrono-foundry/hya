@@ -109,7 +109,7 @@ impl AuthCredential {
         if oauth_type == "openai-codex" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                crate::oauth::legacy_codex_hint(provider),
+                crate::app::oauth::legacy_codex_hint(provider),
             ));
         }
         Ok(())
@@ -343,7 +343,7 @@ pub(crate) fn account_identity(oauth: &OAuthCredential) -> Option<String> {
     oauth
         .account_id
         .clone()
-        .or_else(|| crate::oauth::id_token_email(oauth.id_token.as_deref()?))
+        .or_else(|| crate::app::oauth::id_token_email(oauth.id_token.as_deref()?))
 }
 
 /// Whether a login without a named account signed in to the saved account
@@ -467,7 +467,7 @@ impl JsonFileCredentialStore {
             }
             builder.create(parent)?;
         }
-        crate::agent_model_config::lock_for(&self.path).map_err(io::Error::other)
+        crate::app::agent_model_config::lock_for(&self.path).map_err(io::Error::other)
     }
 
     fn logout_lock_path(&self, provider: &str, id: u32) -> PathBuf {
@@ -603,7 +603,7 @@ fn read_auth_json<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
 
 fn write_auth_json(path: &Path, entries: &impl Serialize) -> io::Result<()> {
     let body = serde_json::to_string_pretty(entries).map_err(io::Error::other)?;
-    crate::agent_model_config::atomic_replace(path, &body, None).map_err(io::Error::other)
+    crate::app::agent_model_config::atomic_replace(path, &body, None).map_err(io::Error::other)
 }
 
 pub(crate) struct CachedCredential {
@@ -615,7 +615,7 @@ pub(crate) struct CachedCredential {
 impl CachedCredential {
     fn new(id: u32, credential: AuthCredential) -> Self {
         let expiry = credential.oauth().map(|oauth| {
-            crate::oauth::parse_expires_at(&oauth.expires_at).map_err(|error| match error {
+            crate::app::oauth::parse_expires_at(&oauth.expires_at).map_err(|error| match error {
                 hya_provider::OAuthError::Protocol(detail) => detail,
                 other => other.to_string(),
             })
@@ -683,7 +683,7 @@ struct AuthSnapshot {
 
 pub(crate) struct CachedAuth {
     store: JsonFileCredentialStore,
-    changes: crate::file_changes::FileChanges,
+    changes: crate::app::file_changes::FileChanges,
     snapshot: arc_swap::ArcSwapOption<AuthSnapshot>,
     reload: Mutex<()>,
     #[cfg(test)]
@@ -707,7 +707,7 @@ pub(crate) fn cached_auth(dir: &Path) -> Arc<CachedAuth> {
     }
     let cache = Arc::new(CachedAuth {
         store: JsonFileCredentialStore::new(auth_file_in(dir)),
-        changes: crate::file_changes::FileChanges::new(),
+        changes: crate::app::file_changes::FileChanges::new(),
         snapshot: arc_swap::ArcSwapOption::empty(),
         reload: Mutex::new(()),
         #[cfg(test)]
@@ -818,9 +818,12 @@ impl CachedAuth {
         self.changes.set_paths([
             (
                 self.store.path.clone(),
-                crate::file_changes::WatchPath::File,
+                crate::app::file_changes::WatchPath::File,
             ),
-            (registrations_path, crate::file_changes::WatchPath::File),
+            (
+                registrations_path,
+                crate::app::file_changes::WatchPath::File,
+            ),
         ]);
         // The generation and fingerprint precede the read so a replacement
         // racing this load cannot be marked as already observed.
@@ -1122,7 +1125,7 @@ impl AccountLogout<'_> {
                     email: oauth
                         .id_token
                         .as_deref()
-                        .and_then(crate::oauth::id_token_email),
+                        .and_then(crate::app::oauth::id_token_email),
                 })
             });
         if let Some(account) = retained {
@@ -1148,7 +1151,7 @@ impl AccountLogout<'_> {
 
 /// Resolve the Hya data directory that contains the credential store.
 pub fn auth_dir() -> Option<PathBuf> {
-    hya_paths::data_dir()
+    hya_version::paths::data_dir()
 }
 
 /// Resolve the default credential file under the Hya data directory.

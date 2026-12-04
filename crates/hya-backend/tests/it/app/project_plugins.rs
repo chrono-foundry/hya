@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
-use hya_engine::hooks::NativeMessageUserBeforeInput;
-use hya_engine::{
+use hya_backend::app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
+use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
+use hya_backend::engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
     SessionEngine, TurnBinding,
 };
+use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::PluginKindWire;
-use hya_proto::{ProjectId, SessionId};
 use hya_provider::ProviderRouter;
 use hya_store::SessionStore;
 use hya_tool::{Action, Decision, PermissionPlane, PermissionRules, Resource};
@@ -138,21 +138,25 @@ struct Harness {
 
 impl Harness {
     async fn new(state: &Path, roots: &[&Path]) -> Self {
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            hya_app::builtin_agent_catalog().unwrap(),
+            hya_backend::app::builtin_agent_catalog().unwrap(),
         ));
         let config = state.join("config.toml");
         for root in roots {
-            hya_app::config::set_project_trust(&config, root, hya_app::config::ProjectTrust::All)
-                .unwrap();
+            hya_backend::app::config::set_project_trust(
+                &config,
+                root,
+                hya_backend::app::config::ProjectTrust::All,
+            )
+            .unwrap();
         }
         let installed = Arc::new(
-            hya_app::InstalledBundleRefresh::new(state.join("registry.db"))
+            hya_backend::app::InstalledBundleRefresh::new(state.join("registry.db"))
                 .with_config_file(config),
         );
-        let refresh = Arc::new(hya_app::ProjectScopeRefresh::new(installed));
+        let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
         let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
         let engine = Arc::new(
             SessionEngine::new(
@@ -188,7 +192,7 @@ fn project(roots: &[&Path]) -> CatalogScope {
 }
 
 async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> String {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
         .message_user_before(NativeMessageUserBeforeInput {
             session,
             text: text.to_string(),
@@ -197,15 +201,15 @@ async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> Str
 }
 
 async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decision> {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
         .permission_ask(Some(session), Action::Bash, &Resource::Command("ls".into()))
         .await
 }
 
 #[tokio::test]
 async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
-    let _lock = crate::support::env_lock().await;
-    let mut env = crate::support::EnvVarGuard::new();
+    let _lock = crate::app::support::env_lock().await;
+    let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("iso-state");
     let first = temp_path("iso-first");
     let second = temp_path("iso-second");
@@ -257,8 +261,12 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     let other_root = temp_path("cfg-other");
     let config = state.join("config.toml");
     env.set("HYA_CONFIG", &config);
-    hya_app::config::set_project_trust(&config, &cfg_root, hya_app::config::ProjectTrust::All)
-        .unwrap();
+    hya_backend::app::config::set_project_trust(
+        &config,
+        &cfg_root,
+        hya_backend::app::config::ProjectTrust::All,
+    )
+    .unwrap();
     write_plugin(&cfg_root, "alpha", "alpha", "project");
     write_plugin(&cfg_root, "configured", "configured", "project");
     let alpha_py = cfg_root.join(".hya/plugins/alpha/plugin.py");
@@ -268,7 +276,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     );
     std::fs::write(alpha_py, patched).unwrap();
 
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
     let mut built = build_session_engine(
@@ -292,7 +300,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
         }],
         (
             InvocationPolicy::default(),
-            hya_app::config::EngineSettings::default(),
+            hya_backend::app::config::EngineSettings::default(),
         ),
     )
     .await
@@ -315,7 +323,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: cfg_root.display().to_string(),
             project: Some(with_p.id),
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -326,7 +334,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: other_root.display().to_string(),
             project: Some(without_p.id),
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -400,7 +408,7 @@ async fn event_pids(root: &Path, marker: &str) -> Vec<u32> {
 
 #[tokio::test]
 async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("life-state");
     let root = temp_path("life-follow");
     let root_evict = temp_path("life-evict");
@@ -422,11 +430,11 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .engine
         .create(CreateSession {
             parent: None,
-            agent: hya_proto::AgentName::new(hya_engine::BARE_AGENT_ID),
-            model: hya_proto::ModelRef::new("fake"),
+            agent: hya_native_v3_wire::domain::AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: root.display().to_string(),
             project: Some(project_id),
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -496,7 +504,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
 
 #[tokio::test]
 async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retries() {
-    let _env = crate::support::env_read_lock().await;
+    let _env = crate::app::support::env_read_lock().await;
     let state = temp_path("failed-state");
     let root = temp_path("failed-plugin");
     write_plugin(&root, "alpha", "alpha", "original");
@@ -535,8 +543,8 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement() {
-    let _lock = crate::support::env_lock().await;
-    let mut env = crate::support::EnvVarGuard::new();
+    let _lock = crate::app::support::env_lock().await;
+    let mut env = crate::app::support::EnvVarGuard::new();
     let state = temp_path("config-override-state");
     let workdir = temp_path("config-override-root");
     let config = state.join("config.toml");

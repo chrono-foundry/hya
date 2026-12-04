@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{
     QuestionAnswer, QuestionInfo as ToolQuestionInfo, QuestionKind, QuestionPrompt, QuestionReply,
     QuestionRequest,
@@ -9,7 +9,7 @@ use hya_tool::{
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast, mpsc};
 
-use crate::state::ServerHandlers;
+use crate::server::state::ServerHandlers;
 
 use super::PendingEvent;
 

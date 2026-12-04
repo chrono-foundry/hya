@@ -10,13 +10,13 @@ use axum::routing::{delete, get, post, put};
 
 use super::Json;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
 use hya_provider::ProviderCatalogSnapshot;
 use serde_json::{Value, json};
 
 use super::{V2Error, catalog_scope};
-use crate::support::catalog_place::CatalogPlace;
+use crate::server::support::catalog_place::CatalogPlace;
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
@@ -127,9 +127,9 @@ async fn refresh_scope(
     }
     Ok(pb::RefreshBundlesResponse {
         scope: match place.scope() {
-            hya_engine::CatalogScope::Global => "global",
-            hya_engine::CatalogScope::Directory(_) => "directory",
-            hya_engine::CatalogScope::Project { .. } => "project",
+            crate::engine::CatalogScope::Global => "global",
+            crate::engine::CatalogScope::Directory(_) => "directory",
+            crate::engine::CatalogScope::Project { .. } => "project",
         }
         .to_string(),
         generation: binding.generation().get(),
@@ -138,14 +138,14 @@ async fn refresh_scope(
             .errors
             .iter()
             .flat_map(|error| match error {
-                hya_engine::CoreError::BundleRefresh(errors) => errors
+                crate::engine::CoreError::BundleRefresh(errors) => errors
                     .iter()
                     .map(|(id, message)| pb::BundleRefreshError {
                         bundle_id: id.clone(),
                         message: message.clone(),
                     })
                     .collect(),
-                hya_engine::CoreError::BundleRuntime { bundle_id, source } => {
+                crate::engine::CoreError::BundleRuntime { bundle_id, source } => {
                     vec![pb::BundleRefreshError {
                         bundle_id: bundle_id.clone(),
                         message: source.to_string(),
@@ -166,14 +166,16 @@ async fn refresh_scope(
 }
 
 /// Map a bundle control failure onto the stable v1 error model.
-fn bundle_error(error: crate::BundleControlError) -> V2Error {
+fn bundle_error(error: crate::server::BundleControlError) -> V2Error {
     match error.code.as_str() {
-        crate::BUNDLE_INVALID_REQUEST => V2Error::invalid_argument(error.message),
-        crate::BUNDLE_NOT_FOUND => V2Error::new(hya_api::error::Code::NotFound, error.message),
-        crate::BUNDLE_IMMUTABLE | crate::BUNDLE_CONFLICT => {
+        crate::server::BUNDLE_INVALID_REQUEST => V2Error::invalid_argument(error.message),
+        crate::server::BUNDLE_NOT_FOUND => {
+            V2Error::new(hya_api::error::Code::NotFound, error.message)
+        }
+        crate::server::BUNDLE_IMMUTABLE | crate::server::BUNDLE_CONFLICT => {
             V2Error::new(hya_api::error::Code::FailedPrecondition, error.message)
         }
-        crate::BUNDLE_CONTROL_UNAVAILABLE => V2Error::unavailable(error.message),
+        crate::server::BUNDLE_CONTROL_UNAVAILABLE => V2Error::unavailable(error.message),
         _ => V2Error::internal(error.message),
     }
 }
@@ -388,7 +390,7 @@ pub(crate) async fn agent_rows(
     st: &ServerState,
     place: &CatalogPlace,
 ) -> Result<Vec<pb::AgentSummary>, V2Error> {
-    let rows = crate::support::bound_agent_metadata::list(st, place)
+    let rows = crate::server::support::bound_agent_metadata::list(st, place)
         .await
         .map_err(|error| V2Error::new(hya_api::error::Code::Internal, error.text().to_owned()))?;
     Ok(rows
@@ -612,7 +614,9 @@ pub(crate) async fn provider_rows(
                 _,
             )
             | (_, None) => auth_status(state.auth),
-            (_, Some(crate::ProviderKeySource::None)) => pb::AuthStatus::Unauthenticated as i32,
+            (_, Some(crate::server::ProviderKeySource::None)) => {
+                pb::AuthStatus::Unauthenticated as i32
+            }
             (_, Some(_)) => pb::AuthStatus::Credentialed as i32,
         };
         rows.insert(
@@ -637,7 +641,7 @@ pub(crate) async fn provider_rows(
                     .map(|settings| settings.base_url.clone())
                     .unwrap_or_default(),
                 key_source: settings
-                    .map_or(crate::ProviderKeySource::None, |settings| {
+                    .map_or(crate::server::ProviderKeySource::None, |settings| {
                         settings.key_source
                     })
                     .as_str()
@@ -651,7 +655,7 @@ pub(crate) async fn provider_rows(
             .or_insert_with(|| pb::ProviderSummary {
                 id: id.clone(),
                 name: id.clone(),
-                auth: if settings.key_source == crate::ProviderKeySource::None {
+                auth: if settings.key_source == crate::server::ProviderKeySource::None {
                     pb::AuthStatus::Unauthenticated as i32
                 } else {
                     pb::AuthStatus::Credentialed as i32
@@ -724,10 +728,11 @@ async fn list_commands(
     let listing = match super::scope_session(&st, &request.session).await? {
         Some(session) => {
             let place = CatalogPlace::for_session(&st, session).await?;
-            let skills = crate::support::skill_catalog::session_listing(&st, session, &place)
-                .await
-                .skills;
-            crate::support::command_catalog::listing_with_skills_and_templates(
+            let skills =
+                crate::server::support::skill_catalog::session_listing(&st, session, &place)
+                    .await
+                    .skills;
+            crate::server::support::command_catalog::listing_with_skills_and_templates(
                 &place,
                 skills,
                 &st.bundle_commands,
@@ -738,7 +743,7 @@ async fn list_commands(
                 .await?
                 .with_trust(&st)
                 .await?;
-            crate::support::command_catalog::listing(&st, &place)
+            crate::server::support::command_catalog::listing(&st, &place)
         }
     };
     let diagnostics = listing
@@ -760,11 +765,11 @@ async fn list_commands(
 
 /// Command rows shared with the bootstrap snapshot.
 pub(crate) fn command_rows(st: &ServerState, place: &CatalogPlace) -> Vec<pb::CommandSummary> {
-    command_summaries(crate::support::command_catalog::list(st, place))
+    command_summaries(crate::server::support::command_catalog::list(st, place))
 }
 
 fn command_summaries(
-    rows: Vec<crate::support::command_catalog::CommandInfo>,
+    rows: Vec<crate::server::support::command_catalog::CommandInfo>,
 ) -> Vec<pb::CommandSummary> {
     rows.into_iter()
         .map(|row| pb::CommandSummary {
@@ -792,14 +797,14 @@ async fn list_skills(
     let listing = match super::scope_session(&st, &request.session).await? {
         Some(session) => {
             let place = CatalogPlace::for_session(&st, session).await?;
-            crate::support::skill_catalog::session_listing(&st, session, &place).await
+            crate::server::support::skill_catalog::session_listing(&st, session, &place).await
         }
         None => {
             let place = catalog_scope(&st, &request.directory)
                 .await?
                 .with_trust(&st)
                 .await?;
-            crate::support::skill_catalog::listing(&st, &place)
+            crate::server::support::skill_catalog::listing(&st, &place)
         }
     };
     let diagnostics = listing
@@ -822,10 +827,12 @@ async fn list_skills(
 /// Skill rows shared with the bootstrap snapshot; the global view lists
 /// user skills and builtins only.
 pub(crate) fn skill_rows(st: &ServerState, place: &CatalogPlace) -> Vec<pb::SkillSummary> {
-    skill_summaries(crate::support::skill_catalog::list(st, place))
+    skill_summaries(crate::server::support::skill_catalog::list(st, place))
 }
 
-fn skill_summaries(rows: Vec<crate::support::skill_catalog::SkillInfo>) -> Vec<pb::SkillSummary> {
+fn skill_summaries(
+    rows: Vec<crate::server::support::skill_catalog::SkillInfo>,
+) -> Vec<pb::SkillSummary> {
     rows.into_iter()
         .map(|row| pb::SkillSummary {
             name: row.name,
@@ -861,11 +868,11 @@ async fn list_permission_modes(
         Some(session) => st.engine.session_permission_modes(session).await?,
         None => {
             let place = catalog_scope(&st, &request.directory).await?;
-            if matches!(place.scope(), hya_engine::CatalogScope::Global) {
+            if matches!(place.scope(), crate::engine::CatalogScope::Global) {
                 // Q7: the global view is the base catalog only.
                 st.engine.permission_modes().await
             } else {
-                let mut modes = hya_engine::permission_mode::builtin_permission_modes();
+                let mut modes = crate::engine::permission_mode::builtin_permission_modes();
                 modes.extend(place.bind(&st).await?.published_permission_modes());
                 modes
             }
@@ -877,7 +884,7 @@ async fn list_permission_modes(
             st.permissions_control.is_none()
                 || !matches!(
                     mode.id.as_str(),
-                    hya_engine::permission_mode::MANUAL | hya_engine::permission_mode::YOLO
+                    crate::engine::permission_mode::MANUAL | crate::engine::permission_mode::YOLO
                 )
         })
         .map(|mode| pb::PermissionModeSummary {
@@ -969,14 +976,16 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
             .list_saved(None)
             .await?
             .into_iter()
-            .filter(|row| st.permissions_control.is_none() || crate::pending::is_group_rule(row))
+            .filter(|row| {
+                st.permissions_control.is_none() || crate::server::pending::is_group_rule(row)
+            })
             .map(saved_rule),
     );
     rules.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(rules)
 }
 
-fn toml_rule(row: crate::StoredRuleView) -> pb::SavedRule {
+fn toml_rule(row: crate::server::StoredRuleView) -> pb::SavedRule {
     let (tool, pattern) = row
         .rule
         .trim()

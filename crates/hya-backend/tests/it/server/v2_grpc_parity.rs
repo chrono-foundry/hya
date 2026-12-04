@@ -14,25 +14,25 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
-use hya_engine::TurnBinding;
-use hya_proto::{FinishReason, ModelRef};
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{
+use hya_backend::engine::TurnBinding;
+use hya_backend::server::{
     AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelIdentity,
     AgentModelState, AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange,
     ProviderControl, ProviderControlError, ProviderControlFuture, ProviderModelOverride,
     ProviderProtocol, ProviderSettings, ProviderUpsert, V2Grpc, build, router,
 };
+use hya_native_v3_wire::domain::{FinishReason, ModelRef};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::harness::{
+use crate::server::harness::{
     GatedProvider, assert_bad, assert_err, create_session_id, enc, get_json, grpc_channel,
     grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, post, put, serve_server,
     state_with_provider, wait_not_busy,
 };
-use crate::support;
+use crate::server::support;
 
 async fn parity_state() -> AppState {
     let steps = vec![vec![
@@ -688,7 +688,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
 
     // This fixture has no parked calls. The grouped-wire fixture checks
     // successive pages against a live group on both transports.
-    let missing = hya_proto::PermissionRequestId::new().to_string();
+    let missing = hya_native_v3_wire::domain::PermissionRequestId::new().to_string();
     assert_err(
         get_json(
             &app,
@@ -715,7 +715,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     covered.insert("Interactions.ListInteractionMembers");
 
     let catalog: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../../packages/hya-tui/src/operations.json"
+        "../../../../../packages/hya-tui/src/operations.json"
     ))
     .unwrap();
     let expected: std::collections::BTreeSet<_> = catalog

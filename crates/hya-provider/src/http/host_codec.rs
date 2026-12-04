@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hya_proto::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use reqwest::header::{HeaderMap, HeaderName};
 
 use super::{ProviderError, ReasoningEffort, RouteCredential, header_value};

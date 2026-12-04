@@ -19,15 +19,15 @@ use axum::routing::{MethodRouter, get};
 
 use super::Json;
 use super::convert::to_pb_value;
-use hya_api::error::Code;
-use hya_api::v2 as pb;
-use hya_engine::{
+use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, MAX_BUNDLE_API_BODY_BYTES,
 };
-use hya_proto::SessionId;
+use hya_api::error::Code;
+use hya_api::v2 as pb;
+use hya_native_v3_wire::domain::SessionId;
 use serde_json::Value;
 
-use crate::ServerState;
+use crate::server::ServerState;
 
 use super::V2Error;
 use super::session::parse_session;
@@ -130,7 +130,7 @@ async fn list_bundle_apis(
         Some(session) => st.engine.session_bundle_apis(session).await?,
         None => {
             let place = super::catalog_scope(&st, &request.directory).await?;
-            if matches!(place.scope(), hya_engine::CatalogScope::Global) {
+            if matches!(place.scope(), crate::engine::CatalogScope::Global) {
                 st.engine.bundle_apis().await
             } else {
                 place.bind(&st).await?.published_bundle_apis()

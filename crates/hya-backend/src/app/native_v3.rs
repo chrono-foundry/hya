@@ -3,22 +3,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_bundle::Bundle;
-use hya_engine::{
+use crate::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     CoreError, SourceApi,
 };
+use crate::tool_loader::{Attachment, CallOptions, LoadedV3, Slab, V3Client, V3LoadError};
+use hya_bundle::Bundle;
+use hya_native_v3_wire::domain::Event;
 use hya_native_v3_wire::{
     dispatch::bundle::bundle_api,
     ffi::{MEDIA_JSON, STATUS_RESOURCE_EXHAUSTED},
     rpc::Packet,
     wire::{self as w, bundle as b},
 };
-use hya_proto::Event;
-use hya_tool_loader::{Attachment, CallOptions, LoadedV3, Slab, V3Client, V3LoadError};
 use serde_json::Value;
 
-use crate::host_runtime::AppHostRuntime;
+use crate::app::host_runtime::AppHostRuntime;
 
 mod exports;
 pub(crate) mod governor;
@@ -32,9 +32,9 @@ pub(crate) fn load_read_only(
     bundle: &Bundle,
     host: Arc<dyn hya_tool::host_runtime::HostRuntime>,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = hya_tool_loader::load_bundle_v3_with_host(
+    let loaded = crate::tool_loader::load_bundle_v3_with_host(
         bundle,
-        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
+        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
     )?;
     loaded.manage_services_externally();
     Ok(loaded)
@@ -45,7 +45,7 @@ pub(crate) fn load_scoped(
     host: Option<&Arc<AppHostRuntime>>,
 ) -> Result<Arc<LoadedV3>, V3LoadError> {
     let Some(host) = host else {
-        let loaded = hya_tool_loader::load_bundle_v3(bundle)?;
+        let loaded = crate::tool_loader::load_bundle_v3(bundle)?;
         loaded.manage_services_externally();
         return Ok(Arc::new(loaded));
     };
@@ -54,9 +54,9 @@ pub(crate) fn load_scoped(
         return Ok(generation);
     }
     let events = Arc::clone(host);
-    let loaded = hya_tool_loader::load_bundle_v3_with_host(
+    let loaded = crate::tool_loader::load_bundle_v3_with_host(
         bundle,
-        hya_tool_loader::runtime_host_rpc_with_events(
+        crate::tool_loader::runtime_host_rpc_with_events(
             &bundle.identity().id,
             host.clone(),
             Some(host.clone()),
@@ -85,7 +85,7 @@ pub(crate) fn load_with_governor(
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
-    let rpc = hya_tool_loader::runtime_host_rpc_with_events(
+    let rpc = crate::tool_loader::runtime_host_rpc_with_events(
         &bundle.identity().id,
         host.clone(),
         Some(host.clone()),
@@ -98,7 +98,7 @@ pub(crate) fn load_with_governor(
         Some(governor) => governor.offer(&bundle.identity().id, rpc),
         None => rpc,
     };
-    let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
+    let loaded = crate::tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
     loaded.manage_services_externally();
     let (registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
     Ok((loaded, registrations, services))
@@ -120,8 +120,8 @@ fn require(
     )))
 }
 
+use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::rpc::{CallError, Encoded, Method, WireMessage};
-use hya_proto::SessionId;
 use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
@@ -166,7 +166,7 @@ impl Peer {
 
     fn optional_reply<O: WireMessage>(
         &self,
-        reply: hya_tool_loader::Reply,
+        reply: crate::tool_loader::Reply,
     ) -> Result<Option<Packet<O, Attachment>>, HostError> {
         if reply.code == hya_native_v3_wire::ffi::STATUS_UNIMPLEMENTED {
             return Ok(None);
@@ -180,7 +180,7 @@ impl Peer {
         request: Packet<I, Attachment>,
         session: Option<SessionId>,
         context_token: u64,
-    ) -> Result<hya_tool_loader::Call, HostError> {
+    ) -> Result<crate::tool_loader::Call, HostError> {
         let options = CallOptions {
             interface_id: method.id.interface,
             method_id: method.id.method,
@@ -190,7 +190,7 @@ impl Peer {
             context_token,
         };
         let encoded = request.encode(self.encoding).map_err(rpc_error)?;
-        if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+        if encoded.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         match session {
@@ -204,7 +204,7 @@ impl Peer {
 
     async fn finish<O: WireMessage>(
         &self,
-        running: hya_tool_loader::Call,
+        running: crate::tool_loader::Call,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
         let reply = self.wait(running, cancel).await;
@@ -213,9 +213,9 @@ impl Peer {
 
     async fn wait(
         &self,
-        running: hya_tool_loader::Call,
+        running: crate::tool_loader::Call,
         cancel: Option<&CancellationToken>,
-    ) -> hya_tool_loader::Reply {
+    ) -> crate::tool_loader::Reply {
         let mut guard = CancelCall {
             client: &self.client,
             id: Some(running.id()),
@@ -230,11 +230,11 @@ impl Peer {
 
     fn decode_reply<O: WireMessage>(
         &self,
-        reply: hya_tool_loader::Reply,
+        reply: crate::tool_loader::Reply,
     ) -> Result<Packet<O, Attachment>, HostError> {
         let reply: Result<Encoded<Attachment>, CallError> = reply.into();
         let reply = reply.map_err(rpc_error)?;
-        if reply.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+        if reply.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         reply.decode(self.encoding).map_err(rpc_error)
@@ -259,7 +259,7 @@ impl Drop for CancelCall<'_> {
     reason = "the process cannot issue u64::MAX scope tokens"
 )]
 fn scope_token() -> u64 {
-    hya_tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
+    crate::tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
 }
 
 fn rpc_error(error: CallError) -> HostError {
@@ -459,7 +459,7 @@ impl BundleApiProvider for Provider {
                 events.push(Event::Extension {
                     session: event
                         .session
-                        .parse::<hya_proto::SessionId>()
+                        .parse::<hya_native_v3_wire::domain::SessionId>()
                         .map_err(|err| err.to_string())?,
                     bundle: self.bundle.clone(),
                     kind: event.kind.clone(),

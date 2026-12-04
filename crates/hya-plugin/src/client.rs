@@ -20,6 +20,9 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::child_io::codec::{FrameError, MAX_LINE_BYTES, read_line_with_limit, response_id};
+use crate::child_io::rpc::{PendingReplies, RequestAdmission, scope_reverse_rpc};
+use crate::child_io::writer::{self, WriterLane};
 use crate::error::PluginError;
 use crate::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, HostCapabilityParams, HostInfo,
@@ -30,10 +33,7 @@ use crate::messages::{
 use crate::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
-use hya_child_io::codec::{FrameError, MAX_LINE_BYTES, read_line_with_limit, response_id};
-use hya_child_io::rpc::{PendingReplies, RequestAdmission, scope_reverse_rpc};
-use hya_child_io::writer::{self, WriterLane};
-use hya_proto::{SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{SessionId, ToolCallId};
 
 /// Default timeout for ordinary host→plugin requests (30s).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -281,7 +281,7 @@ impl Drop for ChildGuard {
                 let client = self.client.clone();
                 match tokio::runtime::Handle::try_current() {
                     Ok(_) => {
-                        hya_child_io::io_tasks::spawn_in(self.io_tasks.clone(), async move {
+                        crate::child_io::io_tasks::spawn_in(self.io_tasks.clone(), async move {
                             let _ = child.wait().await;
                             client.shutdown().await;
                             let _ = await_stderr_task(stderr_task).await;
@@ -299,10 +299,13 @@ impl Drop for ChildGuard {
                     let client = self.client.clone();
                     match tokio::runtime::Handle::try_current() {
                         Ok(_) => {
-                            hya_child_io::io_tasks::spawn_in(self.io_tasks.clone(), async move {
-                                client.shutdown().await;
-                                let _ = await_stderr_task(Some(task)).await;
-                            });
+                            crate::child_io::io_tasks::spawn_in(
+                                self.io_tasks.clone(),
+                                async move {
+                                    client.shutdown().await;
+                                    let _ = await_stderr_task(Some(task)).await;
+                                },
+                            );
                         }
                         Err(_) => task.abort(),
                     }
@@ -498,7 +501,7 @@ impl PluginClient {
             None => (None, None),
         };
         let guard = ChildGuard {
-            io_tasks: hya_child_io::io_tasks::current(),
+            io_tasks: crate::child_io::io_tasks::current(),
             child: StdMutex::new(Some(child)),
             client: client.clone(),
             stderr_tail,
@@ -840,7 +843,7 @@ fn spawn_reader<R>(
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    hya_child_io::io_tasks::spawn(async move {
+    crate::child_io::io_tasks::spawn(async move {
         let mut requests = JoinSet::new();
         let mut reader = BufReader::new(reader);
         let mut buf = Vec::new();
@@ -1033,7 +1036,7 @@ fn spawn_stderr_reader<R>(mut reader: R, tail: StderrTail) -> StderrTask
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    tokio_util::task::AbortOnDropHandle::new(hya_child_io::io_tasks::spawn(async move {
+    tokio_util::task::AbortOnDropHandle::new(crate::child_io::io_tasks::spawn(async move {
         let mut buf = [0_u8; 8192];
         loop {
             let read = reader.read(&mut buf).await?;
@@ -1090,9 +1093,9 @@ mod tests {
     async fn oversized_tail_id_fails_only_its_pipelined_plugin_call() {
         use std::time::{Duration, Instant};
 
+        use crate::child_io::codec::{MAX_LINE_BYTES, write_frame};
         use crate::messages::FULL_HISTORY_FRAME_BYTES;
         use crate::protocol::JsonRpcRequest;
-        use hya_child_io::codec::{MAX_LINE_BYTES, write_frame};
 
         for large_peer in [false, true] {
             let (client_io, server_io) = duplex(8192);
@@ -1299,7 +1302,7 @@ mod tests {
     async fn canceled_stderr_join_stops_its_reader() {
         let tasks = tokio_util::task::TaskTracker::new();
         let (dropped, mut observed) = tokio::sync::oneshot::channel();
-        let reader = hya_child_io::io_tasks::scope(Some(tasks.clone()), async {
+        let reader = crate::child_io::io_tasks::scope(Some(tasks.clone()), async {
             let task = super::spawn_stderr_reader(
                 PendingReader(Some(dropped)),
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1327,7 +1330,7 @@ mod tests {
     #[tokio::test]
     async fn completion_tracker_joins_dropped_unpublished_connection() {
         let tasks = tokio_util::task::TaskTracker::new();
-        let (client, guard) = hya_child_io::io_tasks::scope(Some(tasks.clone()), async {
+        let (client, guard) = crate::child_io::io_tasks::scope(Some(tasks.clone()), async {
             PluginClient::spawn(&["sh".into(), "-c".into(), "exec sleep 60".into()], None).unwrap()
         })
         .await;
@@ -1352,8 +1355,8 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             dropped: std::sync::Mutex::new(Some(dropped)),
         });
-        let session = hya_proto::SessionId::new();
-        let call = hya_proto::ToolCallId::new();
+        let session = hya_native_v3_wire::domain::SessionId::new();
+        let call = hya_native_v3_wire::domain::ToolCallId::new();
         let _lease = client
             .register_capability(Some(session), call, capability.clone())
             .unwrap();
@@ -1405,8 +1408,8 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_client_admits_controls_and_validated_reverse_rpc() {
+        use crate::child_io::rpc::REQUEST_CAPACITY;
         use crate::messages::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
-        use hya_child_io::rpc::REQUEST_CAPACITY;
         use serde_json::Value;
         use std::sync::Arc;
         use std::time::Duration;
@@ -1437,8 +1440,8 @@ mod tests {
             let client = PluginClient::new(client_reader, client_writer);
             let mut lines = BufReader::new(server_reader).lines();
 
-            let session = hya_proto::SessionId::new();
-            let call = hya_proto::ToolCallId::new();
+            let session = hya_native_v3_wire::domain::SessionId::new();
+            let call = hya_native_v3_wire::domain::ToolCallId::new();
             let outer = tokio::spawn({
                 let client = client.clone();
                 async move {
@@ -1690,8 +1693,8 @@ for line in sys.stdin:
         });
         let slow = client.call_tool_with_capability_timeout(
             "slow",
-            hya_proto::SessionId::new(),
-            hya_proto::ToolCallId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::ToolCallId::new(),
             json!({}),
             capability.clone(),
             Duration::from_millis(500),
@@ -1722,7 +1725,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn tool_waves_receive_priority_replies_with_a_full_request_lane() {
-        use hya_child_io::rpc::REQUEST_CAPACITY;
+        use crate::child_io::rpc::REQUEST_CAPACITY;
         use serde_json::Value;
         use std::{sync::Arc, time::Duration};
 
@@ -1757,8 +1760,8 @@ for line in sys.stdin:
                                 client
                                     .call_tool_with_capability(
                                         "outer",
-                                        hya_proto::SessionId::new(),
-                                        hya_proto::ToolCallId::new(),
+                                        hya_native_v3_wire::domain::SessionId::new(),
+                                        hya_native_v3_wire::domain::ToolCallId::new(),
                                         json!({}),
                                         handler,
                                     )

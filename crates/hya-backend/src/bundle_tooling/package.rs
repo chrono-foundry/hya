@@ -1,7 +1,7 @@
 //! Writing public `.hyabundle` packages and staging untrusted ones for
 //! inspection. Reading a package is runtime code in `hya-bundle`
 //! ([`hya_bundle::read_public_package`]); this writer encodes exactly the
-//! closure that reader accepts ([`crate::package_closure`]).
+//! closure that reader accepts ([`crate::bundle_tooling::package_closure`]).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -9,12 +9,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hya_bundle::prepare::package_closure_with_prepared;
 use hya_bundle::{
     Bundle, BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES,
     PreparedCatalog, SourceFile, read_public_package,
 };
-use hya_bundle_prepare::package_closure_with_prepared;
-use hya_proto::bundle::PreparedNativeArtifact;
+use hya_native_v3_wire::domain::bundle::PreparedNativeArtifact;
 use hya_version::{RUSTC, TARGET};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 use sha2::{Digest, Sha256};
@@ -157,7 +157,7 @@ impl StagedPackage {
         // Always re-prepare untrusted archives from their raw source closure so a
         // forged `.hya-prepared.json` diverging from `bundle.yaml`/`bundle.hya.md`
         // cannot pass `hya bundle install` or `hya bundle verify`.
-        let reprepared = hya_bundle_prepare::prepare_package(BundleSource::new(
+        let reprepared = hya_bundle::prepare::prepare_package(BundleSource::new(
             "public-package",
             files.clone(),
         ))?;
@@ -284,7 +284,7 @@ impl Drop for StagedPackage {
 
 /// Write a validated source tree as a deterministic public `.hyabundle` archive.
 ///
-/// Emits [`PREPARED_ARCHIVE_ENTRY`] alongside [`crate::package_closure`], sorted
+/// Emits [`PREPARED_ARCHIVE_ENTRY`] alongside [`crate::bundle_tooling::package_closure`], sorted
 /// by normalized path, using the fixed COPY codec with no archive metadata so
 /// repeated writes of identical source bytes are equal and runtime loading
 /// decodes the pre-prepared catalog directly without source parsing.
@@ -314,7 +314,7 @@ pub(crate) fn write_public_package_for_target(
             .map_err(|error| io_error(Path::new(library), error))?;
         prepared.with_native_artifact(PreparedNativeArtifact {
             target: target.to_owned(),
-            abi_version: hya_tool_loader::ABI_VERSION_V3,
+            abi_version: crate::tool_loader::ABI_VERSION_V3,
             abi_digest: String::new(),
             rustc: rustc.to_owned(),
             library_sha256: hex::encode(Sha256::digest(bytes)),
@@ -352,7 +352,7 @@ pub(crate) fn validate_packaged_native(
         .native_artifact
         .as_ref()
         .ok_or_else(|| invalid("native library is missing artifact metadata"))?;
-    let v3 = hya_tool_loader::ABI_VERSION_V3;
+    let v3 = crate::tool_loader::ABI_VERSION_V3;
     if artifact.abi_version != v3 || !artifact.abi_digest.is_empty() {
         return Err(invalid(
             "ABI v3 artifact requires an ABI v3 runtime and an empty ABI digest",

@@ -8,20 +8,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_migration::backup::{file_sha256, sha256_hex, verify_backup_manifest};
-use hya_migration::bundle_ids::user_bundle_config_path;
-use hya_migration::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};
-use hya_migration::config_v1_to_v2::ConfigCheckStatus;
-use hya_migration::db_v1_to_v2::DbCheckStatus;
-use hya_migration::error::MigrationError;
-use hya_migration::tui_v1_to_v2::{
+use hya_backend::app::bundle_registry::{
+    BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
+};
+use hya_backend::migration::backup::{file_sha256, sha256_hex, verify_backup_manifest};
+use hya_backend::migration::bundle_ids::user_bundle_config_path;
+use hya_backend::migration::bundle_v1_to_v2::{
+    BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus,
+};
+use hya_backend::migration::config_v1_to_v2::ConfigCheckStatus;
+use hya_backend::migration::db_v1_to_v2::DbCheckStatus;
+use hya_backend::migration::error::MigrationError;
+use hya_backend::migration::tui_v1_to_v2::{
     PANEL_SUBAGENT_VIEWER, PANEL_SUBAGENTS, PANEL_WORKFLOWS, TuiCheckStatus,
 };
-use hya_migration::{MigrationTargets, RunOptions, check_all, rollback, run_migration};
-use hya_proto::{AgentName, MemberId, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId};
+use hya_backend::migration::{MigrationTargets, RunOptions, check_all, rollback, run_migration};
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
+use hya_native_v3_wire::domain::{
+    AgentName, MemberId, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId,
+};
 use hya_store::SessionStore;
 
 /// Bundle owning the v2 team, member, and handoff events.
@@ -212,7 +218,7 @@ CREATE TABLE agent_effort_preference (
     let tool_call = ToolCallId::new();
     let member_id = MemberId::new();
     let wf_run = uuid::Uuid::now_v7();
-    let project_id = hya_proto::ProjectId::new().to_string();
+    let project_id = hya_native_v3_wire::domain::ProjectId::new().to_string();
 
     // Seed project + project_root + permission + preferences + file_blob.
     sqlx::query("INSERT INTO project (id, name, created_at, updated_at, archived) VALUES (?, 'Demo', 1000, 1000, 0)")
@@ -918,11 +924,13 @@ async fn imported_project_activity_uses_event_timestamps_and_excludes_empty_sess
     .fetch_one(&mut conn)
     .await
     .unwrap();
-    let project = project.parse::<hya_proto::ProjectId>().unwrap();
+    let project = project
+        .parse::<hya_native_v3_wire::domain::ProjectId>()
+        .unwrap();
     assert!(event_ts < metadata_ts);
     conn.close().await.unwrap();
 
-    let report = hya_migration::db_v1_to_v2::migrate_db(&db, false)
+    let report = hya_backend::migration::db_v1_to_v2::migrate_db(&db, false)
         .await
         .unwrap();
     assert!(report.migrated);
@@ -944,7 +952,7 @@ async fn imported_project_activity_uses_event_timestamps_and_excludes_empty_sess
         .unwrap();
     assert_eq!(
         recent,
-        [hya_proto::ProjectSessionChange {
+        [hya_native_v3_wire::domain::ProjectSessionChange {
             session: root,
             updated_ms: event_ts
         }]
@@ -1148,20 +1156,21 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
 
         // Bundle events replay as their bundles' raw records; each bundle's
         // reducer folds them when that bundle is enabled.
-        let extension_in = |envelopes: &[hya_proto::Envelope], owner: &str, kind: &str| {
-            envelopes
-                .iter()
-                .find_map(|envelope| match &envelope.event {
-                    hya_proto::Event::Extension {
-                        bundle,
-                        kind: k,
-                        payload,
-                        ..
-                    } if bundle == owner && k == kind => Some(payload.clone()),
-                    _ => None,
-                })
-                .unwrap()
-        };
+        let extension_in =
+            |envelopes: &[hya_native_v3_wire::domain::Envelope], owner: &str, kind: &str| {
+                envelopes
+                    .iter()
+                    .find_map(|envelope| match &envelope.event {
+                        hya_native_v3_wire::domain::Event::Extension {
+                            bundle,
+                            kind: k,
+                            payload,
+                            ..
+                        } if bundle == owner && k == kind => Some(payload.clone()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
         let extension = |owner: &str, kind: &str| extension_in(&root_envelopes, owner, kind);
         let compaction = |kind: &str| extension("hya/compaction", kind);
         let ctx_status = compaction("context_status");
@@ -1207,7 +1216,7 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
         // `resident_actor_claim` -> `bundle_claim` + `bundle_state`
         let active_claim = store
             .get_bundle_claim(
-                hya_proto::SESSION_FENCE_CLAIMS,
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
                 &seeded.child_session.to_string(),
             )
             .await
@@ -1244,7 +1253,7 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
     // 5. Verify v1 configuration is carried through to v3.
     {
         let path = seeded.targets.config.with_file_name("config.toml");
-        let report = hya_app::config::load_effective_config(&path, &[]).unwrap();
+        let report = hya_backend::app::config::load_effective_config(&path, &[]).unwrap();
         let cfg = &report.table;
         assert_eq!(cfg["schema_version"].as_integer(), Some(3));
         assert_eq!(cfg["tools"]["code"]["mode"].as_str(), Some("with_tools"));
@@ -1556,7 +1565,7 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
 
 #[test]
 fn all_26_v1_domain_event_tags_rewrite_into_valid_v2_extensions() {
-    use hya_migration::db_v1_to_v2::{legacy_event_bundle, rewrite_event_payload};
+    use hya_backend::migration::db_v1_to_v2::{legacy_event_bundle, rewrite_event_payload};
 
     let session = SessionId::new();
     let tags = [
@@ -1599,9 +1608,9 @@ fn all_26_v1_domain_event_tags_rewrite_into_valid_v2_extensions() {
             .unwrap()
             .expect("v1 domain event must rewrite");
         assert_eq!(matched, tag);
-        let decoded: hya_proto::Event = serde_json::from_str(&rewritten).unwrap();
+        let decoded: hya_native_v3_wire::domain::Event = serde_json::from_str(&rewritten).unwrap();
         match decoded {
-            hya_proto::Event::Extension {
+            hya_native_v3_wire::domain::Event::Extension {
                 session: got_session,
                 bundle,
                 kind,
@@ -1632,7 +1641,7 @@ fn all_26_v1_domain_event_tags_rewrite_into_valid_v2_extensions() {
 
 #[test]
 fn config_migration_merges_with_existing_bundle_config() {
-    use hya_migration::config_v1_to_v2::plan_config_migration;
+    use hya_backend::migration::config_v1_to_v2::plan_config_migration;
 
     let ws = TempWorkspace::new("cfg-merge");
     let cfg_path = ws.root.join("config.yaml");
@@ -1657,7 +1666,7 @@ fn config_migration_merges_with_existing_bundle_config() {
 
 #[test]
 fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
-    use hya_migration::config_v1_to_v2::plan_config_migration;
+    use hya_backend::migration::config_v1_to_v2::plan_config_migration;
 
     let migrated = |name: &str, yaml: &str| {
         let ws = TempWorkspace::new(name);
@@ -1739,10 +1748,12 @@ providers:
 
 #[test]
 fn existing_v2_bare_config_with_moved_kind_and_stored_oauth_upgrades_and_rolls_back() {
-    use hya_migration::backup::{
+    use hya_backend::migration::backup::{
         ArtifactKind, BackupTarget, create_backup_snapshot, rollback_from_backup,
     };
-    use hya_migration::config_v1_to_v2::{ConfigCheckStatus, check_config, plan_config_migration};
+    use hya_backend::migration::config_v1_to_v2::{
+        ConfigCheckStatus, check_config, plan_config_migration,
+    };
 
     let ws = TempWorkspace::new("v2-bare-upgrade");
     let cfg_path = ws.root.join("config.yaml");
@@ -1867,7 +1878,7 @@ providers:
 
 #[test]
 fn tui_v1_binary_layout_upgrades_to_v4_with_dynamic_extension_panes() {
-    use hya_migration::tui_v1_to_v2::migrate_pane_layout_value;
+    use hya_backend::migration::tui_v1_to_v2::migrate_pane_layout_value;
 
     let mut v1_layout = json!({
         "version": 1,
@@ -2064,7 +2075,7 @@ bundles:
         true
     );
     let permissions = ws.root.join("config/permissions.toml");
-    let file = hya_app::config::PermissionsStore::open(permissions.clone())
+    let file = hya_backend::app::config::PermissionsStore::open(permissions.clone())
         .unwrap()
         .snapshot();
     assert_eq!(file.default_mode.as_str(), "bypass");
@@ -2084,7 +2095,8 @@ bundles:
         let project = &file.projects[root.to_str().unwrap()];
         assert!(project.trust.is_none());
         assert_eq!(project.allow, ["Write(notes/*.md)"]);
-        let spec = hya_app::config::effective_permission_spec(&file, None, &[root], None).unwrap();
+        let spec = hya_backend::app::config::effective_permission_spec(&file, None, &[root], None)
+            .unwrap();
         assert!(spec.allow.contains(&"Write(notes/*.md)".into()));
     }
     #[cfg(unix)]
@@ -2189,7 +2201,7 @@ bundles:
 #[test]
 #[ignore = "run by v2_to_v3_cli_roundtrip with an isolated HYA_HOME"]
 fn verify_migrated_v2_loaders() {
-    use hya_app::{auth, config};
+    use hya_backend::app::{auth, config};
 
     let path = config::active_config_path();
     let report = config::load_effective_config(&path, &[]).unwrap();
@@ -2272,7 +2284,12 @@ fn verify_migrated_v2_loaders() {
     assert_eq!(tui["permission_mode"].as_str(), Some("strict"));
     assert_eq!(tui["keys"]["ctrl+k"]["command"].as_str(), Some("/config"));
     let state: JsonValue = serde_json::from_slice(
-        &fs::read(hya_paths::state_dir().unwrap().join("tui-state.json")).unwrap(),
+        &fs::read(
+            hya_version::paths::state_dir()
+                .unwrap()
+                .join("tui-state.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(state["paneLayout"]["version"], 4);
@@ -2293,7 +2310,7 @@ fn verify_migrated_v2_loaders() {
 
 #[tokio::test]
 async fn migration_merges_existing_destinations_and_restores_them_exactly() {
-    use hya_app::auth::{CredentialStore as _, JsonFileCredentialStore};
+    use hya_backend::app::auth::{CredentialStore as _, JsonFileCredentialStore};
 
     let ws = TempWorkspace::new("v3-merge");
     let targets = MigrationTargets {
@@ -2396,7 +2413,7 @@ permission:
         migrated_models["providers"]["chatgpt"]["base_url"].as_str(),
         Some("https://api.openai.com/v1")
     );
-    let config = hya_app::config::load_effective_config(&config_toml, &[]).unwrap();
+    let config = hya_backend::app::config::load_effective_config(&config_toml, &[]).unwrap();
     assert_eq!(config.table["default_agent"].as_str(), Some("preserved"));
     assert!(
         config.table["bundles"]["builtin"]["enable"]
@@ -2413,13 +2430,13 @@ permission:
             .any(|note| note.contains("Retired OAuth credentials")
                 && note.contains("hya auth login chatgpt --oauth chatgpt-plan"))
     );
-    let file = hya_app::config::PermissionsStore::open(permissions.clone())
+    let file = hya_backend::app::config::PermissionsStore::open(permissions.clone())
         .unwrap()
         .snapshot();
     assert_eq!(file.default_mode.as_str(), "strict");
     assert_eq!(
         file.projects[repo.to_str().unwrap()].trust,
-        Some(hya_app::config::ProjectTrust::Limited)
+        Some(hya_backend::app::config::ProjectTrust::Limited)
     );
     assert_eq!(file.deny, ["Bash(re:^git push$)"]);
     assert_eq!(file.allow, ["Tool(read)", "Bash(re:^git push$)"]);

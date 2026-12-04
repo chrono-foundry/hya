@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind};
 use axum::{
     Router,
     extract::State,
@@ -20,11 +21,10 @@ use axum::{
 };
 use futures::{Stream, StreamExt, stream};
 use hya_api::v2 as pb;
-use hya_engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind};
 use tokio::net::UnixStream;
 
 use super::{Json, V2Error};
-use crate::ServerState;
+use crate::server::ServerState;
 
 pub(super) fn router() -> Router<ServerState> {
     Router::new().route("/v2/mcp/session", post(http_open))
@@ -46,23 +46,23 @@ async fn http_open(
 /// The newest lease of each session holding client peers. A stream that
 /// attaches to a session replaces its peers, and the replaced stream's later
 /// close must not remove them.
-static LEASES: LazyLock<Mutex<HashMap<hya_proto::SessionId, u64>>> =
+static LEASES: LazyLock<Mutex<HashMap<hya_native_v3_wire::domain::SessionId, u64>>> =
     LazyLock::new(Default::default);
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
 
 struct Lease {
-    engine: Arc<hya_engine::SessionEngine>,
-    id: hya_proto::SessionId,
+    engine: Arc<crate::engine::SessionEngine>,
+    id: hya_native_v3_wire::domain::SessionId,
     generation: u64,
     // Dropping the prepared peers closes even the clients held by in-flight tools.
-    _peers: Vec<hya_mcp::PreparedMcpServer>,
+    _peers: Vec<hya_plugin::mcp::PreparedMcpServer>,
 }
 impl Lease {
     fn install(
-        engine: Arc<hya_engine::SessionEngine>,
-        id: hya_proto::SessionId,
+        engine: Arc<crate::engine::SessionEngine>,
+        id: hya_native_v3_wire::domain::SessionId,
         sources: Vec<RuntimeSource>,
-        peers: Vec<hya_mcp::PreparedMcpServer>,
+        peers: Vec<hya_plugin::mcp::PreparedMcpServer>,
     ) -> Self {
         let generation = NEXT_LEASE.fetch_add(1, Ordering::Relaxed);
         let mut leases = LEASES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -130,10 +130,10 @@ async fn peer_socket(path: &Path) -> Result<UnixStream, V2Error> {
 }
 
 /// Connect one client-supplied peer: a bridged stdio socket or a remote URL.
-async fn connect_peer(peer: &pb::SessionMcpPeer) -> Result<hya_mcp::McpClient, V2Error> {
+async fn connect_peer(peer: &pb::SessionMcpPeer) -> Result<hya_plugin::mcp::McpClient, V2Error> {
     if peer.url.is_empty() {
         let (reader, writer) = peer_socket(Path::new(&peer.socket)).await?.into_split();
-        return Ok(hya_mcp::McpClient::new(reader, writer));
+        return Ok(hya_plugin::mcp::McpClient::new(reader, writer));
     }
     if !peer.socket.is_empty()
         || !(peer.url.starts_with("http://") || peer.url.starts_with("https://"))
@@ -149,8 +149,10 @@ async fn connect_peer(peer: &pb::SessionMcpPeer) -> Result<hya_mcp::McpClient, V
         .map(|h| (h.name.clone(), h.value.clone()))
         .collect();
     let connected = match peer.transport.as_str() {
-        "" | "http" => hya_mcp::McpClient::connect_streamable_http(peer.url.clone(), &headers),
-        "sse" => hya_mcp::McpClient::connect_classic_sse(&peer.url, &headers).await,
+        "" | "http" => {
+            hya_plugin::mcp::McpClient::connect_streamable_http(peer.url.clone(), &headers)
+        }
+        "sse" => hya_plugin::mcp::McpClient::connect_classic_sse(&peer.url, &headers).await,
         other => {
             return Err(V2Error::invalid_argument(format!(
                 "unknown MCP transport `{other}` (expected http or sse)"
@@ -182,13 +184,15 @@ pub(super) async fn open(
     let mut peers = Vec::new();
     let mut sources = Vec::new();
     for peer in request.peers {
-        if !hya_mcp::bridge::valid_server_name(&peer.name) || !names.insert(peer.name.clone()) {
+        if !hya_plugin::mcp::bridge::valid_server_name(&peer.name)
+            || !names.insert(peer.name.clone())
+        {
             return Err(V2Error::invalid_argument(
                 "MCP names must be distinct namespace segments (letters, digits, hyphens or underscores, without double underscores)",
             ));
         }
         let prepared =
-            hya_mcp::manager::prepare_peer(peer.name.clone(), connect_peer(&peer).await?)
+            hya_plugin::mcp::manager::prepare_peer(peer.name.clone(), connect_peer(&peer).await?)
                 .await
                 .map_err(|error| {
                     V2Error::invalid_argument(format!(

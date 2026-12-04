@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support::{self, TestDir};
+use crate::engine::support::{self, TestDir};
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,19 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
-use hya_bundle_prepare::prepare_package;
-use hya_engine::hooks::{
+use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
-use hya_engine::{
+use hya_backend::engine::{
     AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CoreError, CreateSession, EventBus,
     NativeHook, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey,
     ScopeOverlay, SessionEngine,
 };
-use hya_proto::{
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
     SessionKind, ToolName, ToolPartState, ToolSchema,
 };
@@ -723,7 +723,7 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
     let session = support::create_root_session(&engine, "hya-main", "fake", workdir.path()).await;
     assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
 
-    let text_of = |proj: &hya_proto::Projection, id| -> String {
+    let text_of = |proj: &hya_native_v3_wire::domain::Projection, id| -> String {
         proj.session
             .messages
             .iter()
@@ -782,7 +782,7 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
         "fresh"
     );
 
-    let text = hya_engine::HookChain::new(old_hooks)
+    let text = hya_backend::engine::HookChain::new(old_hooks)
         .message_user_before(NativeMessageUserBeforeInput {
             session: SessionId::new(),
             text: "body".into(),

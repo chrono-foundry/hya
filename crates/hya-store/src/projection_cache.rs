@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use futures::TryStreamExt as _;
 use hashlink::LinkedHashMap;
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, ProjectionReducer,
     ProjectionReducerRegistry, SessionId,
 };
@@ -1165,7 +1165,12 @@ impl ProjectionCache {
                 // Temporarily take ownership so `Arc::make_mut` avoids cloning when
                 // no external reader holds an `Arc<Projection>`.
                 entries.remove(session, 1)
-            } else if !committed && matches!(env.event, hya_proto::Event::SessionCreated { .. }) {
+            } else if !committed
+                && matches!(
+                    env.event,
+                    hya_native_v3_wire::domain::Event::SessionCreated { .. }
+                )
+            {
                 None
             } else {
                 return false;
@@ -1429,8 +1434,14 @@ fn row_seq(row: &SqliteRow) -> Result<u64, StoreError> {
 fn decode_row(row: &SqliteRow, session: SessionId) -> Result<Envelope, StoreError> {
     let ts_millis: i64 = row.try_get("ts")?;
     let payload: &str = row.try_get("payload")?;
-    hya_proto::bench::phase::count(hya_proto::bench::phase::ROWS, 1);
-    hya_proto::bench::phase::count(hya_proto::bench::phase::ROW_BYTES, payload.len() as u64);
+    hya_native_v3_wire::domain::bench::phase::count(
+        hya_native_v3_wire::domain::bench::phase::ROWS,
+        1,
+    );
+    hya_native_v3_wire::domain::bench::phase::count(
+        hya_native_v3_wire::domain::bench::phase::ROW_BYTES,
+        payload.len() as u64,
+    );
     let event = crate::decode_event(payload, session, row_seq(row)? as i64)?;
     Ok(Envelope {
         seq: EventSeq(row_seq(row)?),
@@ -1461,8 +1472,8 @@ pub(crate) async fn load_snapshot(
     }
     let last_seq: i64 = row.try_get("last_seq")?;
     let payload: &[u8] = row.try_get("payload")?;
-    hya_proto::bench::phase::count(
-        hya_proto::bench::phase::SNAPSHOT_BYTES,
+    hya_native_v3_wire::domain::bench::phase::count(
+        hya_native_v3_wire::domain::bench::phase::SNAPSHOT_BYTES,
         payload.len() as u64,
     );
     match Projection::decode_snapshot_with(payload, expected_signature) {
@@ -1713,7 +1724,7 @@ fn apply_stateful_tail<'a>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_proto::{Event, Projection, SessionId};
+    use hya_native_v3_wire::domain::{Event, Projection, SessionId};
 
     use crate::{SessionStore, append_event_in_transaction, replay_projection};
 
@@ -2081,7 +2092,7 @@ mod tests {
         let update = move |seq, title: &str| Envelope {
             seq: EventSeq(seq),
             ts_millis: 1,
-            event: hya_proto::Event::SessionTitled {
+            event: hya_native_v3_wire::domain::Event::SessionTitled {
                 session: dirty,
                 title: title.into(),
             },

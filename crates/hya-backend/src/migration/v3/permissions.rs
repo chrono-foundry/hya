@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 
-use hya_app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
+use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection as _, Row as _, SqliteConnection};
 
 use super::{Path, Plan, Table, Toml, exists, invalid, read_toml, require_table};
-use crate::MigrationTargets;
-use crate::backup::ArtifactKind;
-use crate::db_v1_to_v2::StagingDbCopy;
-use crate::error::{MigrationError, Result};
+use crate::migration::MigrationTargets;
+use crate::migration::backup::ArtifactKind;
+use crate::migration::db_v1_to_v2::StagingDbCopy;
+use crate::migration::error::{MigrationError, Result};
 
 const BUCKETS: [&str; 3] = ["deny", "ask", "allow"];
 

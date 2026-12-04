@@ -1,7 +1,7 @@
 //! Project-scope bundle installs: `hya bundle install|remove --project` and
 //! the server's project bundle routes manage `.hya/bundles` source
 //! directories, which the runtime loads as the highest-precedence catalog tier
-//! of a registered Project (`hya_app::project_bundles`). They follow the user
+//! of a registered Project (`crate::app::project_bundles`). They follow the user
 //! registry's rules: same-content reinstalls are unchanged, downgrades and
 //! namespace takeovers need [`NamespaceInstallPolicy::OverwriteConflicts`],
 //! and an install writes into a staging directory first and renames it into
@@ -10,13 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_app::bundle_registry::{
+use crate::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, InstallScope, NamespaceInstallPolicy,
     check_reserved_agents, plan_install, validate_install_catalog,
 };
-use hya_app::project_bundles::{ProjectBundleError, directory_source, list_project_bundle_dirs};
+use crate::app::project_bundles::{ProjectBundleError, directory_source, list_project_bundle_dirs};
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
-use hya_bundle_prepare::prepare_package;
 
 /// One valid project bundle source directory.
 #[derive(Clone, Debug)]
@@ -187,7 +187,7 @@ fn validate_source_paths(files: &[SourceFile]) -> Result<(), ProjectBundleError>
 fn without_config_entries(files: &[SourceFile]) -> Vec<SourceFile> {
     files
         .iter()
-        .filter(|file| !hya_app::bundle_config::is_bundle_config_entry(file.path()))
+        .filter(|file| !crate::app::bundle_config::is_bundle_config_entry(file.path()))
         .cloned()
         .collect()
 }
@@ -339,9 +339,9 @@ pub fn install_project_bundle(
     let staged = write_files(&staging, &files).and_then(|()| {
         let config = plan
             .target
-            .join(hya_app::bundle_config::BUNDLE_CONFIG_FILE_NAME);
+            .join(crate::app::bundle_config::BUNDLE_CONFIG_FILE_NAME);
         if config.is_file() {
-            let preserved = staging.join(hya_app::bundle_config::BUNDLE_CONFIG_FILE_NAME);
+            let preserved = staging.join(crate::app::bundle_config::BUNDLE_CONFIG_FILE_NAME);
             std::fs::copy(&config, &preserved)
                 .map_err(|error| ProjectBundleError::io(&config, &error))?;
         }

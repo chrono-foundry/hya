@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_core::kernel;
-use hya_proto::{SessionId, ToolName, ToolSchema};
+use hya_backend::core::kernel;
+use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
 use hya_tool::handle::SchemeRegistryError;
 use hya_tool::host_runtime::{HostError, UriContent, UriResolveCtx, UriSchemaHandler};
 use hya_tool::{

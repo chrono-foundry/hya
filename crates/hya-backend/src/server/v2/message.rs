@@ -9,7 +9,7 @@ use axum::routing::get;
 
 use super::Json;
 
-use crate::ServerState;
+use crate::server::ServerState;
 use hya_api::v2 as pb;
 
 use super::V2Error;
@@ -85,10 +85,10 @@ async fn delete_message_part(
 ) -> Result<Json<pb::DeleteMessagePartResponse>, V2Error> {
     let session = parse_session(&id)?;
     let message = message
-        .parse::<hya_proto::MessageId>()
+        .parse::<hya_native_v3_wire::domain::MessageId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {message}")))?;
     let part = part
-        .parse::<hya_proto::PartId>()
+        .parse::<hya_native_v3_wire::domain::PartId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid part id: {part}")))?;
     st.engine
         .delete_part(session, message, part)
@@ -112,7 +112,7 @@ async fn get_session_todo(
 }
 
 /// Map the session projection's todo rows onto the wire list.
-pub(crate) fn todo_list(items: &[hya_proto::TodoItem]) -> pb::TodoList {
+pub(crate) fn todo_list(items: &[hya_native_v3_wire::domain::TodoItem]) -> pb::TodoList {
     pb::TodoList {
         items: items
             .iter()
@@ -120,10 +120,18 @@ pub(crate) fn todo_list(items: &[hya_proto::TodoItem]) -> pb::TodoList {
                 id: item.id.clone(),
                 content: item.content.clone(),
                 status: match item.status {
-                    hya_proto::TodoStatus::Pending => pb::TodoStatus::Pending as i32,
-                    hya_proto::TodoStatus::InProgress => pb::TodoStatus::InProgress as i32,
-                    hya_proto::TodoStatus::Blocked => pb::TodoStatus::Blocked as i32,
-                    hya_proto::TodoStatus::Completed => pb::TodoStatus::Completed as i32,
+                    hya_native_v3_wire::domain::TodoStatus::Pending => {
+                        pb::TodoStatus::Pending as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::InProgress => {
+                        pb::TodoStatus::InProgress as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::Blocked => {
+                        pb::TodoStatus::Blocked as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::Completed => {
+                        pb::TodoStatus::Completed as i32
+                    }
                 },
             })
             .collect(),

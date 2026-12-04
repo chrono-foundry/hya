@@ -318,7 +318,7 @@ pub struct ToolBatchMetrics {
 }
 
 #[derive(Default)]
-pub(in crate::v3) struct Metrics {
+pub(in crate::tool_loader::v3) struct Metrics {
     pub effects: std::sync::atomic::AtomicU64,
     pub submits: std::sync::atomic::AtomicU64,
     pub drains: std::sync::atomic::AtomicU64,

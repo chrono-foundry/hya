@@ -2,14 +2,14 @@
 //! (`ListBundles`, `InstallBundle`, `UninstallBundle`, `SetBundleEnabled`):
 //! the user registry, `.hya/bundles` project directories, package
 //! validation and self-check, and the disabled set. [`BundleManager`] is the
-//! server's [`hya_server::BundleControl`]; the `hya` entry plugs it in.
+//! server's [`crate::server::BundleControl`]; the `hya` entry plugs it in.
 
 use std::fs;
 use std::path::Path;
 
-use hya_app::bundle_registry::{BundleRegistry, BundleRegistryError};
-use hya_app::project_bundles::ProjectBundleError;
-use hya_server::{
+use crate::app::bundle_registry::{BundleRegistry, BundleRegistryError};
+use crate::app::project_bundles::ProjectBundleError;
+use crate::server::{
     BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
     BundleControlError,
 };
@@ -102,7 +102,7 @@ pub fn project_error(error: ProjectBundleError) -> BundleControlError {
 /// # Errors
 /// The registry directory cannot be created or the database opened.
 pub async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
-    let path = hya_app::bundle_registry_path();
+    let path = crate::app::bundle_registry_path();
     let parent = path
         .parent()
         .ok_or_else(|| failure("bundle registry path has no parent"))?;
@@ -120,7 +120,7 @@ pub async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
 /// # Errors
 /// The registry exists but cannot be opened.
 pub async fn existing_registry() -> Result<Option<BundleRegistry>, BundleControlError> {
-    let path = hya_app::bundle_registry_path();
+    let path = crate::app::bundle_registry_path();
     let exists = path.try_exists().map_err(|error| {
         failure(format!(
             "inspect bundle registry path {}: {error}",

@@ -11,7 +11,7 @@ version-reference = "hya"
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true
-hya-proto.workspace = true
+hya-native-v3-wire.workspace = true
 hya-tool.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
@@ -35,5 +35,5 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
-hya-core.workspace = true
+hya-backend.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

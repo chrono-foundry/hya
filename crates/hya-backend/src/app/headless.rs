@@ -8,7 +8,7 @@ use hya_tool::host_runtime::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::BuiltSessionEngine;
+use crate::app::BuiltSessionEngine;
 
 /// Prepare the cancellable run of the driver registered as `name`
 /// (`<bundle-id>:<name>`).
@@ -55,7 +55,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use async_trait::async_trait;
-    use hya_proto::{AgentName, ModelRef, SessionKind};
+    use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
     use hya_tool::host_runtime::{BundleClaimRequest, HostRuntime};
     use serde_json::json;
@@ -132,17 +132,17 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_driver_binds_host_runtime_to_driver_bundle_identity() {
-        let mut agent = crate::agent_with_model("hya/offline", None);
+        let mut agent = crate::app::agent_with_model("hya/offline", None);
         agent.workdir = std::env::temp_dir();
-        let mut built = crate::build_session_engine_pure(
-            crate::open_store("").await.unwrap(),
+        let mut built = crate::app::build_session_engine_pure(
+            crate::app::open_store("").await.unwrap(),
             ProviderRouter::new().with(Arc::new(DevProvider::new())),
             &agent,
             BTreeMap::new(),
             Vec::new(),
             (
-                crate::InvocationPolicy::default(),
-                crate::config::EngineSettings::default(),
+                crate::app::InvocationPolicy::default(),
+                crate::app::config::EngineSettings::default(),
             ),
         )
         .await
@@ -152,7 +152,7 @@ mod tests {
             .register_drivers("acme/driver", vec![Arc::new(ProbingDriver)]);
         let session = built
             .engine()
-            .create(hya_engine::engine::CreateSession {
+            .create(crate::engine::engine::CreateSession {
                 parent: None,
                 agent: AgentName::new("hya-main"),
                 model: ModelRef::new("hya/offline"),

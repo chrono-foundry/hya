@@ -86,7 +86,7 @@ pub fn validate_models_file(path: &Path) -> anyhow::Result<()> {
                 .iter()
                 .any(|model| model.kind == "openai-codex")
         {
-            anyhow::bail!("{}", crate::oauth::legacy_codex_hint(&provider.id));
+            anyhow::bail!("{}", crate::app::oauth::legacy_codex_hint(&provider.id));
         }
     }
     Ok(())

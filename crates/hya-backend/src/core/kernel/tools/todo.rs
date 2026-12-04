@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use hya_proto::{TodoItem, TodoStatus, ToolSchema};
+use hya_native_v3_wire::domain::{TodoItem, TodoStatus, ToolSchema};
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
 use serde::{Deserialize, Deserializer};
@@ -9,7 +9,7 @@ pub(super) struct Todo;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::kernel) struct Args {
+pub(in crate::core::kernel) struct Args {
     ops: Vec<Op>,
 }
 
@@ -102,7 +102,7 @@ where
 }
 
 impl Args {
-    pub(in crate::kernel) fn apply(
+    pub(in crate::core::kernel) fn apply(
         self,
         mut items: Vec<TodoItem>,
         mut last_id: u64,

@@ -1,5 +1,5 @@
 //! JSON-RPC 2.0 wire frames over newline-delimited stdio (mirrors
-//! `hya_mcp::protocol`).
+//! `crate::mcp::protocol`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

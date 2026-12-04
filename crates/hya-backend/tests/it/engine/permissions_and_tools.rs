@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support;
+use crate::engine::support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,22 +12,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
-    ResourceView, SourceFile,
-};
-use hya_bundle_prepare::prepare_package;
-use hya_engine::hooks::NativePermissionApproveInput;
-use hya_engine::hooks::{
+use hya_backend::engine::hooks::NativePermissionApproveInput;
+use hya_backend::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult, ToolVisibilityInput,
     ToolVisibilityOutcome,
 };
-use hya_engine::{
+use hya_backend::engine::{
     AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, SessionEngine,
 };
-use hya_proto::{
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{
+    AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
+    ResourceView, SourceFile,
+};
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
     ToolPartState, ToolSchema,
 };
@@ -227,7 +227,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     for bad in ["", "danger", "acme/approver/careful", "careful"] {
         assert!(matches!(
             engine.set_permission_mode(session, bad).await,
-            Err(hya_engine::CoreError::Invalid(_))
+            Err(hya_backend::engine::CoreError::Invalid(_))
         ));
     }
     assert!(
@@ -290,7 +290,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -389,7 +389,7 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -442,7 +442,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_proto::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -466,7 +466,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         engine
             .set_permission_mode(root, "acme/approver/missing")
             .await,
-        Err(hya_engine::CoreError::Invalid(_))
+        Err(hya_backend::engine::CoreError::Invalid(_))
     ));
 
     // Approver allows `printf ok` on child without asking; defers `printf other` to user.
@@ -626,12 +626,12 @@ async fn capture_request(
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_engine::kernel::tools::standard_registry();
-    for tool in hya_engine::kernel::tools::builtin() {
+    let registry = hya_backend::engine::kernel::tools::standard_registry();
+    for tool in hya_backend::engine::kernel::tools::builtin() {
         let name = tool.name();
         if [
-            hya_engine::kernel::tools::REWRITE,
-            hya_engine::kernel::tools::TODO,
+            hya_backend::engine::kernel::tools::REWRITE,
+            hya_backend::engine::kernel::tools::TODO,
         ]
         .contains(&name)
         {
@@ -1258,7 +1258,7 @@ impl NativeHook for CompactionTestHook {
 
     async fn session_start(
         &self,
-        input: hya_engine::hooks::NativeSessionLifecycleInput,
+        input: hya_backend::engine::hooks::NativeSessionLifecycleInput,
     ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
@@ -1269,7 +1269,7 @@ impl NativeHook for CompactionTestHook {
 
     async fn session_end(
         &self,
-        input: hya_engine::hooks::NativeSessionLifecycleInput,
+        input: hya_backend::engine::hooks::NativeSessionLifecycleInput,
     ) -> Result<(), hya_tool::host_runtime::HostError> {
         self.calls
             .lock()
@@ -1353,7 +1353,7 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
                 matches!(
                     e.event,
                     Event::ContextCompacted {
-                        strategy: hya_proto::CompactionStrategy::Rewrite,
+                        strategy: hya_native_v3_wire::domain::CompactionStrategy::Rewrite,
                         ..
                     }
                 )

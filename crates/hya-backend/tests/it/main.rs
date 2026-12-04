@@ -1,16 +1,20 @@
 //! Integration tests for `hya-backend`, built as one binary; each module covers one area.
 
+mod app;
 mod bare_launch;
 mod bare_runtime;
 mod break_glass;
 mod bridge_cli;
 mod bundle_api;
 mod bundle_cli;
+mod bundle_tooling;
 mod common;
 mod compat_agent_cli;
 mod config_cli;
+mod core;
 mod db_ownership;
 mod db_writers;
+mod engine;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
@@ -25,6 +29,7 @@ mod serve_daemon;
 mod serve_grpc;
 mod serve_lock;
 mod serve_relay;
+mod server;
 mod sessions_cli;
 #[cfg(unix)]
 mod update_abi;
@@ -44,8 +49,8 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(info["hya_version"], hya_version::VERSION);
     assert_eq!(info["target"], hya_version::TARGET);
-    assert_eq!(info["abi_major"], hya_tool_loader::ABI_VERSION_V3);
-    for &(interface, id, revision) in hya_tool_loader::ABI_V3_REVISIONS {
+    assert_eq!(info["abi_major"], hya_backend::tool_loader::ABI_VERSION_V3);
+    for &(interface, id, revision) in hya_backend::tool_loader::ABI_V3_REVISIONS {
         assert_eq!(info["interfaces"][interface], id);
         assert_eq!(info["revisions"][interface], revision);
     }

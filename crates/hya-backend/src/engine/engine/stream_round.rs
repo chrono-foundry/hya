@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, Event, SessionId};
+use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
 
 use super::{SessionEngine, events::CachedObserverChains};
-use crate::error::CoreError;
-use crate::hooks::activation_hook_generation;
-use crate::kernel::Emit;
-use crate::store_bridge::SessionStoreExt as _;
+use crate::engine::error::CoreError;
+use crate::engine::hooks::activation_hook_generation;
+use crate::engine::kernel::Emit;
+use crate::engine::store_bridge::SessionStoreExt as _;
 
 /// [`Emit`] for one turn's writer: appends under its actor claim.
 pub(super) struct TurnEmit<'a> {

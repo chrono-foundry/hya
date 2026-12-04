@@ -1,6 +1,6 @@
 //! One resolution seam over two agent origins.
 //!
-//! The compiled-in `hya-bare` ([`crate::builtin_agents`]) is part of the
+//! The compiled-in `hya-bare` ([`crate::engine::builtin_agents`]) is part of the
 //! roster only when no enabled bundle declares `default_agent`; every other
 //! agent comes from a [`BundleCatalog`]. Call sites must not branch on the
 //! difference: they resolve through [`AgentCatalog`] and receive an
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use hya_bundle::{AgentRole, BundleCatalog, BundleError, ModelPolicy, SPAWN_ANY_AGENT};
 
-use crate::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
+use crate::engine::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 
 /// Where a resolved agent came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,7 +117,7 @@ impl AgentCatalog {
             .bundles()
             .iter()
             .find_map(|bundle| bundle.default_agent())
-            .map(hya_proto::AgentName::as_str)
+            .map(hya_native_v3_wire::domain::AgentName::as_str)
     }
 
     /// Whether the compiled-in `hya-bare` is part of this roster.
@@ -298,7 +298,7 @@ fn append_section(bytes: &mut Vec<u8>, value: &[u8]) {
 enum CallerScope<'a> {
     /// `hya-bare` and `can_spawn: ["*"]`: every agent (spawns: non-private only).
     All,
-    Listed(&'a [hya_proto::AgentName]),
+    Listed(&'a [hya_native_v3_wire::domain::AgentName]),
 }
 
 fn definition<'a>(

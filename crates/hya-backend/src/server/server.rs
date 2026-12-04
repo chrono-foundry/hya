@@ -8,7 +8,7 @@
 //! everything else goes to the axum router, whose own guard applies the
 //! same admission rules. The same service runs on the TCP listener, on any
 //! extra listener (`HYA_GRPC_BIND`), and on every relay stream
-//! (`relay_host`), so gRPC over the relay carries [`crate::Origin::Relay`]
+//! (`relay_host`), so gRPC over the relay carries [`crate::server::Origin::Relay`]
 //! into dispatch exactly like REST.
 
 use std::convert::Infallible;
@@ -30,17 +30,17 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::{Layer as _, ServiceExt as _};
 
-use crate::host::{GrpcHostGuard, GrpcHostLayer};
-use crate::{AppState, V2Grpc};
+use crate::server::host::{GrpcHostGuard, GrpcHostLayer};
+use crate::server::{AppState, V2Grpc};
 
 /// Build the server for `app`: the HTTP router and the gRPC binding over
 /// the one shared server state of `app` (the background drivers start
-/// once, and one [`crate::StreamShutdown`] ends the live streams of both).
+/// once, and one [`crate::server::StreamShutdown`] ends the live streams of both).
 #[must_use]
 pub fn build(app: AppState) -> Server {
     let hosts = app.allowed_hosts();
     Server {
-        router: crate::router(app.clone()),
+        router: crate::server::router(app.clone()),
         grpc: GrpcHostLayer::new(hosts).layer(V2Grpc::new(app)),
     }
 }

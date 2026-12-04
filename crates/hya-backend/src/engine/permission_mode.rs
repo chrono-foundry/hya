@@ -3,7 +3,7 @@
 //! bundle-declared approver answer asks first (`<bundle-id>/<mode-id>`).
 //!
 //! The mode is event-sourced on the lineage root
-//! ([`hya_proto::Event::SessionPermissionModeSet`]) and folded into
+//! ([`hya_native_v3_wire::domain::Event::SessionPermissionModeSet`]) and folded into
 //! `SessionProjection.permission_mode`; descendants inherit the root's mode.
 //! The engine folds these events into the live mode of each session's policy.
 //! Subsequent checks see the switch through the session's [`PermissionPlane`].
@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{AgentName, SessionId};
+use hya_native_v3_wire::domain::{AgentName, SessionId};
 use hya_tool::{
     Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, Resource,
 };
 use sha2::{Digest, Sha256};
 
-use crate::hooks::{HookChain, NativePermissionApproveInput};
+use crate::engine::hooks::{HookChain, NativePermissionApproveInput};
 
 /// Wire name of the built-in mode that sends asks to the user.
 pub const MANUAL: &str = "manual";

@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use hya_app::{plugin_adapter::PluginHostAdapter, runtime};
-use hya_engine::{
+use hya_backend::app::{plugin_adapter::PluginHostAdapter, runtime};
+use hya_backend::engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, HookChain, HookEntry, RuntimeRegistry,
     SessionEngine,
 };
+use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
+use hya_native_v3_wire::domain::{Event, FinishReason, SessionKind, bench::phase};
 use hya_plugin::{PluginHost, config::PluginSpec, messages::PluginKindWire};
-use hya_proto::context_tokens::TokenAccounting;
-use hya_proto::{Event, FinishReason, SessionKind, bench::phase};
 use hya_provider::{ProviderRouter, ReasoningReplayPolicy};
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::{PermissionPlane, PermissionRules};
@@ -138,7 +138,7 @@ for line in sys.stdin:
             &request.tools,
             ReasoningReplayPolicy::None,
         );
-        expected_hashes.push(hya_core::kernel::request::request_sha256(request).unwrap());
+        expected_hashes.push(hya_backend::core::kernel::request::request_sha256(request).unwrap());
     }
     let hashes: Vec<_> = engine
         .store()

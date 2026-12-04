@@ -3,17 +3,17 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
-use hya_engine::hooks::*;
+use crate::engine::hooks::*;
+use crate::tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
+use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
     ffi::{self, MEDIA_JSON},
     rpc::{CallError, Encoded, Method, Packet, WireMessage},
     wire::{self as w, bundle as b},
 };
-use hya_proto::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use hya_tool::{Action, Decision, Resource, glob_match};
-use hya_tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -34,11 +34,11 @@ pub(crate) fn entries(
     loaded: &LoadedV3,
     host: &Arc<AppHostRuntime>,
     requires_approver: bool,
-) -> std::result::Result<Vec<HookEntry>, hya_engine::CoreError> {
+) -> std::result::Result<Vec<HookEntry>, crate::engine::CoreError> {
     use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
     let invalid = |error: HostError| {
-        hya_engine::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
+        crate::engine::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
     };
     let mut entries = Vec::new();
     let mut has_approver = false;
@@ -377,7 +377,7 @@ impl Hook {
         };
         let encode = |packet: Packet<I, Attachment>| {
             let payload = packet.encode(self.encoding).map_err(|error| error.code)?;
-            if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+            if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
                 return Err(ffi::STATUS_RESOURCE_EXHAUSTED);
             }
             Ok(payload)
@@ -416,7 +416,7 @@ impl Hook {
         guard.1 = None;
         let payload = std::result::Result::<Encoded<Attachment>, CallError>::from(reply)
             .map_err(rpc_error)?;
-        if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+        if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
             return Err(status(ffi::STATUS_RESOURCE_EXHAUSTED));
         }
         payload.decode(self.encoding).map_err(rpc_error)
@@ -1129,7 +1129,7 @@ impl ScopedHook for Hook {
                 session: Some(_), ..
             } => Some("session.error"),
             Event::MessageFinished {
-                role: hya_proto::Role::Assistant,
+                role: hya_native_v3_wire::domain::Role::Assistant,
                 ..
             } => Some("session.idle"),
             _ => None,
@@ -1415,7 +1415,7 @@ fn set_staging_token(request: &mut b::InterceptRequest, token: u64) {
 
 fn tool_call<M>(
     packet: &mut Packet<M, Attachment>,
-    call: hya_proto::ToolCallId,
+    call: hya_native_v3_wire::domain::ToolCallId,
     tool: &str,
     arguments: &Value,
 ) -> Result<w::ToolInvocation> {

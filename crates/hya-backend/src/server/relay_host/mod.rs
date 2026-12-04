@@ -8,8 +8,8 @@
 //! replacing it on the same stream after a PSK rotation), and for every
 //! `incoming` stream it accepts the stream, answers the Noise `NKpsk0`
 //! handshake as the responder (bounded by a short timeout), and serves the
-//! same [`crate::Server`] as the TCP listener (the `/v2` router and the gRPC
-//! services) over the decrypted bytes, with the [`crate::Origin::Relay`]
+//! same [`crate::server::Server`] as the TCP listener (the `/v2` router and the gRPC
+//! services) over the decrypted bytes, with the [`crate::server::Origin::Relay`]
 //! extension on each request. Handshake failures are
 //! logged without key material. Streams still handshaking and streams being
 //! served have separate caps, so stalled handshakes never take a serving
@@ -266,7 +266,7 @@ struct Inner {
     config: RelayHostConfig,
     /// The server (HTTP router and gRPC services) relay streams are
     /// served with.
-    service: Mutex<Option<crate::Server>>,
+    service: Mutex<Option<crate::server::Server>>,
     /// Serializes connect / disconnect / rotate / shutdown.
     control: tokio::sync::Mutex<Option<Session>>,
     shared: Mutex<Shared>,
@@ -353,12 +353,12 @@ impl RelayHost {
         *lock(&self.inner.hook) = Some(hook);
     }
 
-    /// Serve relay streams with `server` (the same [`crate::Server`] as
+    /// Serve relay streams with `server` (the same [`crate::server::Server`] as
     /// the TCP listener, so REST, SSE, WebSocket, and gRPC all work over
     /// the relay; a bare router serves HTTP only). Until this is called
     /// incoming streams are not accepted. [`RelayHost::shutdown`] releases
     /// it.
-    pub fn set_service(&self, server: impl Into<crate::Server>) {
+    pub fn set_service(&self, server: impl Into<crate::server::Server>) {
         *lock(&self.inner.service) = Some(server.into());
     }
 
@@ -712,7 +712,7 @@ async fn host_loop(
         let delay = backoff.next_delay(ended.kind);
         // The error text may come from the relay (a close reason): no
         // terminal escapes in the log or the status.
-        let error = crate::sanitize::display_text(&ended.error);
+        let error = crate::server::sanitize::display_text(&ended.error);
         tracing::warn!(
             error = %error,
             retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),

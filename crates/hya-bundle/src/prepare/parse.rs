@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use hya_bundle::validation::normalize_source_path;
-use hya_bundle::{BundleError, BundleSource, SourceFile};
+use crate::validation::normalize_source_path;
+use crate::{BundleError, BundleSource, SourceFile};
 
-use crate::source::{ParsedSource, SourceManifest};
+use crate::prepare::source::{ParsedSource, SourceManifest};
 
 fn resolve_version_reference(
     manifest: &mut SourceManifest,

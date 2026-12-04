@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::ApiError;
+use crate::server::ApiError;
 
 use super::{GitItem, status_name, text};
 

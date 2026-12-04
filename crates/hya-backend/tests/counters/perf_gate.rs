@@ -13,12 +13,12 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use eventsource_stream::Eventsource as _;
 use futures::TryStreamExt as _;
-use hya_app::{
+use hya_backend::app::{
     InvocationPolicy, build_session_engine_without_project_plugins, config::EngineSettings,
 };
+use hya_backend::engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
 use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId, SessionKind,
 };
 use hya_provider::{Decoder as _, OpenAiChatDecoder, ProviderRouter};
@@ -179,7 +179,7 @@ async fn measure(dir: &Path) -> anyhow::Result<BTreeMap<&'static str, u64>> {
     );
     // The HTTP watch can read the projection concurrently with the turn.
     let (engine, agent, session) = fixture(dir, "wire.db").await?;
-    let state = hya_server::AppState::new(engine.clone(), Arc::new(agent.clone()));
+    let state = hya_backend::server::AppState::new(engine.clone(), Arc::new(agent.clone()));
     let (server, response) = subscribe(state.clone(), session).await?;
     turn(&engine, &agent, session).await?;
     let log = engine.store().replay(session).await?;
@@ -221,7 +221,7 @@ async fn measure(dir: &Path) -> anyhow::Result<BTreeMap<&'static str, u64>> {
 }
 
 async fn retry_body_serializations(dir: &Path) -> anyhow::Result<u64> {
-    use hya_proto::bench::phase;
+    use hya_native_v3_wire::domain::bench::phase;
 
     let (route, requests) = oauth_round_retry_route("fixture").await;
     let router = ProviderRouter::new().with_http(Arc::new(route));
@@ -250,7 +250,7 @@ async fn retry_body_serializations(dir: &Path) -> anyhow::Result<u64> {
 
 /// Open the real HTTP session stream that observes the measured turn.
 async fn subscribe(
-    state: hya_server::AppState,
+    state: hya_backend::server::AppState,
     session: SessionId,
 ) -> anyhow::Result<(
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -261,7 +261,7 @@ async fn subscribe(
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            hya_server::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            hya_backend::server::router(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
     });

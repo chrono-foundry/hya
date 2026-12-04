@@ -16,10 +16,10 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     )
     .unwrap();
 
-    crate::cli::verify::verify(
+    crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         false,
         false,
@@ -29,11 +29,11 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
 
     // Also verify packed .hyabundle with --strict.
     let pkg = dir.path().join("strict-ok.hyabundle");
-    crate::cli::verify::pack(&src, &pkg).unwrap();
-    crate::cli::verify::verify(
+    crate::bundle_tooling::cli::verify::pack(&src, &pkg).unwrap();
+    crate::bundle_tooling::cli::verify::verify(
         &pkg,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         false,
         false,
@@ -47,10 +47,10 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         r#"{"transport":"http","url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer supersecretliteralvalue12345678"}}"#,
     )
     .unwrap();
-    let err = crate::cli::verify::verify(
+    let err = crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         false,
         false,
@@ -66,10 +66,10 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         r#"{"transport":"http","url":"https://mcp.example.com/${UNKNOWN_VAR}"}"#,
     )
     .unwrap();
-    let err = crate::cli::verify::verify(
+    let err = crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         false,
         false,
@@ -90,10 +90,10 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         "key: |\n  -----BEGIN PRIVATE KEY-----\n  MIIBVQIBADANBg==\n  -----END PRIVATE KEY-----\n",
     )
     .unwrap();
-    let err = crate::cli::verify::verify(
+    let err = crate::bundle_tooling::cli::verify::verify(
         &src,
-        hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::cli::Scope::User,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        crate::bundle_tooling::cli::Scope::User,
         true,
         false,
         false,
@@ -119,12 +119,12 @@ async fn strict_verify_scans_either_manifest_for_secrets_in_source_and_package()
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join(name), manifest).unwrap();
         let pkg = dir.path().join("manifest-secret.hyabundle");
-        crate::cli::verify::pack(&src, &pkg).unwrap();
+        crate::bundle_tooling::cli::verify::pack(&src, &pkg).unwrap();
         for target in [&src, &pkg] {
-            let err = crate::cli::verify::verify(
+            let err = crate::bundle_tooling::cli::verify::verify(
                 target,
-                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                crate::cli::Scope::User,
+                crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::bundle_tooling::cli::Scope::User,
                 true,
                 false,
                 false,
@@ -156,10 +156,10 @@ async fn strict_verify_rejects_empty_descriptor_in_markdown_manifest() {
         std::fs::write(dir.path().join("runtime.py"), "print('fixture')\n").unwrap();
         std::fs::write(dir.path().join("tools/echo.json"), "{}").unwrap();
         let verify = |strict| {
-            crate::cli::verify::verify(
+            crate::bundle_tooling::cli::verify::verify(
                 dir.path(),
-                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                crate::cli::Scope::User,
+                crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::bundle_tooling::cli::Scope::User,
                 strict,
                 false,
                 false,

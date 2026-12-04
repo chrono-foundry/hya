@@ -3,11 +3,11 @@ use std::sync::Arc;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
-use hya_proto::AgentName;
+use hya_native_v3_wire::domain::AgentName;
 use hya_tool::ToolRegistry;
 
-use crate::RuntimeRegistry;
-use crate::agent_catalog::AgentCatalog;
+use crate::engine::RuntimeRegistry;
+use crate::engine::agent_catalog::AgentCatalog;
 
 mod stand_ins;
 pub(crate) use stand_ins::{stand_in_registry, standard_with_stand_ins};

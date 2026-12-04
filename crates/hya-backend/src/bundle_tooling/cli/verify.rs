@@ -3,18 +3,18 @@
 use std::fs;
 use std::path::Path;
 
+use crate::app::bundle_registry::NamespaceInstallPolicy;
 use anyhow::Context as _;
-use hya_app::bundle_registry::NamespaceInstallPolicy;
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{Bundle, BundleSource, inspect_public_package};
-use hya_bundle_prepare::prepare_package;
 use hya_version::TARGET;
 
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
 use super::strict::verify_strict_bundle;
 use super::{Scope, hex_digest};
-use crate::admin as bundle_admin;
-use crate::write_public_package;
+use crate::bundle_tooling::admin as bundle_admin;
+use crate::bundle_tooling::write_public_package;
 
 /// Deterministically pack a bundle source directory into a public `.hyabundle` archive.
 pub(super) fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
@@ -68,7 +68,7 @@ pub(super) fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
 pub fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use hya_tool_loader::conformance;
+        use crate::tool_loader::conformance;
         if worker {
             return conformance::run_worker(library).map_err(anyhow::Error::msg);
         }
@@ -97,7 +97,7 @@ pub(super) async fn verify(
     protocol_smoke: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    crate::install_source_preparer();
+    crate::bundle_tooling::install_source_preparer();
     if package.is_dir() {
         return verify_directory(package, policy, scope, strict, protocol_smoke, json).await;
     }
@@ -178,8 +178,8 @@ async fn verify_directory(
     };
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
-    if hya_tool_loader::is_v3_bundle(bundle) {
-        hya_tool_loader::load_bundle_v3(bundle)?;
+    if crate::tool_loader::is_v3_bundle(bundle) {
+        crate::tool_loader::load_bundle_v3(bundle)?;
     }
     report_self_check(bundle_admin::run_check(dir, bundle).await?);
     if strict {
@@ -259,7 +259,7 @@ fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
         "native artifact target mismatch: package {}, host {TARGET}",
         artifact.target,
     );
-    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+    crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
     Ok(())
 }
 

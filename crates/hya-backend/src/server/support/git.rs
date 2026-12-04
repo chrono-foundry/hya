@@ -3,7 +3,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::ApiError;
+use crate::server::ApiError;
 
 mod commands;
 mod status;

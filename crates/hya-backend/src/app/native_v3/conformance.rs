@@ -4,12 +4,12 @@ use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../hya-tool-loader/tests/fixtures/build_v3.rs"
+    "/tests/fixtures/build_v3.rs"
 ));
 
 pub(crate) fn prepare() -> PreparedCatalog {
     let temp = tempfile::tempdir().unwrap();
-    hya_bundle_prepare::prepare_package(BundleSource::new(
+    hya_bundle::prepare::prepare_package(BundleSource::new(
         "extension-conformance",
         vec![
             SourceFile::new(
@@ -62,7 +62,7 @@ resources:
 
 pub(crate) fn prepare_tool_batch() -> PreparedCatalog {
     let temp = tempfile::tempdir().unwrap();
-    hya_bundle_prepare::prepare_package(BundleSource::new(
+    hya_bundle::prepare::prepare_package(BundleSource::new(
         "tool-batch-conformance",
         vec![
             SourceFile::new(

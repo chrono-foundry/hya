@@ -9,10 +9,10 @@ use axum::routing::{get, put};
 
 use super::Json;
 use hya_api::v2 as pb;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 
-use crate::ServerState;
-use crate::agent_model_control::{AgentModelControlError, AgentModelIdentity};
+use crate::server::ServerState;
+use crate::server::agent_model_control::{AgentModelControlError, AgentModelIdentity};
 
 use super::{V2Error, catalog_scope};
 
@@ -41,8 +41,8 @@ fn selection(identity: &AgentModelIdentity) -> pb::AgentModelSelection {
     }
 }
 
-fn source(source: crate::agent_model_control::AgentModelSource) -> i32 {
-    use crate::agent_model_control::AgentModelSource as S;
+fn source(source: crate::server::agent_model_control::AgentModelSource) -> i32 {
+    use crate::server::agent_model_control::AgentModelSource as S;
     match source {
         S::Session => pb::AgentModelSource::Session as i32,
         S::Configured => pb::AgentModelSource::Configured as i32,
@@ -51,7 +51,7 @@ fn source(source: crate::agent_model_control::AgentModelSource) -> i32 {
     }
 }
 
-fn state_row(row: &crate::agent_model_control::AgentModelState) -> pb::AgentModelState {
+fn state_row(row: &crate::server::agent_model_control::AgentModelState) -> pb::AgentModelState {
     pb::AgentModelState {
         agent_id: row.agent_id.clone(),
         description: row.description.clone().unwrap_or_default(),
@@ -82,7 +82,7 @@ async fn agent_model_body(
     body: Option<&serde_json::Value>,
     field: &str,
     label: &str,
-) -> Result<(hya_engine::TurnBinding, Option<AgentModelIdentity>), V2Error> {
+) -> Result<(crate::engine::TurnBinding, Option<AgentModelIdentity>), V2Error> {
     let body_text = |name: &str| -> Result<String, V2Error> {
         match body.and_then(|value| value.get(name)) {
             None | Some(serde_json::Value::Null) => Ok(String::new()),
@@ -136,7 +136,7 @@ async fn save_agent_model_configuration(
 /// uses: runtime choice > `agents.<id>.reasoning` > authored policy.
 async fn with_agent_effort(
     st: &ServerState,
-    binding: &hya_engine::TurnBinding,
+    binding: &crate::engine::TurnBinding,
     mut row: pb::AgentModelState,
 ) -> Result<pb::AgentModelState, V2Error> {
     let authored = binding
@@ -151,16 +151,16 @@ async fn with_agent_effort(
     {
         row.effort = effort.as_str().to_string();
         row.effort_source = match source {
-            hya_engine::AgentEffortSource::Preference => pb::AgentEffortSource::Preference,
-            hya_engine::AgentEffortSource::Configured => pb::AgentEffortSource::Configured,
-            hya_engine::AgentEffortSource::Authored => pb::AgentEffortSource::Authored,
+            crate::engine::AgentEffortSource::Preference => pb::AgentEffortSource::Preference,
+            crate::engine::AgentEffortSource::Configured => pb::AgentEffortSource::Configured,
+            crate::engine::AgentEffortSource::Authored => pb::AgentEffortSource::Authored,
         } as i32;
     }
     Ok(row)
 }
 
 fn map_control_error(error: AgentModelControlError) -> V2Error {
-    use crate::agent_model_control as codes;
+    use crate::server::agent_model_control as codes;
     match error.code.as_str() {
         codes::AGENT_MODEL_UNKNOWN_AGENT => {
             V2Error::new(hya_api::error::Code::NotFound, error.message)
@@ -202,13 +202,14 @@ async fn model_binding(
     st: &ServerState,
     directory: &str,
     session: Option<SessionId>,
-) -> Result<hya_engine::TurnBinding, V2Error> {
+) -> Result<crate::engine::TurnBinding, V2Error> {
     match session {
         Some(session) => {
             if !st.engine.session_exists(session).await? {
                 return Err(V2Error::session_not_found(&session.to_string()));
             }
-            let workdir = crate::support::session_turn::session_workdir(st, session).await?;
+            let workdir =
+                crate::server::support::session_turn::session_workdir(st, session).await?;
             Ok(st.engine.bind_session_runtime(session, &workdir).await?)
         }
         None => Ok(catalog_scope(st, directory).await?.bind(st).await?),

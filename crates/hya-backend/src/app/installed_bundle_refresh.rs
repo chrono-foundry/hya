@@ -3,15 +3,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::bundle_registry::BundleRegistry;
-use async_trait::async_trait;
-use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
-use hya_engine::{
+use crate::app::bundle_registry::BundleRegistry;
+use crate::engine::{
     CoreError, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
+use async_trait::async_trait;
+use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use tokio::sync::Mutex;
 
-use crate::bundle_config::BundleConfigResolver;
+use crate::app::bundle_config::BundleConfigResolver;
 
 /// Active installed bundles after applying `selection`, registry `disabled`
 /// ids, and `requires` satisfaction.
@@ -48,7 +48,7 @@ pub(crate) async fn resolve_active_bundles_at(
     let identity = if pure || selection.is_bare() || !registry_path.is_file() {
         None
     } else {
-        crate::file_changes::FileIdentity::read(registry_path)?
+        crate::app::file_changes::FileIdentity::read(registry_path)?
     };
     let (all_installed, disabled, unreadable) = match identity {
         None => (Vec::new(), BTreeSet::new(), Vec::new()),
@@ -57,7 +57,7 @@ pub(crate) async fn resolve_active_bundles_at(
                 let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
                 let disabled = registry.disabled_bundle_ids().await?;
                 let loaded = installed_catalogs(&registry, registry_path, identity).await?;
-                Ok::<_, crate::bundle_registry::BundleRegistryError>((disabled, loaded))
+                Ok::<_, crate::app::bundle_registry::BundleRegistryError>((disabled, loaded))
             };
             let (disabled, loaded) = read
                 .await
@@ -85,7 +85,7 @@ pub(crate) async fn resolve_active_bundles_at(
 pub(crate) struct InstalledCatalogs {
     generation: u64,
     pub(crate) catalogs: Vec<Arc<PreparedCatalog>>,
-    pub(crate) unreadable: Vec<crate::bundle_registry::UnreadableBundleRegistryRecord>,
+    pub(crate) unreadable: Vec<crate::app::bundle_registry::UnreadableBundleRegistryRecord>,
 }
 
 /// Last generation this process read from each registry file.
@@ -94,14 +94,20 @@ pub(crate) struct InstalledCatalogs {
 /// profile, seconds of CPU and gigabytes of short-lived allocations that leave
 /// the heap fragmented. Startup has several readers, so each generation is read once.
 static INSTALLED: std::sync::Mutex<
-    BTreeMap<PathBuf, (crate::file_changes::FileIdentity, Arc<InstalledCatalogs>)>,
+    BTreeMap<
+        PathBuf,
+        (
+            crate::app::file_changes::FileIdentity,
+            Arc<InstalledCatalogs>,
+        ),
+    >,
 > = std::sync::Mutex::new(BTreeMap::new());
 
 async fn installed_catalogs(
     registry: &BundleRegistry,
     path: &std::path::Path,
-    identity: crate::file_changes::FileIdentity,
-) -> Result<Arc<InstalledCatalogs>, crate::bundle_registry::BundleRegistryError> {
+    identity: crate::app::file_changes::FileIdentity,
+) -> Result<Arc<InstalledCatalogs>, crate::app::bundle_registry::BundleRegistryError> {
     let generation = registry.generation().await?;
     let last = || {
         INSTALLED
@@ -202,7 +208,7 @@ pub(crate) fn retain_satisfied(
 /// fallback when the root cannot be resolved.
 #[must_use]
 pub fn bundle_registry_path() -> PathBuf {
-    hya_paths::data_dir()
+    hya_version::paths::data_dir()
         .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
         .join("bundles/registry.sqlite3")
 }
@@ -221,7 +227,7 @@ pub(crate) type SourceKey = (String, [u8; 32]);
 /// their processes once no binding retains them either.
 #[derive(Default)]
 pub(crate) struct SourceCache {
-    startup_native_hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
+    startup_native_hooks: BTreeMap<String, Vec<crate::engine::HookEntry>>,
     state: std::sync::Mutex<SourceCacheState>,
 }
 
@@ -363,7 +369,10 @@ pub(crate) struct BaseCatalogs {
 pub(crate) struct Composition {
     pub(crate) bundles: Arc<BundleCatalog>,
     pub(crate) sources: BTreeMap<SourceKey, RuntimeSource>,
-    pub(crate) watched: Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>,
+    pub(crate) watched: Vec<(
+        crate::app::bundle_config::BundleConfigLocation,
+        Option<[u8; 32]>,
+    )>,
 }
 
 impl Composition {
@@ -385,8 +394,8 @@ pub(crate) async fn compose(
     disabled: &BTreeSet<String>,
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
-    reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
-    host_runtime: Option<&Arc<crate::host_runtime::AppHostRuntime>>,
+    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
+    host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
 ) -> Result<Composition, CoreError> {
     let single = |catalog: &&PreparedCatalog| {
         catalog
@@ -461,18 +470,20 @@ pub(crate) async fn compose(
                 "resolve the bundle configuration: {error}"
             )))
         })?;
-        let config = crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process, location);
+        let config =
+            crate::app::bundle_runtime::BundleRuntimeConfig::capture(bundle, process, location);
         if config.watched() {
             watched.push((config.location().clone(), config.digest()));
         }
-        let fingerprint = crate::bundle_runtime::fingerprint(bundle, &config).map_err(attribute)?;
+        let fingerprint =
+            crate::app::bundle_runtime::fingerprint(bundle, &config).map_err(attribute)?;
         let key = (id.clone(), fingerprint);
         let source = match cache.get(&key) {
             Some(source) => source,
             None => {
-                let prepared = crate::bundle_runtime::prepare_source(
+                let prepared = crate::app::bundle_runtime::prepare_source(
                     bundle,
-                    crate::bundle_runtime::BundleRuntimeParts {
+                    crate::app::bundle_runtime::BundleRuntimeParts {
                         process,
                         schemas,
                         apis,
@@ -507,22 +518,27 @@ pub(crate) async fn compose(
 /// Lazily publishes installed Bundle catalog changes at root binding boundaries.
 ///
 /// This is the base tier every scope shares. Project bundles are per registered Project and
-/// compose on top of it in [`crate::ProjectScopeRefresh`].
+/// compose on top of it in [`crate::app::ProjectScopeRefresh`].
 pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     registry_path: PathBuf,
-    registry: Mutex<Option<(crate::file_changes::FileIdentity, BundleRegistry)>>,
+    registry: Mutex<Option<(crate::app::file_changes::FileIdentity, BundleRegistry)>>,
     applied_generation: Mutex<u64>,
     config_file: PathBuf,
     /// `config.toml` files of the spawning bundles last published, with the
     /// content digest each runtime source was started with.
-    watched_configs: Mutex<Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>>,
+    watched_configs: Mutex<
+        Vec<(
+            crate::app::bundle_config::BundleConfigLocation,
+            Option<[u8; 32]>,
+        )>,
+    >,
     initialized: AtomicBool,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
-    host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
-    host_runtime: Option<Arc<crate::host_runtime::AppHostRuntime>>,
+    host_reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    host_runtime: Option<Arc<crate::app::host_runtime::AppHostRuntime>>,
     /// Active built-in bundle selection from `config.toml`.
     builtin_selection: hya_bundle::BuiltinBundleSelection,
 }
@@ -536,7 +552,7 @@ impl InstalledBundleRefresh {
             io_tasks: None,
             registry: Mutex::new(None),
             applied_generation: Mutex::new(0),
-            config_file: crate::config::active_config_path(),
+            config_file: crate::app::config::active_config_path(),
             watched_configs: Mutex::new(Vec::new()),
             initialized: AtomicBool::new(false),
             sources: Arc::new(SourceCache::default()),
@@ -555,7 +571,7 @@ impl InstalledBundleRefresh {
     #[cfg(unix)]
     pub(crate) fn with_startup_native_hooks(
         mut self,
-        hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
+        hooks: BTreeMap<String, Vec<crate::engine::HookEntry>>,
     ) -> Self {
         self.sources = Arc::new(SourceCache {
             startup_native_hooks: hooks,
@@ -576,7 +592,7 @@ impl InstalledBundleRefresh {
     /// Back bundle process capabilities (`session.usage`, for tool calls and
     /// bundle API requests) with these read-only host services.
     #[must_use]
-    pub fn with_host_reads(mut self, reads: Arc<dyn hya_engine::HostSessionReads>) -> Self {
+    pub fn with_host_reads(mut self, reads: Arc<dyn crate::engine::HostSessionReads>) -> Self {
         self.host_reads = Some(reads);
         self
     }
@@ -618,17 +634,17 @@ impl InstalledBundleRefresh {
     /// Read-only host services for bundle processes.
     pub(crate) fn with_host_runtime(
         mut self,
-        host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
+        host_runtime: Arc<crate::app::host_runtime::AppHostRuntime>,
     ) -> Self {
         self.host_runtime = Some(host_runtime);
         self
     }
 
-    pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::host_runtime::AppHostRuntime>> {
+    pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::app::host_runtime::AppHostRuntime>> {
         self.host_runtime.as_ref()
     }
 
-    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn hya_engine::HostSessionReads>> {
+    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> {
         self.host_reads.as_ref()
     }
 
@@ -673,7 +689,7 @@ impl InstalledBundleRefresh {
         runtime: &RuntimeRegistry,
         inspect_configs: bool,
     ) -> Result<bool, CoreError> {
-        hya_child_io::io_tasks::scope(
+        hya_plugin::child_io::io_tasks::scope(
             self.io_tasks(),
             self.refresh_scoped(runtime, inspect_configs),
         )
@@ -687,15 +703,15 @@ impl InstalledBundleRefresh {
     ) -> Result<bool, CoreError> {
         let config_resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
         #[cfg(test)]
-        let bench_wait = crate::read_in_code_tests::begin_wait();
+        let bench_wait = crate::app::read_in_code_tests::begin_wait();
         let mut watched_configs = self.watched_configs.lock().await;
         #[cfg(test)]
-        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 0);
+        let _bench_hold = crate::app::read_in_code_tests::acquired(bench_wait, 0);
         let mut registry = self.registry.lock().await;
         let identity = if self.builtin_selection.is_bare() {
             None
         } else {
-            crate::file_changes::FileIdentity::read(&self.registry_path).map_err(|error| {
+            crate::app::file_changes::FileIdentity::read(&self.registry_path).map_err(|error| {
                 CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
             })?
         };
@@ -720,10 +736,10 @@ impl InstalledBundleRefresh {
             None => None,
         };
         #[cfg(test)]
-        let bench_wait = crate::read_in_code_tests::begin_wait();
+        let bench_wait = crate::app::read_in_code_tests::begin_wait();
         let mut applied_generation = self.applied_generation.lock().await;
         #[cfg(test)]
-        let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 1);
+        let _bench_hold = crate::app::read_in_code_tests::acquired(bench_wait, 1);
         let registry_changed = !self.initialized.load(Ordering::Acquire)
             || registry_generation.unwrap_or(0) != *applied_generation;
         let config_changed = inspect_configs
@@ -773,7 +789,7 @@ impl InstalledBundleRefresh {
             }
             // Remember attempted config even on failure, so binds retry only
             // when input changes. Explicit refresh forces another attempt.
-            let config = crate::bundle_runtime::BundleRuntimeConfig::capture(
+            let config = crate::app::bundle_runtime::BundleRuntimeConfig::capture(
                 bundle,
                 catalog.bundle_process(id),
                 config_resolver
@@ -842,7 +858,7 @@ impl InstalledBundleRefresh {
         let static_sources = composition.runtime_sources();
         runtime.set_known_bundle_tools(known_tools);
         let agent_catalog = Arc::new(
-            hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
+            crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
         );
         runtime
@@ -898,7 +914,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         }
     }
 
-    async fn diagnostics(&self, _scope: &hya_engine::CatalogScope) -> Vec<String> {
+    async fn diagnostics(&self, _scope: &crate::engine::CatalogScope) -> Vec<String> {
         InstalledBundleRefresh::diagnostics(self)
     }
 }
@@ -912,7 +928,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release baseline"]
     async fn read_in_code_installed_refresh() {
-        use crate::read_in_code_tests::{refresh_batch, runtime};
+        use crate::app::read_in_code_tests::{refresh_batch, runtime};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.sqlite3");
         BundleRegistry::connect(path.to_str().unwrap())
@@ -944,8 +960,8 @@ mod tests {
             registry
                 .install(
                     &[],
-                    crate::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                    crate::bundle_registry::BundleInstallCandidate {
+                    crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                    crate::app::bundle_registry::BundleInstallCandidate {
                         source_digest: [0; 32],
                         prepared_digest: prepared.digest().to_string(),
                         prepared_bytes: prepared.bytes().to_vec(),
@@ -981,7 +997,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
             id,
             vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
         ))

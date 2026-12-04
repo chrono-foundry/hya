@@ -2,10 +2,10 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{
     BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog, SourceFile, TrustTier,
 };
-use hya_bundle_prepare::prepare_package;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 

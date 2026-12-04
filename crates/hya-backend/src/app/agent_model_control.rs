@@ -1,7 +1,7 @@
 //! Durable control for per-Agent base-model preferences.
 //!
 //! The control owns the boundary between the owner-fenced auxiliary store and
-//! the immutable preference view captured by [`hya_engine::TurnBinding`]. Core
+//! the immutable preference view captured by [`crate::engine::TurnBinding`]. Core
 //! remains the execution-policy owner; the control retains the same category
 //! registry only to project the effective server/TUI default before root
 //! Session creation.
@@ -9,18 +9,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_engine::{
+use crate::engine::{
     AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry, SessionEngine,
     TurnBinding, resolve_configured_agent_model,
 };
-use hya_proto::now_millis;
-use hya_proto::{AgentName, ModelRef, OwnerRunId};
+use hya_native_v3_wire::domain::now_millis;
+use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 use hya_provider::ProviderRouter;
 use hya_store::{AgentModelPreference, SessionStore, StoreError};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::agent_model_config::AgentModelConfigFiles;
+use crate::app::agent_model_config::AgentModelConfigFiles;
 
 /// Stable provider/model identity persisted for one catalog Agent.
 ///
@@ -417,7 +417,7 @@ impl PersistentAgentModelControl {
 }
 
 /// Adapt the app-owned durable control to the dependency-inverted server port.
-impl hya_server::AgentModelControl for PersistentAgentModelControl {
+impl crate::server::AgentModelControl for PersistentAgentModelControl {
     fn available(&self) -> bool {
         true
     }
@@ -430,7 +430,7 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         &self,
         binding: TurnBinding,
         base_model: ModelRef,
-    ) -> hya_server::AgentModelControlFuture<'_, Vec<hya_server::AgentModelState>> {
+    ) -> crate::server::AgentModelControlFuture<'_, Vec<crate::server::AgentModelState>> {
         Box::pin(async move {
             let mut rows =
                 project_agent_models(&binding, &self.categories, &self.router(), &base_model);
@@ -448,9 +448,9 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         &self,
         binding: TurnBinding,
         agent_id: String,
-        preference: Option<hya_server::AgentModelIdentity>,
+        preference: Option<crate::server::AgentModelIdentity>,
         base_model: ModelRef,
-    ) -> hya_server::AgentModelControlFuture<'_, hya_server::AgentModelState> {
+    ) -> crate::server::AgentModelControlFuture<'_, crate::server::AgentModelState> {
         Box::pin(async move {
             let app_preference = preference
                 .map(|identity| AgentModelIdentity::new(identity.provider_id, identity.model_id));
@@ -463,8 +463,8 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
                 .resolve(&agent_id)
                 .filter(|definition| definition.stable_id == agent_id)
                 .ok_or_else(|| {
-                    hya_server::AgentModelControlError::new(
-                        hya_server::AGENT_MODEL_UNKNOWN_AGENT,
+                    crate::server::AgentModelControlError::new(
+                        crate::server::AGENT_MODEL_UNKNOWN_AGENT,
                         format!("unknown Agent `{agent_id}`"),
                     )
                 })?;
@@ -491,14 +491,14 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         &self,
         binding: TurnBinding,
         agent_id: String,
-        preference: Option<hya_server::AgentModelIdentity>,
+        preference: Option<crate::server::AgentModelIdentity>,
         base_model: ModelRef,
-    ) -> hya_server::AgentModelControlFuture<'_, hya_server::AgentModelState> {
+    ) -> crate::server::AgentModelControlFuture<'_, crate::server::AgentModelState> {
         Box::pin(async move {
             let files = self
                 .configuration_files
                 .clone()
-                .ok_or_else(hya_server::AgentModelControlError::unavailable)?;
+                .ok_or_else(crate::server::AgentModelControlError::unavailable)?;
             let definition = binding
                 .agent_catalog()
                 .resolve(&agent_id)
@@ -560,7 +560,7 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
     }
     fn list_model_effort_preferences(
         &self,
-    ) -> hya_server::AgentModelControlFuture<'_, Vec<hya_store::ModelEffortPreference>> {
+    ) -> crate::server::AgentModelControlFuture<'_, Vec<hya_store::ModelEffortPreference>> {
         Box::pin(async move {
             self.list_model_effort_preferences()
                 .await
@@ -573,7 +573,7 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         provider_id: String,
         model_id: String,
         effort: String,
-    ) -> hya_server::AgentModelControlFuture<'_, ()> {
+    ) -> crate::server::AgentModelControlFuture<'_, ()> {
         Box::pin(async move {
             self.set_model_effort_preference(&provider_id, &model_id, &effort)
                 .await
@@ -585,7 +585,7 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         &self,
         agent_id: String,
         effort: Option<String>,
-    ) -> hya_server::AgentModelControlFuture<'_, ()> {
+    ) -> crate::server::AgentModelControlFuture<'_, ()> {
         Box::pin(async move {
             self.set_agent_effort(&agent_id, effort.as_deref())
                 .await
@@ -595,36 +595,36 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
 }
 
 /// Convert app control failures to stable server codes and bounded messages.
-fn server_control_error(error: AgentModelControlError) -> hya_server::AgentModelControlError {
+fn server_control_error(error: AgentModelControlError) -> crate::server::AgentModelControlError {
     let (code, message) = match error {
         AgentModelControlError::InvalidRequest(message) => {
-            (hya_server::AGENT_MODEL_INVALID_REQUEST, message)
+            (crate::server::AGENT_MODEL_INVALID_REQUEST, message)
         }
         AgentModelControlError::UnknownAgent { agent_id } => (
-            hya_server::AGENT_MODEL_UNKNOWN_AGENT,
+            crate::server::AGENT_MODEL_UNKNOWN_AGENT,
             format!("unknown Agent `{agent_id}`"),
         ),
         AgentModelControlError::ConfiguredAgent { agent_id } => (
-            hya_server::AGENT_MODEL_CONFIGURED,
+            crate::server::AGENT_MODEL_CONFIGURED,
             format!("Agent `{agent_id}` has an explicit model policy"),
         ),
         AgentModelControlError::ModelUnavailable {
             provider_id,
             model_id,
         } => (
-            hya_server::AGENT_MODEL_UNAVAILABLE,
+            crate::server::AGENT_MODEL_UNAVAILABLE,
             format!("model `{provider_id}/{model_id}` is unavailable in the provider catalog"),
         ),
         AgentModelControlError::Store(error) => (
-            hya_server::AGENT_MODEL_CONTROL_FAILURE,
+            crate::server::AGENT_MODEL_CONTROL_FAILURE,
             format!("Agent model preference store failed: {error}"),
         ),
         AgentModelControlError::Configuration(error) => (
-            hya_server::AGENT_MODEL_CONTROL_FAILURE,
+            crate::server::AGENT_MODEL_CONTROL_FAILURE,
             format!("Agent model configuration failed: {error}"),
         ),
     };
-    hya_server::AgentModelControlError::new(code, message)
+    crate::server::AgentModelControlError::new(code, message)
 }
 
 /// Project every row from one immutable catalog/preference binding.
@@ -633,7 +633,7 @@ fn project_agent_models(
     categories: &CategoryRegistry,
     router: &ProviderRouter,
     base_model: &ModelRef,
-) -> Vec<hya_server::AgentModelState> {
+) -> Vec<crate::server::AgentModelState> {
     let models = router.catalog();
     binding
         .agent_catalog()
@@ -661,8 +661,8 @@ fn project_agent_model(
     models: &[hya_provider::ProviderModel],
     base_model: &ModelRef,
     preference_model: Option<&ModelRef>,
-    agent: hya_engine::AgentDefinition<'_>,
-) -> hya_server::AgentModelState {
+    agent: crate::engine::AgentDefinition<'_>,
+) -> crate::server::AgentModelState {
     let configuration = binding
         .configured_agent_model(agent.stable_id)
         .map(|model| model_identity(model.as_str()));
@@ -682,16 +682,16 @@ fn project_agent_model(
         effective_model_for_definition(categories, router, base_model, preference_model, &agent);
     let effective = model_identity(effective_model.as_str());
     let source = if session_override.is_some() {
-        hya_server::AgentModelSource::Session
+        crate::server::AgentModelSource::Session
     } else if configured {
-        hya_server::AgentModelSource::Configured
+        crate::server::AgentModelSource::Configured
     } else if preference_available {
-        hya_server::AgentModelSource::Remembered
+        crate::server::AgentModelSource::Remembered
     } else {
-        hya_server::AgentModelSource::Default
+        crate::server::AgentModelSource::Default
     };
 
-    hya_server::AgentModelState {
+    crate::server::AgentModelState {
         agent_id: agent.stable_id.to_string(),
         description: agent.description.map(str::to_string),
         mode: agent.selector_mode().to_string(),
@@ -700,7 +700,7 @@ fn project_agent_model(
         settable: !configured,
         preference,
         preference_available,
-        effective: hya_server::AgentModelEffective {
+        effective: crate::server::AgentModelEffective {
             model: effective,
             source,
         },
@@ -716,7 +716,7 @@ fn effective_model_for_definition(
     router: &ProviderRouter,
     base_model: &ModelRef,
     preference: Option<&ModelRef>,
-    agent: &hya_engine::AgentDefinition<'_>,
+    agent: &crate::engine::AgentDefinition<'_>,
 ) -> ModelRef {
     if agent.model_policy.model.is_some() || agent.model_policy.category.is_some() {
         return resolve_configured_agent_model(&agent.model_policy, categories, &|model| {
@@ -731,15 +731,15 @@ fn effective_model_for_definition(
 }
 
 /// Split one canonical model reference at only its provider separator.
-fn model_identity(model: &str) -> hya_server::AgentModelIdentity {
+fn model_identity(model: &str) -> crate::server::AgentModelIdentity {
     let (provider, model) = model.split_once('/').unwrap_or(("hya", model));
-    hya_server::AgentModelIdentity::new(provider, model)
+    crate::server::AgentModelIdentity::new(provider, model)
 }
 
 /// Return whether a normalized identity exists in the exact provider catalog.
 fn model_is_available(
     models: &[hya_provider::ProviderModel],
-    identity: &hya_server::AgentModelIdentity,
+    identity: &crate::server::AgentModelIdentity,
 ) -> bool {
     models.iter().any(|model| {
         model.provider_id == identity.provider_id && model.model_id == identity.model_id

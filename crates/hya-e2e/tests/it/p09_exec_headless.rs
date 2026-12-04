@@ -139,17 +139,18 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             env.read_project_file("recovered.txt").unwrap(),
             "recovered\n"
         );
-        let events: Vec<hya_proto::Envelope> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
         assert_eq!(
             events
                 .iter()
                 .filter(|e| matches!(
                     e.event,
-                    hya_proto::Event::MessageStarted {
-                        role: hya_proto::Role::User,
+                    hya_native_v3_wire::domain::Event::MessageStarted {
+                        role: hya_native_v3_wire::domain::Role::User,
                         ..
                     }
                 ))
@@ -159,7 +160,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
         let errors: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                hya_proto::Event::ToolError {
+                hya_native_v3_wire::domain::Event::ToolError {
                     message_text,
                     value,
                     ..
@@ -259,14 +260,17 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
             .build_headless()
             .await?;
         let output = run_exec(&env, "yield-full.db", &["--time-budget", "180"], "run bash").await;
-        let events: Vec<hya_proto::Envelope> = std::str::from_utf8(&output.stdout)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
         let metas: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                hya_proto::Event::ToolResult { output, .. } => Some(&output["metadata"]),
+                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
+                    Some(&output["metadata"])
+                }
                 _ => None,
             })
             .collect();
@@ -316,14 +320,17 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
             "run bare bash",
         )
         .await;
-        let events: Vec<hya_proto::Envelope> = std::str::from_utf8(&output.stdout)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
         let note = events
             .iter()
             .find_map(|e| match &e.event {
-                hya_proto::Event::ToolResult { output, .. } => output["still_running"].as_str(),
+                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
+                    output["still_running"].as_str()
+                }
                 _ => None,
             })
             .ok_or("missing bare still_running result")?;

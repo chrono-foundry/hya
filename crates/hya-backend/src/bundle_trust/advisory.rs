@@ -2,7 +2,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{OfficialPolicy, TrustError, TrustedRoot, verify_artifact_bundle};
+use crate::bundle_trust::{OfficialPolicy, TrustError, TrustedRoot, verify_artifact_bundle};
 
 /// Signed registry advisory document served at `/v1/advisories.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

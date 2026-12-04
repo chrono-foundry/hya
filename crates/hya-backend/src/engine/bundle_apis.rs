@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
 use hya_store::SessionStore;
@@ -26,7 +26,7 @@ use serde_json::Value;
 
 pub use hya_bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 
-use crate::error::CoreError;
+use crate::engine::error::CoreError;
 
 /// Upper bound on sessions folded into one usage report (cycle/runaway guard).
 pub const MAX_USAGE_REPORT_SESSIONS: usize = 512;
@@ -192,7 +192,7 @@ pub async fn session_usage_report(
     let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
     if scope != UsageScope::Session {
         for envelope in store.replay_tree(root).await? {
-            if let hya_proto::Event::SessionCreated {
+            if let hya_native_v3_wire::domain::Event::SessionCreated {
                 session,
                 parent: Some(parent),
                 ..
@@ -347,7 +347,7 @@ pub struct BundleApiOutcome {
     /// JSON body (`Value::Null` for no body).
     pub body: Value,
     /// Events explicitly offered by a native v3 provider, outside the JSON body.
-    pub prepared_events: Vec<hya_proto::Event>,
+    pub prepared_events: Vec<hya_native_v3_wire::domain::Event>,
 }
 
 /// Why a bundle API call failed before or while reaching the process.
@@ -422,7 +422,7 @@ pub trait BundleApiProvider: Send + Sync {
     async fn request_with_offers(
         &self,
         request: BundleApiRequest,
-    ) -> Result<(BundleApiReply, Vec<hya_proto::Event>), String> {
+    ) -> Result<(BundleApiReply, Vec<hya_native_v3_wire::domain::Event>), String> {
         Ok((self.request(request).await?, Vec::new()))
     }
 }
@@ -434,7 +434,7 @@ pub trait BundleApiProvider: Send + Sync {
 pub struct SourceApis {
     pub(crate) apis: Vec<SourceApi>,
     pub(crate) provider: Arc<dyn BundleApiProvider>,
-    pub(crate) _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
+    pub(crate) _owner: Option<Arc<dyn crate::engine::RuntimeSourceOwner>>,
 }
 
 impl SourceApis {

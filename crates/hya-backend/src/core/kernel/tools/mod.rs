@@ -29,7 +29,7 @@ mod write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects};
 use hya_tool::handle::HandleError;
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
@@ -41,7 +41,7 @@ use hya_tool::{
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-pub use hya_proto::context::TODO_TOOL as TODO;
+pub use hya_native_v3_wire::domain::context::TODO_TOOL as TODO;
 pub use hya_tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 
 /// Name of the tool whose calls the kernel loop handles itself.

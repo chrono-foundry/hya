@@ -13,7 +13,7 @@ use hya_bundle::{
     ApiScope, BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedAgent,
     PreparedCatalog, PreparedRuntimeKind,
 };
-use hya_proto::{AgentName, SessionId};
+use hya_native_v3_wire::domain::{AgentName, SessionId};
 use hya_tool::host_runtime::{
     BundleCatalogSummary, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
@@ -23,7 +23,9 @@ use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles, retain_satisfied};
+use crate::app::installed_bundle_refresh::{
+    ActiveBundles, resolve_active_bundles, retain_satisfied,
+};
 
 /// One bundle's CLI contribution.
 #[derive(Clone, Debug)]
@@ -44,7 +46,7 @@ pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<Cli
 
 /// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
 ///
-/// Precedence matches [`crate::builtin_selection_for`], except malformed
+/// Precedence matches [`crate::app::builtin_selection_for`], except malformed
 /// `config.toml` falls back to the default selection so `hya --help` and read-only
 /// inspection keep working. Explicit `--bundles` or `HYA_BUILTIN_BUNDLES`
 /// syntax errors are still returned so typos surface immediately.
@@ -77,14 +79,14 @@ fn resolve_cli_selection(
     if let Some(spec) = bundles {
         return BuiltinBundleSelection::parse_spec(spec).map_err(Into::into);
     }
-    if let Some(spec) = crate::runtime::env_builtin_bundles() {
+    if let Some(spec) = crate::app::runtime::env_builtin_bundles() {
         return BuiltinBundleSelection::parse_spec(&spec)
             .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
     }
     // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
     // must keep working even when `config.toml` is malformed; runtime and
     // provider/OAuth commands surface `configured_builtin_bundles()` errors.
-    Ok(crate::config::configured_builtin_bundles().unwrap_or_default())
+    Ok(crate::app::config::configured_builtin_bundles().unwrap_or_default())
 }
 
 fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
@@ -230,21 +232,21 @@ async fn invoke_offline_bundle_api(
     let snapshot =
         build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
-        noop: hya_tool_loader::noop_host_runtime(),
-        config_file: crate::config::active_config_path(),
+        noop: crate::tool_loader::noop_host_runtime(),
+        config_file: crate::app::config::active_config_path(),
         snapshot,
     });
 
     #[cfg(unix)]
     {
-        let loaded = crate::native_v3::load_read_only(target_bundle, host_runtime)?;
+        let loaded = crate::app::native_v3::load_read_only(target_bundle, host_runtime)?;
         let result = invoke_v3_global(target_bundle, &loaded, api_id, body, !read_only).await;
         loaded.shutdown().await;
         result
     }
     #[cfg(not(unix))]
     {
-        hya_tool_loader::load_bundle_v3(target_bundle)?;
+        crate::tool_loader::load_bundle_v3(target_bundle)?;
         unreachable!("the loader requires Unix");
     }
 }
@@ -252,15 +254,15 @@ async fn invoke_offline_bundle_api(
 #[cfg(unix)]
 async fn invoke_v3_global(
     bundle: &Bundle,
-    loaded: &hya_tool_loader::LoadedV3,
+    loaded: &crate::tool_loader::LoadedV3,
     api_id: &str,
     body: Value,
     stateless: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
     let bundle_id = &bundle.identity().id;
     let missing = || format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`");
-    let (apis, provider) = crate::native_v3::apis(bundle, loaded)?.with_context(missing)?;
-    let source = hya_engine::SourceApis::from_provider(apis, provider);
+    let (apis, provider) = crate::app::native_v3::apis(bundle, loaded)?.with_context(missing)?;
+    let source = crate::engine::SourceApis::from_provider(apis, provider);
     let endpoint = source
         .apis()
         .iter()
@@ -273,7 +275,7 @@ async fn invoke_v3_global(
         anyhow::bail!("database: read route `{bundle_id}` `{api_id}` must be Global-scoped");
     }
     let reply = source
-        .invoke(hya_engine::BundleApiCall {
+        .invoke(crate::engine::BundleApiCall {
             bundle: bundle_id.clone(),
             method: endpoint.method,
             session: None,
@@ -305,25 +307,27 @@ fn build_read_only_scope_snapshot(
         .collect();
 
     let permissions =
-        crate::config::PermissionsStore::open(crate::config::active_permissions_path()?)?
+        crate::app::config::PermissionsStore::open(crate::app::config::active_permissions_path()?)?
             .snapshot();
-    let trust = crate::config::permissions_file::runtime_roots_trust(&permissions, project_roots);
+    let trust =
+        crate::app::config::permissions_file::runtime_roots_trust(&permissions, project_roots);
     anyhow::ensure!(
-        !trust.has_blocked && !crate::config::permissions_file::path_is_blocked(&permissions, cwd)?,
+        !trust.has_blocked
+            && !crate::app::config::permissions_file::path_is_blocked(&permissions, cwd)?,
         "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
     );
     let workdir =
-        hya_engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
+        crate::engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
             .then_some(cwd);
     let trusted_dirs =
-        hya_engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
+        crate::engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
 
     let mut project_catalogs: Vec<PreparedCatalog> = Vec::new();
     if !pure {
         let mut seen_ids = BTreeSet::new();
         let mut seen_namespaces = BTreeSet::new();
         for root in &trust.trusted_all_roots {
-            let bundles_dir = match crate::project_bundles::contained_bundle_root(root) {
+            let bundles_dir = match crate::app::project_bundles::contained_bundle_root(root) {
                 Ok(Some(directory)) => directory,
                 Ok(None) => continue,
                 Err(error) => {
@@ -359,7 +363,7 @@ fn build_read_only_scope_snapshot(
             }
             dirs.sort();
             for dir in dirs {
-                let declared_id = if crate::project_bundles::bundle_manifests_are_local(&dir) {
+                let declared_id = if crate::app::project_bundles::bundle_manifests_are_local(&dir) {
                     hya_bundle::read_bundle_identity_via_hook(&dir)
                         .ok()
                         .map(|(id, _)| id)
@@ -372,7 +376,7 @@ fn build_read_only_scope_snapshot(
                 {
                     continue;
                 }
-                let prepared = crate::project_bundles::directory_source(&dir)
+                let prepared = crate::app::project_bundles::directory_source(&dir)
                     .map_err(|error| error.to_string())
                     .and_then(|source| {
                         let source = source.ok_or_else(|| {
@@ -553,7 +557,7 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        crate::bundle_config::BundleConfigResolver::new(
+        crate::app::bundle_config::BundleConfigResolver::new(
             self.config_file.clone(),
             Default::default(),
         )
@@ -578,7 +582,7 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::installed_bundle_refresh::resolve_active_bundles_from;
+    use crate::app::installed_bundle_refresh::resolve_active_bundles_from;
     use hya_bundle::{BundleSource, SourceFile};
 
     fn prepare(yaml: &str) -> PreparedCatalog {
@@ -589,7 +593,7 @@ mod tests {
                 b"[package]\nname = \"p\"\n".to_vec(),
             ));
         }
-        hya_bundle_prepare::prepare_package(BundleSource::new("test-bundle", files)).unwrap()
+        hya_bundle::prepare::prepare_package(BundleSource::new("test-bundle", files)).unwrap()
     }
 
     #[test]

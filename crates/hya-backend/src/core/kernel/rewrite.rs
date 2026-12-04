@@ -2,16 +2,16 @@
 
 use std::sync::Arc;
 
-use hya_proto::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
-use hya_proto::context_tokens::{TokenAccounting, TokenAccountingMode};
-use hya_proto::{
+use hya_native_v3_wire::domain::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
+use hya_native_v3_wire::domain::context_tokens::{TokenAccounting, TokenAccountingMode};
+use hya_native_v3_wire::domain::{
     CompactionStrategy, Event, MessageId, Projection, Role, SessionId, StepCut, TodoItem,
 };
 use hya_tool::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
 
 use super::request::{collect_text, compacted_messages, is_marker};
 use super::round::system_message_events;
-use crate::error::CoreError;
+use crate::core::error::CoreError;
 
 pub(crate) mod token_cache;
 
@@ -26,7 +26,9 @@ const CRITERIA_CHECKPOINT_PERCENT: u64 = 60;
 /// Prefix of the goal-checkpoint notice; marks it in the transcript.
 pub(super) const CRITERIA_CHECKPOINT: &str = "[hya] Goal checkpoint:";
 
-pub(super) fn is_criteria_checkpoint(message: &hya_proto::MessageProjection) -> bool {
+pub(super) fn is_criteria_checkpoint(
+    message: &hya_native_v3_wire::domain::MessageProjection,
+) -> bool {
     message.role == Role::System && collect_text(&message.parts).starts_with(CRITERIA_CHECKPOINT)
 }
 
@@ -442,9 +444,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use hya_proto::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
-    use hya_proto::context_tokens::TokenAccountingMode;
-    use hya_proto::{
+    use hya_native_v3_wire::domain::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
+    use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
+    use hya_native_v3_wire::domain::{
         AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, PartId,
         Projection, Role, SessionId, TokenUsage, UsagePurpose,
     };
@@ -453,8 +455,8 @@ mod tests {
     };
 
     use super::{before_round, rewrite_now};
-    use crate::kernel::request::{AttachmentData, projection_to_messages};
-    use crate::kernel::round::system_message_events;
+    use crate::core::kernel::request::{AttachmentData, projection_to_messages};
+    use crate::core::kernel::round::system_message_events;
 
     struct MemLog {
         projection: Mutex<Projection>,
@@ -762,7 +764,7 @@ mod tests {
                 events.push(Event::ContextCompacted {
                     session: cx.session,
                     message: marker,
-                    strategy: hya_proto::CompactionStrategy::Native,
+                    strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
                     from_message: cx.projection.session.messages[0].id,
                     to_message: cx.projection.session.messages[1].id,
                     folded_count: 2,
@@ -805,7 +807,7 @@ mod tests {
             events.push(Event::ContextCompacted {
                 session: cx.session,
                 message: marker,
-                strategy: hya_proto::CompactionStrategy::Native,
+                strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
                 from_message: cx.projection.session.messages[0].id,
                 to_message: cx.projection.session.messages[1].id,
                 folded_count: 2,

@@ -9,11 +9,11 @@ use axum::routing::{delete, get, post};
 use super::Json;
 use serde_json::{Value, json};
 
-use crate::ServerState;
-use crate::pending::{PermissionRequestView, QuestionRequestView};
+use crate::server::ServerState;
+use crate::server::pending::{PermissionRequestView, QuestionRequestView};
 use hya_api::v2 as pb;
 use hya_api::v2::respond_interaction_request::Response;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_tool::permission_batch::{GrantId, ScopedGrant};
 
 use super::V2Error;
@@ -97,14 +97,14 @@ async fn respond_interaction(
                     .ok_or_else(|| interaction_not_found(&id))?;
                 let reply = if permission.allowed {
                     if permission.persist {
-                        crate::pending::PermissionReply::Always
+                        crate::server::pending::PermissionReply::Always
                     } else {
-                        crate::pending::PermissionReply::Once
+                        crate::server::pending::PermissionReply::Once
                     }
                 } else if permission.persist {
-                    crate::pending::PermissionReply::RejectGroup
+                    crate::server::pending::PermissionReply::RejectGroup
                 } else {
-                    crate::pending::PermissionReply::Reject
+                    crate::server::pending::PermissionReply::Reject
                 };
                 let applied = st
                     .permission_requests

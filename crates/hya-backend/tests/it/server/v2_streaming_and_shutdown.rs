@@ -12,24 +12,26 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
-use hya_engine::{EventBus, SessionEngine};
-use hya_proto::{Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage};
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
+};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::harness::{
+use crate::server::harness::{
     GatedProvider, base_state, collect_sse, create_session, create_session_id, default_caps, del,
     get_json, grpc_channel, id_str, ok_get, ok_patch, ok_post, open_sse, run_prompt, serve_server,
     start_turn, state_of, state_with_provider, wait_not_busy, wait_turn,
 };
-use crate::support;
+use crate::server::support;
 
 const CHUNKS: [&str; 5] = ["Hello", ", liv", "e str", "eamin", "g!"];
 

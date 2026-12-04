@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use hya_proto::{Event, MessageId};
+use hya_native_v3_wire::domain::{Event, MessageId};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Run once the staged event's transaction commits.

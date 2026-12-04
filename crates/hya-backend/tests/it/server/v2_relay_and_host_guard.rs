@@ -13,15 +13,15 @@ use std::time::Duration;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full};
 use hya_api::v2 as pb;
+use hya_backend::server::relay_host::RelayState;
+use hya_backend::server::{
+    AppState, HostPolicy, RelayHost, RelayHostConfig, RelaySettings, ShutdownReason, build, router,
+};
 use hya_relay::client::{ClientConfig, ClientError, ReconnectPolicy, RelayClient};
 use hya_relay::link::RelayLink;
 use hya_relay::server::{RelayServer, RelayServerConfig};
 use hya_relay::transport::ChunkTransport;
 use hya_relay::tunnel::{NoiseStream, TunnelConfig};
-use hya_server::relay_host::RelayState;
-use hya_server::{
-    AppState, HostPolicy, RelayHost, RelayHostConfig, RelaySettings, ShutdownReason, build, router,
-};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -30,8 +30,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
-use crate::harness::{b64_decode, b64_encode, base_state, id_str, serve_server};
-use crate::support;
+use crate::server::harness::{b64_decode, b64_encode, base_state, id_str, serve_server};
+use crate::server::support;
 
 const WAIT: Duration = Duration::from_secs(10);
 

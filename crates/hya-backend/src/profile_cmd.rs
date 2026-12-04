@@ -1,5 +1,5 @@
+use crate::app::config::{active_config_path, list_profiles, show_profile};
 use clap::Subcommand;
-use hya_app::config::{active_config_path, list_profiles, show_profile};
 
 #[derive(Subcommand)]
 pub(crate) enum ProfileCommand {

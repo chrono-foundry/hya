@@ -119,7 +119,7 @@ fn installed_candidates(asset: &Asset, executable: &Path) -> Vec<PathBuf> {
 
 /// Find an asset: the `HYA_TUI_DIR` / `HYA_TUI_WEB_DIR` override, else the
 /// installed-adjacent `<exe>/../lib/hya/…`, else the workspace package (the
-/// order of `hya_app::plugins`' Bun adapter lookup). The directory must hold
+/// order of `crate::app::plugins`' Bun adapter lookup). The directory must hold
 /// `src/main.ts` and installed dependencies (`node_modules/`).
 pub(crate) fn resolve_asset_dir(
     asset: &Asset,
@@ -171,7 +171,7 @@ pub(crate) fn resolve_asset_dir(
 }
 
 /// Bun is required for the TUI and the WebUI. `found` is
-/// `hya_app::plugins::find_bun()`: `$BUN` as given, else the release's
+/// `crate::app::plugins::find_bun()`: `$BUN` as given, else the release's
 /// `<prefix>/lib/hya/bin/bun`, else `bun` on `PATH`.
 pub(crate) fn check_bun(found: Option<PathBuf>) -> Result<PathBuf, String> {
     match found {
@@ -354,7 +354,7 @@ pub(crate) async fn connect(
     }
     // Validate `--bundles` / `HYA_BUILTIN_BUNDLES` before spawning a daemon so
     // invalid specs fail immediately instead of waiting on daemon exit.
-    let _ = hya_app::builtin_selection_for(request.bare, request.bundles.as_deref())?;
+    let _ = crate::app::builtin_selection_for(request.bare, request.bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
         db: request.db.clone(),
         model: request.model.clone(),
@@ -492,7 +492,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn resolve() -> anyhow::Result<Resolved> {
-    let bun = check_bun(hya_app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
+    let bun = check_bun(crate::app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
     let executable = std::env::current_exe().unwrap_or_default();
     let root = workspace_root();
     let tui = resolve_asset_dir(&TUI_ASSET, env_path(TUI_ASSET.env), &executable, &root)
@@ -506,7 +506,7 @@ fn resolve() -> anyhow::Result<Resolved> {
 /// Run bare `hya` on a terminal. Returns only on an error before or while
 /// starting; otherwise it exits the process with the TUI's status.
 pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
-    hya_app::startup_trace::mark("frontend_launch", None);
+    crate::app::startup_trace::mark("frontend_launch", None);
     // Everything that can fail cheaply fails here, before the terminal is touched.
     let resolved = resolve()?;
     let exe = std::env::current_exe().context("find the hya binary")?;
@@ -578,7 +578,7 @@ async fn run_frontends(
     signals: &mut StopSignals,
 ) -> anyhow::Result<i32> {
     let Resolved { bun, tui, web, cwd } = resolved;
-    hya_app::startup_trace::mark("frontend_backend_ready", None);
+    crate::app::startup_trace::mark("frontend_backend_ready", None);
     let host_argv = web_host_argv(bun, web, tui, port, cwd, backend);
     let started = tokio::select! {
         started = start_web_host(&host_argv, cwd, port, backend) => started,
@@ -589,7 +589,7 @@ async fn run_frontends(
         Err(reason) => (None, WebStatus::Failed(reason)),
     };
     eprintln!("hya: WebUI {web_status:?}");
-    hya_app::startup_trace::mark("frontend_web_ready", None);
+    crate::app::startup_trace::mark("frontend_web_ready", None);
     let argv = tui_argv(bun, tui, backend, cwd, &web_status, resume);
     let code = run_tui(&argv, cwd, terminal, backend, signals).await;
     if let Some(mut host) = host {
@@ -860,7 +860,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "hya-frontend-{name}-{}",
-                hya_proto::SessionId::new()
+                hya_native_v3_wire::domain::SessionId::new()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)

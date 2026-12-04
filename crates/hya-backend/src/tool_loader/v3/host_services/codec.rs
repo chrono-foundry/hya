@@ -6,9 +6,9 @@ use super::*;
     unused_imports,
     reason = "the host never decodes agents, projections, envelopes or bundles"
 )]
-#[path = "../../../../hya-native-v3-wire/src/codec.rs"]
+#[path = "../../../../../hya-native-v3-wire/src/codec.rs"]
 mod shared;
-use hya_proto as p;
+use hya_native_v3_wire::domain as p;
 pub use shared::*;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};

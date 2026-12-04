@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
 
-use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
-use crate::{line_window::BUFFER_BYTES, scan_pool};
+use crate::core::output_cap::{cap_tool_output_with_policy, serialized_string_len};
+use crate::core::{line_window::BUFFER_BYTES, scan_pool};
 use async_trait::async_trait;
-use hya_proto::ToolSchema;
+use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};
 use hya_tool::permission_batch::BatchSnapshot;
 use hya_tool::{
@@ -1981,7 +1981,7 @@ mod read_in_code_tests {
             .0
             .with_policy(PermissionPolicy::compile(PermissionRuleSpec::default()).unwrap())
             .with_permission_workdir(root.to_path_buf())
-            .for_session(hya_proto::SessionId::new());
+            .for_session(hya_native_v3_wire::domain::SessionId::new());
         let (_, live) = base.compile_batch_with_scan(
             &roots,
             &[],

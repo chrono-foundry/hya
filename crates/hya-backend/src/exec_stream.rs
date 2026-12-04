@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 
-use hya_proto::{Envelope, Event, SessionId};
+use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
 use hya_store::{SessionStore, StoreError};
 use tokio::sync::{broadcast, oneshot};
 
@@ -345,7 +345,7 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use hya_proto::{Event, EventSeq, SessionId};
+    use hya_native_v3_wire::domain::{Event, EventSeq, SessionId};
 
     fn envelope(seq: u64, session: SessionId) -> Envelope {
         Envelope {
@@ -358,7 +358,7 @@ mod tests {
                 model: "hya/offline".into(),
                 workdir: ".".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             },
         }
     }

@@ -1,6 +1,6 @@
 //! Durable model and reasoning effort preferences.
 
-use hya_proto::{AgentName, OwnerRunId};
+use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
 use sqlx::Row;
 
 use crate::durable_write::MutationKind;

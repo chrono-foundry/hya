@@ -4,6 +4,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{
     dispatch,
     handles::{HandleIdentity, HandleTable},
@@ -11,7 +12,6 @@ use hya_native_v3_wire::{
     rpc::{CallError, FrameBatch, Method, Packet, WireMessage},
     wire,
 };
-use hya_proto::SessionId;
 use prost::Message as _;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;

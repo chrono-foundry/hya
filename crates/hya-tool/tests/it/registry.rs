@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{ToolName, ToolSchema};
+use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
     AliasVisibility, DuplicateName, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     namespace_of, namespaced_name,

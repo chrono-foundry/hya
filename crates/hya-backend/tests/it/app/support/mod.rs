@@ -1,14 +1,16 @@
 #![allow(dead_code, clippy::expect_used)]
 
-#[path = "../../../../../tests/fixtures/catalogs.rs"]
+// The engine test support loads the same file into the same test binaries.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../../../tests/fixtures/catalogs.rs"]
 pub(crate) mod fixture_catalogs;
 
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
+use hya_backend::engine::RuntimeRegistry;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
-use hya_engine::RuntimeRegistry;
-use hya_proto::{MessageId, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::FakeProvider;
 use hya_tool::ToolRegistry;
@@ -126,7 +128,7 @@ pub fn test_runtime(
     tools: Arc<ToolRegistry>,
     agents: &[(&str, AgentRole, &[&str])],
 ) -> Arc<RuntimeRegistry> {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let mut prepared = Vec::new();
     for (stable_id, role, can_spawn) in agents {
@@ -161,7 +163,7 @@ pub fn test_runtime(
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
         ];
         prepared.push(
-            hya_bundle_prepare::prepare_package(BundleSource::new(
+            hya_bundle::prepare::prepare_package(BundleSource::new(
                 format!("hya/app-tests-{stable_id}"),
                 files,
             ))
@@ -183,7 +185,8 @@ pub fn test_runtime(
     refs.push(core_agents);
     let catalog = BundleCatalog::from_verified_catalogs(&refs)
         .expect("test bundles must retain verified identity");
-    let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
+    let catalog =
+        hya_backend::engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
     Arc::new(RuntimeRegistry::from_snapshot(
         tools.snapshot(),
         Arc::new(catalog),

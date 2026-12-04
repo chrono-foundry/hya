@@ -5,6 +5,18 @@
 //! headless, server, relay, auth, provider, model, session, agent, bundle,
 //! doctor, update, completions, and bundle-contributed areas.
 
+// Lets code shared between the library and its integration tests name `hya_backend::`.
+extern crate self as hya_backend;
+
+pub mod app;
+pub mod bundle_tooling;
+pub mod bundle_trust;
+pub mod core;
+pub mod engine;
+pub mod migration;
+pub mod server;
+pub mod tool_loader;
+
 mod acp;
 mod agent_cmd;
 mod auth_cmd;
@@ -33,16 +45,18 @@ mod serve_relay;
 mod sessions_cmd;
 mod startup;
 mod stop_signals;
+#[cfg(test)]
+mod test_alloc;
 mod update_cmd;
 
-pub use hya_app::{auth, config, permission, plugins};
+pub use crate::app::{auth, config, permission, plugins};
 
 use std::io::{Read as _, Write as _};
 
+use crate::app::{prepare_driver, run_headless_lead};
+use crate::engine::render_transcript;
 use anyhow::Context as _;
-use hya_app::{prepare_driver, run_headless_lead};
-use hya_engine::render_transcript;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +66,7 @@ use cli_args::{
 };
 use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
 
-pub use hya_app::{
+pub use crate::app::{
     InvocationPolicy, RuntimeConfig, agent_base_with_model, agent_with_model,
     agent_with_model_pure, discover_context_files, host_info, offline_router, open_store,
     resolve_headless_agent_name, resolve_runtime, today,
@@ -87,8 +101,8 @@ fn absolute_db(db: String) -> String {
 /// The Hya state root, created if missing. The default database and launcher
 /// log live here. Use a cwd-relative directory when no root can be resolved.
 fn state_dir() -> std::path::PathBuf {
-    let dir =
-        hya_paths::state_dir().unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
+    let dir = hya_version::paths::state_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -230,7 +244,7 @@ async fn cmd_exec(
     let mut headless =
         start_headless_with_signals(&mut signals, store, flags, existing_session).await?;
     let body_result: anyhow::Result<(
-        anyhow::Result<hya_proto::FinishReason>,
+        anyhow::Result<hya_native_v3_wire::domain::FinishReason>,
         Option<stop_signals::StopSignal>,
     )> = async {
         let engine = headless.built.engine();
@@ -278,9 +292,9 @@ async fn cmd_exec(
                     &exit_store,
                     false,
                     built.drain(if turn.is_err() {
-                        hya_proto::FinishCause::LeaderFailed
+                        hya_native_v3_wire::domain::FinishCause::LeaderFailed
                     } else {
-                        hya_proto::FinishCause::Shutdown
+                        hya_native_v3_wire::domain::FinishCause::Shutdown
                     }),
                 )
                 .await;
@@ -381,7 +395,7 @@ async fn cmd_database_api(
     if database.read {
         let (cwd, project_roots) = read_scope_roots(&db_path).await?;
         let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
-        if let Some(reply) = hya_app::invoke_read_only_bundle_api_for(
+        if let Some(reply) = crate::app::invoke_read_only_bundle_api_for(
             bundle,
             api,
             body,
@@ -485,7 +499,7 @@ async fn read_scope_project(
     let store = SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(hya_engine::catalog_scope::resolve_project(&store, cwd).await?)
+    Ok(crate::engine::catalog_scope::resolve_project(&store, cwd).await?)
 }
 
 /// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
@@ -531,7 +545,7 @@ async fn cmd_bundle_api(
                 })
                 .with_context(|| format!("bundle `{bundle}` serves no API endpoint `{api}`"))?;
             let (session, created) = match endpoint.scope {
-                hya_engine::ApiScope::Session => {
+                crate::engine::ApiScope::Session => {
                     let opened = runtime.open_session(session, command).await?;
                     let created = match session {
                         Some(_) => None,
@@ -543,9 +557,9 @@ async fn cmd_bundle_api(
                     };
                     (Some(opened), created)
                 }
-                hya_engine::ApiScope::Global => (None, None),
+                crate::engine::ApiScope::Global => (None, None),
             };
-            let call = hya_engine::BundleApiCall {
+            let call = crate::engine::BundleApiCall {
                 bundle: bundle.to_string(),
                 method: endpoint.method,
                 session,
@@ -628,10 +642,10 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
     let info = serde_json::json!({
         "hya_version": hya_version::VERSION,
         "target": hya_version::TARGET,
-        "abi_major": hya_tool_loader::ABI_VERSION_V3,
-        "interfaces": hya_tool_loader::ABI_V3_REVISIONS
+        "abi_major": crate::tool_loader::ABI_VERSION_V3,
+        "interfaces": crate::tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
-        "revisions": hya_tool_loader::ABI_V3_REVISIONS
+        "revisions": crate::tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
         "abi_semver": hya_version::ABI_VERSION,
     });
@@ -746,7 +760,7 @@ pub fn cli_main() -> anyhow::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
     }
-    hya_bundle_tooling::install_source_preparer();
+    crate::bundle_tooling::install_source_preparer();
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
@@ -809,7 +823,7 @@ fn run_flags(cli: &Cli) -> anyhow::Result<startup::RunFlags> {
     Ok(startup::RunFlags {
         model: cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?,
         yolo: cli.yolo,
-        runtime: hya_app::RuntimeFlags {
+        runtime: crate::app::RuntimeFlags {
             bare: cli.bare,
             bundles: cli.bundles.clone(),
             pure: cli.pure,
@@ -827,7 +841,7 @@ async fn run_route(
         bundle_cli::Route::Api { bundle, api, .. } => {
             let cwd = std::env::current_dir().context("resolve current directory")?;
             let body = serde_json::json!({ "args": &args, "cwd": cwd.to_string_lossy() });
-            if let Some(reply) = hya_app::invoke_stateless_bundle_api_for(
+            if let Some(reply) = crate::app::invoke_stateless_bundle_api_for(
                 &bundle,
                 &api,
                 body,
@@ -859,7 +873,7 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
     match cli.command.take() {
         Some(Command::Bundle {
             command:
-                hya_bundle_tooling::cli::BundleCommand::Verify {
+                crate::bundle_tooling::cli::BundleCommand::Verify {
                     package,
                     conformance: true,
                     conformance_worker,
@@ -867,7 +881,7 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
                 },
         }) => {
             validate_flag_caps(&cli, "hya bundle verify", FlagCaps::NONE)?;
-            hya_bundle_tooling::cli::verify_conformance(&package, conformance_worker)
+            crate::bundle_tooling::cli::verify_conformance(&package, conformance_worker)
         }
         Some(Command::Trust { command }) => {
             validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
@@ -1240,7 +1254,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 };
                 let mut runtime = resolve_runtime(
                     None,
-                    hya_app::RuntimeFlags {
+                    crate::app::RuntimeFlags {
                         bare: cli.bare,
                         bundles: cli.bundles,
                         pure: cli.pure,
@@ -1299,7 +1313,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             agent_cmd::run(command, cli.bare, cli.bundles.as_deref(), cli.pure).await
         }
         Some(Command::Bundle { command }) => {
-            use hya_bundle_tooling::cli::BundleCommand;
+            use crate::bundle_tooling::cli::BundleCommand;
             let (label, caps) = match &command {
                 BundleCommand::List { .. } => ("hya bundle list", FlagCaps::BUNDLES_ONLY),
                 BundleCommand::Search { .. } => ("hya bundle search", FlagCaps::BUNDLES_ONLY),
@@ -1317,8 +1331,8 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 BundleCommand::Verify { .. } => ("hya bundle verify", FlagCaps::NONE),
             };
             validate_flag_caps(&cli, label, caps)?;
-            let selection = hya_app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
-            hya_bundle_tooling::cli::run_with_selection(
+            let selection = crate::app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
+            crate::bundle_tooling::cli::run_with_selection(
                 command,
                 absolute_db(resolve_default_db(cli.db.as_deref())),
                 &daemon::find_backend,
@@ -1355,7 +1369,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::stop_signals::StopSignal;
-    use hya_proto::{FinishCause, ModelRef};
+    use hya_native_v3_wire::domain::{FinishCause, ModelRef};
     use std::sync::Arc;
 
     struct InterruptProvider(tokio::sync::mpsc::UnboundedSender<SessionId>);
@@ -1372,7 +1386,7 @@ mod tests {
             &self,
             _request: hya_provider::CompletionRequest,
             session: SessionId,
-            _message: hya_proto::MessageId,
+            _message: hya_native_v3_wire::domain::MessageId,
         ) -> Result<hya_provider::EventStream, hya_provider::ProviderError> {
             let _ = self.0.send(session);
             std::future::pending().await
@@ -1382,12 +1396,12 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
-        hya_bundle_tooling::install_source_preparer();
+        crate::bundle_tooling::install_source_preparer();
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);
         let settings = config::EngineSettings::default();
-        let mut built = hya_app::build_session_engine_pure(
+        let mut built = crate::app::build_session_engine_pure(
             SessionStore::connect_memory().await.unwrap(),
             router,
             &agent,
@@ -1399,13 +1413,13 @@ mod tests {
         .unwrap();
         let engine = built.engine();
         let root = engine
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1414,13 +1428,13 @@ mod tests {
             .await;
         engine.notify_runtime_restored().await.unwrap();
         let child = engine
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: Some(root),
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1474,7 +1488,7 @@ mod tests {
                 .messages
                 .iter()
                 .rev()
-                .find(|message| message.role == hya_proto::Role::Assistant)
+                .find(|message| message.role == hya_native_v3_wire::domain::Role::Assistant)
                 .unwrap();
             assert_eq!(answer.cause, Some(FinishCause::UserCancel));
         }

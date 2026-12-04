@@ -6,14 +6,14 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::engine::{AgentModelConfiguration, AgentOrigin};
 use anyhow::{Context as _, anyhow, bail};
-use hya_engine::{AgentModelConfiguration, AgentOrigin};
 
-use hya_proto::ModelRef;
+use hya_native_v3_wire::domain::ModelRef;
 use hya_provider::ReasoningEffort;
 use toml_edit::Item;
 
-use crate::config::edit::{read_document, set_value, table_at, write_document};
+use crate::app::config::edit::{read_document, set_value, table_at, write_document};
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +55,7 @@ impl AgentModelConfigFiles {
         &self,
         is_servable: impl Fn(&ModelRef) -> bool,
     ) -> anyhow::Result<(AgentModelConfiguration, BTreeMap<String, ReasoningEffort>)> {
-        let settings = crate::config::EngineSettings::load_at(&self.global_file)?;
+        let settings = crate::app::config::EngineSettings::load_at(&self.global_file)?;
         settings.agents(&settings.categories()?, is_servable)
     }
 

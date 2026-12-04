@@ -1,7 +1,7 @@
 //! Shutdown cancellation is atomic; restore prompts survive until turn start.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, PartId, Role,
     SessionId, ToolCallId, ToolName,
 };
@@ -15,7 +15,7 @@ async fn create(store: &SessionStore, session: SessionId) {
                 session,
                 parent: None,
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
                 agent: AgentName::new("test"),
                 model: ModelRef::new("test/model"),
                 workdir: "/tmp".into(),

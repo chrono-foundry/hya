@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_proto::{
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId, ToolSchema,
 };
 use hya_tool::Action;
@@ -18,12 +18,12 @@ use crate::error::PluginError;
 
 /// Re-export of the workspace-adapter metadata shape returned at initialize.
 #[allow(deprecated, reason = "retain the plugin compatibility path")]
-pub use hya_proto::WorkspaceAdapterInfo;
+pub use hya_native_v3_wire::domain::WorkspaceAdapterInfo;
 
 /// Host/plugin protocol major version; initialize must negotiate this value (`1`).
 pub const PROTOCOL_VERSION: u32 = 1;
 
-pub use hya_child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
+pub use crate::child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
 /// Notification method used to fan session envelopes to plugins that registered `event`.
 pub const METHOD_EVENT: &str = "event";
 /// JSON-RPC method name for invoking a plugin-declared tool.
@@ -514,7 +514,7 @@ impl ChatParamsScope {
 /// Maximum NDJSON frame length for a declared full-history chat-params call.
 pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-pub use hya_proto::hook_matcher::HookMode;
+pub use hya_native_v3_wire::domain::hook_matcher::HookMode;
 
 /// One hook entry in the initialize declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,8 +546,8 @@ impl HookRegistration {
     /// Compile a tool hook matcher, or validate a legacy non-tool registration.
     pub fn tool_matcher(
         &self,
-    ) -> Result<Option<hya_proto::hook_matcher::HookMatcher>, &'static str> {
-        use hya_proto::hook_matcher::HookMatcher;
+    ) -> Result<Option<hya_native_v3_wire::domain::hook_matcher::HookMatcher>, &'static str> {
+        use hya_native_v3_wire::domain::hook_matcher::HookMatcher;
         let before = self.name == HookName::ToolExecuteBefore.into();
         let after = self.name == HookName::ToolExecuteAfter.into();
         if self

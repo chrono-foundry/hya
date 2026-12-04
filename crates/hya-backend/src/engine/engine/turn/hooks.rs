@@ -4,19 +4,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName};
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName,
+};
 use hya_provider::{CompletionRequest, router::BatchEventStream};
 use tokio_util::sync::CancellationToken;
 
 use super::route::{ExplicitTurnRoute, core_route_failure_class, provider_route_failure_class};
 use super::{SessionEngine, TurnRoutes};
-use crate::{CoreError, kernel::Failure};
+use crate::engine::{CoreError, kernel::Failure};
 
 pub(super) struct OpenRequest<'a> {
     pub(super) routes: &'a mut TurnRoutes,
     pub(super) request: &'a mut CompletionRequest,
     pub(super) body_cache: &'a mut hya_provider::http::RequestBodyCache,
-    pub(super) tokens: &'a mut crate::kernel::request::RequestTokenEstimate,
+    pub(super) tokens: &'a mut crate::engine::kernel::request::RequestTokenEstimate,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
 }
@@ -75,8 +77,8 @@ pub(super) fn entries<'a>(
 
 /// The first offered tool that ends the turn (the deadline notice names it).
 pub(super) fn delivery_tool<'a>(
-    resources: &crate::runtime_registry::CompiledResourceView,
-    offered: &'a [hya_proto::ToolSchema],
+    resources: &crate::engine::runtime_registry::CompiledResourceView,
+    offered: &'a [hya_native_v3_wire::domain::ToolSchema],
 ) -> Option<&'a str> {
     offered
         .iter()
@@ -90,16 +92,16 @@ pub(super) fn delivery_tool<'a>(
 
 /// A tool call the user issued themself (`!cmd` runs `bash`).
 #[derive(Clone, Debug)]
-pub(in crate::engine) struct UserCall {
+pub(in crate::engine::engine) struct UserCall {
     /// The assistant message of the call's turn.
-    pub(in crate::engine) message: MessageId,
-    pub(in crate::engine) call: ToolCallId,
-    pub(in crate::engine) name: ToolName,
-    pub(in crate::engine) input: serde_json::Value,
+    pub(in crate::engine::engine) message: MessageId,
+    pub(in crate::engine::engine) call: ToolCallId,
+    pub(in crate::engine::engine) name: ToolName,
+    pub(in crate::engine::engine) input: serde_json::Value,
     /// Optional explicit agent override from `ShellTurn.agent`.
-    pub(in crate::engine) agent_override: Option<AgentName>,
+    pub(in crate::engine::engine) agent_override: Option<AgentName>,
     /// Diagnostic error captured when the user's call fails, is denied, or is vetoed.
-    pub(in crate::engine) error: Arc<Mutex<Option<String>>>,
+    pub(in crate::engine::engine) error: Arc<Mutex<Option<String>>>,
 }
 
 struct Claim<'a> {

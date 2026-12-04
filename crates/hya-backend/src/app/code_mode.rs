@@ -11,7 +11,7 @@ use hya_code_mode::{
 use hya_tool::Tool;
 use secrecy::SecretString;
 
-use crate::config::{CodeJudgeConfig, CodeMode, resolve_secret};
+use crate::app::config::{CodeJudgeConfig, CodeMode, resolve_secret};
 
 /// Directory storing Code Mode traces, saved scripts, and optional legacy config.
 #[must_use]
@@ -117,7 +117,7 @@ fn resolve_toml_judge(judge: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use hya_proto::{SessionId, ToolName, ToolSchema};
+    use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
     use hya_tool::{
         NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools,
         PermissionModel, PermissionPlane, PermissionRules, ToolCtx, ToolError,
@@ -127,8 +127,8 @@ mod tests {
     use std::sync::Mutex;
     use tokio_util::sync::CancellationToken;
 
-    use crate::config::EngineSettings;
-    use crate::test_env::{EnvGuard, StableEnvGuard};
+    use crate::app::config::EngineSettings;
+    use crate::app::test_env::{EnvGuard, StableEnvGuard};
 
     struct MockNested {
         calls: Mutex<Vec<(String, Value)>>,

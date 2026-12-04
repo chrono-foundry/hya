@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
 use async_trait::async_trait;
 use hya_native_v3_wire::{
     dispatch::provider::{oauth, oauth_host},
@@ -17,7 +18,6 @@ use hya_native_v3_wire::{
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
 };
-use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::{
@@ -26,7 +26,7 @@ use tokio::{
 };
 
 use super::super::{Peer, attach_json, decode_json, scope_token};
-use crate::oauth::decode_jwt_payload;
+use crate::app::oauth::decode_jwt_payload;
 
 #[derive(Default)]
 pub(super) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
@@ -366,9 +366,9 @@ impl Flow {
             .as_ref()
             .is_some_and(|login| login.loopback || self.facts.loopback_only);
         let host_id = match login {
-            Some(_) => Some(load_host_id(&hya_paths::data_dir().ok_or_else(|| {
-                OAuthError::Config(crate::auth::MISSING_DATA_DIR.into())
-            })?)?),
+            Some(_) => Some(load_host_id(&hya_version::paths::data_dir().ok_or_else(
+                || OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()),
+            )?)?),
             None => None,
         };
         let mut listener = if loopback {
@@ -587,7 +587,7 @@ struct FlowGuard<'a> {
 impl FlowGuard<'_> {
     async fn step(
         &mut self,
-        call: hya_tool_loader::Call,
+        call: crate::tool_loader::Call,
         operation: &Operation,
     ) -> Result<p::OAuthStepResponse, OAuthError> {
         let reply = self

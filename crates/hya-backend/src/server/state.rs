@@ -3,22 +3,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_engine::{AgentSpec, SessionEngine};
+use crate::engine::{AgentSpec, SessionEngine};
 use hya_tool::{AskRequest, QuestionRequest};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::agent_model_control::{AgentModelControl, EmptyAgentModelControl};
-use crate::bundle_control::{BundleControl, EmptyBundleControl};
-use crate::host::HostPolicy;
-use crate::mcp_control::{EmptyMcpControl, McpControl};
-use crate::provider_control::{EmptyProviderControl, ProviderControl};
-use crate::relay_host::RelayHost;
-use crate::session_list::{BusyUpdate, SessionListHub};
-use crate::streams::StreamShutdown;
-use crate::support;
-use crate::{pending, runs};
+use crate::server::agent_model_control::{AgentModelControl, EmptyAgentModelControl};
+use crate::server::bundle_control::{BundleControl, EmptyBundleControl};
+use crate::server::host::HostPolicy;
+use crate::server::mcp_control::{EmptyMcpControl, McpControl};
+use crate::server::provider_control::{EmptyProviderControl, ProviderControl};
+use crate::server::relay_host::RelayHost;
+use crate::server::session_list::{BusyUpdate, SessionListHub};
+use crate::server::streams::StreamShutdown;
+use crate::server::support;
+use crate::server::{pending, runs};
 
 #[cfg(test)]
 mod restart_tests;
@@ -38,7 +38,7 @@ pub struct AppState {
     question_requests: pending::QuestionRequests,
     mcp_control: Arc<dyn McpControl>,
     agent_model_control: Arc<dyn AgentModelControl>,
-    permissions_control: Option<Arc<dyn crate::PermissionsControl>>,
+    permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
     provider_control: Arc<dyn ProviderControl>,
     bundle_control: Arc<dyn BundleControl>,
     default_agent: Option<String>,
@@ -47,14 +47,17 @@ pub struct AppState {
     scratch_root: Option<PathBuf>,
     streams: StreamShutdown,
     pure_guidance: bool,
-    bundle_commands: Option<Arc<[crate::BundleCommandTemplate]>>,
+    bundle_commands: Option<Arc<[crate::server::BundleCommandTemplate]>>,
     runs: runs::RunRegistry,
     #[cfg(test)]
-    turn_spawn_barrier: Option<(hya_proto::SessionId, Arc<tokio::sync::Barrier>)>,
+    turn_spawn_barrier: Option<(
+        hya_native_v3_wire::domain::SessionId,
+        Arc<tokio::sync::Barrier>,
+    )>,
     relay: RelayHost,
     hosts: Arc<HostPolicy>,
-    ephemeral_grace: crate::EphemeralGrace,
-    watchers: crate::ephemeral::SessionWatchers,
+    ephemeral_grace: crate::server::EphemeralGrace,
+    watchers: crate::server::ephemeral::SessionWatchers,
     /// The one server state of this configuration: built by the first
     /// router or gRPC binding made from this state (or any clone of it),
     /// shared by every later one, so the background drivers start once. A
@@ -76,7 +79,7 @@ pub(crate) struct ServerHandlers {
 
 impl ServerHandlers {
     pub(crate) fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
-        crate::runtime_tasks::spawn_cancellable(&self.tasks, &self.stop, future);
+        crate::server::runtime_tasks::spawn_cancellable(&self.tasks, &self.stop, future);
     }
 }
 
@@ -93,35 +96,36 @@ impl AppState {
     pub async fn stop_for_restart(
         &self,
         deadline: std::time::Duration,
-    ) -> Result<hya_engine::TurnDrainReport, hya_engine::CoreError> {
-        self.streams.close(crate::ShutdownReason::Restart);
+    ) -> Result<crate::engine::TurnDrainReport, crate::engine::CoreError> {
+        self.streams.close(crate::server::ShutdownReason::Restart);
         Ok(self.drain_server(deadline).await)
     }
 
     /// End live streams and fence server admission before draining composition.
     /// Interaction bridges remain available until [`Self::shutdown`] joins them.
     pub fn begin_shutdown(&self) {
-        self.streams.close(crate::ShutdownReason::Stop);
+        self.streams.close(crate::server::ShutdownReason::Stop);
         self.runs.begin_drain();
     }
 
     /// Drain turns and reserved runs before cancelling and joining server
     /// services. Embedders drain their composition/resident owner first.
     pub async fn shutdown(&self) {
-        self.drain_server(hya_engine::DRAIN_DEADLINE).await;
+        self.drain_server(crate::engine::DRAIN_DEADLINE).await;
     }
 
-    async fn drain_server(&self, deadline: std::time::Duration) -> hya_engine::TurnDrainReport {
+    async fn drain_server(&self, deadline: std::time::Duration) -> crate::engine::TurnDrainReport {
         let until = tokio::time::Instant::now() + deadline;
         self.begin_shutdown();
         let report = self
             .engine
-            .drain_turns(hya_proto::FinishCause::Shutdown, deadline)
+            .drain_turns(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
             .await;
         if !self.runs.wait_idle(until).await {
             tracing::warn!("server runs did not settle before the drain deadline");
         }
-        crate::runtime_tasks::cancel_and_join(&self.handlers.stop, &self.handlers.tasks).await;
+        crate::server::runtime_tasks::cancel_and_join(&self.handlers.stop, &self.handlers.tasks)
+            .await;
         report
     }
 
@@ -130,7 +134,7 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn with_turn_spawn_barrier(
         mut self,
-        session: hya_proto::SessionId,
+        session: hya_native_v3_wire::domain::SessionId,
         barrier: Arc<tokio::sync::Barrier>,
     ) -> Self {
         self.turn_spawn_barrier = Some((session, barrier));
@@ -167,8 +171,8 @@ impl AppState {
             turn_spawn_barrier: None,
             relay: RelayHost::default(),
             hosts: Arc::new(HostPolicy::loopback()),
-            ephemeral_grace: crate::EphemeralGrace::default(),
-            watchers: crate::ephemeral::SessionWatchers::default(),
+            ephemeral_grace: crate::server::EphemeralGrace::default(),
+            watchers: crate::server::ephemeral::SessionWatchers::default(),
             server: Arc::default(),
             #[cfg(test)]
             server_builds: Arc::default(),
@@ -177,7 +181,7 @@ impl AppState {
 
     /// The server state of this configuration, built (and its background
     /// drivers started) on first use. Every router, gRPC binding, and
-    /// combined [`crate::Server`] made from this state or a clone of it
+    /// combined [`crate::server::Server`] made from this state or a clone of it
     /// shares the result.
     pub(crate) fn server_state(&self) -> ServerState {
         self.server
@@ -186,7 +190,7 @@ impl AppState {
                 self.server_builds
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let (state, updates) = ServerState::new(self.clone());
-                crate::spawn_background_drivers(&state, updates);
+                crate::server::spawn_background_drivers(&state, updates);
                 state
             })
             .clone()
@@ -268,7 +272,7 @@ impl AppState {
     /// How long the server waits before it drops an unused ephemeral
     /// session (tests shorten it).
     #[must_use]
-    pub fn with_ephemeral_grace(mut self, grace: crate::EphemeralGrace) -> Self {
+    pub fn with_ephemeral_grace(mut self, grace: crate::server::EphemeralGrace) -> Self {
         self.ephemeral_grace = grace;
         self.reconfigured()
     }
@@ -282,7 +286,10 @@ impl AppState {
 
     /// Supply prompt-template commands discovered from active bundles.
     #[must_use]
-    pub fn with_bundle_commands(mut self, commands: Vec<crate::BundleCommandTemplate>) -> Self {
+    pub fn with_bundle_commands(
+        mut self,
+        commands: Vec<crate::server::BundleCommandTemplate>,
+    ) -> Self {
         self.bundle_commands = Some(Arc::from(commands));
         self.reconfigured()
     }
@@ -347,7 +354,10 @@ impl AppState {
 
     /// Attach the app-owned user permissions store.
     #[must_use]
-    pub fn with_permissions_control(mut self, control: Arc<dyn crate::PermissionsControl>) -> Self {
+    pub fn with_permissions_control(
+        mut self,
+        control: Arc<dyn crate::server::PermissionsControl>,
+    ) -> Self {
         self.permissions_control = Some(control);
         self.permission_requests.set_permissions_control(true);
         self.reconfigured()
@@ -400,19 +410,22 @@ pub(crate) struct ServerState {
     pub(crate) stop: CancellationToken,
     #[cfg(test)]
     pub(crate) stream_conversions: Arc<std::sync::atomic::AtomicUsize>,
-    pub(crate) frames: crate::v2::events::FrameHub,
+    pub(crate) frames: crate::server::v2::events::FrameHub,
     pub(crate) engine: Arc<SessionEngine>,
     pub(crate) agent: Arc<AgentSpec>,
     pub(crate) runs: runs::RunRegistry,
     interactive: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
-    pub(crate) turn_spawn_barrier: Option<(hya_proto::SessionId, Arc<tokio::sync::Barrier>)>,
+    pub(crate) turn_spawn_barrier: Option<(
+        hya_native_v3_wire::domain::SessionId,
+        Arc<tokio::sync::Barrier>,
+    )>,
     pub(crate) permission_requests: pending::PermissionRequests,
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) global: support::global_state::GlobalState,
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Arc<dyn AgentModelControl>,
-    pub(crate) permissions_control: Option<Arc<dyn crate::PermissionsControl>>,
+    pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
     pub(crate) provider_control: Arc<dyn ProviderControl>,
     pub(crate) bundle_control: Arc<dyn BundleControl>,
     pub(crate) pty: support::pty_state::PtyState,
@@ -422,22 +435,22 @@ pub(crate) struct ServerState {
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
-    pub(crate) bundle_commands: Arc<[crate::BundleCommandTemplate]>,
+    pub(crate) bundle_commands: Arc<[crate::server::BundleCommandTemplate]>,
     pub(crate) session_list: SessionListHub,
     pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
     pub(crate) relay: RelayHost,
-    pub(crate) ephemeral_grace: crate::EphemeralGrace,
-    pub(crate) watchers: crate::ephemeral::SessionWatchers,
+    pub(crate) ephemeral_grace: crate::server::EphemeralGrace,
+    pub(crate) watchers: crate::server::ephemeral::SessionWatchers,
 }
 
 impl ServerState {
     /// Reserved for interactive handlers shared by HTTP and gRPC.
     pub(crate) async fn interactive<T>(
         &self,
-        operation: impl std::future::Future<Output = Result<T, crate::v2::V2Error>>,
-    ) -> Result<T, crate::v2::V2Error> {
+        operation: impl std::future::Future<Output = Result<T, crate::server::v2::V2Error>>,
+    ) -> Result<T, crate::server::v2::V2Error> {
         let _permit = self.interactive.try_acquire().map_err(|_| {
-            crate::v2::V2Error::unavailable("interactive request capacity exhausted")
+            crate::server::v2::V2Error::unavailable("interactive request capacity exhausted")
         })?;
         self.engine.store().with_interactive_reads(operation).await
     }
@@ -451,7 +464,7 @@ impl ServerState {
             stop: app.handlers.stop.clone(),
             #[cfg(test)]
             stream_conversions: Arc::default(),
-            frames: crate::v2::events::FrameHub::new(app.engine.bus().capacity()),
+            frames: crate::server::v2::events::FrameHub::new(app.engine.bus().capacity()),
             engine: app.engine,
             agent: app.agent,
             runs: app.runs,
@@ -487,7 +500,7 @@ impl ServerState {
         &self,
         future: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        crate::runtime_tasks::spawn_cancellable(&self.tasks, &self.stop, future);
+        crate::server::runtime_tasks::spawn_cancellable(&self.tasks, &self.stop, future);
     }
 
     pub(crate) fn notify_catalog_updated(&self) {
@@ -501,20 +514,29 @@ impl ServerState {
 
     /// Start a parent-model run only when no bundle service run owns the
     /// Session.
-    pub(crate) fn start_run(&self, session: hya_proto::SessionId) -> Option<runs::RunGuard> {
+    pub(crate) fn start_run(
+        &self,
+        session: hya_native_v3_wire::domain::SessionId,
+    ) -> Option<runs::RunGuard> {
         self.reserve_run(session)
     }
 
     /// Reserve the Session's admission slot without a busy notice (the
-    /// drop of an unused ephemeral session, `crate::ephemeral`).
-    pub(crate) fn reserve_quiet(&self, session: hya_proto::SessionId) -> Option<runs::RunGuard> {
+    /// drop of an unused ephemeral session, `crate::server::ephemeral`).
+    pub(crate) fn reserve_quiet(
+        &self,
+        session: hya_native_v3_wire::domain::SessionId,
+    ) -> Option<runs::RunGuard> {
         if self.engine.has_active_service_work(session) {
             return None;
         }
         self.runs.start_quiet(session)
     }
 
-    fn reserve_run(&self, session: hya_proto::SessionId) -> Option<runs::RunGuard> {
+    fn reserve_run(
+        &self,
+        session: hya_native_v3_wire::domain::SessionId,
+    ) -> Option<runs::RunGuard> {
         if self.engine.has_active_service_work(session) {
             return None;
         }
@@ -524,7 +546,7 @@ impl ServerState {
     /// Return whether the Session has any active turn: a server run, an active
     /// native service run (such as a Workflow), or an engine turn the server
     /// did not start (a resident wake, a deferred quiescence-synthesis turn).
-    pub(crate) fn is_busy(&self, session: hya_proto::SessionId) -> bool {
+    pub(crate) fn is_busy(&self, session: hya_native_v3_wire::domain::SessionId) -> bool {
         self.runs.is_busy(session)
             || self.engine.has_active_service_work(session)
             || self.engine.turn_active(session)
@@ -534,8 +556,8 @@ impl ServerState {
     /// transports. Admission remains fenced until the rows have gone.
     pub(crate) async fn delete_session(
         &self,
-        session: hya_proto::SessionId,
-    ) -> Result<bool, crate::ApiError> {
+        session: hya_native_v3_wire::domain::SessionId,
+    ) -> Result<bool, crate::server::ApiError> {
         self.engine.ensure_session_delete_allowed(session).await?;
         let mut sessions = vec![session];
         let mut visited = std::collections::HashSet::from([session]);
@@ -554,7 +576,7 @@ impl ServerState {
         let deleting = self
             .runs
             .begin_delete(sessions.clone())
-            .ok_or_else(crate::ApiError::session_busy)?;
+            .ok_or_else(crate::server::ApiError::session_busy)?;
         let settle = async {
             for session in &sessions {
                 self.cancel_run(*session).await;
@@ -573,18 +595,18 @@ impl ServerState {
                 self.engine.stop_user_turn(*session).await;
                 if !self
                     .engine
-                    .wait_turn_idle(*session, hya_engine::DRAIN_DEADLINE)
+                    .wait_turn_idle(*session, crate::engine::DRAIN_DEADLINE)
                     .await
                 {
-                    return Err(crate::ApiError::unavailable(
+                    return Err(crate::server::ApiError::unavailable(
                         "session deletion timed out waiting for turn writers; no sessions were deleted",
                     ));
                 }
             }
             Ok(())
         };
-        tokio::time::timeout(hya_engine::DRAIN_DEADLINE, settle).await.map_err(|_| {
-            crate::ApiError::unavailable("session deletion timed out waiting for active writers; no sessions were deleted")
+        tokio::time::timeout(crate::engine::DRAIN_DEADLINE, settle).await.map_err(|_| {
+            crate::server::ApiError::unavailable("session deletion timed out waiting for active writers; no sessions were deleted")
         })??;
         let deleted = self.engine.delete_session(session).await?;
         if deleted {
@@ -598,7 +620,7 @@ impl ServerState {
     /// (recording `cause: user_cancel` on its closing `MessageFinished`) along
     /// with every subagent's below it, which stay stopped until the user acts
     /// on them again, then the parent-model run and the bundle service run.
-    pub(crate) async fn cancel_run(&self, session: hya_proto::SessionId) -> bool {
+    pub(crate) async fn cancel_run(&self, session: hya_native_v3_wire::domain::SessionId) -> bool {
         let turn = self.engine.stop_user_turn(session).await;
         let model = self.runs.cancel(session);
         let service = self.engine.cancel_service_work(session).await;
@@ -610,7 +632,7 @@ impl ServerState {
 /// tier changed (`properties.projectId`), `None` a global change.
 pub(crate) fn publish_catalog_updated(
     sender: &broadcast::Sender<Value>,
-    project: Option<hya_proto::ProjectId>,
+    project: Option<hya_native_v3_wire::domain::ProjectId>,
 ) {
     let properties = match project {
         Some(project) => serde_json::json!({ "projectId": project.to_string() }),

@@ -11,19 +11,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hya_bundle::prepare::prepare_package;
 use hya_bundle::{BundleSource, PreparedCatalog};
-use hya_bundle_prepare::prepare_package;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection as _, Row as _};
 
-use crate::backup::{
+use crate::migration::backup::{
     ArtifactKind, BackupTarget, atomic_swap_file, atomic_write_bytes, remove_sqlite_sidecars,
     sha256_hex, sqlite_sidecar_paths, unique_temp_path,
 };
-use crate::bundle_ids::{BundleIdRemap, remap_bundle_id};
-use crate::error::{MigrationError, Result};
+use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
+use crate::migration::error::{MigrationError, Result};
 
 /// Target `hyabundle` manifest schema version.
 pub const BUNDLE_SCHEMA_VERSION_V2: u64 = 2;

@@ -8,19 +8,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_app::bundle_registry::{BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy};
-use hya_app::project_bundles::{ProjectBundleError, load_project_bundles};
-use hya_bundle::SourceFile;
-use hya_bundle_tooling::project_install::{
+use hya_backend::app::bundle_registry::{
+    BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy,
+};
+use hya_backend::app::project_bundles::{ProjectBundleError, load_project_bundles};
+use hya_backend::bundle_tooling::project_install::{
     install_project_bundle, plan_project_install, project_bundles, remove_project_bundle,
 };
-use hya_engine::RuntimeCatalogRefresh as _;
+use hya_backend::engine::RuntimeCatalogRefresh as _;
+use hya_bundle::SourceFile;
 
 const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;
 const OVERWRITE: NamespaceInstallPolicy = NamespaceInstallPolicy::OverwriteConflicts;
 
 fn temp_project() -> PathBuf {
-    hya_bundle_tooling::install_source_preparer();
+    hya_backend::bundle_tooling::install_source_preparer();
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -204,17 +206,23 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
     )
     .unwrap();
 
-    let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
+    let runtime = Arc::new(hya_backend::engine::RuntimeRegistry::new(
         hya_tool::ToolRegistry::default(),
-        hya_app::builtin_agent_catalog().unwrap(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
     let config = root.join("config.toml");
-    hya_app::config::set_project_trust(&config, &root, hya_app::config::ProjectTrust::All).unwrap();
-    let refresh = hya_app::ProjectScopeRefresh::new(Arc::new(
-        hya_app::InstalledBundleRefresh::new(root.join("registry.db")).with_config_file(config),
+    hya_backend::app::config::set_project_trust(
+        &config,
+        &root,
+        hya_backend::app::config::ProjectTrust::All,
+    )
+    .unwrap();
+    let refresh = hya_backend::app::ProjectScopeRefresh::new(Arc::new(
+        hya_backend::app::InstalledBundleRefresh::new(root.join("registry.db"))
+            .with_config_file(config),
     ));
-    let scope = hya_engine::CatalogScope::Project {
-        id: hya_proto::ProjectId::new(),
+    let scope = hya_backend::engine::CatalogScope::Project {
+        id: hya_native_v3_wire::domain::ProjectId::new(),
         roots: vec![other.clone(), root.clone()],
     };
     refresh.refresh_if_changed(&runtime).await.unwrap();

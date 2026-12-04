@@ -2,7 +2,7 @@
 
 use super::*;
 use futures::stream;
-use hya_proto::ToolName;
+use hya_native_v3_wire::domain::ToolName;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -599,18 +599,18 @@ async fn cancel_and_provider_error_flush_the_batch_and_open_parts() {
             let envelopes: Vec<_> = std::iter::once(started.clone())
                 .chain(events)
                 .enumerate()
-                .map(|(idx, event)| hya_proto::Envelope {
-                    seq: hya_proto::EventSeq(idx as u64 + 1),
+                .map(|(idx, event)| hya_native_v3_wire::domain::Envelope {
+                    seq: hya_native_v3_wire::domain::EventSeq(idx as u64 + 1),
                     ts_millis: 0,
                     event,
                 })
                 .collect();
-            hya_proto::Projection::from_events(&envelopes)
+            hya_native_v3_wire::domain::Projection::from_events(&envelopes)
                 .session
                 .messages[0]
                 .parts
                 .iter()
-                .map(hya_proto::PartProjection::id)
+                .map(hya_native_v3_wire::domain::PartProjection::id)
                 .collect::<Vec<_>>()
         };
         let live_order = fold_order(live.into_iter().map(|(_, _, event)| event).collect());
@@ -730,7 +730,7 @@ async fn interleaved_live_starts_follow_the_buffered_tail() {
 
 #[tokio::test]
 async fn cancellation_inside_request_commit_skips_inline_tools() {
-    use crate::kernel::{Scope, ToolGate, WorkspaceWatches, execute_calls};
+    use crate::core::kernel::{Scope, ToolGate, WorkspaceWatches, execute_calls};
     use hya_store::SessionStore;
 
     struct CancelDuringCommit<'a> {

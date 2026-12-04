@@ -2,7 +2,9 @@
 //! provider view's test action (`POST /v2/providers/{provider_id}/test`).
 
 use futures::StreamExt as _;
-use hya_proto::{Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
+};
 use hya_provider::{CompletionRequest, ProviderError};
 
 use super::SessionEngine;

@@ -7,13 +7,13 @@
 
 use std::path::{Path, PathBuf};
 
+use hya_backend::bundle_tooling::write_public_package;
 use hya_bundle::{BundleSource, SourceFile};
-use hya_bundle_tooling::write_public_package;
 use hya_e2e::{
     E2eEnv, E2eEnvBuilder, default_backend_bin, fake_requests_from, materialize_public_bundle,
     mcp_echo_script, text_step, tool_step, unique_temp_dir,
 };
-use hya_proto::Event;
+use hya_native_v3_wire::domain::Event;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);
@@ -1004,7 +1004,7 @@ apis:
             reqwest::Method::GET,
             format!(
                 "/v2/sessions/{}/bundles/{BUNDLE_SEGMENT}/usage",
-                hya_proto::SessionId::new()
+                hya_native_v3_wire::domain::SessionId::new()
             ),
             404,
             "session_not_found",

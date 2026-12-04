@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::support::catalog_place::CatalogPlace;
+use crate::server::support::catalog_place::CatalogPlace;
 
 /// Reserved command-name prefix of the skill namespace: the skill `reviewer`
 /// runs as `/skill:reviewer`, so a skill never collides with a command.
@@ -129,7 +129,7 @@ pub(crate) struct CommandInfo {
 /// A place's commands and the diagnostics of the command files it skipped.
 pub(crate) struct CommandListing {
     pub(crate) commands: Vec<CommandInfo>,
-    pub(crate) diagnostics: Vec<crate::support::command_sources::CommandDiagnostic>,
+    pub(crate) diagnostics: Vec<crate::server::support::command_sources::CommandDiagnostic>,
 }
 
 /// Commands visible at `place`: builtins, then disk commands from its
@@ -138,15 +138,15 @@ pub(crate) struct CommandListing {
 /// skill. The global view (no directory) has the builtins, the user's
 /// commands, and user skills, with `${path}` left unexpanded since there is
 /// no directory to name.
-pub(crate) fn list(st: &crate::ServerState, place: &CatalogPlace) -> Vec<CommandInfo> {
+pub(crate) fn list(st: &crate::server::ServerState, place: &CatalogPlace) -> Vec<CommandInfo> {
     listing(st, place).commands
 }
 
 /// [`list`] with the diagnostics of the command files it skipped.
-pub(crate) fn listing(st: &crate::ServerState, place: &CatalogPlace) -> CommandListing {
+pub(crate) fn listing(st: &crate::server::ServerState, place: &CatalogPlace) -> CommandListing {
     listing_with_skills_and_templates(
         place,
-        crate::support::skill_catalog::list(st, place),
+        crate::server::support::skill_catalog::list(st, place),
         &st.bundle_commands,
     )
 }
@@ -156,7 +156,7 @@ pub(crate) fn listing(st: &crate::ServerState, place: &CatalogPlace) -> CommandL
 #[cfg(test)]
 pub(crate) fn listing_with_skills(
     place: &CatalogPlace,
-    skills: Vec<crate::support::skill_catalog::SkillInfo>,
+    skills: Vec<crate::server::support::skill_catalog::SkillInfo>,
 ) -> CommandListing {
     listing_with_skills_and_templates(place, skills, &[])
 }
@@ -165,7 +165,7 @@ pub(crate) fn listing_with_skills(
 /// commands (empty in bare mode).
 pub(crate) fn listing_with_skills_and_templates(
     place: &CatalogPlace,
-    skills: Vec<crate::support::skill_catalog::SkillInfo>,
+    skills: Vec<crate::server::support::skill_catalog::SkillInfo>,
     templates: &[BundleCommandTemplate],
 ) -> CommandListing {
     let workdir = place.workdir();
@@ -220,11 +220,11 @@ pub(crate) fn listing_with_skills_and_templates(
     let mut diagnostics = Vec::new();
     let mut disk: Vec<CommandInfo> = Vec::new();
     let project = place.dirs().into_iter().flat_map(|dir| {
-        crate::support::command_sources::disk_commands(dir, "project", &mut diagnostics)
+        crate::server::support::command_sources::disk_commands(dir, "project", &mut diagnostics)
     });
     let project = project.collect::<Vec<_>>();
-    let user = crate::support::command_sources::root_commands(
-        &crate::support::command_sources::user_command_roots(),
+    let user = crate::server::support::command_sources::root_commands(
+        &crate::server::support::command_sources::user_command_roots(),
         "user",
         &mut diagnostics,
     );
@@ -259,7 +259,7 @@ enum Expansion {
 
 /// Expand `command` against the catalog of `place`.
 fn expand_prompt(
-    st: &crate::ServerState,
+    st: &crate::server::ServerState,
     place: &CatalogPlace,
     command: &str,
     arguments: &str,
@@ -271,8 +271,8 @@ fn expand_prompt(
 /// ([`CatalogPlace::for_session`]): a `skill:<name>` also finds the bundle
 /// and plugin skills its agent can load.
 pub(crate) async fn expand_session_prompt(
-    st: &crate::ServerState,
-    session: hya_proto::SessionId,
+    st: &crate::server::ServerState,
+    session: hya_native_v3_wire::domain::SessionId,
     place: &CatalogPlace,
     command: &str,
     arguments: &str,
@@ -280,7 +280,7 @@ pub(crate) async fn expand_session_prompt(
     if !command.starts_with(SKILL_COMMAND_PREFIX) {
         return expand_prompt(st, place, command, arguments);
     }
-    let skills = crate::support::skill_catalog::session_listing(st, session, place)
+    let skills = crate::server::support::skill_catalog::session_listing(st, session, place)
         .await
         .skills;
     expand_in(
@@ -584,7 +584,7 @@ impl CommandInfo {
 
     /// The `/skill:<name>` row of `skill`: its body is the template, expanded
     /// into a `<skill>` block ([`skill_block`]).
-    fn skill(skill: crate::support::skill_catalog::SkillInfo) -> Self {
+    fn skill(skill: crate::server::support::skill_catalog::SkillInfo) -> Self {
         Self {
             name: format!("{SKILL_COMMAND_PREFIX}{}", skill.name),
             description: Some(skill.description),
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn command_templates_come_from_installed_bundle_assets() {
         use hya_bundle::{BundleSource, SourceFile};
-        let catalog = hya_bundle_prepare::prepare_package(BundleSource::new(
+        let catalog = hya_bundle::prepare::prepare_package(BundleSource::new(
             "commands",
             vec![
                 SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/commands, version: 1.0.0, publisher: acme }\nassets: [{ id: commands, path: commands.yaml }, { id: review, path: review.md }]"),
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn skills_are_skill_prefixed_rows_and_never_shadow_or_yield_to_commands() {
-        hya_bundle_prepare::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let dir = std::env::temp_dir().join(format!(
             "hya-skill-commands-{}-{}",
             std::process::id(),
@@ -714,10 +714,10 @@ mod tests {
         write(".hya/commands/greet.md", "COMMAND $ARGUMENTS\n");
         write(".hya/commands/skill:greet.md", "RESERVED\n");
         let place = super::CatalogPlace::directory_for_tests(&dir.to_string_lossy());
-        let skills = hya_engine::skill_catalog::discover(place.workdir(), place.roots())
+        let skills = crate::engine::skill_catalog::discover(place.workdir(), place.roots())
             .skills
             .into_iter()
-            .map(|skill| crate::support::skill_catalog::info(skill, &place))
+            .map(|skill| crate::server::support::skill_catalog::info(skill, &place))
             .collect();
         let commands = super::listing_with_skills(&place, skills).commands;
         let expand = |name, arguments| {
@@ -821,7 +821,7 @@ mod tests {
         write("commands/broken.md", "---\ndescription: [x\n---\nbody\n");
         write("commands/skill:x.md", "reserved\n");
         let mut diagnostics = Vec::new();
-        let commands = crate::support::command_sources::root_commands(
+        let commands = crate::server::support::command_sources::root_commands(
             &[dir.join("commands")],
             "user",
             &mut diagnostics,

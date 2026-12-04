@@ -4,9 +4,9 @@
 //! application runtime supplies the implementation, which keeps persistence,
 //! runtime binding, and provider catalog policy out of the HTTP layer.
 
+use crate::engine::TurnBinding;
 use futures::future::BoxFuture;
-use hya_engine::TurnBinding;
-use hya_proto::ModelRef;
+use hya_native_v3_wire::domain::ModelRef;
 use serde::{Deserialize, Serialize};
 
 /// Stable code returned when the application did not install the control.

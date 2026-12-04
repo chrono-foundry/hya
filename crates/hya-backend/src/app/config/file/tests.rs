@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::config::{parse, resolve};
-use crate::test_env::{EnvGuard, StableEnvGuard};
+use crate::app::config::{parse, resolve};
+use crate::app::test_env::{EnvGuard, StableEnvGuard};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
 
 #[test]
@@ -26,7 +26,7 @@ fn permission_catalog_scopes_and_v1_rejection() {
     );
     assert_eq!(
         resolve_catalog_scope_cache(None),
-        hya_engine::CatalogScopeCacheConfig::default()
+        crate::engine::CatalogScopeCacheConfig::default()
     );
 
     let file = parse_config(
@@ -65,8 +65,10 @@ fn permission_catalog_scopes_and_v1_rejection() {
 #[test]
 fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     let mut env = EnvGuard::new();
-    let dir =
-        std::env::temp_dir().join(format!("hya-cfg-v2-bundle-{}", hya_proto::SessionId::new()));
+    let dir = std::env::temp_dir().join(format!(
+        "hya-cfg-v2-bundle-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let cfg_path = dir.join("hya/config.toml");
     std::fs::create_dir_all(dir.join("hya")).unwrap();
     std::fs::write(
@@ -76,10 +78,10 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     .unwrap();
 
     let write_bundle_cfg = |id: &str, body: &str| {
-        let loc = crate::bundle_config::bundle_config_location(
+        let loc = crate::app::bundle_config::bundle_config_location(
             &cfg_path,
             id,
-            crate::bundle_config::BundleConfigScope::User,
+            crate::app::bundle_config::BundleConfigScope::User,
         )
         .unwrap();
         std::fs::create_dir_all(loc.dir()).unwrap();
@@ -240,7 +242,7 @@ fn code_judge_merges_with_profile_and_project_tool_settings() -> anyhow::Result<
     let root = directory.path();
     let config = root.join("config.toml");
     let project = root.join("project");
-    let profile = crate::config::profile_path(&config, "judge-test")?;
+    let profile = crate::app::config::profile_path(&config, "judge-test")?;
     std::fs::create_dir_all(root.join("profiles"))?;
     std::fs::create_dir_all(project.join(".hya"))?;
     std::fs::write(
@@ -252,7 +254,7 @@ fn code_judge_merges_with_profile_and_project_tool_settings() -> anyhow::Result<
         project.join(".hya/config.toml"),
         "[tools.code]\nmode = 'only'\n[tools.code.judge]\ntimeout_ms = 250\n",
     )?;
-    let report = crate::config::load_existing_layers(&config, &[project])?;
+    let report = crate::app::config::load_existing_layers(&config, &[project])?;
     let judge = report
         .settings
         .code_judge()
@@ -295,8 +297,10 @@ async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
         .is_ok()
     );
 
-    let root =
-        std::env::temp_dir().join(format!("hya-disabled-mcp-{}", hya_proto::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-disabled-mcp-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir_all(root.join("hya")).unwrap();
     std::fs::write(
         root.join("hya/config.toml"),
@@ -305,7 +309,7 @@ async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
     .unwrap();
     env.set("HYA_HOME", "");
     env.set("XDG_CONFIG_HOME", root.to_str().unwrap());
-    let kinds = std::sync::Arc::new(crate::provider_kinds::ProviderKinds::core());
+    let kinds = std::sync::Arc::new(crate::app::provider_kinds::ProviderKinds::core());
     let loaded = resolve(parse().unwrap().unwrap(), &kinds).await.unwrap();
     assert_eq!(loaded.mcp["disabled"].enabled, Some(false));
     let _ = std::fs::remove_dir_all(root);
@@ -326,8 +330,10 @@ fn ensure_config_file_at_creates_parent_dir_and_is_idempotent() {
 #[test]
 fn config_read_and_creation_use_the_same_root() -> anyhow::Result<()> {
     let mut env = EnvGuard::new();
-    let root =
-        std::env::temp_dir().join(format!("hya-config-root-{}", hya_proto::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-config-root-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let home = root.join("home");
     let home_config = home.join(".config/hya/config.toml");
     ensure_config_file_at(&home_config)?;
@@ -382,7 +388,7 @@ model = "@deep"
     assert_eq!(
         role.fallback_chain
             .iter()
-            .map(hya_proto::ModelRef::as_str)
+            .map(hya_native_v3_wire::domain::ModelRef::as_str)
             .collect::<Vec<_>>(),
         ["a/m1#high", "b/m2", "c/m3"],
     );
@@ -403,7 +409,10 @@ model = "@deep"
 fn legacy_config_blocks_default_bootstrap_but_explicit_path_takes_precedence() -> anyhow::Result<()>
 {
     let mut env = EnvGuard::new();
-    let root = std::env::temp_dir().join(format!("hya-legacy-{}", hya_proto::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-legacy-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     env.set("HYA_HOME", &root);
     env.remove("HYA_CONFIG");
     let base = root.join("config");

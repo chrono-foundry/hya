@@ -3,11 +3,11 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use hya_bundle::prepare::{package_closure, prepare_package};
 use hya_bundle::{
     BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
     inspect_public_package,
 };
-use hya_bundle_prepare::{package_closure, prepare_package};
 use hya_version::VERSION;
 use sha2::{Digest, Sha256};
 

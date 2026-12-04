@@ -3,10 +3,10 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use futures::task::{ArcWake, waker};
-use hya_proto::{Envelope, Event, EventSeq, MessageId, PartId, SessionKind};
+use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, MessageId, PartId, SessionKind};
 
 use super::*;
-use crate::v2::events::fanout_tests::state;
+use crate::server::v2::events::fanout_tests::state;
 
 #[derive(Default)]
 struct WakeCount(AtomicU64);
@@ -240,12 +240,12 @@ async fn routing_distinguishes_roots_own_sessions_ancestors_and_globals() {
     // Descendant asks reach the child's own stream and every tree ancestor.
     // Probe one of each type so a tree subscription cannot receive twice.
     let events = [
-        PendingEvent::QuestionRequested(crate::pending::QuestionRequestView {
+        PendingEvent::QuestionRequested(crate::server::pending::QuestionRequestView {
             session: child,
             id: "question".into(),
             questions: vec![],
         }),
-        PendingEvent::PermissionRequested(crate::pending::PermissionRequestView {
+        PendingEvent::PermissionRequested(crate::server::pending::PermissionRequestView {
             session: Some(child),
             id: "permission".into(),
             action: "bash".into(),
@@ -527,7 +527,7 @@ async fn full_session_worker_marks_only_dropped_recipients_and_skips_stale_work(
 
 #[tokio::test]
 async fn notice_source_lag_surfaces_resync_and_catalog_refresh_with_original_tails() {
-    use crate::v2::events::frame_stream;
+    use crate::server::v2::events::frame_stream;
     use futures::StreamExt;
 
     let app = state().await;
@@ -603,7 +603,7 @@ async fn notice_source_resync_discards_an_ask_whose_resolution_was_lost() {
 
     st.permission_requests
         .publish_for_test(PendingEvent::PermissionRequested(
-            crate::pending::PermissionRequestView {
+            crate::server::pending::PermissionRequestView {
                 session: Some(session),
                 id: "stale-ask".into(),
                 action: "bash".into(),

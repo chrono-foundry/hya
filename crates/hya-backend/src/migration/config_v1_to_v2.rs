@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use crate::bundle_ids::{remap_bundle_id_list, user_bundle_config_path};
-use crate::error::{MigrationError, Result};
+use crate::migration::bundle_ids::{remap_bundle_id_list, user_bundle_config_path};
+use crate::migration::error::{MigrationError, Result};
 
 /// Target `config.yaml` schema version.
 pub const CONFIG_SCHEMA_VERSION_V2: u64 = 2;

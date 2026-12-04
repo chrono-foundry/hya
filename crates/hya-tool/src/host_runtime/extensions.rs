@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use crate::{Action, Decision, Resource};
 use async_trait::async_trait;
-use hya_proto::bundle::{ApiMethod, ApiScope};
-use hya_proto::{
+use hya_native_v3_wire::domain::bundle::{ApiMethod, ApiScope};
+use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
     SessionId, ToolCallId,
 };

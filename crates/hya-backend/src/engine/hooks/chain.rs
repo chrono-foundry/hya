@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use hya_proto::{Envelope, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use hya_tool::{Action, Decision, Resource, effects::EffectClass};
 use serde_json::Value;
@@ -35,7 +35,7 @@ pub struct HookEntry {
     admits: Option<Arc<BTreeSet<String>>>,
     events: bool,
     live_events: bool,
-    _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
+    _owner: Option<Arc<dyn crate::engine::RuntimeSourceOwner>>,
     chat_params_scope: ChatParamsScope,
     chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
     tool_hooks: Option<Arc<[HostToolHook]>>,
@@ -79,7 +79,10 @@ impl HookEntry {
 
     /// Keep `owner` (the source process handle) alive with the entry.
     #[must_use]
-    pub fn retaining(hook: Arc<dyn NativeHook>, owner: Arc<dyn crate::RuntimeSourceOwner>) -> Self {
+    pub fn retaining(
+        hook: Arc<dyn NativeHook>,
+        owner: Arc<dyn crate::engine::RuntimeSourceOwner>,
+    ) -> Self {
         let tool_hooks = owner.tool_hooks();
         Self {
             tool_hooks,
@@ -88,7 +91,10 @@ impl HookEntry {
         }
     }
 
-    pub(crate) fn retain_owner(mut self, owner: Arc<dyn crate::RuntimeSourceOwner>) -> Self {
+    pub(crate) fn retain_owner(
+        mut self,
+        owner: Arc<dyn crate::engine::RuntimeSourceOwner>,
+    ) -> Self {
         self._owner = Some(owner);
         self
     }
@@ -189,7 +195,7 @@ impl HookEntry {
 #[derive(Clone, Default)]
 pub struct HookChain {
     entries: Vec<HookEntry>,
-    scope_pin: Option<crate::catalog_scope::ScopePin>,
+    scope_pin: Option<crate::engine::catalog_scope::ScopePin>,
 }
 
 enum AfterEntry<'a> {
@@ -213,12 +219,15 @@ impl HookChain {
         }
     }
 
-    pub(crate) fn with_scope_pin(mut self, pin: Option<crate::catalog_scope::ScopePin>) -> Self {
+    pub(crate) fn with_scope_pin(
+        mut self,
+        pin: Option<crate::engine::catalog_scope::ScopePin>,
+    ) -> Self {
         self.scope_pin = pin;
         self
     }
 
-    pub(crate) fn scope_pin(&self) -> Option<crate::catalog_scope::ScopePin> {
+    pub(crate) fn scope_pin(&self) -> Option<crate::engine::catalog_scope::ScopePin> {
         self.scope_pin.clone()
     }
 

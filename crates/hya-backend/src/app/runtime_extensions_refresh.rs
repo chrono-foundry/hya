@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::RuntimeRegistry;
+use crate::engine::RuntimeRegistry;
 
-use crate::runtime_reconcile::RuntimeReconciler;
+use crate::app::runtime_reconcile::RuntimeReconciler;
 
 /// Refresh config plugins at the same bind/explicit-refresh boundary as bundles.
 pub(crate) struct RuntimeExtensionsRefresh {
-    pub(crate) catalogs: crate::ProjectScopeRefresh,
+    pub(crate) catalogs: crate::app::ProjectScopeRefresh,
     reconciler: Arc<RuntimeReconciler>,
     config_file: PathBuf,
     applied: tokio::sync::Mutex<Option<String>>,
@@ -16,10 +16,10 @@ pub(crate) struct RuntimeExtensionsRefresh {
 
 impl RuntimeExtensionsRefresh {
     pub(crate) fn new(
-        catalogs: crate::ProjectScopeRefresh,
+        catalogs: crate::app::ProjectScopeRefresh,
         reconciler: Arc<RuntimeReconciler>,
         pure: bool,
-    ) -> Result<Self, hya_engine::CoreError> {
+    ) -> Result<Self, crate::engine::CoreError> {
         let config_file = catalogs.installed().config_file().to_path_buf();
         let applied = read_plugin_config(&config_file)?;
         Ok(Self {
@@ -32,17 +32,17 @@ impl RuntimeExtensionsRefresh {
     }
 }
 
-fn read_plugin_config(path: &Path) -> Result<Option<String>, hya_engine::CoreError> {
-    let report = crate::config::load_existing_layers(path, &[]).map_err(|error| {
-        hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+fn read_plugin_config(path: &Path) -> Result<Option<String>, crate::engine::CoreError> {
+    let report = crate::app::config::load_existing_layers(path, &[]).map_err(|error| {
+        crate::engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
     })?;
     toml::to_string(&report.table).map(Some).map_err(|error| {
-        hya_engine::CoreError::Invalid(format!("serialize plugin config: {error}"))
+        crate::engine::CoreError::Invalid(format!("serialize plugin config: {error}"))
     })
 }
 
 impl RuntimeExtensionsRefresh {
-    async fn refresh_plugins(&self, explicit: bool) -> Result<(), hya_engine::CoreError> {
+    async fn refresh_plugins(&self, explicit: bool) -> Result<(), crate::engine::CoreError> {
         if self.pure {
             return Ok(());
         }
@@ -55,9 +55,9 @@ impl RuntimeExtensionsRefresh {
                 // Remember failed inputs too; only edits or explicit refresh retry.
                 *applied = next.clone();
                 next.as_deref()
-                    .map_or_else(|| Ok(Vec::new()), crate::config::parse_plugin_config)
+                    .map_or_else(|| Ok(Vec::new()), crate::app::config::parse_plugin_config)
                     .map_err(|error| {
-                        hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+                        crate::engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
                     })
             }
             Err(error) => Err(error),
@@ -70,13 +70,13 @@ impl RuntimeExtensionsRefresh {
         let plan = self
             .reconciler
             .replace_plugins(specs, explicit)
-            .map_err(|error| hya_engine::CoreError::Invalid(error.to_string()))?;
+            .map_err(|error| crate::engine::CoreError::Invalid(error.to_string()))?;
         let result = self
             .reconciler
             .reconcile_plan(plan, tokio_util::sync::CancellationToken::new())
             .await
             .map(|_| ())
-            .map_err(|error| hya_engine::CoreError::Invalid(error.to_string()));
+            .map_err(|error| crate::engine::CoreError::Invalid(error.to_string()));
         if let Some(error) = config_error {
             return Err(error);
         }
@@ -85,7 +85,7 @@ impl RuntimeExtensionsRefresh {
 }
 
 #[async_trait::async_trait]
-impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
+impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     fn input_generation(&self) -> Option<u64> {
         self.catalogs.input_generation()
     }
@@ -94,14 +94,14 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         self.catalogs.invalidate_inputs();
     }
 
-    fn detach_scope(&self, key: &hya_engine::ScopeKey) -> Option<Box<dyn Send>> {
+    fn detach_scope(&self, key: &crate::engine::ScopeKey) -> Option<Box<dyn Send>> {
         self.catalogs.detach_scope(key)
     }
 
     fn watch_scope(
         &self,
         runtime: &RuntimeRegistry,
-        scope: &hya_engine::CatalogScope,
+        scope: &crate::engine::CatalogScope,
         workdir: &Path,
     ) {
         self.catalogs.watch_scope(runtime, scope, workdir);
@@ -115,14 +115,14 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         workdir: &Path,
         roots: &[PathBuf],
-    ) -> Result<(), hya_engine::CoreError> {
+    ) -> Result<(), crate::engine::CoreError> {
         self.catalogs.validate_scope_trust(workdir, roots)
     }
 
     async fn refresh_if_changed(
         &self,
         runtime: &RuntimeRegistry,
-    ) -> Result<bool, hya_engine::CoreError> {
+    ) -> Result<bool, crate::engine::CoreError> {
         if self.pure {
             return Ok(false);
         }
@@ -137,7 +137,7 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     async fn refresh_explicit(
         &self,
         runtime: &RuntimeRegistry,
-    ) -> Result<bool, hya_engine::CoreError> {
+    ) -> Result<bool, crate::engine::CoreError> {
         if self.pure {
             return Ok(false);
         }
@@ -152,20 +152,20 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     async fn refresh_scope(
         &self,
         runtime: &RuntimeRegistry,
-        scope: &hya_engine::CatalogScope,
-    ) -> Result<bool, hya_engine::CoreError> {
+        scope: &crate::engine::CatalogScope,
+    ) -> Result<bool, crate::engine::CoreError> {
         self.catalogs.refresh_scope(runtime, scope).await
     }
 
     async fn refresh_scope_explicit(
         &self,
         runtime: &RuntimeRegistry,
-        scope: &hya_engine::CatalogScope,
-    ) -> Result<bool, hya_engine::CoreError> {
+        scope: &crate::engine::CatalogScope,
+    ) -> Result<bool, crate::engine::CoreError> {
         self.catalogs.refresh_scope_explicit(runtime, scope).await
     }
 
-    async fn diagnostics(&self, scope: &hya_engine::CatalogScope) -> Vec<String> {
+    async fn diagnostics(&self, scope: &crate::engine::CatalogScope) -> Vec<String> {
         self.catalogs.diagnostics(scope).await
     }
 }

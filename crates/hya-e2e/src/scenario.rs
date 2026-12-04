@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hya_api::v2 as pb;
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use hya_sdk::Client;
 use serde_json::Value;
 
@@ -412,7 +412,7 @@ pub async fn load_raw_events(
     client: &Client,
     session: SessionId,
     since_seq: Option<u64>,
-) -> Result<Vec<hya_proto::Envelope>, E2eError> {
+) -> Result<Vec<hya_native_v3_wire::domain::Envelope>, E2eError> {
     let response = client
         .list_events_request(&pb::ListEventsRequest {
             session: session.to_string(),
@@ -496,7 +496,7 @@ impl E2eEnv {
         &self,
         session: SessionId,
         since_seq: Option<u64>,
-    ) -> Result<Vec<hya_proto::Envelope>, E2eError> {
+    ) -> Result<Vec<hya_native_v3_wire::domain::Envelope>, E2eError> {
         load_raw_events(&self.client, session, since_seq).await
     }
 
@@ -637,7 +637,7 @@ impl E2eEnv {
             std::collections::BTreeMap::new();
         let mut roster: std::collections::BTreeMap<String, Value> =
             std::collections::BTreeMap::new();
-        let mut queue: Vec<(hya_proto::SessionId, usize)> = vec![(*session, 0)];
+        let mut queue: Vec<(hya_native_v3_wire::domain::SessionId, usize)> = vec![(*session, 0)];
         let mut seen: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::from([session.to_string()]);
         while let Some((current, depth)) = queue.pop() {
@@ -660,7 +660,7 @@ impl E2eEnv {
             for member in state["members"].as_array().into_iter().flatten() {
                 let Some(child) = member["child"]
                     .as_str()
-                    .and_then(|child| child.parse::<hya_proto::SessionId>().ok())
+                    .and_then(|child| child.parse::<hya_native_v3_wire::domain::SessionId>().ok())
                 else {
                     continue;
                 };

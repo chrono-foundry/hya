@@ -12,14 +12,14 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
-use hya_engine::{AgentSpec, EventBus, SessionEngine};
-use hya_proto::{AgentName, ModelRef};
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::support::{self, EnvVarGuard, env_lock};
+use crate::app::support::{self, EnvVarGuard, env_lock};
 
 #[derive(Default)]
 struct Seen {
@@ -102,7 +102,7 @@ impl Drop for Env {
 }
 
 fn env(label: &str, config_yaml: Option<&str>) -> Env {
-    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -149,8 +149,8 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     }
 }
 
-fn full_kinds() -> Arc<hya_app::provider_kinds::ProviderKinds> {
-    let mut kinds = hya_app::provider_kinds::ProviderKinds::core();
+fn full_kinds() -> Arc<hya_backend::app::provider_kinds::ProviderKinds> {
+    let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
     kinds
         .register(
             "fixture/anthropic",
@@ -163,23 +163,25 @@ fn full_kinds() -> Arc<hya_app::provider_kinds::ProviderKinds> {
     Arc::new(kinds)
 }
 
-async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_server::AppState) {
+async fn app(
+    engine_router: hya_provider::ProviderRouter,
+) -> (axum::Router, hya_backend::server::AppState) {
     app_with_kinds(engine_router, full_kinds()).await
 }
 
 async fn app_with_kinds(
     engine_router: hya_provider::ProviderRouter,
-    kinds: Arc<hya_app::provider_kinds::ProviderKinds>,
-) -> (axum::Router, hya_server::AppState) {
+    kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
+) -> (axum::Router, hya_backend::server::AppState) {
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(engine_router),
-        support::test_runtime(Arc::new(hya_app::bare_tool_registry()), &[]),
+        support::test_runtime(Arc::new(hya_backend::app::bare_tool_registry()), &[]),
         permission,
         EventBus::default(),
     ));
-    let state = hya_server::AppState::new(
+    let state = hya_backend::server::AppState::new(
         Arc::clone(&engine),
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -189,8 +191,10 @@ async fn app_with_kinds(
             reasoning: None,
         }),
     )
-    .with_provider_control(Arc::new(hya_app::ProviderManager::new(engine, kinds)));
-    (hya_server::router(state.clone()), state)
+    .with_provider_control(Arc::new(hya_backend::app::ProviderManager::new(
+        engine, kinds,
+    )));
+    (hya_backend::server::router(state.clone()), state)
 }
 
 async fn send(app: &axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -262,7 +266,7 @@ impl hya_provider::ProviderAuthFlow for NoLoginFlow {
 async fn provider_list_carries_registered_kinds_without_aliases() {
     let _lock = env_lock().await;
     let _env = env("protocols", None);
-    let mut kinds = hya_app::provider_kinds::ProviderKinds::core();
+    let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
     for (label, auth_flow) in [
         (
             "acme-wire",
@@ -280,7 +284,7 @@ async fn provider_list_carries_registered_kinds_without_aliases() {
             )
             .unwrap();
     }
-    let (offline, _) = hya_app::offline_router(None);
+    let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
 
     let (status, body) = send(&app, Method::GET, "/v2/providers", Value::Null).await;
@@ -302,7 +306,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
     let env = env("upsert", None);
     let (base_url, fake) = fake_provider().await;
     let (new_url, new_endpoint) = fake_provider().await;
-    let (offline, _) = hya_app::offline_router(None);
+    let (offline, _) = hya_backend::app::offline_router(None);
     let (app, state) = app(offline).await;
     let mut updates = state.subscribe_catalog_updates();
 
@@ -441,9 +445,12 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         body["provider"]["summary"]["auth"],
         "AUTH_STATUS_UNAUTHENTICATED"
     );
-    assert_eq!(hya_app::auth::load_token_in(&env.auth, "gw").unwrap(), None);
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&env.auth, "gw").unwrap(),
+        None
+    );
     assert!(
-        hya_app::auth::accounts_in(&env.auth, "gw")
+        hya_backend::app::auth::accounts_in(&env.auth, "gw")
             .unwrap()
             .is_empty()
     );
@@ -573,7 +580,7 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
         Some("schema_version = 3\ndefault_model = \"hya/offline\"\n\n[providers]\n"),
     );
     let (base_url, _fake) = fake_provider().await;
-    let (offline, _) = hya_app::offline_router(None);
+    let (offline, _) = hya_backend::app::offline_router(None);
     let (app, _state) = app(offline).await;
 
     let (status, body) = send(
@@ -654,16 +661,16 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
-    let config = hya_app::resolve_runtime(None, hya_app::RuntimeFlags::default())
+    let config = hya_backend::app::resolve_runtime(None, hya_backend::app::RuntimeFlags::default())
         .await
         .unwrap();
-    let mut runtime = hya_app::ServerEngine::build(store, config)
+    let mut runtime = hya_backend::app::ServerEngine::build(store, config)
         .await
         .unwrap()
-        .assemble(hya_server::HostPolicy::loopback())
+        .assemble(hya_backend::server::HostPolicy::loopback())
         .unwrap();
     let mut notices = runtime.app_state().subscribe_catalog_updates();
-    let router = hya_server::router(runtime.app_state().clone());
+    let router = hya_backend::server::router(runtime.app_state().clone());
     assert!(endpoint.seen.lock().unwrap().model_list_auth.is_empty());
 
     runtime.spawn_provider_catalog_refresh(|error| panic!("deferred discovery: {error:#}"));
@@ -681,20 +688,22 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
 
-    runtime.drain(hya_server::ShutdownReason::Stop, || {}).await;
+    runtime
+        .drain(hya_backend::server::ShutdownReason::Stop, || {})
+        .await;
     runtime.finish_shutdown().await.unwrap();
 }
 
-async fn seed_cache(provider: &str, rows: Vec<hya_app::model_cache::CachedModel>) {
-    hya_app::model_cache::store_provider_or_warn(provider, &rows).await;
+async fn seed_cache(provider: &str, rows: Vec<hya_backend::app::model_cache::CachedModel>) {
+    hya_backend::app::model_cache::store_provider_or_warn(provider, &rows).await;
 }
 
-fn cached_row(id: &str) -> hya_app::model_cache::CachedModel {
-    hya_app::model_cache::CachedModel {
+fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
+    hya_backend::app::model_cache::CachedModel {
         id: id.to_string(),
         tools: Some(true),
         fetched_at_ms: 1,
-        ..hya_app::model_cache::CachedModel::default()
+        ..hya_backend::app::model_cache::CachedModel::default()
     }
 }
 
@@ -714,7 +723,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     seed_cache(
         "gateway",
         vec![
-            hya_app::model_cache::CachedModel {
+            hya_backend::app::model_cache::CachedModel {
                 display_name: Some("Rich Model".into()),
                 context_limit: 128_000,
                 output_limit: 16_384,
@@ -733,9 +742,12 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     .await;
     let started = Instant::now();
     let kinds = full_kinds();
-    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
-        .await
-        .unwrap();
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     let rich = loaded
         .catalog
@@ -771,7 +783,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     seed_cache(
         "gateway",
         vec![
-            hya_app::model_cache::CachedModel {
+            hya_backend::app::model_cache::CachedModel {
                 display_name: Some("Shared (remote)".into()),
                 context_limit: 64_000,
                 output_limit: 8_192,
@@ -782,9 +794,12 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     )
     .await;
     let kinds = full_kinds();
-    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
-        .await
-        .unwrap();
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
     let find = |id: &str| {
         loaded
             .catalog
@@ -813,9 +828,12 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     );
     let started = Instant::now();
     let kinds = full_kinds();
-    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
-        .await
-        .unwrap();
+    let loaded = hya_backend::app::config::resolve(
+        hya_backend::app::config::parse().unwrap().unwrap(),
+        &kinds,
+    )
+    .await
+    .unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert_eq!(loaded.catalog.default_model().as_str(), "gateway/pinned");
@@ -825,7 +843,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
 async fn listing_models_reloads_standalone_declarations_and_removals() {
     let _lock = env_lock().await;
     let env = env("live-reload", None);
-    let (offline, _) = hya_app::offline_router(None);
+    let (offline, _) = hya_backend::app::offline_router(None);
     let (app, state) = app(offline).await;
     let path = env.config.with_file_name("models.toml");
     std::fs::write(
@@ -851,7 +869,7 @@ api_key = "test"
     assert_eq!(row["imageInput"], true);
     assert_eq!(row["reasoning"], true);
     let snapshot = state.engine.provider_snapshot();
-    let model = hya_proto::ModelRef::new("anthropic/claude-sonnet-4-6");
+    let model = hya_native_v3_wire::domain::ModelRef::new("anthropic/claude-sonnet-4-6");
     assert!(snapshot.router().resolve(&model).is_some());
 
     std::fs::remove_file(path).unwrap();

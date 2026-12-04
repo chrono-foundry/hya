@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::support;
+use crate::engine::support;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::stream;
-use hya_engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
-use hya_engine::kernel::{self, View, request::AttachmentData};
-use hya_engine::{AgentSpec, CoreError, EventBus, ModelFailureClass, NativeHook, SessionEngine};
-use hya_proto::{
+use hya_backend::engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
+use hya_backend::engine::kernel::{self, View, request::AttachmentData};
+use hya_backend::engine::{
+    AgentSpec, CoreError, EventBus, ModelFailureClass, NativeHook, SessionEngine,
+};
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
     Projection, Role, SessionId, ToolCallId, ToolName,
 };
@@ -97,7 +99,7 @@ impl Provider for ScriptedRetryProvider {
                 RetryItem::BilledReasoning => out.extend(
                     FakeProvider::materialize(
                         &[
-                            FakeStep::Usage(hya_proto::TokenUsage {
+                            FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
                                 output: 2,
                                 reasoning: 2,
                                 ..Default::default()

@@ -1,21 +1,21 @@
 use std::sync::Arc;
 
-use hya_engine::RuntimeRegistry;
-use hya_mcp::McpServerConfig;
+use crate::engine::RuntimeRegistry;
+use hya_plugin::mcp::McpServerConfig;
 
 use super::RuntimeMcpControl;
-use crate::runtime_reconcile::RuntimeReconciler;
-use crate::test_env::StableEnvGuard;
+use crate::app::runtime_reconcile::RuntimeReconciler;
+use crate::app::test_env::StableEnvGuard;
 
 #[tokio::test]
 async fn mcp_add_keeps_failed_servers_and_never_connects_disabled() -> anyhow::Result<()> {
     let _env = StableEnvGuard::new();
-    use hya_mcp::McpStatus;
-    use hya_server::McpControl as _;
+    use crate::server::McpControl as _;
+    use hya_plugin::mcp::McpStatus;
 
     let registry = Arc::new(RuntimeRegistry::new(
         hya_tool::ToolRegistry::default(),
-        crate::runtime::builtin_agent_catalog()?,
+        crate::app::runtime::builtin_agent_catalog()?,
     ));
     let control = RuntimeMcpControl::new(Arc::new(RuntimeReconciler::new(registry)));
     let broken = McpServerConfig {

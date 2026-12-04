@@ -4,14 +4,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use hya_engine::{
+use crate::engine::{
     BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads, RuntimeSourceOwner,
     UsageScope,
 };
+use async_trait::async_trait;
+use hya_native_v3_wire::domain::{ToolCallId, ToolSchema};
 use hya_plugin::messages::ApiRequestParams;
 use hya_plugin::{PluginHost, PreparedPlugin, SessionUsageReader, SessionUsageScope};
-use hya_proto::{ToolCallId, ToolSchema};
 use hya_tool::{NamedTool, Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde_json::Value;
 
@@ -23,9 +23,9 @@ pub(crate) mod source;
 pub struct PluginHostAdapter {
     host: Arc<PluginHost>,
     plugins: Vec<PreparedPlugin>,
-    points: Vec<hya_engine::HookPoint>,
+    points: Vec<crate::engine::HookPoint>,
     declared: Vec<String>,
-    pub(crate) tool_hooks: Arc<[hya_engine::hooks::HostToolHook]>,
+    pub(crate) tool_hooks: Arc<[crate::engine::hooks::HostToolHook]>,
 }
 
 impl PluginHostAdapter {
@@ -77,11 +77,11 @@ impl BundleApiProvider for PluginHostAdapter {
 }
 
 impl RuntimeSourceOwner for PluginHostAdapter {
-    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
+    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
         Some(self.tool_hooks.clone())
     }
 
-    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
         Some(self)
     }
 

@@ -382,7 +382,7 @@ pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// Status lines on stderr, prefixed `hya bridge:`. Text that came from the
 /// relay (an error message) is stripped of terminal controls.
 pub(crate) fn stderr_log() -> Log {
-    Arc::new(|line| eprintln!("hya bridge: {}", hya_server::display_text(line)))
+    Arc::new(|line| eprintln!("hya bridge: {}", crate::server::display_text(line)))
 }
 
 /// Settings of a [`Bridge`].
@@ -753,7 +753,7 @@ async fn serve_connection(mut tcp: TcpStream, shared: &Shared) {
         Ok(tunnel) => tunnel,
         Err(error) => {
             // Relay errors may carry the relay's text: no terminal controls.
-            let message = hya_server::display_text(&error.message());
+            let message = crate::server::display_text(&error.message());
             shared.report(error.health(), &message).await;
             answer(tcp, &unavailable_response(&message)).await;
             return;

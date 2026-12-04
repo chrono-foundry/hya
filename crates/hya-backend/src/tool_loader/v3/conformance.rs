@@ -1123,7 +1123,7 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
     host.grant(&first, 1, STATUS_OK);
     host.grant(&first, u64::MAX, STATUS_OUT_OF_RANGE);
     host.grant(&first, 1, STATUS_OK);
-    let received = |probe: &Probe, expected| -> Result<(), String> {
+    let received = |probe: &Probe, expected: usize| -> Result<(), String> {
         probe.wait(|events| events.frames.len() > expected)?;
         let events = probe.events.lock().unwrap();
         host.check()?;

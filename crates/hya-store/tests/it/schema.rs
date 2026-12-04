@@ -1,7 +1,7 @@
 //! Session database schema boundary: initialize fresh stores, reject old formats.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use hya_proto::{Event, SessionId};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use hya_store::{SessionStore, StoreError};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
@@ -295,7 +295,7 @@ async fn session_fence_claims_leave_the_multi_agent_namespace_once() {
             claims,
             vec![
                 (
-                    hya_proto::SESSION_FENCE_CLAIMS.into(),
+                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                     "fenced".into(),
                     3,
                     r#"{"root_session_id":"r","holder":"hya/multi-agent"}"#.into()
@@ -383,13 +383,13 @@ async fn fence_migrations_preserve_non_fence_multi_agent_claims_and_avoid_collis
                 r#"{"kind":"lock"}"#.into(),
             ),
             (
-                hya_proto::SESSION_FENCE_CLAIMS.into(),
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 "colliding".into(),
                 5,
                 r#"{"root_session_id":"r2","holder":"acme/other"}"#.into(),
             ),
             (
-                hya_proto::SESSION_FENCE_CLAIMS.into(),
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 "fence-ok".into(),
                 2,
                 r#"{"root_session_id":"r1","holder":"hya/multi-agent"}"#.into(),

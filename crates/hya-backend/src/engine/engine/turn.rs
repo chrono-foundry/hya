@@ -1,4 +1,6 @@
-use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId,
+};
 use hya_provider::router::{BatchEventStream, ResolvedRoute};
 use hya_provider::{Capabilities, ProviderError, ProviderRouter, router::CompletionRequestView};
 use hya_tool::{AgentDef, ResolvedTool};
@@ -14,14 +16,14 @@ use super::{
     AgentSpec, SessionEngine, agent_roster, agent_with_bound_skills, agent_with_guidance_layer,
     effective_agent_for_binding_with_sidecar_tools, session_workdir,
 };
-use crate::error::CoreError;
-use crate::hooks::{
+use crate::engine::error::CoreError;
+use crate::engine::hooks::{
     HookChain, ModelFailureClass, NativeModelFallbackInput, activation_hook_for,
     scope_activation_hooks, scope_optional_activation_hooks,
 };
-use crate::runtime_registry::CompiledResourceView;
-use crate::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
-use crate::{AgentResourcePolicy, TurnBinding};
+use crate::engine::runtime_registry::CompiledResourceView;
+use crate::engine::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
+use crate::engine::{AgentResourcePolicy, TurnBinding};
 
 mod bash_artifact;
 mod bash_capture;
@@ -392,12 +394,12 @@ impl SessionEngine {
     fn check_request_context(
         route: &ResolvedRoute,
         view: &CompletionRequestView<'_>,
-        estimate: &mut crate::kernel::request::RequestTokenEstimate,
+        estimate: &mut crate::engine::kernel::request::RequestTokenEstimate,
     ) -> Result<(), ProviderError> {
         let request = view.request();
         let capabilities = route.capabilities();
         let tokens = estimate.estimate(request, rewrite_host::resolved_window(route));
-        use hya_proto::bench::phase;
+        use hya_native_v3_wire::domain::bench::phase;
         phase::count(phase::ADMITTED_INPUT_TOKENS, tokens as u64);
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
@@ -419,7 +421,9 @@ impl SessionEngine {
         input: &mut hooks::OpenRequest<'_>,
         model: &ModelRef,
     ) -> Result<BatchEventStream, ProviderError> {
-        let _t = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::MODEL_ATTEMPT);
+        let _t = hya_native_v3_wire::domain::bench::phase::Timer::new(
+            hya_native_v3_wire::domain::bench::phase::MODEL_ATTEMPT,
+        );
         let reasoning = messages::reasoning_for_model(model, input.request.reasoning);
         let attempt = CompletionRequestView::new(input.request, model, reasoning)
             .with_body_cache(input.body_cache);
@@ -647,7 +651,7 @@ impl SessionEngine {
     ) -> Result<FinishReason, CoreError> {
         if answers_prompt {
             let cause = if cancel.is_cancelled() {
-                Some(hya_proto::FinishCause::UserCancel)
+                Some(hya_native_v3_wire::domain::FinishCause::UserCancel)
             } else {
                 self.draining()
             };
@@ -720,10 +724,10 @@ impl SessionEngine {
         let cause = self.turn_gate.cancel_cause(session).or_else(|| {
             caller_cancel
                 .is_cancelled()
-                .then_some(hya_proto::FinishCause::UserCancel)
+                .then_some(hya_native_v3_wire::domain::FinishCause::UserCancel)
         });
         if matches!(outcome, Err(CoreError::Cancelled))
-            && cause == Some(hya_proto::FinishCause::Shutdown)
+            && cause == Some(hya_native_v3_wire::domain::FinishCause::Shutdown)
         {
             outcome = Ok(FinishReason::Cancelled);
         }
@@ -813,7 +817,7 @@ impl SessionEngine {
         message: MessageId,
         agent: &AgentSpec,
         activation: TurnActivation,
-        lease: &crate::engine::turn_gate::TurnLease,
+        lease: &crate::engine::engine::turn_gate::TurnLease,
         request: TurnRequestContext<'_>,
     ) -> Result<FinishReason, CoreError> {
         let TurnRequestContext {
@@ -905,7 +909,7 @@ impl SessionEngine {
         let sidecar_hooks = sidecar_handle
             .as_ref()
             .and_then(|handle| handle.hook_dispatcher())
-            .map(crate::bundle_hooks::restricted_sidecar_hooks);
+            .map(crate::engine::bundle_hooks::restricted_sidecar_hooks);
         let stable_id = user_agent_override
             .as_ref()
             .or(projection.session.agent.as_ref())
@@ -1110,11 +1114,11 @@ impl SessionEngine {
     }
 
     /// Load the prompt images the next request sends (see
-    /// [`crate::attachments`]) from the session blob table as `data:` URLs.
+    /// [`crate::engine::attachments`]) from the session blob table as `data:` URLs.
     async fn attachment_data(
         &self,
         session: SessionId,
-        projection: &hya_proto::Projection,
+        projection: &hya_native_v3_wire::domain::Projection,
         data: &mut AttachmentData,
     ) -> Result<(), CoreError> {
         for (blob, mime) in attachment_blobs(projection) {
@@ -1122,7 +1126,7 @@ impl SessionEngine {
                 continue;
             }
             if let Some(bytes) = self.store.file_blob(session, &blob).await? {
-                data.insert(blob, crate::attachments::data_url(&mime, &bytes));
+                data.insert(blob, crate::engine::attachments::data_url(&mime, &bytes));
             }
         }
         Ok(())
@@ -1198,7 +1202,7 @@ impl SessionEngine {
         overlays: Option<&TurnBinding>,
         stable_id: &str,
         explicit_model: Option<&ModelRef>,
-        projection: &hya_proto::Projection,
+        projection: &hya_native_v3_wire::domain::Projection,
         agent: &AgentSpec,
     ) -> ModelRef {
         explicit_model
@@ -1207,7 +1211,7 @@ impl SessionEngine {
             .or_else(|| overlays?.configured_agent_model(stable_id).cloned())
             .or_else(|| {
                 let definition = overlays?.agent_catalog().resolve(stable_id)?;
-                crate::category::resolve_configured_agent_model(
+                crate::engine::category::resolve_configured_agent_model(
                     &definition.model_policy,
                     &self.model_categories,
                     &|candidate| router.resolve(candidate).is_some(),
@@ -1227,9 +1231,9 @@ impl SessionEngine {
         agent: Option<&AgentName>,
         resources: &CompiledResourceView,
         depth: u32,
-    ) -> crate::hooks::ToolVisibilityOutcome {
+    ) -> crate::engine::hooks::ToolVisibilityOutcome {
         let Some(hooks) = self.active_hook_dispatcher(session) else {
-            return crate::hooks::ToolVisibilityOutcome::Preserve;
+            return crate::engine::hooks::ToolVisibilityOutcome::Preserve;
         };
         let mut tools = Vec::new();
         for schema in resources.tool_schemas() {
@@ -1243,7 +1247,7 @@ impl SessionEngine {
             }
         }
         hooks
-            .tool_visibility(crate::hooks::ToolVisibilityInput {
+            .tool_visibility(crate::engine::hooks::ToolVisibilityInput {
                 session,
                 agent: agent.cloned(),
                 candidate_tools: tools,
@@ -1262,15 +1266,15 @@ impl SessionEngine {
         resources: &CompiledResourceView,
         depth: u32,
         model: &ModelRef,
-    ) -> Vec<hya_proto::ToolSchema> {
+    ) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
         let visibility = self
             .tool_visibility_outcome(session, agent, resources, depth)
             .await;
         let mut tools =
             filtered_tool_schemas(resources, &visibility, self.code_tool.as_ref(), model);
         tools.extend([
-            crate::kernel::tools::rewrite_schema(),
-            crate::kernel::tools::todo_schema(),
+            crate::engine::kernel::tools::rewrite_schema(),
+            crate::engine::kernel::tools::todo_schema(),
         ]);
         tools
     }

@@ -1,7 +1,7 @@
 use super::*;
 use abi::HostEventBus as _;
+use hya_native_v3_wire::domain as p;
 use hya_native_v3_wire::wire::stream;
-use hya_proto as p;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 

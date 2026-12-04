@@ -1,6 +1,6 @@
 use super::*;
 use abi::HostSessionStore as _;
-use hya_proto as p;
+use hya_native_v3_wire::domain as p;
 use prost::Message as _;
 
 impl session_store::Handler<Incoming, Attachment> for Services {
@@ -604,7 +604,7 @@ fn check_write_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::v3) fn bounded_envelope<M>(
+pub(in crate::tool_loader::v3) fn bounded_envelope<M>(
     packet: &mut Request<M>,
     item: &p::Envelope,
 ) -> Result<w::Envelope> {

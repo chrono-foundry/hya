@@ -3,9 +3,9 @@
 //! load order, and applies fixed failure behavior (guards fail safe,
 //! enrichment fails open).
 
+use crate::engine::{HookPoint, NativeHook};
 use async_trait::async_trait;
-use hya_engine::{HookPoint, NativeHook};
-use hya_proto::{Envelope, ModelRef, SessionId};
+use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{
     HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use hya_engine::hooks::{
+use crate::engine::hooks::{
     BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScalarPatch, ChatParamsScope,
     ChatParamsState, HookChain, HookEntry, HookMode, HostHook, HostToolHook,
 };
@@ -134,8 +134,8 @@ struct MatchedParams<'a, T> {
 #[derive(Serialize)]
 struct ToolAfterParams<'a> {
     session: SessionId,
-    message: hya_proto::MessageId,
-    call: hya_proto::ToolCallId,
+    message: hya_native_v3_wire::domain::MessageId,
+    call: hya_native_v3_wire::domain::ToolCallId,
     tool: &'a str,
     input: &'a Value,
     result: ToolResultRef<'a>,

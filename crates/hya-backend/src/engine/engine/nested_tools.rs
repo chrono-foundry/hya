@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_proto::event::FileStamp;
-use hya_proto::{
+use hya_native_v3_wire::domain::event::FileStamp;
+use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
     SessionKind, ToolCallId, ToolSchema,
 };
@@ -31,11 +31,11 @@ use super::tool_completion::ToolHookContext;
 use super::tool_reservation::{Footprint, Reservation, ToolReservation, WORKSPACE};
 use super::turn::tool_gate::{call_effects, execute_body};
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
-use crate::TurnBinding;
-use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
-use crate::hooks::{HookChain, TurnHookGrants};
-use crate::runtime_registry::CompiledResourceView;
-use crate::store_bridge::ToolResultBatch;
+use crate::engine::TurnBinding;
+use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
+use crate::engine::hooks::{HookChain, TurnHookGrants};
+use crate::engine::runtime_registry::CompiledResourceView;
+use crate::engine::store_bridge::ToolResultBatch;
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -64,7 +64,7 @@ pub(super) struct TurnNestedTools {
     /// The calling tool's context, with `nested` disconnected.
     pub(super) base: ToolCtx,
     /// `tool.visibility` hook outcome captured when the calling tool started.
-    pub(super) visibility: crate::hooks::ToolVisibilityOutcome,
+    pub(super) visibility: crate::engine::hooks::ToolVisibilityOutcome,
 }
 
 impl TurnNestedTools {
@@ -77,10 +77,10 @@ impl TurnNestedTools {
     }
 }
 
-fn core_error(error: crate::error::CoreError) -> ToolError {
+fn core_error(error: crate::engine::error::CoreError) -> ToolError {
     match error {
-        crate::CoreError::Cancelled => ToolError::Cancelled,
-        crate::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
+        crate::engine::CoreError::Cancelled => ToolError::Cancelled,
+        crate::engine::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
             ToolError::Overloaded(error.to_string())
         }
         other => ToolError::Other(other.to_string()),
@@ -600,7 +600,7 @@ impl NestedTools for TurnNestedTools {
             });
         }
         if let Err(error) = turn_result {
-            if matches!(&error, crate::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
+            if matches!(&error, crate::engine::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
             {
                 self.overloaded.store(true, Ordering::Relaxed);
                 return Err(core_error(error));
@@ -656,7 +656,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use hya_proto::ToolName;
+    use hya_native_v3_wire::domain::ToolName;
     use hya_provider::ProviderRouter;
     use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_store::SessionStore;
@@ -695,13 +695,13 @@ mod tests {
     ) -> TurnNestedTools {
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-        let runtime = crate::test_support::runtime(tools);
+        let runtime = crate::engine::test_support::runtime(tools);
         let engine = Arc::new(SessionEngine::new(
             store,
             router,
             Arc::clone(&runtime),
             permission.clone(),
-            crate::EventBus::default(),
+            crate::engine::EventBus::default(),
         ));
         let session = engine
             .create(CreateSession {
@@ -748,7 +748,7 @@ mod tests {
                 permission,
                 tokio_util::sync::CancellationToken::new(),
             ),
-            visibility: crate::hooks::ToolVisibilityOutcome::Preserve,
+            visibility: crate::engine::hooks::ToolVisibilityOutcome::Preserve,
         }
     }
 

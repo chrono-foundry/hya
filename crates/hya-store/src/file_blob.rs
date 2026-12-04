@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use hya_proto::{Envelope, Event, SessionId};
+use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
 use sqlx::Row;
 
 use crate::{SessionStore, StoreError, StoreTransaction};

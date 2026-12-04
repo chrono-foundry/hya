@@ -73,7 +73,7 @@ impl BundleConfigLocation {
                 anyhow::anyhow!(
                     "parse {}: {}",
                     self.file.display(),
-                    crate::config::format_toml_error(&error, &raw)
+                    crate::app::config::format_toml_error(&error, &raw)
                 )
             })?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -84,7 +84,7 @@ impl BundleConfigLocation {
         let inline = if self.snapshot {
             self.inline.clone()
         } else {
-            crate::config::EngineSettings::load_existing_at(&self.base)?
+            crate::app::config::EngineSettings::load_existing_at(&self.base)?
                 .file
                 .bundles
                 .inline
@@ -118,7 +118,11 @@ impl BundleConfigLocation {
         let (effective, needs_file) = self.effective()?;
         if let Some(effective) = effective.filter(|_| needs_file) {
             let file = root.join(".hya-effective-config.toml");
-            crate::agent_model_config::atomic_replace(&file, &toml::to_string(&effective)?, None)?;
+            crate::app::agent_model_config::atomic_replace(
+                &file,
+                &toml::to_string(&effective)?,
+                None,
+            )?;
             return Ok(Self {
                 file,
                 ..self.clone()
@@ -188,7 +192,7 @@ pub fn user_bundle_config_root(config_file: &Path) -> PathBuf {
 ///
 /// Project bundles belong to one registered Project, so a resolver describes
 /// one catalog scope: build it from that scope's project bundle map
-/// (`hya_engine::TurnBinding::project_bundle_dirs`, or the map a Project scope
+/// (`crate::engine::TurnBinding::project_bundle_dirs`, or the map a Project scope
 /// refresh publishes). A project bundle shadows a user install of the same
 /// id, so an id present in the project map resolves to its project source
 /// directory and every other id resolves to the user scope.
@@ -293,7 +297,7 @@ fn interpolate(value: &mut toml::Value) -> anyhow::Result<bool> {
     let mut changed = false;
     match value {
         toml::Value::String(raw) => {
-            let expanded = crate::config::resolve_secret(raw)?;
+            let expanded = crate::app::config::resolve_secret(raw)?;
             changed = expanded != *raw;
             *raw = expanded;
         }
@@ -318,10 +322,12 @@ mod tests {
 
     #[test]
     fn resolves_natural_paths_and_materializes_deep_merge() -> anyhow::Result<()> {
-        let mut env = crate::test_env::EnvGuard::new();
+        let mut env = crate::app::test_env::EnvGuard::new();
         env.set("HYA_BUNDLE_TEST_VALUE", "from-env");
-        let root =
-            std::env::temp_dir().join(format!("hya-bundle-config-{}", hya_proto::SessionId::new()));
+        let root = std::env::temp_dir().join(format!(
+            "hya-bundle-config-{}",
+            hya_native_v3_wire::domain::SessionId::new()
+        ));
         let base = root.join("config.toml");
         let resolver = BundleConfigResolver::new(base.clone(), BTreeMap::new());
         let location = resolver.location("acme/tools")?;

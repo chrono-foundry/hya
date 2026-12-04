@@ -5,7 +5,7 @@
 //! order (first root wins on id or namespace), a project bundle shadows an
 //! installed bundle with the same identity id **or** the same namespace, and
 //! content changes are republished by explicit refresh via a content
-//! fingerprint (see [`crate::ProjectScopeRefresh`]). Installing into and
+//! fingerprint (see [`crate::app::ProjectScopeRefresh`]). Installing into and
 //! removing from this tier is bundle tooling (`hya-bundle-tooling`).
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use hya_bundle::{BundleError, BundleSource, PreparedCatalog, SourceFile};
 
-use crate::bundle_registry::BundleRegistryError;
+use crate::app::bundle_registry::BundleRegistryError;
 
 /// One loaded project bundle: its prepared catalog, source directory, and the
 /// content digest that feeds the directory fingerprint.
@@ -261,7 +261,7 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
                     continue;
                 }
             }
-            match std::fs::read(dir.join(crate::bundle_config::BUNDLE_CONFIG_FILE_NAME)) {
+            match std::fs::read(dir.join(crate::app::bundle_config::BUNDLE_CONFIG_FILE_NAME)) {
                 Ok(bytes) => {
                     hasher.update(b"config\0");
                     hasher.update(sha2::Sha256::digest(bytes));
@@ -357,7 +357,7 @@ fn collect_files(
                 .map(|component| component.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            if crate::bundle_config::is_bundle_config_entry(&keyed) {
+            if crate::app::bundle_config::is_bundle_config_entry(&keyed) {
                 continue;
             }
             let bytes =

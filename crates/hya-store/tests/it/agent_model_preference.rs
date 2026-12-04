@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_proto::{AgentName, OwnerRunId};
+use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
 use hya_store::{AgentModelPreference, SessionStore, StoreError};
 
 fn preference(agent: &str, provider_id: &str, model_id: &str) -> AgentModelPreference {

@@ -1,11 +1,11 @@
 use hya_tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
 use std::path::{Path, PathBuf};
 
-use hya_proto::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use serde::Serialize;
 
-use crate::ServerState;
-use crate::support::catalog_place::CatalogPlace;
+use crate::server::ServerState;
+use crate::server::support::catalog_place::CatalogPlace;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct SkillInfo {

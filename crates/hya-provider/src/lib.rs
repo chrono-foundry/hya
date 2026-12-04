@@ -1,5 +1,5 @@
 //! `hya-provider` — Provider/Protocol/Route abstraction normalizing every LLM
-//! into the canonical `hya_proto::Event` stream (design.md §4, the keystone).
+//! into the canonical `hya_native_v3_wire::domain::Event` stream (design.md §4, the keystone).
 //!
 //! # Adding a backend
 //!
@@ -7,7 +7,7 @@
 //!    upstream JSON/SSE shape; override its auth headers, compaction wire, and
 //!    model-list adapter where they differ from OpenAI-compatible.
 //! 2. Implement [`Decoder`] as a stateful SSE frame consumer that emits batches of
-//!    `hya_proto::Event` (SSE framing itself is owned by `HttpProvider`, not the decoder).
+//!    `hya_native_v3_wire::domain::Event` (SSE framing itself is owned by `HttpProvider`, not the decoder).
 //! 3. Register the protocol as a [`ProviderKindEntry`] in [`ProviderKinds`], so
 //!    config `kind:` labels resolve to it.
 //! 4. Configured providers of that kind become `HttpProvider` routes on a
@@ -52,7 +52,7 @@ pub mod wire;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use hya_proto::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use thiserror::Error;
 
 pub use catalog::{
@@ -438,7 +438,7 @@ pub struct CompletionRequest {
     pub model: ModelRef,
     /// Optional top-level system prompt (also may appear as system messages).
     pub system: Option<String>,
-    /// Conversation messages in canonical `hya_proto` form.
+    /// Conversation messages in canonical `hya_native_v3_wire::domain` form.
     pub messages: Vec<Message>,
     /// Tool schemas offered for this turn.
     pub tools: Vec<ToolSchema>,
@@ -459,7 +459,7 @@ pub struct CompactedWindow {
     pub items: Vec<serde_json::Value>,
 }
 
-pub use hya_proto::context::{ReasoningReplayPolicy, current_turn_start};
+pub use hya_native_v3_wire::domain::context::{ReasoningReplayPolicy, current_turn_start};
 
 /// A configured model route: claims models, streams completions, optional compaction.
 ///

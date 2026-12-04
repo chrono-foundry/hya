@@ -1,4 +1,4 @@
-use crate::{FulcioExtensions, TrustError};
+use crate::bundle_trust::{FulcioExtensions, TrustError};
 
 const ORG_URI: &str = "https://github.com/chrono-foundry/";
 const BUNDLES_REPO: &str = "https://github.com/chrono-foundry/hya-bundles";

@@ -1,7 +1,7 @@
 //! Shipped-architecture provider router streaming benchmark (`CHR-63`).
 //!
 //! Exercises the real shipped `ProviderRouter` + `HttpProvider` + `dlopen`ed
-//! first-party provider `cdylib`s (`hya_app::provider_kinds::first_party`),
+//! first-party provider `cdylib`s (`hya_backend::app::provider_kinds::first_party`),
 //! comparing the in-process core `OpenAiChatProtocol` against `dlopen`ed
 //! `openai-response` (`libhya_provider_openai.so`) and `anthropic`
 //! (`libhya_provider_anthropic.so`) over paired alternating rounds on the same
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
-use hya_proto::{Event, MessageId, SessionId};
+use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
 use hya_provider::{HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential};
 use hya_provider_test_support as test_support;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -202,7 +202,9 @@ fn median(values: &[f64]) -> f64 {
 async fn benchmark_shipped_provider_router_dlopen_vs_core() {
     // 1. Cold dlopen + ABI digest + registration of all 4 first-party provider cdylibs.
     let dlopen_start = Instant::now();
-    let kinds = hya_app::provider_kinds::configured().await.unwrap();
+    let kinds = hya_backend::app::provider_kinds::configured()
+        .await
+        .unwrap();
     let dlopen_ms = dlopen_start.elapsed().as_secs_f64() * 1_000.0;
 
     let responses_proto = kinds

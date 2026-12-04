@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_core::kernel::file_snapshot::CapturedFiles;
-use hya_proto::{ActorClaim, MessageId, SessionId, ToolCallId};
+use crate::core::kernel::file_snapshot::CapturedFiles;
+use hya_native_v3_wire::domain::{ActorClaim, MessageId, SessionId, ToolCallId};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::super::{
@@ -13,7 +13,7 @@ use super::super::{
     tool_reservation::ToolReservation,
     turn_gate::TurnHold,
 };
-use crate::{
+use crate::engine::{
     CoreError,
     hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks},
     store_bridge::ToolResultBatch,
