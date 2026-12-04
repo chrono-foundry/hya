@@ -6276,6 +6276,17 @@ pub struct ListMessagesRequest {
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
     pub page: ::core::option::Option<PageRequest>,
+    /// When non-zero, return up to this many trailing messages (clamped to 500)
+    /// in append order; `PageInfo.next_cursor` carries an opaque `before` cursor
+    /// for loading older pages.
+    #[prost(uint32, tag = "3")]
+    pub tail: u32,
+    /// Opaque cursor from `HydrateTuiResponse.older_messages_cursor` or a prior
+    /// tail/reverse `ListMessagesResponse.page.next_cursor`: return up to
+    /// `page.limit` (or `tail`, default 50) messages strictly preceding this
+    /// position, in append order.
+    #[prost(string, tag = "4")]
+    pub before: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListMessagesResponse {
@@ -9692,744 +9703,6 @@ pub mod mcp_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct GetHealthRequest {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetHealthResponse {
-    /// Always `true` when the endpoint answers successfully.
-    #[prost(bool, tag = "1")]
-    pub ok: bool,
-    /// Backend aggregate release version.
-    #[prost(string, tag = "2")]
-    pub version: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetLocationRequest {
-    /// Directory scope (absolute), echoed in `LocationInfo.directory`.
-    /// Optional: empty answers an empty `directory`.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-/// Where this backend runs and which directory it serves.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LocationInfo {
-    /// The request's directory scope, empty when it named none: the backend
-    /// has no working directory of its own.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-    /// Hostname of the machine running the backend.
-    #[prost(string, tag = "2")]
-    pub hostname: ::prost::alloc::string::String,
-    /// OS process id of the backend.
-    #[prost(uint32, tag = "3")]
-    pub pid: u32,
-    /// Backend aggregate release version.
-    #[prost(string, tag = "4")]
-    pub version: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetConfigRequest {
-    /// Ignored: this rpc does not depend on a directory.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetConfigResponse {
-    /// Effective merged configuration as a JSON object.
-    #[prost(message, optional, tag = "1")]
-    pub values: ::core::option::Option<::pbjson_types::Struct>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdateConfigRequest {
-    /// Ignored: this rpc does not depend on a directory.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-    /// JSON object deep-merged into the stored config.
-    #[prost(message, optional, tag = "2")]
-    pub patch: ::core::option::Option<::pbjson_types::Struct>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetBootstrapRequest {
-    /// Directory scope (absolute). Optional:
-    /// empty lists the global view (no project sources).
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-/// One-round-trip startup snapshot for frontends.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct Bootstrap {
-    /// Process identity (directory, hostname, pid, version).
-    #[prost(message, optional, tag = "1")]
-    pub location: ::core::option::Option<LocationInfo>,
-    /// Effective runtime configuration for the directory.
-    #[prost(message, optional, tag = "2")]
-    pub config: ::core::option::Option<::pbjson_types::Struct>,
-    /// Available agents bound to this directory.
-    #[prost(message, repeated, tag = "3")]
-    pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
-    /// Available models across providers.
-    #[prost(message, repeated, tag = "4")]
-    pub models: ::prost::alloc::vec::Vec<ModelSummary>,
-    /// Provider catalog with per-provider auth status.
-    #[prost(message, repeated, tag = "5")]
-    pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
-    /// Slash-command catalog.
-    #[prost(message, repeated, tag = "6")]
-    pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
-    /// Skill catalog.
-    #[prost(message, repeated, tag = "7")]
-    pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
-    /// Tool catalog including hidden aliases for completion UIs.
-    #[prost(message, repeated, tag = "8")]
-    pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
-    /// Pending permission/question requests across sessions.
-    #[prost(message, repeated, tag = "9")]
-    pub interactions: ::prost::alloc::vec::Vec<Interaction>,
-    /// Saved permission rules.
-    #[prost(message, repeated, tag = "10")]
-    pub saved_rules: ::prost::alloc::vec::Vec<SavedRule>,
-    /// Cursor for the session list; fetch sessions with `Session.List`.
-    #[prost(string, tag = "12")]
-    pub sessions_cursor: ::prost::alloc::string::String,
-    /// `AGENTS.md` files a full-mode session in this directory reads into its
-    /// initial context, parent first (from the directory up to `$HOME`).
-    /// Empty without a directory scope and with `hya server run --pure`.
-    #[prost(message, repeated, tag = "13")]
-    pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
-}
-/// One context file (`AGENTS.md`) of `Bootstrap.context_files`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ContextFile {
-    /// Absolute path on the backend machine.
-    #[prost(string, tag = "1")]
-    pub path: ::prost::alloc::string::String,
-    /// `project` (in the directory itself), `parent` (an ancestor directory),
-    /// or `user` (`$HOME/AGENTS.md`).
-    #[prost(string, tag = "2")]
-    pub scope: ::prost::alloc::string::String,
-    /// File size in bytes.
-    #[prost(uint64, tag = "3")]
-    pub bytes: u64,
-}
-/// Generated client implementations.
-pub mod process_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// Process-wide surface: health, location metadata, the runtime config bag,
-    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
-    #[derive(Debug, Clone)]
-    pub struct ProcessClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl ProcessClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> ProcessClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> ProcessClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            ProcessClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        /// Liveness and version probe.
-        ///
-        /// hya.http: GET /v2/health
-        pub async fn get_health(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetHealthRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetHealthResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetHealth");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetHealth"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Identity of this backend process and the directory it serves.
-        ///
-        /// hya.http: GET /v2/location
-        pub async fn get_location(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetLocationRequest>,
-        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/GetLocation",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "GetLocation"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Read the effective runtime configuration bag for a directory.
-        ///
-        /// hya.http: GET /v2/config
-        pub async fn get_config(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetConfig");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetConfig"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Deep-merge a JSON object into the runtime configuration bag.
-        ///
-        /// hya.http: PATCH /v2/config
-        pub async fn update_config(
-            &mut self,
-            request: impl tonic::IntoRequest<super::UpdateConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/UpdateConfig",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "UpdateConfig"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Aggregated startup snapshot: config, catalogs, pending interactions,
-        /// and session summaries in a single round trip. Frontends call this once
-        /// at launch instead of fanning out over every list rpc.
-        ///
-        /// hya.http: GET /v2/bootstrap
-        pub async fn get_bootstrap(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetBootstrapRequest>,
-        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/GetBootstrap",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "GetBootstrap"));
-            self.inner.unary(req, path, codec).await
-        }
-    }
-}
-/// Generated server implementations.
-pub mod process_server {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    /// Generated trait containing gRPC methods that should be implemented for use with ProcessServer.
-    #[async_trait]
-    pub trait Process: std::marker::Send + std::marker::Sync + 'static {
-        /// Liveness and version probe.
-        ///
-        /// hya.http: GET /v2/health
-        async fn get_health(
-            &self,
-            request: tonic::Request<super::GetHealthRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetHealthResponse>,
-            tonic::Status,
-        >;
-        /// Identity of this backend process and the directory it serves.
-        ///
-        /// hya.http: GET /v2/location
-        async fn get_location(
-            &self,
-            request: tonic::Request<super::GetLocationRequest>,
-        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status>;
-        /// Read the effective runtime configuration bag for a directory.
-        ///
-        /// hya.http: GET /v2/config
-        async fn get_config(
-            &self,
-            request: tonic::Request<super::GetConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        >;
-        /// Deep-merge a JSON object into the runtime configuration bag.
-        ///
-        /// hya.http: PATCH /v2/config
-        async fn update_config(
-            &self,
-            request: tonic::Request<super::UpdateConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        >;
-        /// Aggregated startup snapshot: config, catalogs, pending interactions,
-        /// and session summaries in a single round trip. Frontends call this once
-        /// at launch instead of fanning out over every list rpc.
-        ///
-        /// hya.http: GET /v2/bootstrap
-        async fn get_bootstrap(
-            &self,
-            request: tonic::Request<super::GetBootstrapRequest>,
-        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status>;
-    }
-    /// Process-wide surface: health, location metadata, the runtime config bag,
-    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
-    #[derive(Debug)]
-    pub struct ProcessServer<T> {
-        inner: Arc<T>,
-        accept_compression_encodings: EnabledCompressionEncodings,
-        send_compression_encodings: EnabledCompressionEncodings,
-        max_decoding_message_size: Option<usize>,
-        max_encoding_message_size: Option<usize>,
-    }
-    impl<T> ProcessServer<T> {
-        pub fn new(inner: T) -> Self {
-            Self::from_arc(Arc::new(inner))
-        }
-        pub fn from_arc(inner: Arc<T>) -> Self {
-            Self {
-                inner,
-                accept_compression_encodings: Default::default(),
-                send_compression_encodings: Default::default(),
-                max_decoding_message_size: None,
-                max_encoding_message_size: None,
-            }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> InterceptedService<Self, F>
-        where
-            F: tonic::service::Interceptor,
-        {
-            InterceptedService::new(Self::new(inner), interceptor)
-        }
-        /// Enable decompressing requests with the given encoding.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.accept_compression_encodings.enable(encoding);
-            self
-        }
-        /// Compress responses with the given encoding, if the client supports it.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.send_compression_encodings.enable(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.max_decoding_message_size = Some(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.max_encoding_message_size = Some(limit);
-            self
-        }
-    }
-    impl<T, B> tonic::codegen::Service<http::Request<B>> for ProcessServer<T>
-    where
-        T: Process,
-        B: Body + std::marker::Send + 'static,
-        B::Error: Into<StdError> + std::marker::Send + 'static,
-    {
-        type Response = http::Response<tonic::body::Body>;
-        type Error = std::convert::Infallible;
-        type Future = BoxFuture<Self::Response, Self::Error>;
-        fn poll_ready(
-            &mut self,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::result::Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-        fn call(&mut self, req: http::Request<B>) -> Self::Future {
-            match req.uri().path() {
-                "/hya.v2.Process/GetHealth" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetHealthSvc<T: Process>(pub Arc<T>);
-                    impl<T: Process> tonic::server::UnaryService<super::GetHealthRequest>
-                    for GetHealthSvc<T> {
-                        type Response = super::GetHealthResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetHealthRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Process>::get_health(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetHealthSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Process/GetLocation" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetLocationSvc<T: Process>(pub Arc<T>);
-                    impl<
-                        T: Process,
-                    > tonic::server::UnaryService<super::GetLocationRequest>
-                    for GetLocationSvc<T> {
-                        type Response = super::LocationInfo;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetLocationRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Process>::get_location(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetLocationSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Process/GetConfig" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetConfigSvc<T: Process>(pub Arc<T>);
-                    impl<T: Process> tonic::server::UnaryService<super::GetConfigRequest>
-                    for GetConfigSvc<T> {
-                        type Response = super::GetConfigResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetConfigRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Process>::get_config(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetConfigSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Process/UpdateConfig" => {
-                    #[allow(non_camel_case_types)]
-                    struct UpdateConfigSvc<T: Process>(pub Arc<T>);
-                    impl<
-                        T: Process,
-                    > tonic::server::UnaryService<super::UpdateConfigRequest>
-                    for UpdateConfigSvc<T> {
-                        type Response = super::GetConfigResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::UpdateConfigRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Process>::update_config(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = UpdateConfigSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Process/GetBootstrap" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetBootstrapSvc<T: Process>(pub Arc<T>);
-                    impl<
-                        T: Process,
-                    > tonic::server::UnaryService<super::GetBootstrapRequest>
-                    for GetBootstrapSvc<T> {
-                        type Response = super::Bootstrap;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetBootstrapRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Process>::get_bootstrap(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetBootstrapSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                _ => {
-                    Box::pin(async move {
-                        let mut response = http::Response::new(
-                            tonic::body::Body::default(),
-                        );
-                        let headers = response.headers_mut();
-                        headers
-                            .insert(
-                                tonic::Status::GRPC_STATUS,
-                                (tonic::Code::Unimplemented as i32).into(),
-                            );
-                        headers
-                            .insert(
-                                http::header::CONTENT_TYPE,
-                                tonic::metadata::GRPC_CONTENT_TYPE,
-                            );
-                        Ok(response)
-                    })
-                }
-            }
-        }
-    }
-    impl<T> Clone for ProcessServer<T> {
-        fn clone(&self) -> Self {
-            let inner = self.inner.clone();
-            Self {
-                inner,
-                accept_compression_encodings: self.accept_compression_encodings,
-                send_compression_encodings: self.send_compression_encodings,
-                max_decoding_message_size: self.max_decoding_message_size,
-                max_encoding_message_size: self.max_encoding_message_size,
-            }
-        }
-    }
-    /// Generated gRPC service name
-    pub const SERVICE_NAME: &str = "hya.v2.Process";
-    impl<T> tonic::server::NamedService for ProcessServer<T> {
-        const NAME: &'static str = SERVICE_NAME;
-    }
-}
 /// One Project.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectInfo {
@@ -12198,6 +11471,2491 @@ pub mod project_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
+/// Session id string (`hysec_...`, `ses_...`, or legacy raw UUID accepted on
+/// input; canonical form on output).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionRef {
+    /// Session identifier.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+}
+/// Projection summary of one session.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionInfo {
+    /// Canonical session id.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Parent session id when this is a subagent/team child.
+    #[prost(string, tag = "2")]
+    pub parent: ::prost::alloc::string::String,
+    /// Human-editable title; empty when unset.
+    #[prost(string, tag = "3")]
+    pub title: ::prost::alloc::string::String,
+    /// Agent name bound to this session.
+    #[prost(string, tag = "4")]
+    pub agent: ::prost::alloc::string::String,
+    /// Model the session currently runs on.
+    #[prost(message, optional, tag = "5")]
+    pub model: ::core::option::Option<ModelRef>,
+    /// Absolute working directory of the session.
+    #[prost(string, tag = "6")]
+    pub workdir: ::prost::alloc::string::String,
+    /// Whether the session is flagged as background work.
+    #[prost(bool, tag = "7")]
+    pub background: bool,
+    /// When the session was created.
+    #[prost(message, optional, tag = "8")]
+    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    /// When the session projection last changed.
+    #[prost(message, optional, tag = "9")]
+    pub time_updated: ::core::option::Option<::pbjson_types::Timestamp>,
+    /// Highest event sequence number recorded for this session.
+    #[prost(uint64, tag = "10")]
+    pub last_seq: u64,
+    /// Whether a run currently owns the session's admission slot (derived
+    /// from the process run registry, not the durable log).
+    #[prost(bool, tag = "11")]
+    pub busy: bool,
+    /// Effective permission mode of the session tree. See ListPermissionModes.
+    /// The mode is recorded on the root session and inherited by its children.
+    /// Older sessions can report the compatibility IDs `manual` and `yolo`.
+    #[prost(string, tag = "12")]
+    pub permission_mode: ::prost::alloc::string::String,
+    /// Per-bundle extension state folded from `Event::Extension` events,
+    /// keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
+    #[prost(message, optional, tag = "13")]
+    pub extensions: ::core::option::Option<::pbjson_types::Struct>,
+    /// Billed usage of the session: every provider call made for it (turn
+    /// rounds plus title/summarizer side calls), summed. Never decreases
+    /// (compaction, revert, and deletion keep billed usage). Unset when none.
+    #[prost(message, optional, tag = "14")]
+    pub usage: ::core::option::Option<TokenUsage>,
+    /// Source of a forked session; unset for sessions that are not forks.
+    #[prost(message, optional, tag = "15")]
+    pub forked_from: ::core::option::Option<ForkSource>,
+    /// Pending revert (`RevertSession`): its messages are hidden from
+    /// `ListMessages` until an undo restores them or the next prompt or shell
+    /// turn commits the revert. Unset when nothing is pending.
+    #[prost(message, optional, tag = "16")]
+    pub revert: ::core::option::Option<SessionRevert>,
+    /// Whether this root session is archived: hidden from `ListSessions`
+    /// unless requested. Subagent child sessions are never archived; they
+    /// follow their root. Archiving does not cancel a running turn.
+    #[prost(bool, tag = "17")]
+    pub archived: bool,
+    /// When the session was archived; unset when it is not archived.
+    #[prost(message, optional, tag = "18")]
+    pub archived_at: ::core::option::Option<::pbjson_types::Timestamp>,
+    /// Whether this root session was created `ephemeral` and is still unused
+    /// (no message, title, archive, or fork from it yet): the server deletes
+    /// it once no client has a `StreamSessionEvents` stream open on it.
+    #[prost(bool, tag = "19")]
+    pub ephemeral: bool,
+    /// Project the session belongs to (a subagent session carries its root's);
+    /// empty for a temporary session or one created before Projects existed.
+    /// The id may name a Project that was deleted since.
+    #[prost(string, tag = "20")]
+    pub project_id: ::prost::alloc::string::String,
+    /// Kind of the session: `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`.
+    #[prost(enumeration = "SessionKind", tag = "21")]
+    pub kind: i32,
+    /// Effective reasoning effort selected for the current model. Empty means no effort.
+    #[prost(string, tag = "22")]
+    pub effective_effort: ::prost::alloc::string::String,
+    /// Precedence layer that selected effective_effort.
+    #[prost(enumeration = "EffortSource", tag = "23")]
+    pub effort_source: i32,
+    /// Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
+    /// the server deletes it, used or not, once no client watches it.
+    #[prost(bool, tag = "24")]
+    pub temp_chat: bool,
+    /// The session tree is still using an older selection of stateless bundles.
+    #[prost(bool, tag = "25")]
+    pub bundles_outdated: bool,
+}
+/// Where a forked session came from.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ForkSource {
+    /// Source session id.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// Source user message the fork was cut before (the fork holds the
+    /// messages strictly before it); empty for a head fork.
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+}
+/// A pending revert of a session.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionRevert {
+    /// The reverted user message (the first hidden message).
+    #[prost(string, tag = "1")]
+    pub message_id: ::prost::alloc::string::String,
+    /// Text of that user message, e.g. to put it back in the composer.
+    #[prost(string, tag = "2")]
+    pub text: ::prost::alloc::string::String,
+    /// Number of hidden messages (the reverted message and every later one).
+    #[prost(uint32, tag = "3")]
+    pub hidden_messages: u32,
+    /// Files the revert restored, each as the revert left it.
+    #[prost(message, repeated, tag = "4")]
+    pub files: ::prost::alloc::vec::Vec<RevertedFile>,
+}
+/// Where a new root session works is chosen by the client (ADR-0024):
+///
+/// - `kind = SESSION_KIND_TEMPORARY`: no Project; the server creates the
+///    session's scratch directory and uses it as the workdir. `project_id` and
+///    `workdir` must be unset (`invalid_argument`).
+/// - `project_id` set (kind `SESSION_KIND_PROJECT` or unset): the Project must
+///    exist (`not_found`). `workdir`, when set, must lie inside one of its roots
+///    (`invalid_argument` otherwise); unset means the primary root.
+/// - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
+///    Project is found or created as by `EnsureProjectForPath(workdir)` and the
+///    session works in `workdir` (a local client passes its cwd). A temp chat
+///    (`temp_chat`) only joins a Project that already contains `workdir`; with
+///    none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
+/// - neither: `invalid_argument`.
+///
+/// A child session (`parent` set) always joins its parent's Project and kind:
+/// `project_id` and `kind` must be unset (`invalid_argument`); `workdir`
+/// defaults to the parent's. `workdir` must be absolute without `..`
+/// components.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateSessionRequest {
+    /// Agent name or catalog id to bind as the session's default agent.
+    /// Empty: the server's default agent (config `default_agent`, else the
+    /// built-in agent).
+    #[prost(string, tag = "1")]
+    pub agent: ::prost::alloc::string::String,
+    /// Model reference the session starts on (`provider/model\[#variant\]`).
+    /// Empty: that agent's effective model.
+    #[prost(string, tag = "2")]
+    pub model: ::prost::alloc::string::String,
+    /// Absolute workdir for tools and relative paths in this session; see the
+    /// rules above.
+    #[prost(string, optional, tag = "3")]
+    pub workdir: ::core::option::Option<::prost::alloc::string::String>,
+    /// When set, marks the new session as a child of this parent id.
+    #[prost(string, tag = "4")]
+    pub parent: ::prost::alloc::string::String,
+    /// When true, run the directory initialization turn after creation.
+    #[prost(bool, tag = "5")]
+    pub initialize: bool,
+    /// Initial title; empty lets the backend derive one.
+    #[prost(string, tag = "6")]
+    pub title: ::prost::alloc::string::String,
+    /// Create the session ephemeral: the server deletes it while it is still
+    /// unused (no message, title, archive, or fork from it) once no client has
+    /// a `StreamSessionEvents` stream open on it, after a short grace. For
+    /// sessions a client opens before the user asked for one (the TUI's
+    /// session on connect). Ignored with `parent` or `title` set.
+    #[prost(bool, tag = "7")]
+    pub ephemeral: bool,
+    /// Project of the new root session.
+    #[prost(string, tag = "8")]
+    pub project_id: ::prost::alloc::string::String,
+    /// Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
+    #[prost(enumeration = "SessionKind", tag = "9")]
+    pub kind: i32,
+    /// Create a temp chat: a root session the server deletes, used or not,
+    /// once no client has a `StreamSessionEvents` stream open on it (after the
+    /// same short grace as an ephemeral session), for throwaway work such as
+    /// an orchestrator's title generation. It never registers a Project: with
+    /// `workdir` and no `project_id`, it joins the Project whose roots contain
+    /// `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in
+    /// `workdir`; no scratch directory). Ignored with `parent`; `title` and
+    /// `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
+    #[prost(bool, tag = "10")]
+    pub temp_chat: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateSessionResponse {
+    /// Projection summary of the new session.
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<SessionInfo>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetSessionRequest {
+    /// Session identifier.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSessionsRequest {
+    /// Restrict to direct children of this session id when non-empty.
+    #[prost(string, tag = "2")]
+    pub parent: ::prost::alloc::string::String,
+    /// Standard pagination controls.
+    #[prost(message, optional, tag = "3")]
+    pub page: ::core::option::Option<PageRequest>,
+    /// Also list archived root sessions (default: they are left out).
+    #[prost(bool, tag = "4")]
+    pub include_archived: bool,
+    /// List only archived root sessions (implies `include_archived`).
+    #[prost(bool, tag = "5")]
+    pub archived_only: bool,
+    /// Restrict to the sessions (root and subagent) of this Project when
+    /// non-empty; an id that names no Project lists nothing.
+    #[prost(string, tag = "6")]
+    pub project_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSessionsResponse {
+    /// Session summaries in reverse-creation order.
+    #[prost(message, repeated, tag = "1")]
+    pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
+    /// Pagination outcome.
+    #[prost(message, optional, tag = "2")]
+    pub page: ::core::option::Option<PageInfo>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateSessionRequest {
+    /// Session identifier.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// New title when set.
+    #[prost(string, optional, tag = "2")]
+    pub title: ::core::option::Option<::prost::alloc::string::String>,
+    /// New model reference string when set.
+    #[prost(string, optional, tag = "3")]
+    pub model: ::core::option::Option<::prost::alloc::string::String>,
+    /// New agent name when set.
+    #[prost(string, optional, tag = "4")]
+    pub agent: ::core::option::Option<::prost::alloc::string::String>,
+    /// New background flag when set.
+    #[prost(bool, optional, tag = "5")]
+    pub background: ::core::option::Option<bool>,
+    /// New permission mode for the whole session tree. Accepts the IDs from
+    /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
+    /// Unknown or unavailable modes are rejected with `invalid_argument`.
+    /// Switching to `yolo` also allows (once) every pending permission ask of
+    /// the tree.
+    #[prost(string, optional, tag = "6")]
+    pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,
+    /// Archive (`true`) or unarchive (`false`) a root session when set.
+    /// Idempotent: archiving an archived session keeps its first `archived_at`.
+    /// Archiving a subagent child session is `invalid_argument`; unarchiving
+    /// one is a no-op. Archiving does not cancel a running turn. A new prompt,
+    /// command, or shell turn unarchives the session implicitly.
+    #[prost(bool, optional, tag = "7")]
+    pub archived: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteSessionRequest {
+    /// Session identifier.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeleteSessionResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ForkSessionRequest {
+    /// Session identifier to fork from.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// Copy the messages whose start was recorded at or before this sequence
+    /// number; 0 forks at the current head. Ignored when `message_id` is set.
+    #[prost(uint64, tag = "2")]
+    pub until_seq: u64,
+    /// Fork before this user message of the source: the new session holds
+    /// every message strictly before it. Empty forks at `until_seq` (or the
+    /// head). A message that is not a visible user message of the source is
+    /// `invalid_argument` (not a user message) or `not_found`.
+    #[prost(string, tag = "3")]
+    pub message_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ForkSessionResponse {
+    /// Projection summary of the forked session.
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<SessionInfo>,
+    /// Text of the user message the fork was cut before (`message_id`), e.g.
+    /// to prefill the composer; empty for a head or `until_seq` fork.
+    #[prost(string, tag = "2")]
+    pub prompt_text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactSessionRequest {
+    /// Session identifier to compact.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// Deprecated and ignored: a manual compaction always folds the whole
+    /// transcript at the head. The response's `compacted_until_seq` reports
+    /// the watermark actually reached.
+    #[prost(uint64, tag = "2")]
+    pub until_seq: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactSessionResponse {
+    /// Watermark the context was compacted up to.
+    #[prost(uint64, tag = "1")]
+    pub compacted_until_seq: u64,
+    /// Compaction strategy that ran, the same name the recorded
+    /// `CompactionApplied.strategy` carries. A manual compaction is always
+    /// `local_summarizer`.
+    #[prost(string, tag = "2")]
+    pub strategy: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SummarizeSessionRequest {
+    /// Session identifier to summarize.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SummarizeSessionResponse {
+    /// Id of the generated summary message.
+    #[prost(string, tag = "1")]
+    pub summary_message: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RefreshSessionContextRequest {
+    /// Session whose recorded initial context is re-recorded.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RefreshSessionContextResponse {
+    /// True when a recorded context was discarded and the next turn records
+    /// it anew; false when the session has not recorded one yet (its first
+    /// turn reads the files as they are anyway).
+    #[prost(bool, tag = "1")]
+    pub pending: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevertSessionRequest {
+    /// Session identifier to revert.
+    #[prost(string, tag = "1")]
+    pub session: ::prost::alloc::string::String,
+    /// Deprecated: sequence targets are not supported; a nonzero value is
+    /// `invalid_argument`. Use `message_id`.
+    #[prost(uint64, tag = "2")]
+    pub until_seq: u64,
+    /// When true, undo the pending revert (`/redo`): the hidden messages come
+    /// back and the files are written back to their state before the revert.
+    /// `invalid_argument` when no revert is pending (none, or committed by a
+    /// later prompt).
+    #[prost(bool, tag = "3")]
+    pub undo: bool,
+    /// User message to revert to (it and every later message are hidden).
+    /// Empty reverts the last visible user message (`/undo`); repeating it
+    /// reverts further back. `not_found` when the message is not in the
+    /// session, `invalid_argument` when it is not a user message or already
+    /// reverted.
+    #[prost(string, tag = "4")]
+    pub message_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevertSessionResponse {
+    /// Projection summary after the revert (`revert` set after a revert,
+    /// unset after an undo).
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<SessionInfo>,
+    /// Files this call wrote (or could not restore).
+    #[prost(message, repeated, tag = "2")]
+    pub files: ::prost::alloc::vec::Vec<RevertedFile>,
+}
+/// Source of a session's effective reasoning effort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum EffortSource {
+    Unspecified = 0,
+    Suffix = 1,
+    Agent = 2,
+    Preference = 3,
+    ModelDefault = 4,
+    GlobalDefault = 5,
+    None = 6,
+}
+impl EffortSource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EFFORT_SOURCE_UNSPECIFIED",
+            Self::Suffix => "EFFORT_SOURCE_SUFFIX",
+            Self::Agent => "EFFORT_SOURCE_AGENT",
+            Self::Preference => "EFFORT_SOURCE_PREFERENCE",
+            Self::ModelDefault => "EFFORT_SOURCE_MODEL_DEFAULT",
+            Self::GlobalDefault => "EFFORT_SOURCE_GLOBAL_DEFAULT",
+            Self::None => "EFFORT_SOURCE_NONE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EFFORT_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "EFFORT_SOURCE_SUFFIX" => Some(Self::Suffix),
+            "EFFORT_SOURCE_AGENT" => Some(Self::Agent),
+            "EFFORT_SOURCE_PREFERENCE" => Some(Self::Preference),
+            "EFFORT_SOURCE_MODEL_DEFAULT" => Some(Self::ModelDefault),
+            "EFFORT_SOURCE_GLOBAL_DEFAULT" => Some(Self::GlobalDefault),
+            "EFFORT_SOURCE_NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+/// Kind of a session (ADR-0024).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SessionKind {
+    /// Unset. On `CreateSessionRequest` it means `SESSION_KIND_PROJECT`; the
+    /// server never reports it.
+    Unspecified = 0,
+    /// A session of a Project: its workdir lies inside the Project's roots
+    /// (sessions created before Projects existed have no Project).
+    Project = 1,
+    /// A session of no Project, working in its own fresh scratch directory
+    /// `$XDG_CACHE_HOME/hya/scratch/<session id>` (fallback
+    /// `$HOME/.cache/hya/scratch/<session id>`), which hya never deletes.
+    Temporary = 2,
+}
+impl SessionKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SESSION_KIND_UNSPECIFIED",
+            Self::Project => "SESSION_KIND_PROJECT",
+            Self::Temporary => "SESSION_KIND_TEMPORARY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SESSION_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "SESSION_KIND_PROJECT" => Some(Self::Project),
+            "SESSION_KIND_TEMPORARY" => Some(Self::Temporary),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+pub mod session_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Session lifecycle surface. Sessions are the durable event-sourced roots;
+    /// every turn, message, and projection read hangs off a session id.
+    #[derive(Debug, Clone)]
+    pub struct SessionClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl SessionClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> SessionClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> SessionClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            SessionClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Create a session, optionally as a child of an existing session and
+        /// optionally running the directory init turn.
+        ///
+        /// hya.http: POST /v2/sessions
+        pub async fn create_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CreateSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CreateSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/CreateSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "CreateSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Fetch one session's projection summary.
+        ///
+        /// hya.http: GET /v2/sessions/{session}
+        pub async fn get_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetSessionRequest>,
+        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/GetSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Session", "GetSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// List sessions, optionally scoped under one parent (subagent tree).
+        /// Archived root sessions are left out unless `include_archived` or
+        /// `archived_only` is set.
+        ///
+        /// hya.http: GET /v2/sessions
+        pub async fn list_sessions(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListSessionsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListSessionsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/ListSessions",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "ListSessions"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Update mutable session fields: title, agent, model, background flag,
+        /// permission mode, and the archived flag of a root session.
+        ///
+        /// hya.http: PATCH /v2/sessions/{session}
+        pub async fn update_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateSessionRequest>,
+        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/UpdateSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "UpdateSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Delete a session and its event log.
+        ///
+        /// hya.http: DELETE /v2/sessions/{session}
+        pub async fn delete_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DeleteSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DeleteSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/DeleteSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "DeleteSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Fork a session into a new session id. The fork copies the source's
+        /// visible messages (never those hidden by a pending revert): all of them
+        /// (the head), or those before `message_id`, or those started at or before
+        /// `until_seq`. The new session records its source (`SessionInfo
+        /// .forked_from`).
+        ///
+        /// hya.http: POST /v2/sessions/{session}/fork
+        pub async fn fork_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ForkSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ForkSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/ForkSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "ForkSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Compact a session's context using the configured method ladder.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/compact
+        pub async fn compact_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CompactSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompactSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/CompactSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "CompactSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Produce a summary message for a session (titles, handoffs).
+        ///
+        /// hya.http: POST /v2/sessions/{session}/summarize
+        pub async fn summarize_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SummarizeSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SummarizeSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/SummarizeSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "SummarizeSession"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Re-record a session's initial context at its next turn: the
+        /// environment, the `AGENTS.md` files, and the directory skill index it
+        /// recorded at its first turn (`InitialContextRecorded`) are discarded
+        /// (`InitialContextInvalidated`), so the next turn renders them from the
+        /// files as they are then. Every round reads the recorded context, so this
+        /// fails with `session_busy` while a turn runs. Only this session: each
+        /// subagent session keeps its own. The system prompt changes, so the next
+        /// request misses the provider's prompt cache once.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/refresh-context
+        pub async fn refresh_session_context(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RefreshSessionContextRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RefreshSessionContextResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/RefreshSessionContext",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "RefreshSessionContext"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Revert a session to just before a user message (default: the last
+        /// one), or undo the pending revert (`undo`). A revert hides that user
+        /// message and every later message and restores the files their tool
+        /// calls changed; the next prompt or shell turn commits it. Fails with
+        /// `session_busy` while a turn runs.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/revert
+        pub async fn revert_session(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RevertSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RevertSessionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Session/RevertSession",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Session", "RevertSession"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod session_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with SessionServer.
+    #[async_trait]
+    pub trait Session: std::marker::Send + std::marker::Sync + 'static {
+        /// Create a session, optionally as a child of an existing session and
+        /// optionally running the directory init turn.
+        ///
+        /// hya.http: POST /v2/sessions
+        async fn create_session(
+            &self,
+            request: tonic::Request<super::CreateSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CreateSessionResponse>,
+            tonic::Status,
+        >;
+        /// Fetch one session's projection summary.
+        ///
+        /// hya.http: GET /v2/sessions/{session}
+        async fn get_session(
+            &self,
+            request: tonic::Request<super::GetSessionRequest>,
+        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status>;
+        /// List sessions, optionally scoped under one parent (subagent tree).
+        /// Archived root sessions are left out unless `include_archived` or
+        /// `archived_only` is set.
+        ///
+        /// hya.http: GET /v2/sessions
+        async fn list_sessions(
+            &self,
+            request: tonic::Request<super::ListSessionsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListSessionsResponse>,
+            tonic::Status,
+        >;
+        /// Update mutable session fields: title, agent, model, background flag,
+        /// permission mode, and the archived flag of a root session.
+        ///
+        /// hya.http: PATCH /v2/sessions/{session}
+        async fn update_session(
+            &self,
+            request: tonic::Request<super::UpdateSessionRequest>,
+        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status>;
+        /// Delete a session and its event log.
+        ///
+        /// hya.http: DELETE /v2/sessions/{session}
+        async fn delete_session(
+            &self,
+            request: tonic::Request<super::DeleteSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DeleteSessionResponse>,
+            tonic::Status,
+        >;
+        /// Fork a session into a new session id. The fork copies the source's
+        /// visible messages (never those hidden by a pending revert): all of them
+        /// (the head), or those before `message_id`, or those started at or before
+        /// `until_seq`. The new session records its source (`SessionInfo
+        /// .forked_from`).
+        ///
+        /// hya.http: POST /v2/sessions/{session}/fork
+        async fn fork_session(
+            &self,
+            request: tonic::Request<super::ForkSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ForkSessionResponse>,
+            tonic::Status,
+        >;
+        /// Compact a session's context using the configured method ladder.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/compact
+        async fn compact_session(
+            &self,
+            request: tonic::Request<super::CompactSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompactSessionResponse>,
+            tonic::Status,
+        >;
+        /// Produce a summary message for a session (titles, handoffs).
+        ///
+        /// hya.http: POST /v2/sessions/{session}/summarize
+        async fn summarize_session(
+            &self,
+            request: tonic::Request<super::SummarizeSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SummarizeSessionResponse>,
+            tonic::Status,
+        >;
+        /// Re-record a session's initial context at its next turn: the
+        /// environment, the `AGENTS.md` files, and the directory skill index it
+        /// recorded at its first turn (`InitialContextRecorded`) are discarded
+        /// (`InitialContextInvalidated`), so the next turn renders them from the
+        /// files as they are then. Every round reads the recorded context, so this
+        /// fails with `session_busy` while a turn runs. Only this session: each
+        /// subagent session keeps its own. The system prompt changes, so the next
+        /// request misses the provider's prompt cache once.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/refresh-context
+        async fn refresh_session_context(
+            &self,
+            request: tonic::Request<super::RefreshSessionContextRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RefreshSessionContextResponse>,
+            tonic::Status,
+        >;
+        /// Revert a session to just before a user message (default: the last
+        /// one), or undo the pending revert (`undo`). A revert hides that user
+        /// message and every later message and restores the files their tool
+        /// calls changed; the next prompt or shell turn commits it. Fails with
+        /// `session_busy` while a turn runs.
+        ///
+        /// hya.http: POST /v2/sessions/{session}/revert
+        async fn revert_session(
+            &self,
+            request: tonic::Request<super::RevertSessionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RevertSessionResponse>,
+            tonic::Status,
+        >;
+    }
+    /// Session lifecycle surface. Sessions are the durable event-sourced roots;
+    /// every turn, message, and projection read hangs off a session id.
+    #[derive(Debug)]
+    pub struct SessionServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> SessionServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for SessionServer<T>
+    where
+        T: Session,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/hya.v2.Session/CreateSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct CreateSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::CreateSessionRequest>
+                    for CreateSessionSvc<T> {
+                        type Response = super::CreateSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CreateSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::create_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CreateSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/GetSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::GetSessionRequest>
+                    for GetSessionSvc<T> {
+                        type Response = super::SessionInfo;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::get_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/ListSessions" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListSessionsSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::ListSessionsRequest>
+                    for ListSessionsSvc<T> {
+                        type Response = super::ListSessionsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ListSessionsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::list_sessions(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListSessionsSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/UpdateSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct UpdateSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::UpdateSessionRequest>
+                    for UpdateSessionSvc<T> {
+                        type Response = super::SessionInfo;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UpdateSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::update_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = UpdateSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/DeleteSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct DeleteSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::DeleteSessionRequest>
+                    for DeleteSessionSvc<T> {
+                        type Response = super::DeleteSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::DeleteSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::delete_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DeleteSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/ForkSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct ForkSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::ForkSessionRequest>
+                    for ForkSessionSvc<T> {
+                        type Response = super::ForkSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ForkSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::fork_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ForkSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/CompactSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct CompactSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::CompactSessionRequest>
+                    for CompactSessionSvc<T> {
+                        type Response = super::CompactSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CompactSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::compact_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CompactSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/SummarizeSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct SummarizeSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::SummarizeSessionRequest>
+                    for SummarizeSessionSvc<T> {
+                        type Response = super::SummarizeSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SummarizeSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::summarize_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = SummarizeSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/RefreshSessionContext" => {
+                    #[allow(non_camel_case_types)]
+                    struct RefreshSessionContextSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::RefreshSessionContextRequest>
+                    for RefreshSessionContextSvc<T> {
+                        type Response = super::RefreshSessionContextResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::RefreshSessionContextRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::refresh_session_context(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RefreshSessionContextSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Session/RevertSession" => {
+                    #[allow(non_camel_case_types)]
+                    struct RevertSessionSvc<T: Session>(pub Arc<T>);
+                    impl<
+                        T: Session,
+                    > tonic::server::UnaryService<super::RevertSessionRequest>
+                    for RevertSessionSvc<T> {
+                        type Response = super::RevertSessionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::RevertSessionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Session>::revert_session(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RevertSessionSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for SessionServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "hya.v2.Session";
+    impl<T> tonic::server::NamedService for SessionServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetHealthRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetHealthResponse {
+    /// Always `true` when the endpoint answers successfully.
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    /// Backend aggregate release version.
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetLocationRequest {
+    /// Directory scope (absolute), echoed in `LocationInfo.directory`.
+    /// Optional: empty answers an empty `directory`.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+/// Where this backend runs and which directory it serves.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LocationInfo {
+    /// The request's directory scope, empty when it named none: the backend
+    /// has no working directory of its own.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// Hostname of the machine running the backend.
+    #[prost(string, tag = "2")]
+    pub hostname: ::prost::alloc::string::String,
+    /// OS process id of the backend.
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    /// Backend aggregate release version.
+    #[prost(string, tag = "4")]
+    pub version: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetConfigRequest {
+    /// Ignored: this rpc does not depend on a directory.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetConfigResponse {
+    /// Effective merged configuration as a JSON object.
+    #[prost(message, optional, tag = "1")]
+    pub values: ::core::option::Option<::pbjson_types::Struct>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateConfigRequest {
+    /// Ignored: this rpc does not depend on a directory.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// JSON object deep-merged into the stored config.
+    #[prost(message, optional, tag = "2")]
+    pub patch: ::core::option::Option<::pbjson_types::Struct>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetBootstrapRequest {
+    /// Directory scope (absolute). Optional:
+    /// empty lists the global view (no project sources).
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+/// One-round-trip startup snapshot for frontends.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bootstrap {
+    /// Process identity (directory, hostname, pid, version).
+    #[prost(message, optional, tag = "1")]
+    pub location: ::core::option::Option<LocationInfo>,
+    /// Effective runtime configuration for the directory.
+    #[prost(message, optional, tag = "2")]
+    pub config: ::core::option::Option<::pbjson_types::Struct>,
+    /// Available agents bound to this directory.
+    #[prost(message, repeated, tag = "3")]
+    pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
+    /// Available models across providers.
+    #[prost(message, repeated, tag = "4")]
+    pub models: ::prost::alloc::vec::Vec<ModelSummary>,
+    /// Provider catalog with per-provider auth status.
+    #[prost(message, repeated, tag = "5")]
+    pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
+    /// Slash-command catalog.
+    #[prost(message, repeated, tag = "6")]
+    pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
+    /// Skill catalog.
+    #[prost(message, repeated, tag = "7")]
+    pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
+    /// Tool catalog including hidden aliases for completion UIs.
+    #[prost(message, repeated, tag = "8")]
+    pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
+    /// Pending permission/question requests across sessions.
+    #[prost(message, repeated, tag = "9")]
+    pub interactions: ::prost::alloc::vec::Vec<Interaction>,
+    /// Saved permission rules.
+    #[prost(message, repeated, tag = "10")]
+    pub saved_rules: ::prost::alloc::vec::Vec<SavedRule>,
+    /// Cursor for the session list; fetch sessions with `Session.List`.
+    #[prost(string, tag = "12")]
+    pub sessions_cursor: ::prost::alloc::string::String,
+    /// `AGENTS.md` files a full-mode session in this directory reads into its
+    /// initial context, parent first (from the directory up to `$HOME`).
+    /// Empty without a directory scope and with `hya server run --pure`.
+    #[prost(message, repeated, tag = "13")]
+    pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
+}
+/// One context file (`AGENTS.md`) of `Bootstrap.context_files`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextFile {
+    /// Absolute path on the backend machine.
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    /// `project` (in the directory itself), `parent` (an ancestor directory),
+    /// or `user` (`$HOME/AGENTS.md`).
+    #[prost(string, tag = "2")]
+    pub scope: ::prost::alloc::string::String,
+    /// File size in bytes.
+    #[prost(uint64, tag = "3")]
+    pub bytes: u64,
+}
+/// Request for one-round-trip TUI startup hydration.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HydrateTuiRequest {
+    /// Absolute working directory on the backend machine; empty for remote or
+    /// global startup.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// Whether the frontend is connecting in remote mode (skips local trust
+    /// enforcement and automatic project ensure).
+    #[prost(bool, tag = "2")]
+    pub remote: bool,
+    /// Explicit session identifier to open (`--session <id>`).
+    #[prost(string, tag = "3")]
+    pub session: ::prost::alloc::string::String,
+    /// Explicit session identifier to resume (`--resume <id>`).
+    #[prost(string, tag = "4")]
+    pub resume_session: ::prost::alloc::string::String,
+    /// Whether `--resume` picker mode is active (do not auto-select or
+    /// auto-create an initial session).
+    #[prost(bool, tag = "5")]
+    pub resume_picker: bool,
+    /// Whether `--continue` was passed (select newest non-archived root
+    /// session of the active project).
+    #[prost(bool, tag = "6")]
+    pub continue_session: bool,
+    /// Maximum trailing messages to include for `initial_session` (0 defaults
+    /// to 50; clamped to 500).
+    #[prost(uint32, tag = "7")]
+    pub tail_messages: u32,
+    /// Known TUI extension prepared digests (64-character lowercase hex);
+    /// matching descriptors omit `files` and set `cached = true`.
+    #[prost(string, repeated, tag = "8")]
+    pub known_extensions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// When true, `!remote`, and the directory is trusted, ensure a Project
+    /// exists for `directory`.
+    #[prost(bool, tag = "9")]
+    pub ensure_project: bool,
+    /// When true, `!remote`, trusted, `!resume_picker`, `!continue_session`,
+    /// and no session was selected, create an initial ephemeral session in the
+    /// active project so cold startup finishes in one round trip.
+    #[prost(bool, tag = "10")]
+    pub create_ephemeral_if_none: bool,
+    /// When true, unarchive `initial_session` if it was selected as an
+    /// archived prior session to resume.
+    #[prost(bool, tag = "11")]
+    pub unarchive_initial: bool,
+}
+/// One-round-trip TUI startup hydration snapshot.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HydrateTuiResponse {
+    /// Process identity (directory, hostname, pid, version); always populated.
+    #[prost(message, optional, tag = "1")]
+    pub location: ::core::option::Option<LocationInfo>,
+    /// Whether the requested local directory (and any enclosing project's
+    /// roots) is trusted. Always true for `remote = true` or empty `directory`.
+    /// When false, project-scoped catalogs and sessions are omitted and `trust`
+    /// holds the entries to prompt or report on.
+    #[prost(bool, tag = "2")]
+    pub trusted: bool,
+    /// Resolved project for `directory` (or ensured project when trusted).
+    #[prost(message, optional, tag = "3")]
+    pub active_project: ::core::option::Option<ProjectInfo>,
+    /// Whether `ensure_project` created `active_project` during this call.
+    #[prost(bool, tag = "4")]
+    pub project_created: bool,
+    /// Project trust views for `\[directory, ...resolved_project.roots\]`
+    /// (deduplicated by canonical path).
+    #[prost(message, repeated, tag = "5")]
+    pub trust: ::prost::alloc::vec::Vec<GetProjectTrustResponse>,
+    /// Full scoped bootstrap snapshot (populated when `trusted = true`).
+    #[prost(message, optional, tag = "6")]
+    pub bootstrap: ::core::option::Option<Bootstrap>,
+    /// Non-archived projects, most recently updated first.
+    #[prost(message, repeated, tag = "7")]
+    pub projects: ::prost::alloc::vec::Vec<ProjectInfo>,
+    /// Registered provider protocols (same as `ListProvidersResponse.protocols`).
+    #[prost(message, repeated, tag = "8")]
+    pub protocols: ::prost::alloc::vec::Vec<ProviderProtocol>,
+    /// Permission modes for the active scope (or `initial_session` when set).
+    #[prost(message, repeated, tag = "9")]
+    pub permission_modes: ::prost::alloc::vec::Vec<PermissionModeSummary>,
+    /// Slash-command catalog diagnostics for the active scope.
+    #[prost(message, repeated, tag = "10")]
+    pub command_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
+    /// Skill catalog diagnostics for the active scope.
+    #[prost(message, repeated, tag = "11")]
+    pub skill_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
+    /// Non-archived sessions list.
+    #[prost(message, repeated, tag = "12")]
+    pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
+    /// Selected or newly created initial session, if any.
+    #[prost(message, optional, tag = "13")]
+    pub initial_session: ::core::option::Option<SessionInfo>,
+    /// Whether `initial_session` was freshly created as an ephemeral session.
+    #[prost(bool, tag = "14")]
+    pub initial_session_created: bool,
+    /// Whether `initial_session` was resumed from an existing prior or explicit
+    /// session.
+    #[prost(bool, tag = "15")]
+    pub initial_session_resumed: bool,
+    /// Diagnostic notice when an explicit `session`, `resume_session`, or
+    /// `continue_session` target was not found.
+    #[prost(string, tag = "16")]
+    pub initial_session_missing: ::prost::alloc::string::String,
+    /// Trailing messages of `initial_session` in append order.
+    #[prost(message, repeated, tag = "17")]
+    pub initial_messages: ::prost::alloc::vec::Vec<MessageInfo>,
+    /// Whether `initial_session` has older messages preceding
+    /// `initial_messages\[0\]`.
+    #[prost(bool, tag = "18")]
+    pub has_older_messages: bool,
+    /// Opaque `before` cursor for `Messages.ListMessages` to load the page
+    /// preceding `initial_messages`.
+    #[prost(string, tag = "19")]
+    pub older_messages_cursor: ::prost::alloc::string::String,
+    /// Todo list projection of `initial_session`.
+    #[prost(message, optional, tag = "20")]
+    pub initial_todos: ::core::option::Option<TodoList>,
+    /// Verified TUI extension descriptors for the active scope.
+    #[prost(message, repeated, tag = "21")]
+    pub tui_extensions: ::prost::alloc::vec::Vec<TuiExtensionDescriptor>,
+    /// Bundle inventory for the active scope.
+    #[prost(message, repeated, tag = "22")]
+    pub bundles: ::prost::alloc::vec::Vec<BundleSummary>,
+}
+/// Generated client implementations.
+pub mod process_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Process-wide surface: health, location metadata, the runtime config bag,
+    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
+    #[derive(Debug, Clone)]
+    pub struct ProcessClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl ProcessClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> ProcessClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> ProcessClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            ProcessClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Liveness and version probe.
+        ///
+        /// hya.http: GET /v2/health
+        pub async fn get_health(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetHealthRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetHealthResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetHealth");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetHealth"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Identity of this backend process and the directory it serves.
+        ///
+        /// hya.http: GET /v2/location
+        pub async fn get_location(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetLocationRequest>,
+        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/GetLocation",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "GetLocation"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Read the effective runtime configuration bag for a directory.
+        ///
+        /// hya.http: GET /v2/config
+        pub async fn get_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetConfig");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetConfig"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Deep-merge a JSON object into the runtime configuration bag.
+        ///
+        /// hya.http: PATCH /v2/config
+        pub async fn update_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/UpdateConfig",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "UpdateConfig"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Aggregated startup snapshot: config, catalogs, pending interactions,
+        /// and session summaries in a single round trip. Frontends call this once
+        /// at launch instead of fanning out over every list rpc.
+        ///
+        /// hya.http: GET /v2/bootstrap
+        pub async fn get_bootstrap(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetBootstrapRequest>,
+        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/GetBootstrap",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "GetBootstrap"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// One-round-trip TUI startup hydration: process identity, project trust
+        /// check, optional project ensure, scoped catalogs with diagnostics,
+        /// sessions, initial session selection (or ephemeral creation) with
+        /// trailing messages and todos, TUI extensions, and bundle inventory.
+        ///
+        /// hya.http: POST /v2/tui-hydrate
+        pub async fn hydrate_tui(
+            &mut self,
+            request: impl tonic::IntoRequest<super::HydrateTuiRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::HydrateTuiResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/HydrateTui",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "HydrateTui"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod process_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with ProcessServer.
+    #[async_trait]
+    pub trait Process: std::marker::Send + std::marker::Sync + 'static {
+        /// Liveness and version probe.
+        ///
+        /// hya.http: GET /v2/health
+        async fn get_health(
+            &self,
+            request: tonic::Request<super::GetHealthRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetHealthResponse>,
+            tonic::Status,
+        >;
+        /// Identity of this backend process and the directory it serves.
+        ///
+        /// hya.http: GET /v2/location
+        async fn get_location(
+            &self,
+            request: tonic::Request<super::GetLocationRequest>,
+        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status>;
+        /// Read the effective runtime configuration bag for a directory.
+        ///
+        /// hya.http: GET /v2/config
+        async fn get_config(
+            &self,
+            request: tonic::Request<super::GetConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        >;
+        /// Deep-merge a JSON object into the runtime configuration bag.
+        ///
+        /// hya.http: PATCH /v2/config
+        async fn update_config(
+            &self,
+            request: tonic::Request<super::UpdateConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        >;
+        /// Aggregated startup snapshot: config, catalogs, pending interactions,
+        /// and session summaries in a single round trip. Frontends call this once
+        /// at launch instead of fanning out over every list rpc.
+        ///
+        /// hya.http: GET /v2/bootstrap
+        async fn get_bootstrap(
+            &self,
+            request: tonic::Request<super::GetBootstrapRequest>,
+        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status>;
+        /// One-round-trip TUI startup hydration: process identity, project trust
+        /// check, optional project ensure, scoped catalogs with diagnostics,
+        /// sessions, initial session selection (or ephemeral creation) with
+        /// trailing messages and todos, TUI extensions, and bundle inventory.
+        ///
+        /// hya.http: POST /v2/tui-hydrate
+        async fn hydrate_tui(
+            &self,
+            request: tonic::Request<super::HydrateTuiRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::HydrateTuiResponse>,
+            tonic::Status,
+        >;
+    }
+    /// Process-wide surface: health, location metadata, the runtime config bag,
+    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
+    #[derive(Debug)]
+    pub struct ProcessServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> ProcessServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for ProcessServer<T>
+    where
+        T: Process,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/hya.v2.Process/GetHealth" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetHealthSvc<T: Process>(pub Arc<T>);
+                    impl<T: Process> tonic::server::UnaryService<super::GetHealthRequest>
+                    for GetHealthSvc<T> {
+                        type Response = super::GetHealthResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetHealthRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::get_health(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetHealthSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Process/GetLocation" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetLocationSvc<T: Process>(pub Arc<T>);
+                    impl<
+                        T: Process,
+                    > tonic::server::UnaryService<super::GetLocationRequest>
+                    for GetLocationSvc<T> {
+                        type Response = super::LocationInfo;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetLocationRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::get_location(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetLocationSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Process/GetConfig" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetConfigSvc<T: Process>(pub Arc<T>);
+                    impl<T: Process> tonic::server::UnaryService<super::GetConfigRequest>
+                    for GetConfigSvc<T> {
+                        type Response = super::GetConfigResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetConfigRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::get_config(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetConfigSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Process/UpdateConfig" => {
+                    #[allow(non_camel_case_types)]
+                    struct UpdateConfigSvc<T: Process>(pub Arc<T>);
+                    impl<
+                        T: Process,
+                    > tonic::server::UnaryService<super::UpdateConfigRequest>
+                    for UpdateConfigSvc<T> {
+                        type Response = super::GetConfigResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UpdateConfigRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::update_config(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = UpdateConfigSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Process/GetBootstrap" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetBootstrapSvc<T: Process>(pub Arc<T>);
+                    impl<
+                        T: Process,
+                    > tonic::server::UnaryService<super::GetBootstrapRequest>
+                    for GetBootstrapSvc<T> {
+                        type Response = super::Bootstrap;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetBootstrapRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::get_bootstrap(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetBootstrapSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Process/HydrateTui" => {
+                    #[allow(non_camel_case_types)]
+                    struct HydrateTuiSvc<T: Process>(pub Arc<T>);
+                    impl<
+                        T: Process,
+                    > tonic::server::UnaryService<super::HydrateTuiRequest>
+                    for HydrateTuiSvc<T> {
+                        type Response = super::HydrateTuiResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::HydrateTuiRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Process>::hydrate_tui(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = HydrateTuiSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for ProcessServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "hya.v2.Process";
+    impl<T> tonic::server::NamedService for ProcessServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
 /// State snapshot of one PTY session.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtySession {
@@ -13946,1541 +15704,6 @@ pub mod relay_control_server {
     /// Generated gRPC service name
     pub const SERVICE_NAME: &str = "hya.v2.RelayControl";
     impl<T> tonic::server::NamedService for RelayControlServer<T> {
-        const NAME: &'static str = SERVICE_NAME;
-    }
-}
-/// Session id string (`hysec_...`, `ses_...`, or legacy raw UUID accepted on
-/// input; canonical form on output).
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SessionRef {
-    /// Session identifier.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-}
-/// Projection summary of one session.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SessionInfo {
-    /// Canonical session id.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Parent session id when this is a subagent/team child.
-    #[prost(string, tag = "2")]
-    pub parent: ::prost::alloc::string::String,
-    /// Human-editable title; empty when unset.
-    #[prost(string, tag = "3")]
-    pub title: ::prost::alloc::string::String,
-    /// Agent name bound to this session.
-    #[prost(string, tag = "4")]
-    pub agent: ::prost::alloc::string::String,
-    /// Model the session currently runs on.
-    #[prost(message, optional, tag = "5")]
-    pub model: ::core::option::Option<ModelRef>,
-    /// Absolute working directory of the session.
-    #[prost(string, tag = "6")]
-    pub workdir: ::prost::alloc::string::String,
-    /// Whether the session is flagged as background work.
-    #[prost(bool, tag = "7")]
-    pub background: bool,
-    /// When the session was created.
-    #[prost(message, optional, tag = "8")]
-    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
-    /// When the session projection last changed.
-    #[prost(message, optional, tag = "9")]
-    pub time_updated: ::core::option::Option<::pbjson_types::Timestamp>,
-    /// Highest event sequence number recorded for this session.
-    #[prost(uint64, tag = "10")]
-    pub last_seq: u64,
-    /// Whether a run currently owns the session's admission slot (derived
-    /// from the process run registry, not the durable log).
-    #[prost(bool, tag = "11")]
-    pub busy: bool,
-    /// Effective permission mode of the session tree. See ListPermissionModes.
-    /// The mode is recorded on the root session and inherited by its children.
-    /// Older sessions can report the compatibility IDs `manual` and `yolo`.
-    #[prost(string, tag = "12")]
-    pub permission_mode: ::prost::alloc::string::String,
-    /// Per-bundle extension state folded from `Event::Extension` events,
-    /// keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
-    #[prost(message, optional, tag = "13")]
-    pub extensions: ::core::option::Option<::pbjson_types::Struct>,
-    /// Billed usage of the session: every provider call made for it (turn
-    /// rounds plus title/summarizer side calls), summed. Never decreases
-    /// (compaction, revert, and deletion keep billed usage). Unset when none.
-    #[prost(message, optional, tag = "14")]
-    pub usage: ::core::option::Option<TokenUsage>,
-    /// Source of a forked session; unset for sessions that are not forks.
-    #[prost(message, optional, tag = "15")]
-    pub forked_from: ::core::option::Option<ForkSource>,
-    /// Pending revert (`RevertSession`): its messages are hidden from
-    /// `ListMessages` until an undo restores them or the next prompt or shell
-    /// turn commits the revert. Unset when nothing is pending.
-    #[prost(message, optional, tag = "16")]
-    pub revert: ::core::option::Option<SessionRevert>,
-    /// Whether this root session is archived: hidden from `ListSessions`
-    /// unless requested. Subagent child sessions are never archived; they
-    /// follow their root. Archiving does not cancel a running turn.
-    #[prost(bool, tag = "17")]
-    pub archived: bool,
-    /// When the session was archived; unset when it is not archived.
-    #[prost(message, optional, tag = "18")]
-    pub archived_at: ::core::option::Option<::pbjson_types::Timestamp>,
-    /// Whether this root session was created `ephemeral` and is still unused
-    /// (no message, title, archive, or fork from it yet): the server deletes
-    /// it once no client has a `StreamSessionEvents` stream open on it.
-    #[prost(bool, tag = "19")]
-    pub ephemeral: bool,
-    /// Project the session belongs to (a subagent session carries its root's);
-    /// empty for a temporary session or one created before Projects existed.
-    /// The id may name a Project that was deleted since.
-    #[prost(string, tag = "20")]
-    pub project_id: ::prost::alloc::string::String,
-    /// Kind of the session: `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`.
-    #[prost(enumeration = "SessionKind", tag = "21")]
-    pub kind: i32,
-    /// Effective reasoning effort selected for the current model. Empty means no effort.
-    #[prost(string, tag = "22")]
-    pub effective_effort: ::prost::alloc::string::String,
-    /// Precedence layer that selected effective_effort.
-    #[prost(enumeration = "EffortSource", tag = "23")]
-    pub effort_source: i32,
-    /// Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
-    /// the server deletes it, used or not, once no client watches it.
-    #[prost(bool, tag = "24")]
-    pub temp_chat: bool,
-    /// The session tree is still using an older selection of stateless bundles.
-    #[prost(bool, tag = "25")]
-    pub bundles_outdated: bool,
-}
-/// Where a forked session came from.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ForkSource {
-    /// Source session id.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-    /// Source user message the fork was cut before (the fork holds the
-    /// messages strictly before it); empty for a head fork.
-    #[prost(string, tag = "2")]
-    pub message_id: ::prost::alloc::string::String,
-}
-/// A pending revert of a session.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SessionRevert {
-    /// The reverted user message (the first hidden message).
-    #[prost(string, tag = "1")]
-    pub message_id: ::prost::alloc::string::String,
-    /// Text of that user message, e.g. to put it back in the composer.
-    #[prost(string, tag = "2")]
-    pub text: ::prost::alloc::string::String,
-    /// Number of hidden messages (the reverted message and every later one).
-    #[prost(uint32, tag = "3")]
-    pub hidden_messages: u32,
-    /// Files the revert restored, each as the revert left it.
-    #[prost(message, repeated, tag = "4")]
-    pub files: ::prost::alloc::vec::Vec<RevertedFile>,
-}
-/// Where a new root session works is chosen by the client (ADR-0024):
-///
-/// - `kind = SESSION_KIND_TEMPORARY`: no Project; the server creates the
-///    session's scratch directory and uses it as the workdir. `project_id` and
-///    `workdir` must be unset (`invalid_argument`).
-/// - `project_id` set (kind `SESSION_KIND_PROJECT` or unset): the Project must
-///    exist (`not_found`). `workdir`, when set, must lie inside one of its roots
-///    (`invalid_argument` otherwise); unset means the primary root.
-/// - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
-///    Project is found or created as by `EnsureProjectForPath(workdir)` and the
-///    session works in `workdir` (a local client passes its cwd). A temp chat
-///    (`temp_chat`) only joins a Project that already contains `workdir`; with
-///    none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
-/// - neither: `invalid_argument`.
-///
-/// A child session (`parent` set) always joins its parent's Project and kind:
-/// `project_id` and `kind` must be unset (`invalid_argument`); `workdir`
-/// defaults to the parent's. `workdir` must be absolute without `..`
-/// components.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateSessionRequest {
-    /// Agent name or catalog id to bind as the session's default agent.
-    /// Empty: the server's default agent (config `default_agent`, else the
-    /// built-in agent).
-    #[prost(string, tag = "1")]
-    pub agent: ::prost::alloc::string::String,
-    /// Model reference the session starts on (`provider/model\[#variant\]`).
-    /// Empty: that agent's effective model.
-    #[prost(string, tag = "2")]
-    pub model: ::prost::alloc::string::String,
-    /// Absolute workdir for tools and relative paths in this session; see the
-    /// rules above.
-    #[prost(string, optional, tag = "3")]
-    pub workdir: ::core::option::Option<::prost::alloc::string::String>,
-    /// When set, marks the new session as a child of this parent id.
-    #[prost(string, tag = "4")]
-    pub parent: ::prost::alloc::string::String,
-    /// When true, run the directory initialization turn after creation.
-    #[prost(bool, tag = "5")]
-    pub initialize: bool,
-    /// Initial title; empty lets the backend derive one.
-    #[prost(string, tag = "6")]
-    pub title: ::prost::alloc::string::String,
-    /// Create the session ephemeral: the server deletes it while it is still
-    /// unused (no message, title, archive, or fork from it) once no client has
-    /// a `StreamSessionEvents` stream open on it, after a short grace. For
-    /// sessions a client opens before the user asked for one (the TUI's
-    /// session on connect). Ignored with `parent` or `title` set.
-    #[prost(bool, tag = "7")]
-    pub ephemeral: bool,
-    /// Project of the new root session.
-    #[prost(string, tag = "8")]
-    pub project_id: ::prost::alloc::string::String,
-    /// Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
-    #[prost(enumeration = "SessionKind", tag = "9")]
-    pub kind: i32,
-    /// Create a temp chat: a root session the server deletes, used or not,
-    /// once no client has a `StreamSessionEvents` stream open on it (after the
-    /// same short grace as an ephemeral session), for throwaway work such as
-    /// an orchestrator's title generation. It never registers a Project: with
-    /// `workdir` and no `project_id`, it joins the Project whose roots contain
-    /// `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in
-    /// `workdir`; no scratch directory). Ignored with `parent`; `title` and
-    /// `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
-    #[prost(bool, tag = "10")]
-    pub temp_chat: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateSessionResponse {
-    /// Projection summary of the new session.
-    #[prost(message, optional, tag = "1")]
-    pub session: ::core::option::Option<SessionInfo>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetSessionRequest {
-    /// Session identifier.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListSessionsRequest {
-    /// Restrict to direct children of this session id when non-empty.
-    #[prost(string, tag = "2")]
-    pub parent: ::prost::alloc::string::String,
-    /// Standard pagination controls.
-    #[prost(message, optional, tag = "3")]
-    pub page: ::core::option::Option<PageRequest>,
-    /// Also list archived root sessions (default: they are left out).
-    #[prost(bool, tag = "4")]
-    pub include_archived: bool,
-    /// List only archived root sessions (implies `include_archived`).
-    #[prost(bool, tag = "5")]
-    pub archived_only: bool,
-    /// Restrict to the sessions (root and subagent) of this Project when
-    /// non-empty; an id that names no Project lists nothing.
-    #[prost(string, tag = "6")]
-    pub project_id: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListSessionsResponse {
-    /// Session summaries in reverse-creation order.
-    #[prost(message, repeated, tag = "1")]
-    pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
-    /// Pagination outcome.
-    #[prost(message, optional, tag = "2")]
-    pub page: ::core::option::Option<PageInfo>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdateSessionRequest {
-    /// Session identifier.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-    /// New title when set.
-    #[prost(string, optional, tag = "2")]
-    pub title: ::core::option::Option<::prost::alloc::string::String>,
-    /// New model reference string when set.
-    #[prost(string, optional, tag = "3")]
-    pub model: ::core::option::Option<::prost::alloc::string::String>,
-    /// New agent name when set.
-    #[prost(string, optional, tag = "4")]
-    pub agent: ::core::option::Option<::prost::alloc::string::String>,
-    /// New background flag when set.
-    #[prost(bool, optional, tag = "5")]
-    pub background: ::core::option::Option<bool>,
-    /// New permission mode for the whole session tree. Accepts the IDs from
-    /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
-    /// Unknown or unavailable modes are rejected with `invalid_argument`.
-    /// Switching to `yolo` also allows (once) every pending permission ask of
-    /// the tree.
-    #[prost(string, optional, tag = "6")]
-    pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,
-    /// Archive (`true`) or unarchive (`false`) a root session when set.
-    /// Idempotent: archiving an archived session keeps its first `archived_at`.
-    /// Archiving a subagent child session is `invalid_argument`; unarchiving
-    /// one is a no-op. Archiving does not cancel a running turn. A new prompt,
-    /// command, or shell turn unarchives the session implicitly.
-    #[prost(bool, optional, tag = "7")]
-    pub archived: ::core::option::Option<bool>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct DeleteSessionRequest {
-    /// Session identifier.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct DeleteSessionResponse {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ForkSessionRequest {
-    /// Session identifier to fork from.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-    /// Copy the messages whose start was recorded at or before this sequence
-    /// number; 0 forks at the current head. Ignored when `message_id` is set.
-    #[prost(uint64, tag = "2")]
-    pub until_seq: u64,
-    /// Fork before this user message of the source: the new session holds
-    /// every message strictly before it. Empty forks at `until_seq` (or the
-    /// head). A message that is not a visible user message of the source is
-    /// `invalid_argument` (not a user message) or `not_found`.
-    #[prost(string, tag = "3")]
-    pub message_id: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ForkSessionResponse {
-    /// Projection summary of the forked session.
-    #[prost(message, optional, tag = "1")]
-    pub session: ::core::option::Option<SessionInfo>,
-    /// Text of the user message the fork was cut before (`message_id`), e.g.
-    /// to prefill the composer; empty for a head or `until_seq` fork.
-    #[prost(string, tag = "2")]
-    pub prompt_text: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CompactSessionRequest {
-    /// Session identifier to compact.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-    /// Deprecated and ignored: a manual compaction always folds the whole
-    /// transcript at the head. The response's `compacted_until_seq` reports
-    /// the watermark actually reached.
-    #[prost(uint64, tag = "2")]
-    pub until_seq: u64,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CompactSessionResponse {
-    /// Watermark the context was compacted up to.
-    #[prost(uint64, tag = "1")]
-    pub compacted_until_seq: u64,
-    /// Compaction strategy that ran, the same name the recorded
-    /// `CompactionApplied.strategy` carries. A manual compaction is always
-    /// `local_summarizer`.
-    #[prost(string, tag = "2")]
-    pub strategy: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionRequest {
-    /// Session identifier to summarize.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionResponse {
-    /// Id of the generated summary message.
-    #[prost(string, tag = "1")]
-    pub summary_message: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RefreshSessionContextRequest {
-    /// Session whose recorded initial context is re-recorded.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct RefreshSessionContextResponse {
-    /// True when a recorded context was discarded and the next turn records
-    /// it anew; false when the session has not recorded one yet (its first
-    /// turn reads the files as they are anyway).
-    #[prost(bool, tag = "1")]
-    pub pending: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RevertSessionRequest {
-    /// Session identifier to revert.
-    #[prost(string, tag = "1")]
-    pub session: ::prost::alloc::string::String,
-    /// Deprecated: sequence targets are not supported; a nonzero value is
-    /// `invalid_argument`. Use `message_id`.
-    #[prost(uint64, tag = "2")]
-    pub until_seq: u64,
-    /// When true, undo the pending revert (`/redo`): the hidden messages come
-    /// back and the files are written back to their state before the revert.
-    /// `invalid_argument` when no revert is pending (none, or committed by a
-    /// later prompt).
-    #[prost(bool, tag = "3")]
-    pub undo: bool,
-    /// User message to revert to (it and every later message are hidden).
-    /// Empty reverts the last visible user message (`/undo`); repeating it
-    /// reverts further back. `not_found` when the message is not in the
-    /// session, `invalid_argument` when it is not a user message or already
-    /// reverted.
-    #[prost(string, tag = "4")]
-    pub message_id: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RevertSessionResponse {
-    /// Projection summary after the revert (`revert` set after a revert,
-    /// unset after an undo).
-    #[prost(message, optional, tag = "1")]
-    pub session: ::core::option::Option<SessionInfo>,
-    /// Files this call wrote (or could not restore).
-    #[prost(message, repeated, tag = "2")]
-    pub files: ::prost::alloc::vec::Vec<RevertedFile>,
-}
-/// Source of a session's effective reasoning effort.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum EffortSource {
-    Unspecified = 0,
-    Suffix = 1,
-    Agent = 2,
-    Preference = 3,
-    ModelDefault = 4,
-    GlobalDefault = 5,
-    None = 6,
-}
-impl EffortSource {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "EFFORT_SOURCE_UNSPECIFIED",
-            Self::Suffix => "EFFORT_SOURCE_SUFFIX",
-            Self::Agent => "EFFORT_SOURCE_AGENT",
-            Self::Preference => "EFFORT_SOURCE_PREFERENCE",
-            Self::ModelDefault => "EFFORT_SOURCE_MODEL_DEFAULT",
-            Self::GlobalDefault => "EFFORT_SOURCE_GLOBAL_DEFAULT",
-            Self::None => "EFFORT_SOURCE_NONE",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "EFFORT_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
-            "EFFORT_SOURCE_SUFFIX" => Some(Self::Suffix),
-            "EFFORT_SOURCE_AGENT" => Some(Self::Agent),
-            "EFFORT_SOURCE_PREFERENCE" => Some(Self::Preference),
-            "EFFORT_SOURCE_MODEL_DEFAULT" => Some(Self::ModelDefault),
-            "EFFORT_SOURCE_GLOBAL_DEFAULT" => Some(Self::GlobalDefault),
-            "EFFORT_SOURCE_NONE" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-/// Kind of a session (ADR-0024).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum SessionKind {
-    /// Unset. On `CreateSessionRequest` it means `SESSION_KIND_PROJECT`; the
-    /// server never reports it.
-    Unspecified = 0,
-    /// A session of a Project: its workdir lies inside the Project's roots
-    /// (sessions created before Projects existed have no Project).
-    Project = 1,
-    /// A session of no Project, working in its own fresh scratch directory
-    /// `$XDG_CACHE_HOME/hya/scratch/<session id>` (fallback
-    /// `$HOME/.cache/hya/scratch/<session id>`), which hya never deletes.
-    Temporary = 2,
-}
-impl SessionKind {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "SESSION_KIND_UNSPECIFIED",
-            Self::Project => "SESSION_KIND_PROJECT",
-            Self::Temporary => "SESSION_KIND_TEMPORARY",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "SESSION_KIND_UNSPECIFIED" => Some(Self::Unspecified),
-            "SESSION_KIND_PROJECT" => Some(Self::Project),
-            "SESSION_KIND_TEMPORARY" => Some(Self::Temporary),
-            _ => None,
-        }
-    }
-}
-/// Generated client implementations.
-pub mod session_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// Session lifecycle surface. Sessions are the durable event-sourced roots;
-    /// every turn, message, and projection read hangs off a session id.
-    #[derive(Debug, Clone)]
-    pub struct SessionClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl SessionClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> SessionClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> SessionClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            SessionClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        /// Create a session, optionally as a child of an existing session and
-        /// optionally running the directory init turn.
-        ///
-        /// hya.http: POST /v2/sessions
-        pub async fn create_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CreateSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CreateSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/CreateSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "CreateSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Fetch one session's projection summary.
-        ///
-        /// hya.http: GET /v2/sessions/{session}
-        pub async fn get_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetSessionRequest>,
-        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/GetSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Session", "GetSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// List sessions, optionally scoped under one parent (subagent tree).
-        /// Archived root sessions are left out unless `include_archived` or
-        /// `archived_only` is set.
-        ///
-        /// hya.http: GET /v2/sessions
-        pub async fn list_sessions(
-            &mut self,
-            request: impl tonic::IntoRequest<super::ListSessionsRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ListSessionsResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/ListSessions",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "ListSessions"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Update mutable session fields: title, agent, model, background flag,
-        /// permission mode, and the archived flag of a root session.
-        ///
-        /// hya.http: PATCH /v2/sessions/{session}
-        pub async fn update_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::UpdateSessionRequest>,
-        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/UpdateSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "UpdateSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Delete a session and its event log.
-        ///
-        /// hya.http: DELETE /v2/sessions/{session}
-        pub async fn delete_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::DeleteSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::DeleteSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/DeleteSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "DeleteSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Fork a session into a new session id. The fork copies the source's
-        /// visible messages (never those hidden by a pending revert): all of them
-        /// (the head), or those before `message_id`, or those started at or before
-        /// `until_seq`. The new session records its source (`SessionInfo
-        /// .forked_from`).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/fork
-        pub async fn fork_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::ForkSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ForkSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/ForkSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "ForkSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Compact a session's context using the configured method ladder.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/compact
-        pub async fn compact_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CompactSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CompactSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/CompactSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "CompactSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Produce a summary message for a session (titles, handoffs).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/summarize
-        pub async fn summarize_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::SummarizeSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SummarizeSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/SummarizeSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "SummarizeSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Re-record a session's initial context at its next turn: the
-        /// environment, the `AGENTS.md` files, and the directory skill index it
-        /// recorded at its first turn (`InitialContextRecorded`) are discarded
-        /// (`InitialContextInvalidated`), so the next turn renders them from the
-        /// files as they are then. Every round reads the recorded context, so this
-        /// fails with `session_busy` while a turn runs. Only this session: each
-        /// subagent session keeps its own. The system prompt changes, so the next
-        /// request misses the provider's prompt cache once.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/refresh-context
-        pub async fn refresh_session_context(
-            &mut self,
-            request: impl tonic::IntoRequest<super::RefreshSessionContextRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RefreshSessionContextResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/RefreshSessionContext",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "RefreshSessionContext"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Revert a session to just before a user message (default: the last
-        /// one), or undo the pending revert (`undo`). A revert hides that user
-        /// message and every later message and restores the files their tool
-        /// calls changed; the next prompt or shell turn commits it. Fails with
-        /// `session_busy` while a turn runs.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/revert
-        pub async fn revert_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::RevertSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RevertSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/RevertSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "RevertSession"));
-            self.inner.unary(req, path, codec).await
-        }
-    }
-}
-/// Generated server implementations.
-pub mod session_server {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    /// Generated trait containing gRPC methods that should be implemented for use with SessionServer.
-    #[async_trait]
-    pub trait Session: std::marker::Send + std::marker::Sync + 'static {
-        /// Create a session, optionally as a child of an existing session and
-        /// optionally running the directory init turn.
-        ///
-        /// hya.http: POST /v2/sessions
-        async fn create_session(
-            &self,
-            request: tonic::Request<super::CreateSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CreateSessionResponse>,
-            tonic::Status,
-        >;
-        /// Fetch one session's projection summary.
-        ///
-        /// hya.http: GET /v2/sessions/{session}
-        async fn get_session(
-            &self,
-            request: tonic::Request<super::GetSessionRequest>,
-        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status>;
-        /// List sessions, optionally scoped under one parent (subagent tree).
-        /// Archived root sessions are left out unless `include_archived` or
-        /// `archived_only` is set.
-        ///
-        /// hya.http: GET /v2/sessions
-        async fn list_sessions(
-            &self,
-            request: tonic::Request<super::ListSessionsRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ListSessionsResponse>,
-            tonic::Status,
-        >;
-        /// Update mutable session fields: title, agent, model, background flag,
-        /// permission mode, and the archived flag of a root session.
-        ///
-        /// hya.http: PATCH /v2/sessions/{session}
-        async fn update_session(
-            &self,
-            request: tonic::Request<super::UpdateSessionRequest>,
-        ) -> std::result::Result<tonic::Response<super::SessionInfo>, tonic::Status>;
-        /// Delete a session and its event log.
-        ///
-        /// hya.http: DELETE /v2/sessions/{session}
-        async fn delete_session(
-            &self,
-            request: tonic::Request<super::DeleteSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::DeleteSessionResponse>,
-            tonic::Status,
-        >;
-        /// Fork a session into a new session id. The fork copies the source's
-        /// visible messages (never those hidden by a pending revert): all of them
-        /// (the head), or those before `message_id`, or those started at or before
-        /// `until_seq`. The new session records its source (`SessionInfo
-        /// .forked_from`).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/fork
-        async fn fork_session(
-            &self,
-            request: tonic::Request<super::ForkSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ForkSessionResponse>,
-            tonic::Status,
-        >;
-        /// Compact a session's context using the configured method ladder.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/compact
-        async fn compact_session(
-            &self,
-            request: tonic::Request<super::CompactSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CompactSessionResponse>,
-            tonic::Status,
-        >;
-        /// Produce a summary message for a session (titles, handoffs).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/summarize
-        async fn summarize_session(
-            &self,
-            request: tonic::Request<super::SummarizeSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SummarizeSessionResponse>,
-            tonic::Status,
-        >;
-        /// Re-record a session's initial context at its next turn: the
-        /// environment, the `AGENTS.md` files, and the directory skill index it
-        /// recorded at its first turn (`InitialContextRecorded`) are discarded
-        /// (`InitialContextInvalidated`), so the next turn renders them from the
-        /// files as they are then. Every round reads the recorded context, so this
-        /// fails with `session_busy` while a turn runs. Only this session: each
-        /// subagent session keeps its own. The system prompt changes, so the next
-        /// request misses the provider's prompt cache once.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/refresh-context
-        async fn refresh_session_context(
-            &self,
-            request: tonic::Request<super::RefreshSessionContextRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RefreshSessionContextResponse>,
-            tonic::Status,
-        >;
-        /// Revert a session to just before a user message (default: the last
-        /// one), or undo the pending revert (`undo`). A revert hides that user
-        /// message and every later message and restores the files their tool
-        /// calls changed; the next prompt or shell turn commits it. Fails with
-        /// `session_busy` while a turn runs.
-        ///
-        /// hya.http: POST /v2/sessions/{session}/revert
-        async fn revert_session(
-            &self,
-            request: tonic::Request<super::RevertSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RevertSessionResponse>,
-            tonic::Status,
-        >;
-    }
-    /// Session lifecycle surface. Sessions are the durable event-sourced roots;
-    /// every turn, message, and projection read hangs off a session id.
-    #[derive(Debug)]
-    pub struct SessionServer<T> {
-        inner: Arc<T>,
-        accept_compression_encodings: EnabledCompressionEncodings,
-        send_compression_encodings: EnabledCompressionEncodings,
-        max_decoding_message_size: Option<usize>,
-        max_encoding_message_size: Option<usize>,
-    }
-    impl<T> SessionServer<T> {
-        pub fn new(inner: T) -> Self {
-            Self::from_arc(Arc::new(inner))
-        }
-        pub fn from_arc(inner: Arc<T>) -> Self {
-            Self {
-                inner,
-                accept_compression_encodings: Default::default(),
-                send_compression_encodings: Default::default(),
-                max_decoding_message_size: None,
-                max_encoding_message_size: None,
-            }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> InterceptedService<Self, F>
-        where
-            F: tonic::service::Interceptor,
-        {
-            InterceptedService::new(Self::new(inner), interceptor)
-        }
-        /// Enable decompressing requests with the given encoding.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.accept_compression_encodings.enable(encoding);
-            self
-        }
-        /// Compress responses with the given encoding, if the client supports it.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.send_compression_encodings.enable(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.max_decoding_message_size = Some(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.max_encoding_message_size = Some(limit);
-            self
-        }
-    }
-    impl<T, B> tonic::codegen::Service<http::Request<B>> for SessionServer<T>
-    where
-        T: Session,
-        B: Body + std::marker::Send + 'static,
-        B::Error: Into<StdError> + std::marker::Send + 'static,
-    {
-        type Response = http::Response<tonic::body::Body>;
-        type Error = std::convert::Infallible;
-        type Future = BoxFuture<Self::Response, Self::Error>;
-        fn poll_ready(
-            &mut self,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::result::Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-        fn call(&mut self, req: http::Request<B>) -> Self::Future {
-            match req.uri().path() {
-                "/hya.v2.Session/CreateSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct CreateSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::CreateSessionRequest>
-                    for CreateSessionSvc<T> {
-                        type Response = super::CreateSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::CreateSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::create_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = CreateSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/GetSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::GetSessionRequest>
-                    for GetSessionSvc<T> {
-                        type Response = super::SessionInfo;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::get_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/ListSessions" => {
-                    #[allow(non_camel_case_types)]
-                    struct ListSessionsSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::ListSessionsRequest>
-                    for ListSessionsSvc<T> {
-                        type Response = super::ListSessionsResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::ListSessionsRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::list_sessions(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = ListSessionsSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/UpdateSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct UpdateSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::UpdateSessionRequest>
-                    for UpdateSessionSvc<T> {
-                        type Response = super::SessionInfo;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::UpdateSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::update_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = UpdateSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/DeleteSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct DeleteSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::DeleteSessionRequest>
-                    for DeleteSessionSvc<T> {
-                        type Response = super::DeleteSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::DeleteSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::delete_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = DeleteSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/ForkSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct ForkSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::ForkSessionRequest>
-                    for ForkSessionSvc<T> {
-                        type Response = super::ForkSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::ForkSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::fork_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = ForkSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/CompactSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct CompactSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::CompactSessionRequest>
-                    for CompactSessionSvc<T> {
-                        type Response = super::CompactSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::CompactSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::compact_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = CompactSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/SummarizeSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct SummarizeSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::SummarizeSessionRequest>
-                    for SummarizeSessionSvc<T> {
-                        type Response = super::SummarizeSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::SummarizeSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::summarize_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = SummarizeSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/RefreshSessionContext" => {
-                    #[allow(non_camel_case_types)]
-                    struct RefreshSessionContextSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::RefreshSessionContextRequest>
-                    for RefreshSessionContextSvc<T> {
-                        type Response = super::RefreshSessionContextResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::RefreshSessionContextRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::refresh_session_context(&inner, request)
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = RefreshSessionContextSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/hya.v2.Session/RevertSession" => {
-                    #[allow(non_camel_case_types)]
-                    struct RevertSessionSvc<T: Session>(pub Arc<T>);
-                    impl<
-                        T: Session,
-                    > tonic::server::UnaryService<super::RevertSessionRequest>
-                    for RevertSessionSvc<T> {
-                        type Response = super::RevertSessionResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::RevertSessionRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Session>::revert_session(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = RevertSessionSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                _ => {
-                    Box::pin(async move {
-                        let mut response = http::Response::new(
-                            tonic::body::Body::default(),
-                        );
-                        let headers = response.headers_mut();
-                        headers
-                            .insert(
-                                tonic::Status::GRPC_STATUS,
-                                (tonic::Code::Unimplemented as i32).into(),
-                            );
-                        headers
-                            .insert(
-                                http::header::CONTENT_TYPE,
-                                tonic::metadata::GRPC_CONTENT_TYPE,
-                            );
-                        Ok(response)
-                    })
-                }
-            }
-        }
-    }
-    impl<T> Clone for SessionServer<T> {
-        fn clone(&self) -> Self {
-            let inner = self.inner.clone();
-            Self {
-                inner,
-                accept_compression_encodings: self.accept_compression_encodings,
-                send_compression_encodings: self.send_compression_encodings,
-                max_decoding_message_size: self.max_decoding_message_size,
-                max_encoding_message_size: self.max_encoding_message_size,
-            }
-        }
-    }
-    /// Generated gRPC service name
-    pub const SERVICE_NAME: &str = "hya.v2.Session";
-    impl<T> tonic::server::NamedService for SessionServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
 }

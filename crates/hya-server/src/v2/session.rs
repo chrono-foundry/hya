@@ -285,7 +285,10 @@ fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2
 }
 
 /// Read one session's projection summary with store timestamps.
-async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::SessionInfo, V2Error> {
+pub(crate) async fn projection_info(
+    st: &ServerState,
+    session: SessionId,
+) -> Result<pb::SessionInfo, V2Error> {
     let (started, updated) = st
         .engine
         .store()
@@ -297,7 +300,7 @@ async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::Ses
 }
 
 /// `SessionInfo` from the cached projection and already-known log bounds.
-async fn projection_info_at(
+pub(crate) async fn projection_info_at(
     st: &ServerState,
     session: SessionId,
     started: i64,

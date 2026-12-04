@@ -59,7 +59,7 @@ pub(crate) async fn load_project(st: &ServerState, id: ProjectId) -> Result<Proj
 }
 
 /// Wire view of a Project; reads its session count unless given.
-async fn project_info(
+pub(crate) async fn project_info(
     st: &ServerState,
     project: &Project,
     session_count: Option<u64>,
@@ -108,16 +108,22 @@ pub(crate) async fn ensure_project_for_path(
     Ok((project, created))
 }
 
+/// All non-archived projects in wire form, most recently updated first.
+pub(crate) async fn all_project_infos(st: &ServerState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
+    let summaries = st.engine.store().list_projects().await?;
+    let mut infos = Vec::with_capacity(summaries.len());
+    for summary in &summaries {
+        infos.push(project_info(st, &summary.project, Some(summary.session_count)).await?);
+    }
+    Ok(infos)
+}
+
 async fn list_projects(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListProjectsResponse>, V2Error> {
     let request: pb::ListProjectsRequest = super::query_request(&[], &query)?;
-    let summaries = st.engine.store().list_projects().await?;
-    let mut infos = Vec::with_capacity(summaries.len());
-    for summary in &summaries {
-        infos.push(project_info(&st, &summary.project, Some(summary.session_count)).await?);
-    }
+    let infos = all_project_infos(&st).await?;
     let (projects, page) = super::catalog::paginate(infos, &request.page)?;
     Ok(Json(pb::ListProjectsResponse {
         projects,
@@ -434,6 +440,25 @@ pub(super) fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
         ));
     }
     Ok(())
+}
+
+/// Inspect recorded trust for `path` when permissions control is configured.
+pub(crate) fn project_trust_view(
+    st: &ServerState,
+    path: &str,
+) -> Result<Option<pb::GetProjectTrustResponse>, V2Error> {
+    let Some(control) = &st.permissions_control else {
+        return Ok(None);
+    };
+    let path = hya_store::normalize_project_path(path)?;
+    let view = control
+        .get_project_trust(Path::new(&path))
+        .map_err(V2Error::internal)?;
+    Ok(Some(pb::GetProjectTrustResponse {
+        canonical_path: view.canonical_path.to_string_lossy().into_owned(),
+        trust: view.trust.map_or("", |trust| trust.as_str()).to_owned(),
+        detected_artifacts: view.detected_artifacts,
+    }))
 }
 
 async fn get_project_trust(

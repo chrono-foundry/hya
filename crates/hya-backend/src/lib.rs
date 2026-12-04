@@ -859,6 +859,36 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .context("build the Tokio runtime")
 }
 
+fn build_current_thread_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build the single-threaded Tokio runtime")
+}
+
+fn uses_current_thread_runtime(cli: &Cli) -> bool {
+    if cli.print.is_some() {
+        return false;
+    }
+    matches!(
+        &cli.command,
+        None | Some(
+            Command::Attach(_)
+                | Command::Permissions { .. }
+                | Command::Config { .. }
+                | Command::Auth { .. }
+                | Command::Provider { .. }
+                | Command::Server {
+                    action: cli_args::ServerCommand::Start { .. }
+                        | cli_args::ServerCommand::Stop { .. }
+                        | cli_args::ServerCommand::Restart { .. }
+                        | cli_args::ServerCommand::Status { .. }
+                        | cli_args::ServerCommand::Logs { .. }
+                }
+        )
+    )
+}
+
 /// A bundle-contributed command (top-level or nested under a namespace).
 async fn run_bundle_command(
     cli: Cli,
@@ -995,6 +1025,7 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
             cli.command = command;
             let runtime = match runtime {
                 Some(runtime) => runtime,
+                None if uses_current_thread_runtime(&cli) => build_current_thread_runtime()?,
                 None => build_runtime()?,
             };
             runtime.block_on(run_async(cli))

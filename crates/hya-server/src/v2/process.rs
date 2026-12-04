@@ -1,11 +1,12 @@
 //! `/v2` process domain: health, location, config, and
 //! the aggregated bootstrap snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use super::Json;
 use serde_json::Value;
@@ -24,6 +25,7 @@ pub(crate) fn router() -> Router<ServerState> {
             get(get_config).patch(axum::routing::patch(update_config)),
         )
         .route("/v2/bootstrap", get(bootstrap))
+        .route("/v2/tui-hydrate", post(hydrate_tui))
 }
 
 /// Liveness and version. A server that has started shutting down answers
@@ -166,5 +168,386 @@ async fn bootstrap(
         saved_rules: super::catalog::saved_rule_rows(&st).await?,
         sessions_cursor: String::new(),
         context_files,
+    }))
+}
+
+/// One-round-trip TUI startup hydration: process identity, trust check,
+/// optional project ensure, scoped catalogs with diagnostics, sessions,
+/// initial session selection (or ephemeral creation) with trailing messages
+/// and todos, TUI extensions, and bundle inventory.
+async fn hydrate_tui(
+    State(st): State<ServerState>,
+    Json(request): Json<pb::HydrateTuiRequest>,
+) -> Result<Json<pb::HydrateTuiResponse>, V2Error> {
+    let known = super::catalog::validate_known_digests(&request.known_extensions)?;
+    let requested_dir = request_scope(&request.directory)?;
+
+    let canonical_dir = if !request.remote {
+        match requested_dir.as_deref() {
+            Some(dir) => Some(super::project::canonical_workdir(
+                dir.to_string_lossy().as_ref(),
+            )?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // Resolve enclosing project and evaluate project trust before exposing
+    // project-scoped catalogs or performing any ensure/session mutations.
+    let resolved_project = match canonical_dir.as_deref() {
+        Some(dir) => {
+            hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(dir)).await?
+        }
+        None => None,
+    };
+
+    let mut trust_entries = Vec::new();
+    let mut trusted = true;
+    if !request.remote
+        && let Some(dir) = canonical_dir.as_deref()
+    {
+        let mut seen_paths = HashSet::new();
+        let mut seen_canonical = HashSet::new();
+        let candidate_paths = std::iter::once(dir.to_owned()).chain(
+            resolved_project
+                .iter()
+                .flat_map(|project| project.roots.iter().cloned()),
+        );
+        for candidate in candidate_paths {
+            if !seen_paths.insert(candidate.clone()) {
+                continue;
+            }
+            if let Some(view) = super::project::project_trust_view(&st, &candidate)?
+                && seen_canonical.insert(view.canonical_path.clone())
+            {
+                if view.trust != "all" && view.trust != "limited" {
+                    trusted = false;
+                }
+                trust_entries.push(view);
+            }
+        }
+    }
+
+    if !trusted {
+        let active_project = match &resolved_project {
+            Some(project) => Some(super::project::project_info(&st, project, None).await?),
+            None => None,
+        };
+        return Ok(Json(pb::HydrateTuiResponse {
+            location: Some(location_info(canonical_dir.as_deref().map(Path::new))),
+            trusted: false,
+            active_project,
+            trust: trust_entries,
+            ..Default::default()
+        }));
+    }
+
+    let (active_project_model, project_created) = if !request.remote
+        && request.ensure_project
+        && let Some(dir) = canonical_dir.as_deref()
+    {
+        let (project, created) = super::project::ensure_project_for_path(&st, dir).await?;
+        (Some(project), created)
+    } else {
+        (resolved_project, false)
+    };
+
+    let scope_dir = if request.remote {
+        ""
+    } else {
+        canonical_dir.as_deref().unwrap_or("")
+    };
+    let place = catalog_scope(&st, scope_dir).await?.with_trust(&st).await?;
+
+    let agents = super::catalog::agent_rows(&st, &place).await?;
+    let snapshot = st.engine.provider_catalog_snapshot();
+    let models = super::catalog::model_rows(&snapshot);
+    let providers = super::catalog::provider_rows(&st, &snapshot).await;
+    let protocols = super::catalog::provider_protocols(&st);
+    let (commands, command_diagnostics) =
+        super::catalog::command_listing(&st, &place, None).await?;
+    let (skills, skill_diagnostics) = super::catalog::skill_listing(&st, &place);
+    let tools = super::catalog::tool_rows(&st);
+    let interactions = super::interaction::all_interactions(&st).await;
+    let saved_rules = super::catalog::saved_rule_rows(&st).await?;
+    let context_files = match place.workdir() {
+        Some(workdir) if !st.pure_guidance => hya_engine::context_file_entries(workdir)
+            .into_iter()
+            .map(|entry| pb::ContextFile {
+                path: entry.path.to_string_lossy().into_owned(),
+                scope: entry.scope.to_owned(),
+                bytes: entry.bytes,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let location = location_info(place.workdir());
+    let bootstrap_snapshot = pb::Bootstrap {
+        location: Some(location.clone()),
+        config: Some(super::convert::to_struct(st.global.config().await)),
+        agents,
+        models,
+        providers,
+        commands,
+        skills,
+        tools,
+        interactions: interactions.clone(),
+        saved_rules,
+        sessions_cursor: String::new(),
+        context_files,
+    };
+
+    // Read all sessions once (newest-first, matching `Session.List`).
+    let mut store_rows = st.engine.store().list_sessions_in(None).await?;
+    store_rows.reverse();
+
+    struct ScannedSession {
+        id: hya_proto::SessionId,
+        started: i64,
+        updated: i64,
+        parent: Option<hya_proto::SessionId>,
+        project: Option<hya_proto::ProjectId>,
+        archived: bool,
+        ephemeral: bool,
+    }
+
+    let mut scanned = Vec::with_capacity(store_rows.len());
+    for row in &store_rows {
+        let projection = st.engine.read_projection_shared(row.session).await?;
+        scanned.push(ScannedSession {
+            id: row.session,
+            started: row.started_millis,
+            updated: row.updated_millis,
+            parent: projection.session.parent,
+            project: projection.session.project,
+            archived: projection.session.is_archived(),
+            ephemeral: projection.session.ephemeral,
+        });
+    }
+
+    let mut sessions = Vec::new();
+    for entry in scanned.iter().filter(|entry| !entry.archived).take(500) {
+        sessions.push(
+            super::session::projection_info_at(&st, entry.id, entry.started, entry.updated).await?,
+        );
+    }
+
+    let active_project_id = active_project_model.as_ref().map(|project| project.id);
+    let mut initial_session_id: Option<hya_proto::SessionId> = None;
+    let mut initial_session_info: Option<pb::SessionInfo> = None;
+    let mut initial_session_created = false;
+    let mut initial_session_resumed = false;
+    let mut initial_session_missing = String::new();
+
+    if !request.resume_session.is_empty() {
+        match super::session::parse_session(request.resume_session.trim()) {
+            Ok(id) if st.engine.session_exists(id).await? => {
+                if request.unarchive_initial {
+                    let projection = st.engine.read_projection_shared(id).await?;
+                    if projection.session.is_archived() {
+                        st.engine.unarchive_session(id).await?;
+                    }
+                }
+                let info = super::session::projection_info(&st, id).await?;
+                if !info.archived && !sessions.iter().any(|s| s.id == info.id) {
+                    sessions.insert(0, info.clone());
+                }
+                initial_session_id = Some(id);
+                initial_session_info = Some(info);
+                initial_session_resumed = true;
+            }
+            _ => {
+                initial_session_missing =
+                    format!(" · session {} not found", request.resume_session);
+            }
+        }
+    } else if request.resume_picker {
+        // Picker mode: leave `initial_session` unset so the TUI shows its picker.
+    } else if !request.session.is_empty() {
+        match super::session::parse_session(request.session.trim()) {
+            Ok(id) if st.engine.session_exists(id).await? => {
+                let info = super::session::projection_info(&st, id).await?;
+                initial_session_id = Some(id);
+                initial_session_info = Some(info);
+            }
+            _ => {
+                initial_session_missing = format!(" · session {} not found", request.session);
+            }
+        }
+    } else if request.continue_session {
+        if let Some(project_id) = active_project_id {
+            let best = scanned
+                .iter()
+                .filter(|entry| {
+                    entry.parent.is_none() && !entry.archived && entry.project == Some(project_id)
+                })
+                .fold(None::<&ScannedSession>, |best, entry| match best {
+                    Some(cur) if cur.updated >= entry.updated => Some(cur),
+                    _ => Some(entry),
+                });
+            if let Some(chosen) = best {
+                let info = super::session::projection_info_at(
+                    &st,
+                    chosen.id,
+                    chosen.started,
+                    chosen.updated,
+                )
+                .await?;
+                initial_session_id = Some(chosen.id);
+                initial_session_info = Some(info);
+            } else {
+                initial_session_missing = " · no earlier session in this project".to_owned();
+            }
+        } else {
+            initial_session_missing = if request.remote {
+                " · --continue needs a project".to_owned()
+            } else {
+                " · no earlier session in this project".to_owned()
+            };
+        }
+    } else if !request.remote
+        && let Some(project) = active_project_model.as_ref()
+    {
+        let project_id = project.id;
+        // Collect pending interaction session ids to prioritize waiting root trees.
+        let interaction_sessions: HashSet<String> = interactions
+            .iter()
+            .filter(|ask| !ask.session.is_empty())
+            .map(|ask| ask.session.clone())
+            .collect();
+        let project_entries: Vec<&ScannedSession> = scanned
+            .iter()
+            .filter(|entry| entry.project == Some(project_id))
+            .collect();
+        let durable_roots: Vec<&ScannedSession> = project_entries
+            .iter()
+            .copied()
+            .filter(|entry| entry.parent.is_none() && !entry.ephemeral)
+            .collect();
+        fn pick_newest<'a>(candidates: &[&'a ScannedSession]) -> Option<&'a ScannedSession> {
+            candidates
+                .iter()
+                .copied()
+                .fold(None::<&'a ScannedSession>, |best, entry| match best {
+                    Some(cur) if cur.updated >= entry.updated => Some(cur),
+                    _ => Some(entry),
+                })
+        }
+        let waiting_roots: Vec<&ScannedSession> = if interaction_sessions.is_empty() {
+            Vec::new()
+        } else {
+            durable_roots
+                .iter()
+                .copied()
+                .filter(|root| {
+                    let mut tree = HashSet::from([root.id]);
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for entry in &project_entries {
+                            if let Some(parent) = entry.parent
+                                && tree.contains(&parent)
+                                && tree.insert(entry.id)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    tree.iter()
+                        .any(|id| interaction_sessions.contains(&id.to_string()))
+                })
+                .collect()
+        };
+        let prior = pick_newest(&waiting_roots).or_else(|| pick_newest(&durable_roots));
+        if let Some(chosen) = prior {
+            if chosen.archived && request.unarchive_initial {
+                st.engine.unarchive_session(chosen.id).await?;
+            }
+            let info =
+                super::session::projection_info_at(&st, chosen.id, chosen.started, chosen.updated)
+                    .await?;
+            if !info.archived && !sessions.iter().any(|s| s.id == info.id) {
+                sessions.insert(0, info.clone());
+            }
+            initial_session_id = Some(chosen.id);
+            initial_session_info = Some(info);
+            initial_session_resumed = true;
+        } else if request.create_ephemeral_if_none {
+            let create_req = pb::CreateSessionRequest {
+                project_id: project.id.to_string(),
+                workdir: canonical_dir.clone(),
+                ephemeral: true,
+                ..Default::default()
+            };
+            if let Ok(Json(created)) =
+                super::session::create_session(State(st.clone()), Json(create_req)).await
+                && let Some(info) = created.session
+                && let Ok(id) = super::session::parse_session(&info.id)
+            {
+                sessions.insert(0, info.clone());
+                initial_session_id = Some(id);
+                initial_session_info = Some(info);
+                initial_session_created = true;
+            }
+        }
+    }
+
+    let (initial_messages, has_older_messages, older_messages_cursor, initial_todos) =
+        if let Some(selected) = initial_session_id {
+            let projection = st.engine.read_projection_shared(selected).await?;
+            let (messages, has_older, older_cursor) = super::message::tail_messages(
+                selected,
+                &projection.session.messages,
+                request.tail_messages,
+            );
+            let todos =
+                super::message::todo_list(projection.session.todos.as_deref().unwrap_or_default());
+            (messages, has_older, older_cursor, Some(todos))
+        } else {
+            (Vec::new(), false, String::new(), None)
+        };
+
+    let projects = super::project::all_project_infos(&st).await?;
+    let active_project = match active_project_model.as_ref() {
+        Some(project) => {
+            let id_str = project.id.to_string();
+            match projects.iter().find(|info| info.id == id_str).cloned() {
+                Some(info) => Some(info),
+                None => Some(super::project::project_info(&st, project, None).await?),
+            }
+        }
+        None => None,
+    };
+    let permission_modes =
+        super::catalog::permission_mode_rows(&st, &place, initial_session_id).await?;
+    let tui_extensions = super::catalog::tui_extension_rows(&st, &place, &known).await?;
+    let bundles = super::catalog::bundle_summaries(&st, place.workdir())
+        .await
+        .unwrap_or_default();
+
+    Ok(Json(pb::HydrateTuiResponse {
+        location: Some(location),
+        trusted: true,
+        active_project,
+        project_created,
+        trust: trust_entries,
+        bootstrap: Some(bootstrap_snapshot),
+        projects,
+        protocols,
+        permission_modes,
+        command_diagnostics,
+        skill_diagnostics,
+        sessions,
+        initial_session: initial_session_info,
+        initial_session_created,
+        initial_session_resumed,
+        initial_session_missing,
+        initial_messages,
+        has_older_messages,
+        older_messages_cursor,
+        initial_todos,
+        tui_extensions,
+        bundles,
     }))
 }

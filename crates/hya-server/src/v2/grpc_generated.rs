@@ -966,6 +966,17 @@ impl pb::process_server::Process for V2Grpc {
                 .await?,
         )
     }
+    async fn hydrate_tui(
+        &self,
+        request: GrpcRequest<pb::HydrateTuiRequest>,
+    ) -> Result<GrpcResponse<pb::HydrateTuiResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = "/v2/tui-hydrate";
+        into_response(
+            self.dispatch(&ctx, "POST", path, Vec::new(), &inner)
+                .await?,
+        )
+    }
 }
 #[tonic::async_trait]
 impl pb::project_server::Project for V2Grpc {

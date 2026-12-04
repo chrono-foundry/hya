@@ -260,6 +260,15 @@ message ListMessagesRequest {
   string session = 1;
   // Standard pagination controls.
   PageRequest page = 2;
+  // When non-zero, return up to this many trailing messages (clamped to 500)
+  // in append order; `PageInfo.next_cursor` carries an opaque `before` cursor
+  // for loading older pages.
+  uint32 tail = 3;
+  // Opaque cursor from `HydrateTuiResponse.older_messages_cursor` or a prior
+  // tail/reverse `ListMessagesResponse.page.next_cursor`: return up to
+  // `page.limit` (or `tail`, default 50) messages strictly preceding this
+  // position, in append order.
+  string before = 4;
 }
 
 message ListMessagesResponse {

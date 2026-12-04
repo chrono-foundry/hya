@@ -207,6 +207,46 @@ fn change_target(directory: &str, project: bool) -> Result<Option<PathBuf>, V2Er
     Ok(Some(project_bundles_dir(Path::new(directory))))
 }
 
+/// Bundle inventory shared with startup hydration.
+pub(crate) async fn bundle_summaries(
+    st: &ServerState,
+    directory: Option<&Path>,
+) -> Result<Vec<pb::BundleSummary>, V2Error> {
+    let inventory_dir = directory.map(project_bundles_dir);
+    let listings = st
+        .bundle_control
+        .list(inventory_dir)
+        .await
+        .map_err(bundle_error)?;
+    Ok(listings
+        .into_iter()
+        .map(|listing| pb::BundleSummary {
+            id: listing.id,
+            version: listing.version,
+            publisher: listing.publisher,
+            scope: listing.scope,
+            kind: listing.kind,
+            state: listing.state,
+            enabled: listing.enabled,
+            removable: listing.removable,
+            description: listing.description,
+            prepared_digest: listing.prepared_digest,
+            error: listing.error,
+            components: Some(pb::BundleComponents {
+                agents: listing.components.agents,
+                skills: listing.components.skills,
+                tools: listing.components.tools,
+                mcp_servers: listing.components.mcp_servers,
+                permission_modes: listing.components.permission_modes,
+                apis: listing.components.apis,
+                hooks: listing.components.hooks,
+                tui: listing.components.tui,
+                tui_permissions: listing.components.tui_permissions,
+            }),
+        })
+        .collect())
+}
+
 /// `ListBundles`: inventory installed and project bundles.
 async fn list_bundles(
     State(st): State<ServerState>,
@@ -214,40 +254,8 @@ async fn list_bundles(
 ) -> Result<Json<pb::ListBundlesResponse>, V2Error> {
     let request: pb::ListBundlesRequest = super::query_request(&[], &query)?;
     let directory = super::request_scope(&request.directory)?;
-    let inventory_dir = directory.as_deref().map(project_bundles_dir);
-    let listings = st
-        .bundle_control
-        .list(inventory_dir)
-        .await
-        .map_err(bundle_error)?;
     Ok(Json(pb::ListBundlesResponse {
-        bundles: listings
-            .into_iter()
-            .map(|listing| pb::BundleSummary {
-                id: listing.id,
-                version: listing.version,
-                publisher: listing.publisher,
-                scope: listing.scope,
-                kind: listing.kind,
-                state: listing.state,
-                enabled: listing.enabled,
-                removable: listing.removable,
-                description: listing.description,
-                prepared_digest: listing.prepared_digest,
-                error: listing.error,
-                components: Some(pb::BundleComponents {
-                    agents: listing.components.agents,
-                    skills: listing.components.skills,
-                    tools: listing.components.tools,
-                    mcp_servers: listing.components.mcp_servers,
-                    permission_modes: listing.components.permission_modes,
-                    apis: listing.components.apis,
-                    hooks: listing.components.hooks,
-                    tui: listing.components.tui,
-                    tui_permissions: listing.components.tui_permissions,
-                }),
-            })
-            .collect(),
+        bundles: bundle_summaries(&st, directory.as_deref()).await?,
     }))
 }
 
@@ -315,15 +323,14 @@ async fn set_bundle_enabled(
     }))
 }
 
-async fn list_tui_extensions(
-    State(st): State<ServerState>,
-    Query(mut query): Query<BTreeMap<String, String>>,
-) -> Result<Json<pb::ListTuiExtensionsResponse>, V2Error> {
-    let known = parse_known_digests(query.remove("known").as_ref())?;
-    let request: pb::ListTuiExtensionsRequest = super::query_request(&[], &query)?;
-    let place = catalog_scope(&st, &request.directory).await?;
-    let binding = place.bind(&st).await?;
-    let extensions = binding
+/// Verified TUI extension descriptors shared with startup hydration.
+pub(crate) async fn tui_extension_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+    known: &BTreeSet<String>,
+) -> Result<Vec<pb::TuiExtensionDescriptor>, V2Error> {
+    let binding = place.bind(st).await?;
+    Ok(binding
         .bundle_catalog()
         .bundles()
         .iter()
@@ -360,28 +367,42 @@ async fn list_tui_extensions(
                 cached,
             })
         })
-        .collect();
+        .collect())
+}
+
+async fn list_tui_extensions(
+    State(st): State<ServerState>,
+    Query(mut query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::ListTuiExtensionsResponse>, V2Error> {
+    let known = parse_known_digests(query.remove("known").as_ref())?;
+    let request: pb::ListTuiExtensionsRequest = super::query_request(&[], &query)?;
+    let place = catalog_scope(&st, &request.directory).await?;
+    let extensions = tui_extension_rows(&st, &place, &known).await?;
     Ok(Json(pb::ListTuiExtensionsResponse { extensions }))
 }
 
-fn parse_known_digests(value: Option<&String>) -> Result<BTreeSet<String>, V2Error> {
-    let Some(value) = value else {
-        return Ok(BTreeSet::new());
-    };
-    let digests = value.split(',').collect::<Vec<_>>();
+pub(crate) fn validate_known_digests(digests: &[String]) -> Result<BTreeSet<String>, V2Error> {
     if digests.len() > 64
         || digests.iter().any(|digest| {
             digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
     {
         return Err(V2Error::invalid_argument(
-            "known must contain at most 64 comma-separated 64-character hexadecimal digests",
+            "known must contain at most 64 64-character hexadecimal digests",
         ));
     }
     Ok(digests
-        .into_iter()
+        .iter()
         .map(|digest| digest.to_ascii_lowercase())
         .collect())
+}
+
+fn parse_known_digests(value: Option<&String>) -> Result<BTreeSet<String>, V2Error> {
+    let Some(value) = value else {
+        return Ok(BTreeSet::new());
+    };
+    let digests = value.split(',').map(str::to_owned).collect::<Vec<_>>();
+    validate_known_digests(&digests)
 }
 
 async fn list_agents(
@@ -560,6 +581,19 @@ fn catalog_result(result: hya_provider::ProviderCatalogResult) -> String {
     .to_owned()
 }
 
+/// Registered provider protocols shared with startup hydration.
+pub(crate) fn provider_protocols(st: &ServerState) -> Vec<pb::ProviderProtocol> {
+    st.provider_control
+        .list_protocols()
+        .into_iter()
+        .map(|protocol| pb::ProviderProtocol {
+            kind: protocol.kind,
+            description: protocol.description,
+            supports_oauth: protocol.supports_oauth,
+        })
+        .collect()
+}
+
 async fn list_providers(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -578,16 +612,7 @@ async fn list_providers(
     let snapshot = st.engine.provider_catalog_snapshot();
     let providers = provider_rows(&st, &snapshot).await;
     let (providers, page) = paginate(providers, &request.page)?;
-    let protocols = st
-        .provider_control
-        .list_protocols()
-        .into_iter()
-        .map(|protocol| pb::ProviderProtocol {
-            kind: protocol.kind,
-            description: protocol.description,
-            supports_oauth: protocol.supports_oauth,
-        })
-        .collect();
+    let protocols = provider_protocols(&st);
     Ok(Json(pb::ListProvidersResponse {
         providers,
         page: Some(page),
@@ -725,6 +750,25 @@ async fn get_provider(
         })
 }
 
+/// Command rows and diagnostics shared with startup hydration.
+pub(crate) async fn command_listing(
+    st: &ServerState,
+    place: &CatalogPlace,
+    session: Option<hya_proto::SessionId>,
+) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
+    let listing = crate::support::command_catalog::listing(st, place, session).await?;
+    let diagnostics = listing
+        .diagnostics
+        .iter()
+        .map(|diagnostic| pb::CatalogDiagnostic {
+            path: diagnostic.path.to_string_lossy().into_owned(),
+            kind: diagnostic.kind.to_owned(),
+            message: diagnostic.message.clone(),
+        })
+        .collect();
+    Ok((command_summaries(listing.commands), diagnostics))
+}
+
 async fn list_commands(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -742,17 +786,8 @@ async fn list_commands(
                 .await?
         }
     };
-    let listing = crate::support::command_catalog::listing(&st, &place, session).await?;
-    let diagnostics = listing
-        .diagnostics
-        .iter()
-        .map(|diagnostic| pb::CatalogDiagnostic {
-            path: diagnostic.path.to_string_lossy().into_owned(),
-            kind: diagnostic.kind.to_owned(),
-            message: diagnostic.message.clone(),
-        })
-        .collect();
-    let (commands, page) = paginate(command_summaries(listing.commands), &request.page)?;
+    let (commands, diagnostics) = command_listing(&st, &place, session).await?;
+    let (commands, page) = paginate(commands, &request.page)?;
     Ok(Json(pb::ListCommandsResponse {
         commands,
         page: Some(page),
@@ -828,6 +863,24 @@ async fn list_skills(
     }))
 }
 
+/// Skill rows and diagnostics shared with startup hydration.
+pub(crate) fn skill_listing(
+    st: &ServerState,
+    place: &CatalogPlace,
+) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
+    let listing = crate::support::skill_catalog::listing(st, place);
+    let diagnostics = listing
+        .diagnostics
+        .iter()
+        .map(|diagnostic| pb::CatalogDiagnostic {
+            path: diagnostic.path.to_string_lossy().into_owned(),
+            kind: diagnostic.kind.as_str().to_owned(),
+            message: diagnostic.message.clone(),
+        })
+        .collect();
+    (skill_summaries(listing.skills), diagnostics)
+}
+
 /// Skill rows shared with the bootstrap snapshot; the global view lists
 /// user skills and builtins only.
 pub(crate) fn skill_rows(st: &ServerState, place: &CatalogPlace) -> Vec<pb::SkillSummary> {
@@ -861,26 +914,26 @@ async fn list_tools(
     }))
 }
 
-async fn list_permission_modes(
-    State(st): State<ServerState>,
-    Query(query): Query<BTreeMap<String, String>>,
-) -> Result<Json<pb::ListPermissionModesResponse>, V2Error> {
-    let request: pb::ListPermissionModesRequest = super::query_request(&[], &query)?;
-    let modes = match super::scope_session(&st, &request.session).await? {
+/// Permission modes for a session or catalog scope, shared with startup hydration.
+pub(crate) async fn permission_mode_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+    session: Option<hya_proto::SessionId>,
+) -> Result<Vec<pb::PermissionModeSummary>, V2Error> {
+    let modes = match session {
         Some(session) => st.engine.session_permission_modes(session).await?,
         None => {
-            let place = catalog_scope(&st, &request.directory).await?;
             if matches!(place.scope(), hya_engine::CatalogScope::Global) {
                 // Q7: the global view is the base catalog only.
                 st.engine.permission_modes().await
             } else {
                 let mut modes = hya_engine::permission_mode::builtin_permission_modes();
-                modes.extend(place.bind(&st).await?.published_permission_modes());
+                modes.extend(place.bind(st).await?.published_permission_modes());
                 modes
             }
         }
     };
-    let modes = modes
+    Ok(modes
         .into_iter()
         .filter(|mode| {
             st.permissions_control.is_none()
@@ -895,7 +948,17 @@ async fn list_permission_modes(
             description: mode.description,
             source: mode.source,
         })
-        .collect();
+        .collect())
+}
+
+async fn list_permission_modes(
+    State(st): State<ServerState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::ListPermissionModesResponse>, V2Error> {
+    let request: pb::ListPermissionModesRequest = super::query_request(&[], &query)?;
+    let session = super::scope_session(&st, &request.session).await?;
+    let place = catalog_scope(&st, &request.directory).await?;
+    let modes = permission_mode_rows(&st, &place, session).await?;
     Ok(Json(pb::ListPermissionModesResponse { modes }))
 }
 
