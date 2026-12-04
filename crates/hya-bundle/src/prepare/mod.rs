@@ -1,9 +1,5 @@
-//! Offline/authoring bundle source preparation for hyabundle v2.
-//!
-//! The runtime reaches it only through the source-preparer hook, so a process
-//! that does not install it only decodes and verifies pre-prepared catalogs. Call [`install_source_preparer`] at process
-//! startup when dev-mode source directories or project `.hya/bundles` hot-reload
-//! need on-the-fly preparation.
+//! Bundle source preparation for hyabundle v2: dev-mode source directories,
+//! project `.hya/bundles` hot-reload, and archive re-preparation.
 
 mod extensions;
 mod parse;
@@ -35,12 +31,6 @@ use self::resources::{
 use self::source::{ParsedSource, SourceCheck, SourceResource};
 
 pub use self::source::SourceTuiExtension;
-
-/// Register [`prepare_package`] and [`read_bundle_identity`] with `hya-bundle`
-/// so dev-mode source directories and project hot-reload can prepare raw trees.
-pub fn install_source_preparer() {
-    crate::register_source_preparer(prepare_package, read_bundle_identity);
-}
 
 fn reject_removed_exposure(
     bundle_id: &str,

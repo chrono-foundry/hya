@@ -29,7 +29,6 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    hya_bundle::prepare::install_source_preparer();
     let mut agent = agent_with_model_pure("hya/offline", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
@@ -336,7 +335,6 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
 
 #[tokio::test]
 async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
-    hya_bundle::prepare::install_source_preparer();
     // 1. HostExtensionRegistry::invoke_tool cannot execute `bash` directly, and
     // a bundle-driven HostTurnRunner::run_turn calling `bash` MUST hit the
     // permission Ask channel (never `approving_own_call()`).

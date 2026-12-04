@@ -126,7 +126,6 @@ pub fn test_runtime(
     tools: Arc<ToolRegistry>,
     agents: &[(&str, AgentRole, &[&str])],
 ) -> Arc<RuntimeRegistry> {
-    hya_bundle::prepare::install_source_preparer();
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let mut prepared = Vec::new();
     for (stable_id, role, can_spawn) in agents {

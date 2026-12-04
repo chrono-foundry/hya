@@ -354,7 +354,7 @@ fn build_read_only_scope_snapshot(
             dirs.sort();
             for dir in dirs {
                 let declared_id = if crate::app::project_bundles::bundle_manifests_are_local(&dir) {
-                    hya_bundle::read_bundle_identity_via_hook(&dir)
+                    hya_bundle::prepare::read_bundle_identity(&dir)
                         .ok()
                         .map(|(id, _)| id)
                 } else {
@@ -375,7 +375,7 @@ fn build_read_only_scope_snapshot(
                                 dir.display()
                             )
                         })?;
-                        let catalog = hya_bundle::prepare_source_via_hook(source)
+                        let catalog = hya_bundle::prepare::prepare_package(source)
                             .map_err(|e| e.to_string())?;
                         if catalog.bundles().len() != 1 {
                             return Err(format!(

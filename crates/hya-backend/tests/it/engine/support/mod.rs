@@ -52,7 +52,6 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
 /// Load a first-party bundle catalog with source preparation registered for
 /// isolated test processes (e.g. `cargo-nextest`).
 pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle::prepare::install_source_preparer();
     stand_ins::fixture_catalog(identity)
 }
 
@@ -167,7 +166,6 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
 }
 
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
-    hya_bundle::prepare::install_source_preparer();
     let multi_agent = stand_ins::fixture_catalog("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
         .expect("multi-agent catalog");

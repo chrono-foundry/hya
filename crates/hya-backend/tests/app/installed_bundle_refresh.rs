@@ -69,7 +69,6 @@ async fn install(
 /// its prepared document instead.
 #[tokio::test]
 async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
-    hya_bundle::prepare::install_source_preparer();
     let runtime = Arc::new(RuntimeRegistry::new(
         hya_backend::app::bare_tool_registry(),
         hya_backend::app::builtin_agent_catalog().unwrap(),
@@ -219,7 +218,6 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 
 #[tokio::test]
 async fn process_tools_and_retained_hooks_survive_uninstall() {
-    hya_bundle::prepare::install_source_preparer();
     let root = temp_path("process-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");
@@ -296,7 +294,6 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn failed_process_start_and_old_format_retain_healthy_sources() {
-    hya_bundle::prepare::install_source_preparer();
     // 1. Failed replacement process retains prior healthy process source while publishing peers.
     let root = temp_path("failed-process-root");
     std::fs::create_dir_all(&root).unwrap();
@@ -466,7 +463,6 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
 
 #[tokio::test]
 async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
-    hya_bundle::prepare::install_source_preparer();
     let root = temp_path("config-restart-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");

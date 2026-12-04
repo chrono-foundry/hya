@@ -18,7 +18,6 @@ use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 
 async fn serve() -> String {
-    hya_bundle::prepare::install_source_preparer();
     let providers =
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(Vec::new()))));
     let tools = Arc::new(hya_tool::ToolRegistry::default());

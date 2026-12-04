@@ -146,7 +146,6 @@ struct Harness {
 
 impl Harness {
     async fn new(state: &Path, roots: &[&Path]) -> Self {
-        hya_bundle::prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_backend::app::builtin_agent_catalog().unwrap(),
@@ -917,7 +916,6 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     use std::os::unix::fs::symlink;
 
-    hya_bundle::prepare::install_source_preparer();
     let scratch = temp_path("symlink-escape");
     let outside_dir = scratch.join("outside");
     std::fs::create_dir_all(&outside_dir).unwrap();

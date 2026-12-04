@@ -324,7 +324,6 @@ mod tests {
         use hya_bundle::prepare::prepare_package;
         use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
 
-        hya_bundle::prepare::install_source_preparer();
         let prepared = prepare_package(BundleSource::new(
             "advertise",
             vec![SourceFile::new(

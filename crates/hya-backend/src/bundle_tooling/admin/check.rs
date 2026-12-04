@@ -80,7 +80,6 @@ pub(crate) fn inspect_package(
 pub(crate) fn inspect_installable(
     package: &Path,
 ) -> Result<PublicPackageInspection, BundleControlError> {
-    hya_bundle::prepare::install_source_preparer();
     validate_package_path(package)?;
     inspect_package(package)
 }

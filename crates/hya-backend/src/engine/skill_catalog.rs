@@ -843,7 +843,6 @@ mod tests {
 
     #[test]
     fn frontmatter_parsing_naming_and_model_invocation_visibility() {
-        hya_bundle::prepare::install_source_preparer();
         let full = parse_skill("---\nname: reviewer\ndescription: reviews code\nallowed-tools: [read, grep]\nmodel: anthropic/claude-sonnet-4-6\nlicense: MIT\n---\nBODY TEXT\n").unwrap();
         assert_eq!(
             (

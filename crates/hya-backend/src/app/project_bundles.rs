@@ -95,7 +95,7 @@ pub(crate) fn load_project_bundle_dirs(
             ))
         })?;
         let content_digest = source_digest(&source);
-        let prepared = hya_bundle::prepare_source_via_hook(source)?;
+        let prepared = hya_bundle::prepare::prepare_package(source)?;
         let [bundle] = prepared.bundles() else {
             return Err(BundleRegistryError::BundleRegistryData(format!(
                 "project bundle {} must prepare to exactly one bundle",

@@ -50,7 +50,6 @@ async fn state() -> AppState {
 
 /// Minimal runtime for the in-process engine: the builtin agent catalog.
 fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
-    hya_bundle::prepare::install_source_preparer();
     // `hya/core-agents` provides the default `hya-main` agent.
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let catalog = BundleCatalog::from_prepared(core_agents.bundles()).expect("sdk test catalog");

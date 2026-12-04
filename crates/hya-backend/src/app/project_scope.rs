@@ -542,7 +542,7 @@ impl ProjectScopeRefresh {
                 error: None,
             });
             let identity = if scan_bundles && bundle_manifests_are_local(dir) {
-                hya_bundle::read_bundle_identity_via_hook(dir).ok()
+                hya_bundle::prepare::read_bundle_identity(dir).ok()
             } else {
                 record.published.as_ref().map(|published| {
                     let bundle = &published.catalog.bundles()[0];
@@ -821,7 +821,7 @@ fn prepare_bundle_catalog(
                 dir.display()
             ))
         })?;
-    let catalog = hya_bundle::prepare_source_via_hook(source)
+    let catalog = hya_bundle::prepare::prepare_package(source)
         .map_err(|error| CoreError::Invalid(error.to_string()))?;
     if catalog.bundles().len() != 1 {
         return Err(CoreError::Invalid(

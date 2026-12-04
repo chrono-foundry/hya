@@ -356,7 +356,6 @@ pub(crate) fn preflight_project_trust(cli: &crate::Cli) -> anyhow::Result<()> {
 mod tests {
     #[tokio::test]
     async fn headless_command_errors_still_stop_the_responder_and_runtime() -> anyhow::Result<()> {
-        hya_bundle::prepare::install_source_preparer();
         if std::env::var_os("HYA_TEST_SHUTDOWN_CHILD").is_none() {
             let root =
                 std::env::temp_dir().join(format!("hya-headless-shutdown-{}", std::process::id()));

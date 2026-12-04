@@ -106,7 +106,6 @@ fn e2e_schema_demo_fixture_matches_the_production_package_bytes() {
 
 #[test]
 fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
-    hya_bundle::prepare::install_source_preparer();
     let fixture = include_bytes!(
         "../../../../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z"
     );
@@ -270,7 +269,6 @@ fn forged_prepared_json_diverging_from_manifest_is_rejected_on_inspect() {
     );
 
     // With the source preparer hook registered, `read_public_package` must also reject it.
-    hya_bundle::prepare::install_source_preparer();
     let hook_err = read_public_package(&forged_archive)
         .expect_err("forged .hya-prepared.json must fail read_public_package when hook active");
     assert!(
