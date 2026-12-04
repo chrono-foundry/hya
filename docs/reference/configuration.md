@@ -104,7 +104,9 @@ Reload activates immediately if the tree is idle. While the tree is busy,
 reload schedules activation for the next root turn. In-flight work retains
 its admitted bundle versions. Stateful bundles follow the latest
 publication for each new turn. Bundle selections are held in memory and
-start fresh when the server restarts.
+start fresh when the server restarts. An archived session keeps its
+selection, and the bundle versions it holds, until the session is deleted
+or the server restarts.
 
 ### `bundles.builtin` (Selecting installed bundles)
 
