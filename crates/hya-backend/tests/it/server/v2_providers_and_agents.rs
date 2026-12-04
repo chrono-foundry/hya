@@ -14,11 +14,7 @@ use hya_api::v2 as pb;
 use hya_backend::app::PersistentAgentModelControl;
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
 use hya_backend::engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
-use hya_backend::server::{
-    AppState, PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
-    ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
-    ProviderProtocol, ProviderSettings, ProviderUpsert, router,
-};
+use hya_backend::server::{AppState, router};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
@@ -34,154 +30,12 @@ use serde_json::{Value, json};
 
 use crate::server::harness::{
     assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel, grpc_code, grpc_json,
-    id_str, ok_del, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
+    id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
     state_with_provider,
 };
 use crate::server::support;
 
 // ---- Providers & Models API ----
-
-#[derive(Debug, Clone, PartialEq)]
-enum ProviderCall {
-    SetKey(String, String),
-    RemoveKey(String),
-    Upsert(ProviderUpsert),
-    Refresh(String),
-    SetModel(String, String, ProviderModelOverride),
-    RemoveModel(String, String),
-}
-
-#[derive(Default)]
-struct FakeProviderControl(Mutex<Vec<ProviderCall>>);
-
-fn discovered(count: usize) -> ProviderChange {
-    ProviderChange {
-        configured: true,
-        discovery: Some(ProviderDiscoveryReport {
-            ok: true,
-            result: "models".into(),
-            error_message: None,
-            model_count: count,
-        }),
-    }
-}
-
-impl FakeProviderControl {
-    fn record(&self, call: ProviderCall) {
-        self.0.lock().unwrap().push(call);
-    }
-    fn calls(&self) -> Vec<ProviderCall> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl ProviderControl for FakeProviderControl {
-    fn available(&self) -> bool {
-        true
-    }
-    fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>> {
-        Box::pin(async { Ok(vec!["acme".into()]) })
-    }
-    fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
-        Box::pin(async {
-            Ok(vec![
-                ProviderSettings {
-                    id: "acme".into(),
-                    kind: "openai".into(),
-                    base_url: "https://acme.example/v2".into(),
-                    key_source: ProviderKeySource::Saved,
-                },
-                ProviderSettings {
-                    id: "empty".into(),
-                    kind: "anthropic".into(),
-                    base_url: "https://empty.example/v2".into(),
-                    key_source: ProviderKeySource::None,
-                },
-            ])
-        })
-    }
-    fn list_protocols(&self) -> Vec<ProviderProtocol> {
-        vec![
-            ProviderProtocol {
-                kind: "acme-wire".into(),
-                description: "Acme wire".into(),
-                supports_oauth: true,
-            },
-            ProviderProtocol {
-                kind: "openai".into(),
-                description: "OpenAI Chat Completions".into(),
-                supports_oauth: false,
-            },
-        ]
-    }
-    fn set_key(&self, id: String, key: String) -> ProviderControlFuture<'_, ProviderChange> {
-        self.record(ProviderCall::SetKey(id, key));
-        Box::pin(async { Ok(discovered(2)) })
-    }
-    fn remove_key(&self, id: String) -> ProviderControlFuture<'_, (bool, ProviderChange)> {
-        self.record(ProviderCall::RemoveKey(id));
-        Box::pin(async {
-            Ok((
-                true,
-                ProviderChange {
-                    configured: true,
-                    discovery: None,
-                },
-            ))
-        })
-    }
-    fn upsert_provider(&self, req: ProviderUpsert) -> ProviderControlFuture<'_, ProviderChange> {
-        self.record(ProviderCall::Upsert(req));
-        Box::pin(async {
-            Ok(ProviderChange {
-                configured: true,
-                discovery: Some(ProviderDiscoveryReport {
-                    ok: false,
-                    result: "unavailable".into(),
-                    error_message: Some("transport failed".into()),
-                    model_count: 0,
-                }),
-            })
-        })
-    }
-    fn refresh_provider(&self, id: String) -> ProviderControlFuture<'_, ProviderChange> {
-        let missing = id == "missing";
-        self.record(ProviderCall::Refresh(id));
-        Box::pin(async move {
-            if missing {
-                Err(ProviderControlError::new(
-                    PROVIDER_NOT_FOUND,
-                    "provider not configured: missing",
-                ))
-            } else {
-                Ok(discovered(2))
-            }
-        })
-    }
-    fn set_model(
-        &self,
-        id: String,
-        model: String,
-        meta: ProviderModelOverride,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        self.record(ProviderCall::SetModel(id, model, meta));
-        Box::pin(async {
-            Ok(ProviderChange {
-                configured: true,
-                discovery: None,
-            })
-        })
-    }
-    fn remove_model(&self, id: String, model: String) -> ProviderControlFuture<'_, ProviderChange> {
-        self.record(ProviderCall::RemoveModel(id, model));
-        Box::pin(async {
-            Ok(ProviderChange {
-                configured: true,
-                discovery: None,
-            })
-        })
-    }
-}
 
 fn catalog_row(
     model: &str,
@@ -206,7 +60,8 @@ fn catalog_row(
     }
 }
 
-async fn provider_state(control: Option<Arc<FakeProviderControl>>) -> AppState {
+/// A server without a provider manager over a fixed two-provider catalog.
+async fn provider_state() -> AppState {
     let provider = FakeProvider::scripted_turns(vec![vec![
         FakeStep::Text("h".into()),
         FakeStep::Finish(FinishReason::Length),
@@ -265,7 +120,7 @@ async fn provider_state(control: Option<Arc<FakeProviderControl>>) -> AppState {
             None,
         )),
     );
-    let state = AppState::new(
+    AppState::new(
         engine,
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -274,19 +129,14 @@ async fn provider_state(control: Option<Arc<FakeProviderControl>>) -> AppState {
             workdir: std::env::temp_dir(),
             reasoning: None,
         }),
-    );
-    match control {
-        Some(c) => state.with_provider_control(c),
-        None => state,
-    }
+    )
 }
 
+/// Catalog reads, validation, and the model probe; the mutations against a
+/// real provider manager are in `tests/app/provider_control.rs`.
 #[tokio::test]
-async fn providers_models_mutations_validation_and_test_probe() {
-    let control = Arc::new(FakeProviderControl::default());
-    let state = provider_state(Some(Arc::clone(&control))).await;
-    let mut updates = state.subscribe_catalog_updates();
-    let app = router(state.clone());
+async fn providers_models_validation_and_test_probe() {
+    let app = router(provider_state().await);
 
     // Provider list/detail + model limits & reasoning variants.
     let list = ok_get(&app, "/v2/providers").await;
@@ -305,20 +155,13 @@ async fn providers_models_mutations_validation_and_test_probe() {
         ),
         (
             &json!("openai"),
-            &json!("saved"),
-            &json!("AUTH_STATUS_CREDENTIALED"),
+            &json!("none"),
+            &json!("AUTH_STATUS_UNAUTHENTICATED"),
             &json!(3)
         )
     );
-    // The registered kinds ride on every page (protojson omits `false`).
-    let protocols = json!([
-        {"kind": "acme-wire", "description": "Acme wire", "supportsOauth": true},
-        {"kind": "openai", "description": "OpenAI Chat Completions"},
-    ]);
-    assert_eq!(list["protocols"], protocols);
     let page = ok_get(&app, "/v2/providers?page.limit=1").await;
     assert_eq!(page["providers"].as_array().map(Vec::len), Some(1));
-    assert_eq!(page["protocols"], protocols);
     let detail = ok_get(&app, "/v2/providers/acme").await;
     let vendor = detail["models"]
         .as_array()
@@ -366,51 +209,6 @@ async fn providers_models_mutations_validation_and_test_probe() {
             .is_none()
     );
 
-    // Mutations forward to ProviderControl & emit catalog.updated.
-    assert_eq!(
-        ok_put(
-            &app,
-            "/v2/providers/acme",
-            json!({"kind": " openai ", "baseUrl": "https://acme.example/v2", "apiKey": " sk-1 "})
-        )
-        .await["discovery"]["result"],
-        "unavailable"
-    );
-    assert_eq!(
-        updates.try_recv().unwrap()["type"],
-        json!("catalog.updated")
-    );
-    assert_eq!(
-        ok_post(&app, "/v2/providers/acme/refresh", Value::Null).await["discovery"]["modelCount"],
-        2
-    );
-    let _ = ok_put(&app, "/v2/providers/acme/models", json!({"modelId": "vendor/m-1", "displayName": "M1", "contextLimit": 1000, "outputLimit": 100, "reasoning": false})).await;
-    let _ = ok_put(
-        &app,
-        "/v2/providers/acme/models",
-        json!({"modelId": "vendor/m-1", "displayName": " ", "outputLimit": 0}),
-    )
-    .await;
-    let _ = ok_del(
-        &app,
-        "/v2/providers/acme/models?modelId=vendor%2Fm-1%3Afree",
-    )
-    .await;
-    assert_eq!(
-        ok_put(&app, "/v2/auth/acme", json!({"apiKey": "sk-2"})).await["status"],
-        "AUTH_STATUS_CREDENTIALED"
-    );
-    let _ = ok_del(&app, "/v2/auth/acme").await;
-    assert_eq!(
-        ok_get(&app, "/v2/auth").await["providerIds"],
-        json!(["acme"])
-    );
-    assert_eq!(control.calls().len(), 7);
-    assert_eq!(
-        control.calls()[4],
-        ProviderCall::RemoveModel("acme".into(), "vendor/m-1:free".into())
-    );
-
     // Model test probe: length finish is ok, unknown model is 404.
     let probe = ok_post(&app, "/v2/providers/acme/test", json!({"modelId": "local"})).await;
     assert_eq!(
@@ -428,8 +226,8 @@ async fn providers_models_mutations_validation_and_test_probe() {
         StatusCode::NOT_FOUND
     );
 
-    // Invalid inputs -> 400 invalid_argument; missing provider -> 404; bare server -> 503.
-    let before = control.calls().len();
+    // Invalid inputs are rejected before the manager is needed: 400
+    // invalid_argument; valid ones without a manager are 503.
     for (method, uri, body) in [
         (
             Method::PUT,
@@ -476,14 +274,6 @@ async fn providers_models_mutations_validation_and_test_probe() {
             "invalid_argument",
         );
     }
-    assert_eq!(control.calls().len(), before);
-    assert_err(
-        post(&app, "/v2/providers/missing/refresh", Value::Null).await,
-        StatusCode::NOT_FOUND,
-        "not_found",
-    );
-
-    let bare = router(provider_state(None).await);
     for (method, uri, body) in [
         (Method::PUT, "/v2/auth/acme", json!({"apiKey": "k"})),
         (Method::DELETE, "/v2/auth/acme", Value::Null),
@@ -493,22 +283,29 @@ async fn providers_models_mutations_validation_and_test_probe() {
             "/v2/providers/acme",
             json!({"kind": "openai", "baseUrl": "https://x"}),
         ),
+        (Method::POST, "/v2/providers/acme/refresh", Value::Null),
+        (
+            Method::PUT,
+            "/v2/providers/acme/models",
+            json!({"modelId": "m"}),
+        ),
+        (
+            Method::DELETE,
+            "/v2/providers/acme/models?modelId=m",
+            Value::Null,
+        ),
     ] {
         assert_err(
-            send(&bare, method, uri, body).await,
+            send(&app, method, uri, body).await,
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
         );
     }
-    assert_eq!(
-        ok_get(&bare, "/v2/providers/acme").await["summary"]["keySource"],
-        "none"
-    );
 }
 
 #[tokio::test]
 async fn provider_rpcs_match_between_http_and_grpc() {
-    let state = provider_state(Some(Arc::new(FakeProviderControl::default()))).await;
+    let state = provider_state().await;
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let mut catalog = pb::catalog_client::CatalogClient::new(ch.clone());
@@ -526,67 +323,20 @@ async fn provider_rpcs_match_between_http_and_grpc() {
         ok_get(&app, "/v2/providers/acme").await
     );
     assert_eq!(
-        grpc_json(
+        grpc_code(
             catalog
                 .upsert_provider(pb::UpsertProviderRequest {
                     provider_id: "acme".into(),
                     kind: "openai".into(),
                     base_url: "https://acme.example/v2".into(),
-                    api_key: Some("sk".into()),
                     ..Default::default()
                 })
                 .await
         ),
-        ok_put(
-            &app,
-            "/v2/providers/acme",
-            json!({"kind": "openai", "baseUrl": "https://acme.example/v2", "apiKey": "sk"})
-        )
-        .await
+        tonic::Code::Unavailable
     );
     assert_eq!(
-        grpc_json(
-            catalog
-                .refresh_provider(pb::RefreshProviderRequest {
-                    provider_id: "acme".into(),
-                    ..Default::default()
-                })
-                .await
-        ),
-        ok_post(&app, "/v2/providers/acme/refresh", Value::Null).await
-    );
-    assert_eq!(
-        grpc_json(
-            catalog
-                .set_provider_model(pb::SetProviderModelRequest {
-                    provider_id: "acme".into(),
-                    model_id: "vendor/m-1".into(),
-                    display_name: Some("M1".into()),
-                    ..Default::default()
-                })
-                .await
-        ),
-        ok_put(
-            &app,
-            "/v2/providers/acme/models",
-            json!({"modelId": "vendor/m-1", "displayName": "M1"})
-        )
-        .await
-    );
-    assert_eq!(
-        grpc_json(
-            catalog
-                .remove_provider_model(pb::RemoveProviderModelRequest {
-                    provider_id: "acme".into(),
-                    model_id: "vendor/m-1".into(),
-                    ..Default::default()
-                })
-                .await
-        ),
-        ok_del(&app, "/v2/providers/acme/models?modelId=vendor%2Fm-1").await
-    );
-    assert_eq!(
-        grpc_json(
+        grpc_code(
             auth.set_provider_auth(pb::SetProviderAuthRequest {
                 provider_id: "acme".into(),
                 secret: Some(pb::set_provider_auth_request::Secret::ApiKey("sk".into())),
@@ -594,18 +344,7 @@ async fn provider_rpcs_match_between_http_and_grpc() {
             })
             .await
         ),
-        ok_put(&app, "/v2/auth/acme", json!({"apiKey": "sk"})).await
-    );
-    assert_eq!(
-        grpc_code(
-            catalog
-                .refresh_provider(pb::RefreshProviderRequest {
-                    provider_id: "missing".into(),
-                    ..Default::default()
-                })
-                .await
-        ),
-        tonic::Code::NotFound
+        tonic::Code::Unavailable
     );
     assert_eq!(
         grpc_code(

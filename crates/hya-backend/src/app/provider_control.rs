@@ -18,12 +18,9 @@ use arc_swap::ArcSwap;
 
 use crate::core::CoreError;
 use crate::engine::SessionEngine;
-use crate::server::{
-    PROVIDER_CONTROL_FAILURE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
-    ProviderControl, ProviderControlError, ProviderControlFuture, ProviderDiscoveryReport,
-    ProviderKeySource, ProviderModelOverride, ProviderProtocol, ProviderSettings, ProviderUpsert,
-};
+use crate::server::ApiError;
 use anyhow::Context as _;
+use hya_api::v2 as pb;
 
 use crate::app::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
 
@@ -45,7 +42,50 @@ impl ModelsRevision {
     }
 }
 
-/// App-owned [`ProviderControl`] over one shared engine.
+/// Where one provider's credential comes from (never the secret itself).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProviderKeySource {
+    /// An API key saved in `auth/<id>.yaml`.
+    Saved,
+    /// A saved OAuth bundle in `auth/<id>.yaml`.
+    Oauth,
+    /// An inline `api_key` in `config.yaml`.
+    Config,
+    /// No credential.
+    None,
+}
+
+impl ProviderKeySource {
+    /// Wire label: `saved`, `oauth`, `config`, or `none`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Oauth => "oauth",
+            Self::Config => "config",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Non-secret declaration of one configured provider.
+pub(crate) struct ProviderSettings {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) base_url: String,
+    pub(crate) key_source: ProviderKeySource,
+}
+
+/// Result of a mutating provider call, after the live rebuild.
+pub(crate) struct ProviderChange {
+    /// Whether the provider exists in `config.yaml` after the call.
+    pub(crate) configured: bool,
+    /// Remote fetch outcome when the call fetched.
+    pub(crate) discovery: Option<pb::DiscoveryOutcome>,
+}
+
+/// Live provider management over one shared engine. Every mutation
+/// serializes on one lock and publishes the rebuilt route/catalog on the
+/// engine before it returns.
 #[derive(Clone)]
 pub struct ProviderManager {
     engine: Arc<SessionEngine>,
@@ -70,20 +110,14 @@ impl PreparedProviderPublication<'_> {
     }
 }
 
-fn failure(error: impl std::fmt::Display) -> ProviderControlError {
-    ProviderControlError::new(PROVIDER_CONTROL_FAILURE, format!("{error:#}"))
+fn failure(error: impl std::fmt::Display) -> ApiError {
+    ApiError::internal(format!("{error:#}"))
 }
 
-fn invalid(message: impl Into<String>) -> ProviderControlError {
-    ProviderControlError::new(PROVIDER_INVALID_REQUEST, message)
-}
-
-fn edit_error(error: ConfigEditError) -> ProviderControlError {
+fn edit_error(error: ConfigEditError) -> ApiError {
     match error {
-        ConfigEditError::Invalid(message) => invalid(message),
-        ConfigEditError::NotFound(message) => {
-            ProviderControlError::new(PROVIDER_NOT_FOUND, message)
-        }
+        ConfigEditError::Invalid(message) => ApiError::invalid_argument(message),
+        ConfigEditError::NotFound(message) => ApiError::not_found(message),
         ConfigEditError::Io(error) => failure(error),
     }
 }
@@ -142,12 +176,12 @@ pub(crate) async fn persist_provider_upsert(
     Ok(())
 }
 
-fn report(discovery: &config::DiscoveryResult) -> ProviderDiscoveryReport {
-    ProviderDiscoveryReport {
+fn report(discovery: &config::DiscoveryResult) -> pb::DiscoveryOutcome {
+    pb::DiscoveryOutcome {
         ok: discovery.ok(),
         result: discovery.label().to_string(),
-        error_message: discovery.error_message().map(str::to_string),
-        model_count: discovery.model_count(),
+        error_message: discovery.error_message().unwrap_or_default().to_string(),
+        model_count: u32::try_from(discovery.model_count()).unwrap_or(u32::MAX),
     }
 }
 
@@ -244,7 +278,7 @@ impl ProviderManager {
         &self,
         provider_id: &str,
         mode: DiscoverMode,
-    ) -> Result<ProviderChange, ProviderControlError> {
+    ) -> Result<ProviderChange, ApiError> {
         let snapshot = self.engine.provider_snapshot();
         let ids = BTreeSet::from([provider_id.to_string()]);
         let rebuilt = config::rebuild_providers(
@@ -264,22 +298,18 @@ impl ProviderManager {
         })
     }
 
-    fn require_configured(provider_id: &str) -> Result<(), ProviderControlError> {
+    fn require_configured(provider_id: &str) -> Result<(), ApiError> {
         let declared = config::provider_declarations().map_err(failure)?;
         if declared.iter().any(|provider| provider.id == provider_id) {
             Ok(())
         } else {
-            Err(ProviderControlError::new(
-                PROVIDER_NOT_FOUND,
-                format!("provider not configured: {provider_id}"),
-            ))
+            Err(ApiError::not_found(format!(
+                "provider not configured: {provider_id}"
+            )))
         }
     }
 
-    fn key_source(
-        provider_id: &str,
-        inline_api_key: bool,
-    ) -> Result<ProviderKeySource, ProviderControlError> {
+    fn key_source(provider_id: &str, inline_api_key: bool) -> Result<ProviderKeySource, ApiError> {
         Ok(
             match crate::app::auth::load_credential(provider_id).map_err(failure)? {
                 Some(credential) if !credential.signed_in() => ProviderKeySource::None,
@@ -292,55 +322,51 @@ impl ProviderManager {
     }
 }
 
-impl ProviderControl for ProviderManager {
-    fn available(&self) -> bool {
-        true
+impl ProviderManager {
+    /// Reload model declarations from disk. Returns whether the live catalog changed.
+    pub(crate) async fn reload_catalog(&self) -> Result<bool, ApiError> {
+        let mut previous = self.lock.lock().await;
+        let revision = ModelsRevision::read().map_err(failure)?;
+        if previous.as_ref() == Some(&revision) {
+            return Ok(false);
+        }
+        let changed = self
+            .rebuild_catalog(&self.kinds.load_full())
+            .await
+            .map_err(failure)?;
+        *previous = Some(revision);
+        Ok(changed)
     }
 
-    fn reload_catalog(&self) -> ProviderControlFuture<'_, bool> {
-        Box::pin(async {
-            let mut previous = self.lock.lock().await;
-            let revision = ModelsRevision::read().map_err(failure)?;
-            if previous.as_ref() == Some(&revision) {
-                return Ok(false);
-            }
-            let changed = self
-                .rebuild_catalog(&self.kinds.load_full())
-                .await
-                .map_err(failure)?;
-            *previous = Some(revision);
-            Ok(changed)
-        })
+    /// Sorted provider ids with a saved credential file.
+    pub(crate) fn list_saved_keys(&self) -> Result<Vec<String>, ApiError> {
+        crate::app::auth::list_tokens().map_err(failure)
     }
 
-    fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>> {
-        Box::pin(async { crate::app::auth::list_tokens().map_err(failure) })
-    }
-
-    fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
-        Box::pin(async {
-            let declared = config::provider_declarations().map_err(failure)?;
-            declared
-                .into_iter()
-                .map(|provider| {
-                    Ok(ProviderSettings {
-                        key_source: Self::key_source(&provider.id, provider.inline_api_key)?,
-                        id: provider.id,
-                        kind: provider.kind,
-                        base_url: provider.base_url,
-                    })
+    /// Non-secret declarations of every configured provider.
+    pub(crate) fn list_settings(&self) -> Result<Vec<ProviderSettings>, ApiError> {
+        config::provider_declarations()
+            .map_err(failure)?
+            .into_iter()
+            .map(|provider| {
+                Ok(ProviderSettings {
+                    key_source: Self::key_source(&provider.id, provider.inline_api_key)?,
+                    id: provider.id,
+                    kind: provider.kind,
+                    base_url: provider.base_url,
                 })
-                .collect()
-        })
+            })
+            .collect()
     }
 
-    fn list_protocols(&self) -> Vec<ProviderProtocol> {
+    /// The kinds a provider declaration may use (aliases are not listed).
+    pub(crate) fn list_protocols(&self) -> Vec<pb::ProviderProtocol> {
         let kinds = self.kinds.load();
         kinds
             .labels()
             .filter_map(|label| {
                 let protocol = kinds.protocol(label)?;
-                (protocol.kind() == label).then(|| ProviderProtocol {
+                (protocol.kind() == label).then(|| pb::ProviderProtocol {
                     kind: label.to_string(),
                     description: protocol.description().to_string(),
                     supports_oauth: kinds.supports_oauth(label),
@@ -349,109 +375,99 @@ impl ProviderControl for ProviderManager {
             .collect()
     }
 
-    fn set_key(
+    /// Save an API key and rebuild the provider live (fetching its remote
+    /// list when the model cache has no rows for it).
+    pub(crate) async fn set_key(
         &self,
-        provider_id: String,
-        key: String,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            crate::app::auth::save_token(&provider_id, &key).map_err(failure)?;
+        provider_id: &str,
+        key: &str,
+    ) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        crate::app::auth::save_token(provider_id, key).map_err(failure)?;
+        self.engine.invalidate_catalog_inputs();
+        self.rebuild(provider_id, DiscoverMode::IfUncached).await
+    }
+
+    /// Delete the saved credential and rebuild the provider live.
+    pub(crate) async fn remove_key(&self, provider_id: &str) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        if crate::app::auth::remove_token(provider_id).map_err(failure)? {
             self.engine.invalidate_catalog_inputs();
-            self.rebuild(&provider_id, DiscoverMode::IfUncached).await
-        })
+        }
+        self.rebuild(provider_id, DiscoverMode::Never).await
     }
 
-    fn remove_key(&self, provider_id: String) -> ProviderControlFuture<'_, (bool, ProviderChange)> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            let removed = crate::app::auth::remove_token(&provider_id).map_err(failure)?;
-            if removed {
-                self.engine.invalidate_catalog_inputs();
-            }
-            let change = self.rebuild(&provider_id, DiscoverMode::Never).await?;
-            Ok((removed, change))
-        })
-    }
-
-    fn upsert_provider(
+    /// Add or update a provider declaration (and save `api_key` when given),
+    /// fetch its remote list, and apply it live.
+    pub(crate) async fn upsert_provider(
         &self,
-        request: ProviderUpsert,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            let persisted = persist_provider_upsert(
-                &config::active_config_path(),
-                &request.id,
-                &request.kind,
-                &request.base_url,
-                request
-                    .api_key
-                    .as_deref()
-                    .map_or(SavedProviderKey::Keep, SavedProviderKey::Set),
-                None,
-                &self.kinds.load_full(),
-            )
-            .await;
-            // The declaration is written before the credential update, which may fail.
-            self.engine.invalidate_catalog_inputs();
-            persisted.map_err(edit_error)?;
-            self.rebuild(&request.id, DiscoverMode::ProviderUpsert)
-                .await
-        })
+        id: &str,
+        kind: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        let persisted = persist_provider_upsert(
+            &config::active_config_path(),
+            id,
+            kind,
+            base_url,
+            api_key.map_or(SavedProviderKey::Keep, SavedProviderKey::Set),
+            None,
+            &self.kinds.load_full(),
+        )
+        .await;
+        // The declaration is written before the credential update, which may fail.
+        self.engine.invalidate_catalog_inputs();
+        persisted.map_err(edit_error)?;
+        self.rebuild(id, DiscoverMode::ProviderUpsert).await
     }
 
-    fn refresh_provider(&self, provider_id: String) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            Self::require_configured(&provider_id)?;
-            self.rebuild(&provider_id, DiscoverMode::Always).await
-        })
-    }
-
-    fn set_model(
+    /// Fetch one configured provider's remote list and apply it live.
+    pub(crate) async fn refresh_provider(
         &self,
-        provider_id: String,
-        model_id: String,
-        metadata: ProviderModelOverride,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            config::set_model_entry(
-                &config::active_config_path(),
-                &provider_id,
-                &model_id,
-                &config::ModelEntryOverride {
-                    display_name: metadata.display_name,
-                    context_limit: metadata.context_limit,
-                    output_limit: metadata.output_limit,
-                    reasoning: metadata.reasoning,
-                },
-            )
-            .map_err(edit_error)?;
-            self.engine.invalidate_catalog_inputs();
-            self.rebuild(&provider_id, DiscoverMode::Never).await
-        })
+        provider_id: &str,
+    ) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        Self::require_configured(provider_id)?;
+        self.rebuild(provider_id, DiscoverMode::Always).await
     }
 
-    fn remove_model(
+    /// Write one model's config entry and apply it live.
+    pub(crate) async fn set_model(
         &self,
-        provider_id: String,
-        model_id: String,
-    ) -> ProviderControlFuture<'_, ProviderChange> {
-        Box::pin(async move {
-            let _guard = self.lock.lock().await;
-            let removed =
-                config::remove_model_entry(&config::active_config_path(), &provider_id, &model_id)
-                    .map_err(edit_error)?;
-            if !removed {
-                return Err(ProviderControlError::new(
-                    PROVIDER_NOT_FOUND,
-                    format!("no config entry for model {model_id} on provider {provider_id}"),
-                ));
-            }
-            self.engine.invalidate_catalog_inputs();
-            self.rebuild(&provider_id, DiscoverMode::Never).await
-        })
+        provider_id: &str,
+        model_id: &str,
+        metadata: &config::ModelEntryOverride,
+    ) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        config::set_model_entry(
+            &config::active_config_path(),
+            provider_id,
+            model_id,
+            metadata,
+        )
+        .map_err(edit_error)?;
+        self.engine.invalidate_catalog_inputs();
+        self.rebuild(provider_id, DiscoverMode::Never).await
+    }
+
+    /// Remove one model's config entry and apply it live.
+    pub(crate) async fn remove_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<ProviderChange, ApiError> {
+        let _guard = self.lock.lock().await;
+        let removed =
+            config::remove_model_entry(&config::active_config_path(), provider_id, model_id)
+                .map_err(edit_error)?;
+        if !removed {
+            return Err(ApiError::not_found(format!(
+                "no config entry for model {model_id} on provider {provider_id}"
+            )));
+        }
+        self.engine.invalidate_catalog_inputs();
+        self.rebuild(provider_id, DiscoverMode::Never).await
     }
 }

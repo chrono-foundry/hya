@@ -12,7 +12,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::server::bundle_control::{BundleControl, EmptyBundleControl};
 use crate::server::host::HostPolicy;
 use crate::server::mcp_control::{EmptyMcpControl, McpControl};
-use crate::server::provider_control::{EmptyProviderControl, ProviderControl};
 use crate::server::relay_host::RelayHost;
 use crate::server::session_list::{BusyUpdate, SessionListHub};
 use crate::server::streams::StreamShutdown;
@@ -138,7 +137,7 @@ impl AppState {
             mcp_control: Arc::new(EmptyMcpControl),
             agent_model_control: None,
             permissions_control: None,
-            provider_control: Arc::new(EmptyProviderControl),
+            provider_control: None,
             bundle_control: Arc::new(EmptyBundleControl),
             pty: support::pty_state::PtyState::new(),
             default_agent: None,
@@ -304,8 +303,8 @@ impl AppState {
     /// Install the app-owned provider control (keys, provider upsert, model
     /// refresh, config model overrides) for the provider routes.
     #[must_use]
-    pub fn with_provider_control(mut self, control: Arc<dyn ProviderControl>) -> Self {
-        self.state.provider_control = control;
+    pub fn with_provider_control(mut self, control: Arc<crate::app::ProviderManager>) -> Self {
+        self.state.provider_control = Some(control);
         self
     }
 
@@ -360,7 +359,7 @@ pub struct ServerState {
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Option<crate::app::PersistentAgentModelControl>,
     pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
-    pub(crate) provider_control: Arc<dyn ProviderControl>,
+    pub(crate) provider_control: Option<Arc<crate::app::ProviderManager>>,
     pub(crate) bundle_control: Arc<dyn BundleControl>,
     pub(crate) pty: support::pty_state::PtyState,
     pub(crate) default_agent: Option<String>,

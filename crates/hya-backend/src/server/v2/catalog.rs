@@ -10,6 +10,7 @@ use axum::routing::{delete, get, post, put};
 
 use super::Json;
 
+use crate::app::provider_control::ProviderKeySource;
 use crate::server::ServerState;
 use hya_api::v2 as pb;
 use hya_provider::ProviderCatalogSnapshot;
@@ -478,21 +479,30 @@ pub(crate) fn paginate<T>(
     Ok((rows, info))
 }
 
+/// Pick up `models.toml` edits made outside the server; a failed reload
+/// keeps serving the last valid snapshot.
+async fn reload_catalog(st: &ServerState, rpc: &str) {
+    let Some(control) = &st.provider_control else {
+        return;
+    };
+    match control.reload_catalog().await {
+        Ok(true) => st.notify_catalog_updated(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error.text(),
+                "live catalog reload failed during {rpc}; serving last valid snapshot"
+            );
+        }
+    }
+}
+
 async fn list_models(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListModelsResponse>, V2Error> {
     let request: pb::ListModelsRequest = super::query_request(&[], &query)?;
-    match st.provider_control.reload_catalog().await {
-        Ok(true) => st.notify_catalog_updated(),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "live catalog reload failed during ListModels; serving last valid snapshot"
-            );
-        }
-    }
+    reload_catalog(&st, "ListModels").await;
     let mut models = model_rows(&st.engine.provider_catalog_snapshot());
     if !request.provider_id.is_empty() {
         models.retain(|model| model.provider_id == request.provider_id);
@@ -566,29 +576,15 @@ async fn list_providers(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListProvidersResponse>, V2Error> {
     let request: pb::ListProvidersRequest = super::query_request(&[], &query)?;
-    match st.provider_control.reload_catalog().await {
-        Ok(true) => st.notify_catalog_updated(),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "live catalog reload failed during ListProviders; serving last valid snapshot"
-            );
-        }
-    }
+    reload_catalog(&st, "ListProviders").await;
     let snapshot = st.engine.provider_catalog_snapshot();
     let providers = provider_rows(&st, &snapshot).await;
     let (providers, page) = paginate(providers, &request.page)?;
     let protocols = st
         .provider_control
-        .list_protocols()
-        .into_iter()
-        .map(|protocol| pb::ProviderProtocol {
-            kind: protocol.kind,
-            description: protocol.description,
-            supports_oauth: protocol.supports_oauth,
-        })
-        .collect();
+        .as_ref()
+        .map(|control| control.list_protocols())
+        .unwrap_or_default();
     Ok(Json(pb::ListProvidersResponse {
         providers,
         page: Some(page),
@@ -606,8 +602,8 @@ pub(crate) async fn provider_rows(
 ) -> Vec<pb::ProviderSummary> {
     let settings = st
         .provider_control
-        .list_settings()
-        .await
+        .as_ref()
+        .and_then(|control| control.list_settings().ok())
         .unwrap_or_default()
         .into_iter()
         .map(|settings| (settings.id.clone(), settings))
@@ -624,9 +620,7 @@ pub(crate) async fn provider_rows(
                 _,
             )
             | (_, None) => auth_status(state.auth),
-            (_, Some(crate::server::ProviderKeySource::None)) => {
-                pb::AuthStatus::Unauthenticated as i32
-            }
+            (_, Some(ProviderKeySource::None)) => pb::AuthStatus::Unauthenticated as i32,
             (_, Some(_)) => pb::AuthStatus::Credentialed as i32,
         };
         rows.insert(
@@ -651,9 +645,7 @@ pub(crate) async fn provider_rows(
                     .map(|settings| settings.base_url.clone())
                     .unwrap_or_default(),
                 key_source: settings
-                    .map_or(crate::server::ProviderKeySource::None, |settings| {
-                        settings.key_source
-                    })
+                    .map_or(ProviderKeySource::None, |settings| settings.key_source)
                     .as_str()
                     .to_owned(),
                 model_count: 0,
@@ -665,7 +657,7 @@ pub(crate) async fn provider_rows(
             .or_insert_with(|| pb::ProviderSummary {
                 id: id.clone(),
                 name: id.clone(),
-                auth: if settings.key_source == crate::server::ProviderKeySource::None {
+                auth: if settings.key_source == ProviderKeySource::None {
                     pb::AuthStatus::Unauthenticated as i32
                 } else {
                     pb::AuthStatus::Credentialed as i32
