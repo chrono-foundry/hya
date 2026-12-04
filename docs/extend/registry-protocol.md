@@ -123,14 +123,14 @@ request deprecated `/.well-known/hya-registry.json`. If that file is
 also absent, clients use the default deprecated `/v1/` route templates.
 An invalid v2 response or failed request surfaces as an error. URL fields accept registry-relative
 paths and absolute URLs. Bundle templates use `{publisher}` and `{name}`,
-or `{id}`. Profile and ABI templates use `{name}` and `{abi_digest}`
-respectively.
+or `{id}`. Profile templates use `{name}`. Clients accept and ignore the
+retired ABI v2 `abi_url_template` field.
 
 ```text
 Discovery = {
   protocol_version: 2, name: string, display_name?: string,
   index_url: string, bundle_url_template: string, profile_url_template?: string,
-  abi_url_template?: string, advisories_url?: string, search_api_url?: string
+  advisories_url?: string, search_api_url?: string
 }
 ```
 

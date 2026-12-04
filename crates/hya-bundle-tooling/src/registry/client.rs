@@ -18,9 +18,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 use super::{
-    RegistryAbiSnapshot, RegistryArtifact, RegistryBundleManifest, RegistryDiscovery,
-    RegistryEntry, RegistryIndex, RegistryProfile, atomic_json, config::validate_url, digest,
-    qualified_id, schema::v1, segment,
+    RegistryArtifact, RegistryBundleManifest, RegistryDiscovery, RegistryEntry, RegistryIndex,
+    RegistryProfile, atomic_json, config::validate_url, digest, qualified_id, schema::v1, segment,
 };
 
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
@@ -385,36 +384,6 @@ impl RegistryClient {
         Ok(profile)
     }
 
-    /// Fetch metadata for one native ABI digest.
-    ///
-    /// # Errors
-    /// The digest or document is invalid, or the request fails.
-    pub async fn abi_snapshot(
-        &self,
-        abi_digest: &str,
-    ) -> anyhow::Result<Option<RegistryAbiSnapshot>> {
-        let expected = digest(abi_digest)?;
-        let discovery = self.discovery().await?;
-        let protocol = discovery.protocol_version;
-        let Some(template) = &discovery.abi_url_template else {
-            return Ok(None);
-        };
-        let snapshot = self
-            .versioned_json::<RegistryAbiSnapshot, v1::RegistryAbiSnapshot>(
-                &template.replace("{abi_digest}", abi_digest),
-                protocol,
-            )
-            .await?;
-        if let Some(snapshot) = &snapshot {
-            version(snapshot.schema_version, protocol)?;
-            anyhow::ensure!(
-                digest(&snapshot.abi_digest)? == expected,
-                "ABI snapshot digest does not match {abi_digest}"
-            );
-        }
-        Ok(snapshot)
-    }
-
     pub(super) async fn advisories(
         &self,
         require_signed: bool,
@@ -676,7 +645,7 @@ pub(super) fn default_discovery(name: String, protocol: u32) -> RegistryDiscover
         index_url: format!("v{protocol}/index.json"),
         bundle_url_template: format!("v{protocol}/bundles/{{publisher}}/{{name}}.json"),
         profile_url_template: Some(format!("v{protocol}/profiles/{{name}}.json")),
-        abi_url_template: Some(format!("v{protocol}/abi/{{abi_digest}}.json")),
+        abi_url_template: None,
         advisories_url: None,
         search_api_url: None,
     }

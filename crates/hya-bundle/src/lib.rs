@@ -19,7 +19,7 @@ mod source;
 
 pub use catalog::BundleCatalog;
 pub use catalog_document::{PreparedBundleIndex, PreparedCatalog};
-pub use chat_params::{ChatParamsScope, native_chat_params_scope};
+pub use chat_params::ChatParamsScope;
 pub use cli_validation::{
     RESERVED_LONG_FLAGS, RESERVED_SHORT_FLAGS, is_reserved_long_flag, is_reserved_short_flag,
 };
