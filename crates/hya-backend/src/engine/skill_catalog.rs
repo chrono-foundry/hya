@@ -396,6 +396,8 @@ pub(crate) fn parse_skill_checked(content: &str) -> Result<ParsedSkill, SkillPar
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use hya_tool::{MAX_SKILL_NAME_CHARS, skills_section};
+
     use super::*;
 
     #[cfg(unix)]

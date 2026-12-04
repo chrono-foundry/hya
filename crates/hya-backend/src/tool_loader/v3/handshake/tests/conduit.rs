@@ -1,7 +1,7 @@
 use hya_native_v3_wire::domain::SessionId;
 
 use super::*;
-use crate::tool_loader::{CallOptions, ConduitItem, Payload, Reply, Slab, V3Client};
+use crate::tool_loader::v3::{CallOptions, ConduitItem, Payload, Reply, Slab, V3Client};
 
 async fn call(client: &V3Client, method_id: u32, expected: u32) -> Reply {
     let call = client

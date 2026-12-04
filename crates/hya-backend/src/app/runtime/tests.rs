@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use hya_tool::ToolRegistry;
 
-use super::sidecar::{
+use crate::app::bundle_runtime::sidecar::{
     bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources, validate_bundle_sidecar_hooks,
 };
 use super::*;
@@ -3226,7 +3226,7 @@ mod native_v3 {
             .await?;
         let value = serde_json::json!({"unsigned": u64::MAX, "signed": i64::MIN});
         let exact = serde_json::to_vec(&value)?;
-        let cli = crate::app::invoke_read_only_bundle_api(
+        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api(
             id,
             "echo",
             value.clone(),
@@ -3238,7 +3238,7 @@ mod native_v3 {
         .await?
         .unwrap();
         assert_eq!((cli.status, cli.body), (207, value.clone()));
-        let cli = crate::app::invoke_read_only_bundle_api(
+        let cli = crate::app::bundle_cli::invoke_read_only_bundle_api(
             id,
             "echo",
             serde_json::Value::Null,
@@ -3277,7 +3277,7 @@ mod native_v3 {
             .await?
             .is_none()
         );
-        let error = crate::app::invoke_read_only_bundle_api(
+        let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
             id,
             "busy",
             serde_json::Value::Null,
@@ -3291,7 +3291,7 @@ mod native_v3 {
         assert!(error.to_string().contains("database: read route"));
         let oversized =
             serde_json::Value::String("x".repeat(crate::engine::MAX_BUNDLE_API_BODY_BYTES));
-        let error = crate::app::invoke_read_only_bundle_api(
+        let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
             id,
             "echo",
             oversized,
@@ -3513,7 +3513,7 @@ mod native_v3 {
             (workdir.clone(), Vec::new()),
             (binaries.path().to_path_buf(), vec![workdir.clone()]),
         ] {
-            let error = crate::app::invoke_read_only_bundle_api(
+            let error = crate::app::bundle_cli::invoke_read_only_bundle_api(
                 id,
                 "demo",
                 serde_json::Value::Null,
@@ -3534,7 +3534,7 @@ mod native_v3 {
             );
         }
         config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All)?;
-        let cli_error = crate::app::invoke_read_only_bundle_api(
+        let cli_error = crate::app::bundle_cli::invoke_read_only_bundle_api(
             id,
             "demo",
             serde_json::Value::Null,

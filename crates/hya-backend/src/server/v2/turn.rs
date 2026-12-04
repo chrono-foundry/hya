@@ -916,7 +916,7 @@ mod admission_tests {
             })
         };
         let engine_ref = &engine;
-        let poll = |stage, ready: fn(crate::engine::DepthAdmissionMetrics) -> bool| async move {
+        let poll = |stage, ready: fn(crate::engine::engine::DepthAdmissionMetrics) -> bool| async move {
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready(engine_ref.stream_governor_metrics()[0]) {
                     tokio::task::yield_now().await;
