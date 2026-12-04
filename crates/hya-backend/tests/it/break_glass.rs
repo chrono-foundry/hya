@@ -47,7 +47,7 @@ fn install_sh_stages_the_core_binaries_and_bun_programs() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("-p hya-backend --bins"), "{stdout}");
+    assert!(stdout.contains("-p hya-backend --bin hya"), "{stdout}");
     assert!(stdout.contains("stage-bun-programs"), "{stdout}");
     assert!(!stdout.contains(".hyabundle"), "{stdout}");
     assert!(

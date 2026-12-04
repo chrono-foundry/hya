@@ -8,8 +8,8 @@ Design principles:
    - Pure Rust internal changes run `lint`, `test`, `build-bin`, `e2e`, and
      keep `tui` (real `hya` binary <-> precompiled TUI integration) so implicit
      backend behavioral breaks are always caught.
-   - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, `hya-proto`,
-     `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, generated
+   - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
+     `hya-native-v3-wire` domain, `hya-backend`, `hya-plugin*`, `versions.toml`, generated
      contract files, `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
    - `public/**` (root landing page) and `docs/**` (Starlight documentation
@@ -109,9 +109,7 @@ CONTRACT_PREFIXES = (
     "crates/hya-plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
-    "crates/hya-proto/",
     "crates/hya-native-v3-wire/src/domain/",
-    "crates/hya-server/",
     "packages/hya-tui/src/proto/",
     ".github/actions/setup-bun/",
 )
@@ -129,9 +127,20 @@ CONTRACT_EXACT_FILES = {
 ABI_V3_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
-    "crates/hya-tool-loader/",
+    "crates/hya-backend/src/tool_loader/",
+    "crates/hya-backend/src/bin/hya-abi-v3-conformance.rs",
+    "crates/hya-backend/tests/v3_conformance.rs",
+    "crates/hya-backend/tests/fixtures/abi-v3.0/",
+    "crates/hya-backend/tests/fixtures/build_v3.rs",
+    "crates/hya-backend/tests/fixtures/conformance.",
+    "crates/hya-backend/tests/fixtures/test_v3_bundle.c",
+    "crates/hya-backend/tests/fixtures/v3_exception.cc",
+    "crates/hya-backend/tests/fixtures/v3_extensions.c",
+    "crates/hya-backend/tests/fixtures/v3_prefix.",
+    "crates/hya-backend/tests/fixtures/v3_rpc.c",
+    "crates/hya-backend/tests/fixtures/v3_tool_fixture.c",
     "crates/hya-bundle-sdk/",
-    "crates/hya-app/src/native_v3",
+    "crates/hya-backend/src/app/native_v3",
     "crates/hya-bundle/src/native_v3",
 )
 

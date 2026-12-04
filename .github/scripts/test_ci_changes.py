@@ -50,7 +50,7 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.rust)
 
     def test_pure_rust_internal_runs_rust_and_tui_but_skips_frontend(self) -> None:
-        res = classify_paths(["crates/hya-store/src/lib.rs", "crates/hya-engine/src/turn.rs"])
+        res = classify_paths(["crates/hya-store/src/lib.rs", "crates/hya-provider/src/lib.rs"])
         self.assertEqual(res, ScopeResult(rust=True))
         self.assertTrue(res.build_bin)
         self.assertTrue(res.tui)
@@ -58,9 +58,9 @@ class ClassifyPathsTests(unittest.TestCase):
 
     def test_backend_contract_crates_trigger_both_rust_and_frontend(self) -> None:
         for path in [
-            "crates/hya-server/src/v1/sessions.rs",
+            "crates/hya-backend/src/server/v2/session.rs",
             "crates/hya-api/src/lib.rs",
-            "crates/hya-proto/src/lib.rs",
+            "crates/hya-backend/src/engine/mod.rs",
             "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-backend/src/main.rs",
             "crates/hya-plugin/src/messages.rs",
@@ -95,10 +95,10 @@ class ClassifyPathsTests(unittest.TestCase):
 
     def test_native_abi_matrix_paths(self) -> None:
         for path in [
-            "crates/hya-tool-loader/src/v3/conduit/abi.rs",
+            "crates/hya-backend/src/tool_loader/v3/conduit/abi.rs",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
-            "crates/hya-app/src/native_v3.rs",
+            "crates/hya-backend/src/app/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-release-matrix.py",
             ".github/workflows/release.yml",

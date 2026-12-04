@@ -64,8 +64,8 @@ not_contains "$help" "compat"
 
 dry_run=$(bash ./install.sh --dry-run --prefix /tmp/hya-install-test --profile debug)
 contains "$dry_run" "Permission preflight: /tmp/hya-install-test/bin /tmp/hya-install-test/lib/hya"
-[[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend --bins"* ]] || fail "Bun preflight must run before cargo build"
-contains "$dry_run" "cargo build --locked -p hya-backend --bins"
+[[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend --bin hya"* ]] || fail "Bun preflight must run before cargo build"
+contains "$dry_run" "cargo build --locked -p hya-backend --bin hya"
 contains "$dry_run" "stage-bun-programs --package-root"
 not_contains "$dry_run" "--profile debug"
 contains "$dry_run" "/tmp/hya-install-test/bin/.hya.tmp"
@@ -124,7 +124,7 @@ profile=debug
 [[ " $* " == *" --profile release "* ]] && profile=release
 out="${CARGO_TARGET_DIR:?}/$profile"
 mkdir -p "$out"
-[[ " $* " == *" --bins "* ]] || exit 0
+[[ " $* " == *" --bin hya "* ]] || exit 0
 cat >"$out/hya" <<'FAKE_BACKEND'
 #!/usr/bin/env bash
 set -euo pipefail

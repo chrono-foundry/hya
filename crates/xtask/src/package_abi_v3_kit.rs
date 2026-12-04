@@ -30,7 +30,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
 pub(crate) fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Result<PathBuf> {
     let scratch = tempfile::tempdir()?;
     let header = root.join("crates/hya-native-v3-wire/include/hya_bundle.h");
-    let source = root.join("crates/hya-tool-loader/tests/fixtures/conformance.c");
+    let source = root.join("crates/hya-backend/tests/fixtures/conformance.c");
     let c_name = format!("conformance-c{}", std::env::consts::DLL_SUFFIX);
     let rust_name = format!("conformance-rust{}", std::env::consts::DLL_SUFFIX);
     let c = scratch.path().join(&c_name);

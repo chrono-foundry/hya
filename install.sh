@@ -213,7 +213,7 @@ preflight_path "$bin_dir"
 preflight_path "$lib_dir"
 say "Bun preflight: bun"
 run bun --version
-run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend --bins
+run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend --bin hya
 run mkdir -p "$bin_dir" "$lib_dir"
 run install -m 0755 "$target_dir/hya" "$tmp_backend"
 run ln -f "$tmp_backend" "$tmp_migration"

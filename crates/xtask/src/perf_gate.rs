@@ -1,5 +1,5 @@
 //! Whole-process release regression budgets. The structural counters of
-//! `perf-gate-baseline.json` are checked by `crates/hya-app/tests/counters`.
+//! `perf-gate-baseline.json` are checked by `crates/hya-backend/tests/counters`.
 mod slo;
 
 use std::{
@@ -49,7 +49,7 @@ struct Args {
 #[serde(deny_unknown_fields)]
 struct Baseline {
     schema_version: u32,
-    /// Ceilings checked by `crates/hya-app/tests/counters`; kept as written.
+    /// Ceilings checked by `crates/hya-backend/tests/counters`; kept as written.
     structural: serde_json::Value,
     release: BTreeMap<String, BTreeMap<String, Recorded>>,
 }

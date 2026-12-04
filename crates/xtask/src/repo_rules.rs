@@ -47,7 +47,6 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 #[test]
 fn foundation_crates_have_no_feature_splits() {
     let allowed: &[(&str, &[&str])] = &[
-        ("hya-proto", &[]),
         ("hya-store", &[]),
         ("hya-bundle", &[]),
         ("hya-tool", &[]),
@@ -109,18 +108,18 @@ fn integration_tests_are_consolidated() {
     // Existing separate binaries (process-global state, fault injection, or a
     // published-contract check); add here only with the same justification.
     let isolated: BTreeSet<&str> = [
-        "crates/hya-app/tests/bundle_registry_fault_injection.rs",
-        "crates/hya-app/tests/counters/main.rs",
+        "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
+        "crates/hya-backend/tests/bundle_trust_verification.rs",
+        "crates/hya-backend/tests/counters/main.rs",
+        "crates/hya-backend/tests/http_retry_body.rs",
+        "crates/hya-backend/tests/perf_request.rs",
+        "crates/hya-backend/tests/v2_no_process_cwd.rs",
+        "crates/hya-backend/tests/v3_conformance.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
-        "crates/hya-bundle-trust/tests/verification.rs",
         "crates/hya-bundle/tests/prepared_only_runtime.rs",
-        "crates/hya-core/tests/perf_request.rs",
-        "crates/hya-engine/tests/http_retry_body.rs",
         "crates/hya-native-v3-wire/tests/abi_v3_prototype.rs",
         "crates/hya-native-v3-wire/tests/protojson.rs",
-        "crates/hya-server/tests/v2_no_process_cwd.rs",
         "crates/hya-store/tests/fault_injection.rs",
-        "crates/hya-tool-loader/tests/v3_conformance.rs",
     ]
     .into();
     let found: BTreeSet<String> = tracked_files()

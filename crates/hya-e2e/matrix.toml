@@ -411,13 +411,13 @@ reason = "Scenario covers behavior owned by a bundle in chrono-foundry/hya-bundl
 id = "I.v2_api"
 title = "v2 HTTP contract integration"
 track = "I"
-path = "crates/hya-server/tests/it/v2_api_core.rs"
+path = "crates/hya-backend/tests/it/server/v2_api_core.rs"
 
 [[scenario]]
 id = "I.v2_grpc_parity"
 title = "v2 HTTP/gRPC dual-transport conformance"
 track = "I"
-path = "crates/hya-server/tests/it/v2_grpc_parity.rs"
+path = "crates/hya-backend/tests/it/server/v2_grpc_parity.rs"
 
 [[scenario]]
 id = "I.bundle_cli"

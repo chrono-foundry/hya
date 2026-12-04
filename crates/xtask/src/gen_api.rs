@@ -12,7 +12,7 @@
 //!   self-contained when it ships under `lib/hya/tui`,
 //! - `packages/hya-tui/src/proto/hya/v2/`, the same proto sources for the TUI
 //!   gRPC client to load from the shipped package,
-//! - `crates/hya-server/src/v2/grpc_generated.rs`, the gRPC binding's table
+//! - `crates/hya-backend/src/server/v2/grpc_generated.rs`, the gRPC binding's table
 //!   of unary rpcs answered through their HTTP route,
 //! - a coverage check that every rpc declares exactly one
 //!   `// hya.http: METHOD /path` mapping and that no mapping collides.
@@ -88,7 +88,7 @@ pub fn run(_args: Vec<String>) -> Result<()> {
 
     let contract = parse_contract(&protos)?;
     write_grpc_routes(
-        &root.join("crates/hya-server/src/v2/grpc_generated.rs"),
+        &root.join("crates/hya-backend/src/server/v2/grpc_generated.rs"),
         &contract,
     )?;
     let docs_dir = root.join("docs").join("protocol");
@@ -842,7 +842,7 @@ const DIRECT_RPCS: [&str; 7] = [
 ];
 
 /// Emit the gRPC binding's table of unary rpcs answered by their HTTP route
-/// (the `routes!` macro of `hya-server/src/v2/grpc.rs`). Path variables
+/// (the `routes!` macro of `hya-backend/src/server/v2/grpc.rs`). Path variables
 /// name the protojson request field.
 fn write_grpc_routes(path: &Path, contract: &Contract) -> Result<()> {
     use std::fmt::Write as _;

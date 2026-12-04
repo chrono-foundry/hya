@@ -105,11 +105,11 @@ jobs:
           # the single-threaded fat-LTO link of `hya`; cargo locks per profile.
           cargo build --locked -p xtask --target "$TARGET" &
           xtask_build=$!
-          cargo build --release --locked -p hya-backend --bins --target "$TARGET"
+          cargo build --release --locked -p hya-backend --bin hya --target "$TARGET"
           wait "$xtask_build"
       - name: Build target ABI v3 conformance runner and Rust fixture
         if: github.ref_type == 'tag'
-        run: cargo build --release --locked -p hya-tool-loader --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
+        run: cargo build --release --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
       - name: Package release assets
         if: github.ref_type == 'tag'
         shell: bash

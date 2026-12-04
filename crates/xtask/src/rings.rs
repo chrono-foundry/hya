@@ -16,14 +16,12 @@ pub struct Rings {
     r0: Vec<String>,
     r1: Vec<String>,
     r2: Vec<String>,
-    /// The `hya` executable and the `hya-migration` mode linked into it:
-    /// composes R2 with bundle tooling and the client library; only entry
-    /// crates may depend on entry crates.
+    /// The `hya` host crate (lib + executable, including bundle tooling and
+    /// the `hya-migration` mode): composes R2 with the client library; only
+    /// entry crates may depend on entry crates.
     entry: Vec<String>,
     clients: Vec<String>,
     bundle_sdk: Vec<String>,
-    /// Bundle authoring/installation tooling (not core).
-    bundle_tooling: Vec<String>,
     /// Repository tooling and test harnesses (not core).
     repo_tooling: Vec<String>,
 }
@@ -35,7 +33,6 @@ enum Place {
     Client,
     BundleSdk,
     NativeWire,
-    BundleTooling,
     RepoTooling,
 }
 
@@ -53,8 +50,6 @@ impl Place {
             (Place::Entry, _) => true,
             (Place::Client, Place::Ring(_) | Place::Client) => true,
             (Place::Client, _) => false,
-            (Place::BundleTooling, Place::Ring(_) | Place::BundleTooling) => true,
-            (Place::BundleTooling, _) => false,
         }
     }
 }
@@ -68,7 +63,6 @@ impl Rings {
             (&self.entry, Place::Entry),
             (&self.clients, Place::Client),
             (&self.bundle_sdk, Place::BundleSdk),
-            (&self.bundle_tooling, Place::BundleTooling),
             (&self.repo_tooling, Place::RepoTooling),
         ];
         groups
@@ -104,7 +98,6 @@ pub fn violations(
         &rings.entry,
         &rings.clients,
         &rings.bundle_sdk,
-        &rings.bundle_tooling,
         &rings.repo_tooling,
     ]
     .iter()
@@ -276,7 +269,6 @@ mod tests {
             Place::Entry,
             Place::Client,
             Place::BundleSdk,
-            Place::BundleTooling,
             Place::RepoTooling,
         ] {
             assert!(!Place::BundleSdk.may_depend_on(place));
@@ -290,8 +282,7 @@ mod tests {
         assert!(Place::Ring(1).may_depend_on(Place::Ring(0)));
         assert!(!Place::Ring(0).may_depend_on(Place::Ring(1)));
         assert!(!Place::Ring(2).may_depend_on(Place::Client));
-        assert!(!Place::Ring(1).may_depend_on(Place::BundleTooling));
-        assert!(Place::Entry.may_depend_on(Place::BundleTooling));
+        assert!(!Place::Ring(1).may_depend_on(Place::RepoTooling));
         assert!(!Place::Ring(2).may_depend_on(Place::Entry));
         assert!(Place::Entry.may_depend_on(Place::Entry));
     }
