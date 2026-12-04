@@ -1,30 +1,9 @@
-use serde::{Deserialize, Serialize};
-
 use crate::{FulcioExtensions, TrustError};
 
 const ORG_URI: &str = "https://github.com/chrono-foundry/";
 const BUNDLES_REPO: &str = "https://github.com/chrono-foundry/hya-bundles";
 const REGISTRY_REPO: &str = "https://github.com/chrono-foundry/hya-registry";
 const TAG_PREFIX: &str = "refs/tags/";
-
-/// Origin-based trust tier for a bundle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrustTier {
-    /// Artifact verified against the official Sigstore identity policy.
-    Official,
-    /// Artifact verified under a downstream policy outside the official tier.
-    Verified,
-    /// Artifact trusted locally.
-    Local,
-}
-
-impl TrustTier {
-    /// Whether this tier is eligible for the full tool plane.
-    pub const fn allows_full_tool_plane(self) -> bool {
-        matches!(self, Self::Official)
-    }
-}
 
 /// The allowed source repositories and release workflow for official artifacts.
 #[derive(Debug, Clone)]

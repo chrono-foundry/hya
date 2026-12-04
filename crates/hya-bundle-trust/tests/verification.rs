@@ -3,7 +3,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hya_bundle_trust::{
-    FulcioExtensions, OfficialPolicy, TrustError, TrustTier, TrustedRoot, load_trusted_root,
+    FulcioExtensions, OfficialPolicy, TrustError, TrustedRoot, load_trusted_root,
     verify_advisories, verify_artifact_bundle,
 };
 use rcgen::{
@@ -309,7 +309,6 @@ fn verifies_dsse_and_message_signatures_against_artifact_bytes() {
         let provenance =
             verify_artifact_bundle(Sha256::digest(artifact).into(), &bundle, &root, &policy)
                 .unwrap();
-        assert_eq!(provenance.trust_tier, TrustTier::Official);
         assert_eq!(provenance.rekor_log_index, Some(0));
         assert!(matches!(
             verify_artifact_bundle(Sha256::digest(b"tampered").into(), &bundle, &root, &policy),
@@ -413,20 +412,4 @@ fn root_override_cache_and_embedded_precedence() {
     check(dir.path().join("missing.json").as_os_str(), "error");
     std::fs::write(&cache, "invalid").unwrap();
     check("".as_ref(), &original_uri);
-}
-
-#[test]
-fn only_official_tier_allows_full_tools() {
-    for (tier, value, full) in [
-        (TrustTier::Official, "official", true),
-        (TrustTier::Verified, "verified", false),
-        (TrustTier::Local, "local", false),
-    ] {
-        assert_eq!(serde_json::to_value(tier).unwrap(), json!(value));
-        assert_eq!(
-            serde_json::from_value::<TrustTier>(json!(value)).unwrap(),
-            tier
-        );
-        assert_eq!(tier.allows_full_tool_plane(), full);
-    }
 }

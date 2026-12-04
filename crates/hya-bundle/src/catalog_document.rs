@@ -20,7 +20,7 @@ pub struct PreparedBundleIndex {
 /// One decoded Bundle with derived runtime lookups and its canonical stored bytes.
 #[derive(Clone, Debug)]
 pub struct PreparedCatalog {
-    pub(crate) trust_tier: hya_bundle_trust::TrustTier,
+    pub(crate) trust_tier: crate::TrustTier,
     pub(crate) bundle: std::sync::Arc<Bundle>,
     pub(crate) index: Vec<PreparedBundleIndex>,
     pub(crate) schemas: Vec<PreparedBundleSchemas>,
@@ -33,7 +33,7 @@ pub struct PreparedCatalog {
 
 impl PreparedCatalog {
     /// Apply the provenance independently verified by the host for these bytes.
-    pub fn set_verified_trust(&mut self, tier: hya_bundle_trust::TrustTier) {
+    pub fn set_verified_trust(&mut self, tier: crate::TrustTier) {
         self.trust_tier = tier;
     }
 

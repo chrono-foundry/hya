@@ -4,8 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hya_bundle::TrustTier;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
-use hya_bundle_trust::{OfficialPolicy, TrustTier, TrustedRoot, verify_artifact_bundle};
+use hya_bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use sha2::{Digest, Sha256};
 
 pub use crate::bundle_install::{
@@ -217,7 +218,7 @@ impl BundleInstallProvenance {
         );
         let archive_sha256 = Sha256::digest(&archive).into();
         let root = load_bundle_trusted_root()?;
-        let verified = verify_artifact_bundle(
+        verify_artifact_bundle(
             archive_sha256,
             &sigstore_bundle_json,
             &root,
@@ -227,7 +228,7 @@ impl BundleInstallProvenance {
             archive,
             archive_sha256,
             sigstore_bundle_json,
-            trust_tier: verified.trust_tier,
+            trust_tier: TrustTier::Official,
         })
     }
 

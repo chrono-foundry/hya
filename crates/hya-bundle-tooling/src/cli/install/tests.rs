@@ -139,8 +139,8 @@ mod sigstore_fixture;
 async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     use clap::Parser;
     use hya_app::bundle_registry::BundleRegistry;
+    use hya_bundle::TrustTier;
     use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
-    use hya_bundle_trust::TrustTier;
     use sqlx::Connection as _;
 
     const CHILD: &str = "HYA_TEST_SIGSTORE_INSTALL_CHILD";

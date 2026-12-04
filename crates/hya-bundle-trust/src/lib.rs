@@ -9,7 +9,7 @@ mod verify;
 
 pub use advisory::{AdvisoryEntry, AdvisoryList, verify_advisories};
 pub use oidc::FulcioExtensions;
-pub use policy::{OfficialPolicy, TrustTier};
+pub use policy::OfficialPolicy;
 pub use root::load_trusted_root;
 pub use sigstore_trust_root::TrustedRoot;
 pub use verify::{VerifiedProvenance, verify_artifact_bundle};

@@ -581,9 +581,9 @@ impl RegistryClient {
         };
         anyhow::ensure!(
             !require_official
-                || provenance.as_ref().is_some_and(|proof| {
-                    proof.trust_tier() == hya_bundle_trust::TrustTier::Official
-                }),
+                || provenance
+                    .as_ref()
+                    .is_some_and(|proof| { proof.trust_tier() == hya_bundle::TrustTier::Official }),
             "official artifact {id} requires verified official provenance"
         );
         Ok(VerifiedArchive {
