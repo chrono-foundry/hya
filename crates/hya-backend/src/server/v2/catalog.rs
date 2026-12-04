@@ -138,14 +138,14 @@ async fn refresh_scope(
             .errors
             .iter()
             .flat_map(|error| match error {
-                crate::engine::CoreError::BundleRefresh(errors) => errors
+                crate::core::CoreError::BundleRefresh(errors) => errors
                     .iter()
                     .map(|(id, message)| pb::BundleRefreshError {
                         bundle_id: id.clone(),
                         message: message.clone(),
                     })
                     .collect(),
-                crate::engine::CoreError::BundleRuntime { bundle_id, source } => {
+                crate::core::CoreError::BundleRuntime { bundle_id, source } => {
                     vec![pb::BundleRefreshError {
                         bundle_id: bundle_id.clone(),
                         message: source.to_string(),

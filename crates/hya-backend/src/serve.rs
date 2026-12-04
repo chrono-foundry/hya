@@ -629,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_prepared_drains_store_after_post_prepare_failure() {
-        crate::bundle_tooling::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

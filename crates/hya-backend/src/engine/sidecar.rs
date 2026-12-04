@@ -4,7 +4,7 @@ use hya_tool::ResolvedTool;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::CoreError;
+use crate::core::CoreError;
 use crate::engine::hooks::HookEntry;
 
 /// Scheduling lifecycle for a harness sidecar activation.

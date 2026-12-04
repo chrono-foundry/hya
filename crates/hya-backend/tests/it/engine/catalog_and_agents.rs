@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
+use hya_backend::core::CoreError;
 use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
@@ -32,8 +33,8 @@ use hya_backend::engine::{
     AgentCatalog, AgentDefinition, AgentEffortSource, AgentModelConfiguration, AgentOrigin,
     AgentSpec, ApiMethod, ApiPathTemplate, ApiScope, BoundSidecarFactory, BundleApiCall,
     BundleApiError, BundleApiProvider, BundleApiReply, BundleApiRequest, CatalogScope,
-    CatalogScopeCacheConfig, CategoryEntry, CategoryRegistry, CoreError, CreateSession, EventBus,
-    HookChain, MAX_BUNDLE_API_BODY_BYTES, NativeHook, RuntimeCandidate, RuntimeCatalogRefresh,
+    CatalogScopeCacheConfig, CategoryEntry, CategoryRegistry, CreateSession, EventBus, HookChain,
+    MAX_BUNDLE_API_BODY_BYTES, NativeHook, RuntimeCandidate, RuntimeCatalogRefresh,
     RuntimePermissionMode, RuntimeRefreshError, RuntimeRegistry, RuntimeSource,
     RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceOwner, ScopeKey,
     ScopeOverlay, SessionEngine, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,

@@ -605,7 +605,7 @@ impl RuntimeSource {
     pub fn with_native_apis(
         mut self,
         handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
-    ) -> Result<Self, crate::engine::CoreError> {
+    ) -> Result<Self, crate::core::CoreError> {
         let (apis, provider) = crate::engine::bundle_apis::source_apis_from_native_handlers(
             self.id.configured_id(),
             handlers,

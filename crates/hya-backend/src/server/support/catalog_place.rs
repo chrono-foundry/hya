@@ -9,7 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::engine::{CatalogScope, CoreError, TurnBinding};
+use crate::core::CoreError;
+use crate::engine::{CatalogScope, TurnBinding};
 use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine, TurnLease};
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 use crate::engine::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
 
 mod admission;

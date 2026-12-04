@@ -9,9 +9,9 @@ use hya_tool::handle::{ArtifactPlane, UriSchemaPlane};
 use hya_tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
 use serde_json::Value;
 
+use crate::core::error::CoreError;
 use crate::engine::agent_catalog::AgentDefinition;
 use crate::engine::bus::EventBus;
-use crate::engine::error::CoreError;
 use crate::engine::sidecar::SidecarEnvironment;
 use crate::engine::tokens::TokenAccounting;
 use crate::engine::{CategoryRegistry, RuntimeRegistry};
@@ -19,7 +19,6 @@ use crate::engine::{CategoryRegistry, RuntimeRegistry};
 mod admission;
 mod agent_binding;
 mod events;
-mod file_snapshot;
 mod fork;
 mod host_runtime;
 mod model_probe;
@@ -103,7 +102,6 @@ async fn authorize_invocation(
     }
 }
 
-pub use file_snapshot::{MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
 pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::{RevertError, RevertOutcome, RevertTarget};
 pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig, SessionScopeWorkLease};
@@ -298,7 +296,7 @@ impl SessionEngine {
             turn_gate,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
-            round_retry_waits: &crate::engine::kernel::ROUND_RETRY_WAITS,
+            round_retry_waits: &crate::core::kernel::ROUND_RETRY_WAITS,
             event_observers,
         }
     }
@@ -757,7 +755,7 @@ impl SessionEngine {
 
     /// Override the per-retry backoff schedule for provider round retries.
     ///
-    /// Defaults to [`crate::engine::kernel::ROUND_RETRY_WAITS`].
+    /// Defaults to [`crate::core::kernel::ROUND_RETRY_WAITS`].
     #[must_use]
     pub fn with_round_retry_waits(mut self, waits: &'static [Duration]) -> Self {
         self.round_retry_waits = waits;

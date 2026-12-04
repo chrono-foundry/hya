@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
+use crate::core::CoreError;
 use crate::engine::{
-    AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CoreError, CreateSession,
-    DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
-    ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine,
-    SidecarEnvironment as _, StoreHostAdapter, TurnBinding, apply_agent_model_preference,
-    resolve_configured_agent_model,
+    AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CreateSession, DrivenTurn,
+    DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
+    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
+    StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
 use async_trait::async_trait;
 use futures::StreamExt as _;

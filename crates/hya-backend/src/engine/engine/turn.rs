@@ -16,7 +16,7 @@ use super::{
     AgentSpec, SessionEngine, agent_roster, agent_with_bound_skills, agent_with_guidance_layer,
     effective_agent_for_binding_with_sidecar_tools, session_workdir,
 };
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 use crate::engine::hooks::{
     HookChain, ModelFailureClass, NativeModelFallbackInput, activation_hook_for,
     scope_activation_hooks, scope_optional_activation_hooks,
@@ -394,7 +394,7 @@ impl SessionEngine {
     fn check_request_context(
         route: &ResolvedRoute,
         view: &CompletionRequestView<'_>,
-        estimate: &mut crate::engine::kernel::request::RequestTokenEstimate,
+        estimate: &mut crate::core::kernel::request::RequestTokenEstimate,
     ) -> Result<(), ProviderError> {
         let request = view.request();
         let capabilities = route.capabilities();
@@ -1273,8 +1273,8 @@ impl SessionEngine {
         let mut tools =
             filtered_tool_schemas(resources, &visibility, self.code_tool.as_ref(), model);
         tools.extend([
-            crate::engine::kernel::tools::rewrite_schema(),
-            crate::engine::kernel::tools::todo_schema(),
+            crate::core::kernel::tools::rewrite_schema(),
+            crate::core::kernel::tools::todo_schema(),
         ]);
         tools
     }

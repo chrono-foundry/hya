@@ -6,9 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{
-    CatalogScope, CoreError, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay,
-};
+use crate::core::CoreError;
+use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
 use async_trait::async_trait;
 use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};

@@ -19,7 +19,7 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::SessionEngine;
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 /// How long a graceful stop waits for cancelled turns to end on their own
 /// before closing whatever is still open itself.

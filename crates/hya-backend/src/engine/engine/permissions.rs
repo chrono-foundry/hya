@@ -18,7 +18,8 @@ use crate::engine::permission_mode::{ModeApprover, SessionPermissionMode, derive
 use crate::engine::store_bridge::commit_permission_change;
 
 use super::SessionEngine;
-use crate::engine::{CoreError, TurnBinding};
+use crate::core::CoreError;
+use crate::engine::TurnBinding;
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
 type StepView = (u64, PermissionPlane, Option<Arc<dyn BatchSnapshot>>);

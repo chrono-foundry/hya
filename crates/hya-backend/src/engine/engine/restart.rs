@@ -5,7 +5,7 @@ use std::time::Duration;
 use hya_native_v3_wire::domain::FinishCause;
 
 use super::{SessionEngine, TurnDrainReport};
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 impl SessionEngine {
     /// Inject a queued restore once and return the restore prompt the next

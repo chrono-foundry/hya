@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
 
 use super::SessionEngine;
+use crate::core::kernel::round::CompleteText;
 use crate::engine::hooks::NativeTextCompleteInput;
-use crate::engine::kernel::round::CompleteText;
 
 /// The `text.complete` hook, applied by the kernel round to each text part.
 #[async_trait]

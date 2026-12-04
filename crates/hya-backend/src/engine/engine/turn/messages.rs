@@ -9,9 +9,9 @@ use crate::engine::engine::{AgentSpec, CodeTool};
 use crate::engine::hooks::ToolVisibilityOutcome;
 use crate::engine::runtime_registry::CompiledResourceView;
 
-pub(super) use crate::engine::kernel::request::AttachmentData;
-use crate::engine::kernel::request::compacted_messages;
-pub(crate) use crate::engine::kernel::request::map_parts;
+pub(super) use crate::core::kernel::request::AttachmentData;
+use crate::core::kernel::request::compacted_messages;
+pub(crate) use crate::core::kernel::request::map_parts;
 
 /// Blob hashes (with their image type) of the prompt images in the messages
 /// a request sends (after the latest compaction).
@@ -45,14 +45,14 @@ pub(super) fn system_prompt(
             registry
                 .prompt_line(name)
                 .or_else(|| {
-                    (name == crate::engine::kernel::tools::SKILL)
-                        .then_some(crate::engine::kernel::tools::SKILL_PROMPT)
+                    (name == crate::core::kernel::tools::SKILL)
+                        .then_some(crate::core::kernel::tools::SKILL_PROMPT)
                 })
                 .map(|line| (name, line))
         })
         .collect::<Vec<_>>();
     let file_ops_rule = registry.file_operations_rule(offered);
-    let kernel = crate::engine::kernel::prompt::compose(workdir, offered, &lines, file_ops_rule);
+    let kernel = crate::core::kernel::prompt::compose(workdir, offered, &lines, file_ops_rule);
     [
         Some(kernel.as_str()),
         Some(agent.system_prompt.trim_end()),
@@ -70,10 +70,10 @@ pub(super) fn system_prompt(
 pub(super) fn prompt_digests(
     system: &str,
     tools: &[hya_native_v3_wire::domain::ToolSchema],
-) -> Result<(String, String), crate::engine::error::CoreError> {
+) -> Result<(String, String), crate::core::error::CoreError> {
     use sha2::{Digest, Sha256};
     let tools = serde_json::to_vec(tools).map_err(|error| {
-        crate::engine::error::CoreError::Invalid(format!("tool schemas: {error}"))
+        crate::core::error::CoreError::Invalid(format!("tool schemas: {error}"))
     })?;
     Ok((
         format!("{:x}", Sha256::digest(system.as_bytes())),
@@ -364,8 +364,8 @@ mod tests {
         let mut tools =
             filtered_tool_schemas(&resources, &ToolVisibilityOutcome::Preserve, None, &model);
         tools.extend([
-            crate::engine::kernel::tools::rewrite_schema(),
-            crate::engine::kernel::tools::todo_schema(),
+            crate::core::kernel::tools::rewrite_schema(),
+            crate::core::kernel::tools::todo_schema(),
         ]);
         let spec = AgentSpec {
             name: hya_native_v3_wire::domain::AgentName::new(agent),

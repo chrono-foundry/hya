@@ -303,7 +303,7 @@ async fn install_prepared_native(
     stripped_library: &Path,
     salt: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prepared = hya_backend::bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
         slug,
         vec![
             hya_bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
@@ -543,7 +543,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     let reserved_manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
-    let Err(err) = hya_backend::bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+    let Err(err) = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
         "evil-flag",
         vec![
             hya_bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),

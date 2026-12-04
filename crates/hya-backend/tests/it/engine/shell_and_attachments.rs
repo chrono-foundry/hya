@@ -333,7 +333,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         )
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::engine::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
+        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
         "{refused:?}"
     );
     assert_eq!(bare.replay(session).await.unwrap().len(), before);
@@ -388,7 +388,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
     assert!(
         matches!(
             busy,
-            Err(hya_backend::engine::CoreError::TurnAlreadyActive { .. })
+            Err(hya_backend::core::CoreError::TurnAlreadyActive { .. })
         ),
         "{busy:?}"
     );
@@ -409,7 +409,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .admit_command_prompt(session, "review".into(), String::new(), "Review".into())
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::engine::CoreError::Invalid(message)) if message.contains("/review")),
+        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("/review")),
         "{refused:?}"
     );
     let projection = engine.read_projection(session).await.unwrap();
@@ -420,7 +420,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .run_shell(session, &agent, "true".into(), CancellationToken::new())
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::engine::CoreError::Invalid(message)) if message.contains("empty tool name")),
+        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("empty tool name")),
         "{refused:?}"
     );
 }

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::{CoreError, RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
+use crate::core::CoreError;
+use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use hya_bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
     PreparedSchema,

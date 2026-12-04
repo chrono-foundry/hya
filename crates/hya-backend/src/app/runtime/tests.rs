@@ -3025,7 +3025,8 @@ async fn builtin_selection_precedence_and_bundles_flag() {
 
 #[tokio::test]
 async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> anyhow::Result<()> {
-    use crate::engine::{CatalogScope, CoreError};
+    use crate::core::CoreError;
+    use crate::engine::CatalogScope;
     use crate::server::PermissionsControl as _;
     use config::{ProjectTrust, RuleBucket, add_permission_rule, set_project_trust};
     use hya_tool::{Action, Invocation};

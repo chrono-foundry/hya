@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::core::CoreError;
 use crate::engine::{
-    BoundSidecarFactory, CoreError, SidecarEnvironment, SidecarHandle, SidecarLifecycle,
-    SidecarStart, TurnBinding,
+    BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
+    TurnBinding,
 };
 use hya_plugin::PluginContributionSet;
 use hya_plugin::config::{PluginSpec, ProcessLaunch};

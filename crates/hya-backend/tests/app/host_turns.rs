@@ -483,7 +483,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .admit_command_prompt(root, "review".into(), String::new(), "review".into())
         .await;
     assert!(
-        matches!(refused, Err(hya_backend::engine::CoreError::Invalid(_))),
+        matches!(refused, Err(hya_backend::core::CoreError::Invalid(_))),
         "slash command claiming ExecuteUserTool must be refused: {refused:?}"
     );
     assert!(asks.try_recv().is_err());

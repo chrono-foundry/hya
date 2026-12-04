@@ -9,8 +9,10 @@ use crate::app::oauth::{self, OAuthLoginOptions};
 use anyhow::Context as _;
 use clap::Subcommand;
 
+use crate::app::auth;
+use crate::app::config;
+use crate::prompt;
 use crate::provider_cmd::{SyncAction, sync_running_backend};
-use crate::{auth, config, prompt};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum AuthCommand {

@@ -11,8 +11,6 @@
 //! Downstream crates wire planes (permission, tools) and plugins; this
 //! crate stays free of terminal UI and HTTP routing.
 
-pub use crate::core::{error, kernel};
-
 /// Built-ins plus installed bundles resolved as one agent namespace.
 pub mod agent_catalog;
 /// Prompt image attachments: limits, validation, and blob-backed storage.
@@ -77,13 +75,11 @@ pub use engine::{
     ClaimedUserTool, CreateSession, DRAIN_DEADLINE, DepthAdmissionMetrics, DepthCapacity,
     DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
     ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, ForkAt, ForkError,
-    MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT,
-    ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
-    RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions, StepReservation,
-    StoreHostAdapter, StreamGovernorPolicy, TurnDrainReport, TurnLease, TurnOutcome,
-    TurnOutcomeWatch, advertise_tool, fork_cut,
+    MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome,
+    RevertTarget, RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions,
+    StepReservation, StoreHostAdapter, StreamGovernorPolicy, TurnDrainReport, TurnLease,
+    TurnOutcome, TurnOutcomeWatch, advertise_tool, fork_cut,
 };
-pub use error::CoreError;
 pub use hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook};
 pub use permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode};
 pub use prompt::{

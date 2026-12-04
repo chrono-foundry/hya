@@ -438,9 +438,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::core::kernel::Emit;
     use crate::engine::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
     use crate::engine::hooks::publish_counts::CAPTURE_LOCKS;
-    use crate::engine::kernel::Emit;
     use hya_native_v3_wire::domain::Event;
     use std::time::Duration;
 

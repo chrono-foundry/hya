@@ -216,7 +216,7 @@ pub(crate) fn file_entry(part: PartId, attachment: &PromptAttachment, hash: &str
     entry
 }
 
-pub use crate::engine::kernel::request::RecordedAttachment;
+use crate::core::kernel::request::RecordedAttachment;
 
 /// The prompt images recorded in a message's `files`, in order.
 #[must_use]

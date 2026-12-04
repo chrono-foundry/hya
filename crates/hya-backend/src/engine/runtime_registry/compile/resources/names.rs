@@ -106,8 +106,8 @@ pub(super) fn model_schema_public_names(
         }
         // The kernel loop handles calls of these names itself.
         if [
-            crate::engine::kernel::tools::REWRITE,
-            crate::engine::kernel::tools::TODO,
+            crate::core::kernel::tools::REWRITE,
+            crate::core::kernel::tools::TODO,
         ]
         .contains(&public_name.as_str())
         {

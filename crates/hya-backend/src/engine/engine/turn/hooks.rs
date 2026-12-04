@@ -12,13 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::route::{ExplicitTurnRoute, core_route_failure_class, provider_route_failure_class};
 use super::{SessionEngine, TurnRoutes};
-use crate::engine::{CoreError, kernel::Failure};
+use crate::core::CoreError;
+use crate::core::kernel::Failure;
 
 pub(super) struct OpenRequest<'a> {
     pub(super) routes: &'a mut TurnRoutes,
     pub(super) request: &'a mut CompletionRequest,
     pub(super) body_cache: &'a mut hya_provider::http::RequestBodyCache,
-    pub(super) tokens: &'a mut crate::engine::kernel::request::RequestTokenEstimate,
+    pub(super) tokens: &'a mut crate::core::kernel::request::RequestTokenEstimate,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
 }

@@ -285,7 +285,7 @@ impl crate::engine::BoundSidecarFactory for HookedSidecar {
     async fn start(
         &self,
         _: crate::engine::SidecarStart,
-    ) -> Result<Box<dyn crate::engine::SidecarHandle>, crate::engine::CoreError> {
+    ) -> Result<Box<dyn crate::engine::SidecarHandle>, crate::core::CoreError> {
         Ok(Box::new(HookedSidecar))
     }
 }
@@ -306,17 +306,17 @@ impl crate::engine::SidecarEnvironment for HookedEnvironment {
         &self,
         _: &crate::engine::TurnBinding,
         _: &str,
-    ) -> Result<Option<Arc<dyn crate::engine::BoundSidecarFactory>>, crate::engine::CoreError> {
+    ) -> Result<Option<Arc<dyn crate::engine::BoundSidecarFactory>>, crate::core::CoreError> {
         Ok(Some(Arc::new(HookedSidecar)))
     }
 }
 
 #[async_trait]
 impl crate::engine::SidecarHandle for HookedSidecar {
-    async fn ready(&mut self) -> Result<(), crate::engine::CoreError> {
+    async fn ready(&mut self) -> Result<(), crate::core::CoreError> {
         Ok(())
     }
-    async fn shutdown(&mut self) -> Result<(), crate::engine::CoreError> {
+    async fn shutdown(&mut self) -> Result<(), crate::core::CoreError> {
         Ok(())
     }
     fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {

@@ -222,7 +222,7 @@ async fn complete_prompt_turn(
     run: RunGuard,
     completion: TurnCompletion,
     outcomes: crate::engine::TurnOutcomeWatch,
-    result: Result<FinishReason, crate::engine::CoreError>,
+    result: Result<FinishReason, crate::core::CoreError>,
 ) {
     drop(run);
     let settle = async {
@@ -238,7 +238,7 @@ async fn complete_prompt_turn(
             }
         }
     };
-    let outcome: Result<_, crate::engine::CoreError> = tokio::select! {
+    let outcome: Result<_, crate::core::CoreError> = tokio::select! {
         biased;
         () = completion.deleted() => return,
         result = settle => result,

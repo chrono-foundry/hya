@@ -343,20 +343,20 @@ impl RuntimeRegistry {
     /// registered even when no native tool-family bundles are loaded.
     #[must_use]
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
-        let needs_skill = tools.resolve(crate::engine::kernel::tools::SKILL).is_none();
-        let needs_bash = tools.resolve(crate::engine::kernel::tools::BASH).is_none();
+        let needs_skill = tools.resolve(crate::core::kernel::tools::SKILL).is_none();
+        let needs_bash = tools.resolve(crate::core::kernel::tools::BASH).is_none();
         let tools = if needs_skill || needs_bash {
             let builder = ToolRegistry::from_snapshot(&tools);
             if needs_skill {
-                crate::engine::kernel::tools::register_standard_tool(
+                crate::core::kernel::tools::register_standard_tool(
                     &builder,
-                    crate::engine::kernel::tools::skill_tool(),
+                    crate::core::kernel::tools::skill_tool(),
                 );
             }
             if needs_bash {
-                crate::engine::kernel::tools::register_standard_tool(
+                crate::core::kernel::tools::register_standard_tool(
                     &builder,
-                    crate::engine::kernel::tools::bash_tool(),
+                    crate::core::kernel::tools::bash_tool(),
                 );
             }
             builder.snapshot()

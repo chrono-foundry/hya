@@ -244,17 +244,17 @@ impl ApiError {
     }
 }
 
-impl From<crate::engine::CoreError> for V2Error {
-    fn from(error: crate::engine::CoreError) -> Self {
-        if let crate::engine::CoreError::Store(error) = error {
+impl From<crate::core::CoreError> for V2Error {
+    fn from(error: crate::core::CoreError) -> Self {
+        if let crate::core::CoreError::Store(error) = error {
             return error.into();
         }
         let code = match &error {
-            crate::engine::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
-            crate::engine::CoreError::Invalid(_) => Code::InvalidArgument,
+            crate::core::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
+            crate::core::CoreError::Invalid(_) => Code::InvalidArgument,
             // A draining engine refuses new work.
-            crate::engine::CoreError::Cancelled => Code::Unavailable,
-            crate::engine::CoreError::Tool(error)
+            crate::core::CoreError::Cancelled => Code::Unavailable,
+            crate::core::CoreError::Tool(error)
                 if matches!(&**error, hya_tool::ToolError::Overloaded(_)) =>
             {
                 Code::Overloaded

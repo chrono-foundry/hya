@@ -19,11 +19,11 @@ use hya_tool::rewrite::{
 use super::super::summary::summary_messages;
 use super::super::{AgentSpec, SessionEngine};
 use super::messages::AttachmentData;
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
+use crate::core::kernel::request::projection_to_messages;
 use crate::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
 };
-use crate::engine::kernel::request::projection_to_messages;
 
 /// The window of `model`'s route, when it advertises one.
 pub(in crate::engine::engine) fn model_window(

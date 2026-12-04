@@ -3,7 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::{CoreError, SidecarHandle, SidecarStart};
+use crate::core::CoreError;
+use crate::engine::{SidecarHandle, SidecarStart};
 use hya_tool::ResolvedTool;
 use tokio_util::task::TaskTracker;
 

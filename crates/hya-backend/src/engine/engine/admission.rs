@@ -7,7 +7,7 @@ use hya_tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_C
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 use crate::engine::hooks::{
     NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeMessageUserBeforeInput,
     activation_hook_for,

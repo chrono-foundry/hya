@@ -13,15 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_backend::core::CoreError;
 use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_backend::engine::{
-    AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CoreError, CreateSession, EventBus,
-    NativeHook, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey,
-    ScopeOverlay, SessionEngine,
+    AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, NativeHook,
+    RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay,
+    SessionEngine,
 };
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};

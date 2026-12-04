@@ -5,7 +5,7 @@ use hya_tool::rewrite::RewriteCtx;
 
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 use hya_provider::COMPACT_CONTEXT_MARKER;
 

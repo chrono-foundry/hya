@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::bundle_registry::BundleRegistry;
+use crate::core::CoreError;
 use crate::engine::{
-    CoreError, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
+    RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
 use async_trait::async_trait;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};

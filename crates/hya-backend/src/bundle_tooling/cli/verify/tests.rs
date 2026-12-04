@@ -91,7 +91,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
             "{error}"
         );
         let (catalog, files) =
-            crate::bundle_tooling::package_closure_with_prepared(&invalid).unwrap();
+            hya_bundle::prepare::package_closure_with_prepared(&invalid).unwrap();
         let mut metadata = artifact.clone();
         use sha2::{Digest as _, Sha256};
         metadata.library_sha256 = hex::encode(Sha256::digest(

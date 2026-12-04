@@ -30,7 +30,8 @@ use super::stream_governor::StreamGovernor;
 use super::tool_completion::ToolHookContext;
 use super::tool_reservation::{Footprint, Reservation, ToolReservation, WORKSPACE};
 use super::turn::tool_gate::{call_effects, execute_body};
-use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
+use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call};
+use crate::core::kernel::file_snapshot;
 use crate::engine::TurnBinding;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, TurnHookGrants};
@@ -77,10 +78,10 @@ impl TurnNestedTools {
     }
 }
 
-fn core_error(error: crate::engine::error::CoreError) -> ToolError {
+fn core_error(error: crate::core::error::CoreError) -> ToolError {
     match error {
-        crate::engine::CoreError::Cancelled => ToolError::Cancelled,
-        crate::engine::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
+        crate::core::CoreError::Cancelled => ToolError::Cancelled,
+        crate::core::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
             ToolError::Overloaded(error.to_string())
         }
         other => ToolError::Other(other.to_string()),
@@ -600,7 +601,7 @@ impl NestedTools for TurnNestedTools {
             });
         }
         if let Err(error) = turn_result {
-            if matches!(&error, crate::engine::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
+            if matches!(&error, crate::core::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
             {
                 self.overloaded.store(true, Ordering::Relaxed);
                 return Err(core_error(error));

@@ -305,7 +305,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
 
     // A valid official proof copied alongside a different prepared payload
     // cannot grant that payload the full plane.
-    let other = crate::bundle_tooling::prepare_package(other_source).unwrap();
+    let other = hya_bundle::prepare::prepare_package(other_source).unwrap();
     sqlx::query("UPDATE installed_bundle SET prepared_digest = ?, prepared_bytes = ?")
         .bind(other.digest())
         .bind(other.bytes())

@@ -307,7 +307,7 @@ mod tests {
         let store = SessionStore::connect_memory().await?;
         let mut signals = StopSignals::install()?;
 
-        let bundle = crate::bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+        let bundle = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
             "stop-signals-fixture",
             vec![
                 hya_bundle::SourceFile::new(

@@ -859,7 +859,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         Ok(outcome) => outcome,
         // HT-3.2 enforces `read_timeout` on healthy reads so slow queries
         // cannot pin WAL read marks. Verify clean timeout + healthy retry.
-        Err(hya_backend::engine::RevertError::Core(hya_backend::engine::CoreError::Store(
+        Err(hya_backend::engine::RevertError::Core(hya_backend::core::CoreError::Store(
             hya_store::StoreError::StorageTimeout { timeout, .. },
         ))) if timeout == read_timeout => {
             let normal_store = SessionStore::connect_with_timeouts(

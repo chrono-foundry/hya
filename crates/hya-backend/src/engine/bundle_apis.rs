@@ -26,7 +26,7 @@ use serde_json::Value;
 
 pub use hya_bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 /// Upper bound on sessions folded into one usage report (cycle/runaway guard).
 pub const MAX_USAGE_REPORT_SESSIONS: usize = 512;

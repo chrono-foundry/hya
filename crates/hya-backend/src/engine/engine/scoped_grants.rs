@@ -165,7 +165,7 @@ impl ScopedGrants {
         &self,
         session: SessionId,
         records: impl IntoIterator<Item = PermissionGrant>,
-    ) -> Result<(), crate::engine::CoreError> {
+    ) -> Result<(), crate::core::CoreError> {
         let mut entries = Vec::new();
         for record in records {
             if record.scope != PermissionGrantScope::Session || record.budget == Some(0) {
@@ -175,13 +175,13 @@ impl ScopedGrants {
                 continue;
             };
             let selector = serde_json::from_value(binding.selector.clone()).map_err(|error| {
-                crate::engine::CoreError::Invalid(format!(
+                crate::core::CoreError::Invalid(format!(
                     "grant {} has an invalid selector: {error}",
                     record.id
                 ))
             })?;
             let uuid = record.id.parse::<PermissionRequestId>().map_err(|error| {
-                crate::engine::CoreError::Invalid(format!(
+                crate::core::CoreError::Invalid(format!(
                     "grant {} has an invalid ID: {error}",
                     record.id
                 ))
@@ -194,7 +194,7 @@ impl ScopedGrants {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| {
-                    crate::engine::CoreError::Invalid(format!(
+                    crate::core::CoreError::Invalid(format!(
                         "grant {} has an invalid root: {error}",
                         record.id
                     ))

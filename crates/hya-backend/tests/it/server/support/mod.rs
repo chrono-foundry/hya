@@ -337,7 +337,7 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 
 /// Standard file tools for fixtures whose scripted turns exercise file access.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
-    Arc::new(hya_backend::engine::kernel::tools::standard_registry())
+    Arc::new(hya_backend::core::kernel::tools::standard_registry())
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

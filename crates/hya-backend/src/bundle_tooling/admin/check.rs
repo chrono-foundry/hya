@@ -76,7 +76,7 @@ pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, Bundle
 /// # Errors
 /// Any of those checks fails.
 pub fn inspect_installable(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
-    crate::bundle_tooling::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     validate_package_path(package)?;
     inspect_package(package)
 }

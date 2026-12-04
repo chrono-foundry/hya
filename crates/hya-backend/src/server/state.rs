@@ -96,7 +96,7 @@ impl AppState {
     pub async fn stop_for_restart(
         &self,
         deadline: std::time::Duration,
-    ) -> Result<crate::engine::TurnDrainReport, crate::engine::CoreError> {
+    ) -> Result<crate::engine::TurnDrainReport, crate::core::CoreError> {
         self.streams.close(crate::server::ShutdownReason::Restart);
         Ok(self.drain_server(deadline).await)
     }

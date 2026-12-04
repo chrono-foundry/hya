@@ -3,7 +3,9 @@
 
 use serde::Serialize;
 
-use crate::{auth, config, daemon, frontend};
+use crate::app::auth;
+use crate::app::config;
+use crate::{daemon, frontend};
 
 #[derive(Debug, Serialize)]
 struct DoctorCheck {

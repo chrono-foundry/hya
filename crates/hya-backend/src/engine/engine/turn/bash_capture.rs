@@ -3,18 +3,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::core::kernel::file_snapshot::CapturedFiles;
+use crate::core::kernel::file_snapshot::{
+    BatchBlobBudget, CapturedFiles, FileCapture, observation,
+};
 use hya_native_v3_wire::domain::{ActorClaim, MessageId, SessionId, ToolCallId};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::super::{
-    SessionEngine,
-    file_snapshot::{BatchBlobBudget, FileCapture, observation},
-    tool_reservation::ToolReservation,
-    turn_gate::TurnHold,
-};
+use super::super::{SessionEngine, tool_reservation::ToolReservation, turn_gate::TurnHold};
+use crate::core::CoreError;
 use crate::engine::{
-    CoreError,
     hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks},
     store_bridge::ToolResultBatch,
 };

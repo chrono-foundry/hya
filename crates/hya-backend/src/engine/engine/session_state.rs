@@ -5,7 +5,7 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::{AgentSpec, SessionEngine};
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 impl SessionEngine {
     /// Record an agent switch event for the session.

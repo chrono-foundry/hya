@@ -1,7 +1,7 @@
 //! Writing public `.hyabundle` packages and staging untrusted ones for
 //! inspection. Reading a package is runtime code in `hya-bundle`
 //! ([`hya_bundle::read_public_package`]); this writer encodes exactly the
-//! closure that reader accepts ([`crate::bundle_tooling::package_closure`]).
+//! closure that reader accepts ([`hya_bundle::prepare::package_closure`]).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -284,7 +284,7 @@ impl Drop for StagedPackage {
 
 /// Write a validated source tree as a deterministic public `.hyabundle` archive.
 ///
-/// Emits [`PREPARED_ARCHIVE_ENTRY`] alongside [`crate::bundle_tooling::package_closure`], sorted
+/// Emits [`PREPARED_ARCHIVE_ENTRY`] alongside [`hya_bundle::prepare::package_closure`], sorted
 /// by normalized path, using the fixed COPY codec with no archive metadata so
 /// repeated writes of identical source bytes are equal and runtime loading
 /// decodes the pre-prepared catalog directly without source parsing.

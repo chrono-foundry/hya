@@ -14,8 +14,8 @@ use hya_tool::{PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;
 
 use super::{DrivenTurn, DrivenTurnEnd, FencedSidecars};
+use crate::core::error::CoreError;
 use crate::engine::engine::{AgentSpec, SessionEngine};
-use crate::engine::error::CoreError;
 use crate::engine::sidecar::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarStart,
 };

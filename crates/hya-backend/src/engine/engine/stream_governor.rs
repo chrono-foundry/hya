@@ -67,7 +67,7 @@ impl Default for StreamGovernorPolicy {
 
 impl StreamGovernorPolicy {
     /// Validate policy supplied through startup configuration or the host control plane.
-    pub fn validate(&self) -> Result<(), crate::engine::CoreError> {
+    pub fn validate(&self) -> Result<(), crate::core::CoreError> {
         if self
             .depths
             .iter()
@@ -75,7 +75,7 @@ impl StreamGovernorPolicy {
             || self.session_tools == 0
             || self.wait_timeout.is_zero()
         {
-            return Err(crate::engine::CoreError::Invalid(
+            return Err(crate::core::CoreError::Invalid(
                 "stream, step, tool, per-session tool, and wait timeout limits must be positive"
                     .into(),
             ));
@@ -201,11 +201,11 @@ impl StreamGovernor {
         resource: Resource,
         depth: u32,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::engine::CoreError> {
+    ) -> Result<Permit, crate::core::CoreError> {
         self.acquire(resource, depth, cancel)
             .await
             .map_err(|error| match error {
-                ToolError::Cancelled => crate::engine::CoreError::Cancelled,
+                ToolError::Cancelled => crate::core::CoreError::Cancelled,
                 other => other.into(),
             })
     }
@@ -231,7 +231,7 @@ impl StreamGovernor {
         self: &Arc<Self>,
         reservation: StepReservation,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::engine::CoreError> {
+    ) -> Result<Permit, crate::core::CoreError> {
         let StepReservation { entry, deadline } = reservation;
         match entry {
             Entry::Granted(permit) => Ok(permit),
@@ -239,7 +239,7 @@ impl StreamGovernor {
                 self.wait(waiter, cancel, deadline, false)
                     .await
                     .map_err(|error| match error {
-                        ToolError::Cancelled => crate::engine::CoreError::Cancelled,
+                        ToolError::Cancelled => crate::core::CoreError::Cancelled,
                         other => other.into(),
                     })
             }
@@ -254,20 +254,20 @@ impl StreamGovernor {
         self: &Arc<Self>,
         depth: u32,
         cancel: &CancellationToken,
-        legacy: impl Future<Output = Result<T, crate::engine::CoreError>>,
-    ) -> Result<(Permit, T), crate::engine::CoreError> {
+        legacy: impl Future<Output = Result<T, crate::core::CoreError>>,
+    ) -> Result<(Permit, T), crate::core::CoreError> {
         let deadline = self.deadline();
         let mut permit = self
             .acquire_until(Resource::Stream, depth, cancel, deadline, true)
             .await
             .map_err(|error| match error {
-                ToolError::Cancelled => crate::engine::CoreError::Cancelled,
+                ToolError::Cancelled => crate::core::CoreError::Cancelled,
                 other => other.into(),
             })?;
         let started = Instant::now();
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(crate::engine::CoreError::Cancelled),
+            () = cancel.cancelled() => Err(crate::core::CoreError::Cancelled),
             result = tokio::time::timeout_at(deadline, legacy) => match result {
                 Ok(result) => result,
                 Err(_) => {
@@ -638,7 +638,7 @@ impl SessionEngine {
     pub async fn reserve_turn_step(
         &self,
         session: SessionId,
-    ) -> Result<StepReservation, crate::engine::CoreError> {
+    ) -> Result<StepReservation, crate::core::CoreError> {
         let depth = self.session_lineage(session).await?.1;
         Ok(self.stream_governor.reserve_step(depth)?)
     }
@@ -647,7 +647,7 @@ impl SessionEngine {
     pub fn configure_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::engine::CoreError> {
+    ) -> Result<(), crate::core::CoreError> {
         policy.validate()?;
         let mut state = self.stream_governor.state();
         state.policy = policy;
@@ -661,7 +661,7 @@ impl SessionEngine {
     pub fn configure_host_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::engine::CoreError> {
+    ) -> Result<(), crate::core::CoreError> {
         self.configure_stream_governor(policy)?;
         self.stream_governor
             .host_owned
@@ -1066,7 +1066,7 @@ mod tests {
             .run_turn(session, &agent, CancellationToken::new())
             .await;
         assert!(
-            matches!(result, Err(crate::engine::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
+            matches!(result, Err(crate::core::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
         );
         assert_eq!(provider.requests().len(), 2);
         let metrics = engine.stream_governor_metrics();
@@ -1196,7 +1196,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(result, Err(crate::engine::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(reason) if reason.contains("stream hook")))
+            matches!(result, Err(crate::core::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(reason) if reason.contains("stream hook")))
         );
         let streams = engine.stream_governor_metrics()[0].streams;
         assert_eq!(

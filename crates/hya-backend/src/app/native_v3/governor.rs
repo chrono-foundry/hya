@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(test)]
 use super::AppHostRuntime;
-use crate::engine::{CoreError, SessionEngine, StreamGovernorPolicy};
+use crate::core::CoreError;
+use crate::engine::{SessionEngine, StreamGovernorPolicy};
 use crate::tool_loader::Attachment;
 #[cfg(test)]
 use crate::tool_loader::{CallOptions, LoadedV3, V3LoadError};

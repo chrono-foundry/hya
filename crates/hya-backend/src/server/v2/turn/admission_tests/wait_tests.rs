@@ -128,7 +128,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
     let run = st.start_run(session).unwrap();
     let claimed = st
         .engine
-        .admit_turn::<crate::engine::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
+        .admit_turn::<crate::core::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
             Ok(Some(prompt))
         })
         .await
@@ -730,7 +730,7 @@ async fn live_timeout_and_cancel_count_reads_across_completion_and_waiters() {
                 run,
                 completion,
                 outcomes,
-                Err(crate::engine::CoreError::Cancelled),
+                Err(crate::core::CoreError::Cancelled),
             )
             .await;
         };

@@ -164,7 +164,7 @@ impl BusyIndex {
     }
 }
 
-type IdleResult = Result<(), crate::engine::CoreError>;
+type IdleResult = Result<(), crate::core::CoreError>;
 type IdleWait<'a> = Abortable<BoxFuture<'a, (SessionId, IdleResult)>>;
 
 #[derive(Default)]

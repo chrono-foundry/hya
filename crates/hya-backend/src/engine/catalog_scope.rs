@@ -114,9 +114,9 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
 pub async fn resolve_project(
     store: &hya_store::SessionStore,
     workdir: &Path,
-) -> Result<Option<hya_store::Project>, crate::engine::CoreError> {
+) -> Result<Option<hya_store::Project>, crate::core::CoreError> {
     let workdir = canonical_project_path(workdir).map_err(|error| {
-        crate::engine::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
+        crate::core::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
     })?;
     let mut best = None;
     let mut depth = 0;

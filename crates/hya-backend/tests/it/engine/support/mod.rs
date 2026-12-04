@@ -32,7 +32,7 @@ pub use stand_ins::stand_in_registry;
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-/// Zero-delay retry schedule matching [`hya_backend::engine::kernel::ROUND_RETRY_WAITS`] length
+/// Zero-delay retry schedule matching [`hya_backend::core::kernel::ROUND_RETRY_WAITS`] length
 /// so retry/fallback integration tests run without wall-clock sleeps.
 pub const ZERO_RETRY_WAITS: [Duration; 8] = [Duration::ZERO; 8];
 
@@ -306,7 +306,7 @@ pub async fn user_bash(
         hya_native_v3_wire::domain::MessageId,
         hya_native_v3_wire::domain::FinishReason,
     ),
-    hya_backend::engine::CoreError,
+    hya_backend::core::CoreError,
 > {
     engine
         .run_claimed_shell(

@@ -12,7 +12,7 @@ use hya_store::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {

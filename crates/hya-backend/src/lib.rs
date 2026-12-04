@@ -49,11 +49,9 @@ mod stop_signals;
 mod test_alloc;
 mod update_cmd;
 
-pub use crate::app::{auth, config, permission, plugins};
-
 use std::io::{Read as _, Write as _};
 
-use crate::app::{prepare_driver, run_headless_lead};
+use crate::app::{config, open_store, prepare_driver, resolve_runtime, run_headless_lead};
 use crate::engine::render_transcript;
 use anyhow::Context as _;
 use hya_native_v3_wire::domain::SessionId;
@@ -65,12 +63,6 @@ use cli_args::{
     validate_flag_caps,
 };
 use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
-
-pub use crate::app::{
-    InvocationPolicy, RuntimeConfig, agent_base_with_model, agent_with_model,
-    agent_with_model_pure, discover_context_files, host_info, offline_router, open_store,
-    resolve_headless_agent_name, resolve_runtime, today,
-};
 
 pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     config::first_run_config_bootstrap(interactive)
@@ -760,7 +752,7 @@ pub fn cli_main() -> anyhow::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
     }
-    crate::bundle_tooling::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
@@ -1368,6 +1360,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{InvocationPolicy, agent_with_model_pure};
     use crate::stop_signals::StopSignal;
     use hya_native_v3_wire::domain::{FinishCause, ModelRef};
     use std::sync::Arc;
@@ -1396,7 +1389,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
-        crate::bundle_tooling::install_source_preparer();
+        hya_bundle::prepare::install_source_preparer();
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);

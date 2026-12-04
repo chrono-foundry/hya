@@ -28,7 +28,6 @@ use hya_tool::{
 };
 use tokio::sync::Mutex;
 
-use super::super::file_snapshot::{BatchBlobBudget, FileCapture, observation};
 use super::super::host_runtime::StagedEvent;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
@@ -40,10 +39,11 @@ use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::bash_artifact::BashArtifactGuard;
 use super::bash_capture::BashCapture;
 use super::messages::hidden_behind;
+use crate::core::error::CoreError;
+use crate::core::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
+use crate::core::kernel::{ToolCall, WorkspaceWatches};
 use crate::engine::TurnBinding;
-use crate::engine::error::CoreError;
 use crate::engine::hooks::{HookChain, HookPoint, TurnHookGrants, activation_hook_for};
-use crate::engine::kernel::{ToolCall, WorkspaceWatches};
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use tokio_util::sync::CancellationToken;

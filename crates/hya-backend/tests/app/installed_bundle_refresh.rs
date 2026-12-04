@@ -372,7 +372,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     let error = refresh.refresh_if_changed(&runtime).await.unwrap_err();
     assert!(matches!(
         error,
-        hya_backend::engine::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
+        hya_backend::core::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
     ));
     assert!(!refresh.refresh_if_changed(&runtime).await.unwrap());
     assert!(refresh.refresh_explicit(&runtime).await.is_err());

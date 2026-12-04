@@ -15,8 +15,8 @@ use hya_tool::host_runtime::NativeService;
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
 use super::tool_reservation::ToolReservation;
+use crate::core::error::CoreError;
 use crate::engine::catalog_scope::ScopePin;
-use crate::engine::error::CoreError;
 use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
 use crate::engine::store_bridge::{
     SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,

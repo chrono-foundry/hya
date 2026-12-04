@@ -6,7 +6,7 @@ use hya_native_v3_wire::domain::ModelRef;
 use hya_provider::{ProviderError, ReasoningEffort};
 use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 /// One runtime-resolved candidate in an explicit turn model route.
 #[derive(Clone, Debug, Eq, PartialEq)]

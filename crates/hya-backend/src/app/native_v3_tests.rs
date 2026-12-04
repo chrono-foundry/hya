@@ -3195,7 +3195,7 @@ async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
     assert!(matches!(
         result,
         Ok(hya_native_v3_wire::domain::FinishReason::Cancelled)
-            | Err(crate::engine::CoreError::Cancelled)
+            | Err(crate::core::CoreError::Cancelled)
     ));
     let metrics = client.tool_batch_metrics();
     assert!(metrics.submits > 0, "no batches submitted");

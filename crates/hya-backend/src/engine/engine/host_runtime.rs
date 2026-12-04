@@ -1133,11 +1133,11 @@ fn map_store_err(error: StoreError) -> HostError {
     }
 }
 
-fn map_core_err(error: crate::engine::CoreError) -> HostError {
+fn map_core_err(error: crate::core::CoreError) -> HostError {
     match error {
-        crate::engine::CoreError::Store(store) => map_store_err(store),
-        crate::engine::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
-        crate::engine::CoreError::Tool(error)
+        crate::core::CoreError::Store(store) => map_store_err(store),
+        crate::core::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
+        crate::core::CoreError::Tool(error)
             if matches!(&*error, hya_tool::ToolError::Overloaded(_)) =>
         {
             HostError::Unavailable(error.to_string())

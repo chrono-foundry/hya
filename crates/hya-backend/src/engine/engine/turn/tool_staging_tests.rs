@@ -25,8 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::tests::{StagingHook, engine, root_session};
 use super::{ToolCall, ToolState, TurnToolGate};
+use crate::core::CoreError;
+use crate::engine::EventBus;
 use crate::engine::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
-use crate::engine::{CoreError, EventBus};
 
 const BUNDLE: &str = "test/per-call";
 

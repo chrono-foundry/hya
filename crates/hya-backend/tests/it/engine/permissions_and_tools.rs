@@ -227,7 +227,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     for bad in ["", "danger", "acme/approver/careful", "careful"] {
         assert!(matches!(
             engine.set_permission_mode(session, bad).await,
-            Err(hya_backend::engine::CoreError::Invalid(_))
+            Err(hya_backend::core::CoreError::Invalid(_))
         ));
     }
     assert!(
@@ -466,7 +466,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         engine
             .set_permission_mode(root, "acme/approver/missing")
             .await,
-        Err(hya_backend::engine::CoreError::Invalid(_))
+        Err(hya_backend::core::CoreError::Invalid(_))
     ));
 
     // Approver allows `printf ok` on child without asking; defers `printf other` to user.
@@ -626,12 +626,12 @@ async fn capture_request(
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_backend::engine::kernel::tools::standard_registry();
-    for tool in hya_backend::engine::kernel::tools::builtin() {
+    let registry = hya_backend::core::kernel::tools::standard_registry();
+    for tool in hya_backend::core::kernel::tools::builtin() {
         let name = tool.name();
         if [
-            hya_backend::engine::kernel::tools::REWRITE,
-            hya_backend::engine::kernel::tools::TODO,
+            hya_backend::core::kernel::tools::REWRITE,
+            hya_backend::core::kernel::tools::TODO,
         ]
         .contains(&name)
         {

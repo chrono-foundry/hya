@@ -128,8 +128,7 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
             SourceFile::new("libfixture.so", library_fixture()),
         ],
     );
-    let (catalog, files) =
-        hya_backend::bundle_tooling::package_closure_with_prepared(&source).unwrap();
+    let (catalog, files) = hya_bundle::prepare::package_closure_with_prepared(&source).unwrap();
     let catalog = catalog
         .with_native_artifact(hya_native_v3_wire::domain::bundle::PreparedNativeArtifact {
             target: hya_version::TARGET.into(),

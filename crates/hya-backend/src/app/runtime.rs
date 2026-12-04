@@ -10,16 +10,16 @@ use crate::app::provider_kinds::ProviderKinds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::core::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::{
-    AgentSpec, CategoryRegistry, CoreError, DRAIN_DEADLINE, EventBus, RuntimeRegistry,
-    SessionEngine, TokenAccounting, TurnDrainReport,
+    AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
+    TokenAccounting, TurnDrainReport,
 };
 use anyhow::Context as _;
 use hya_bundle::BundleCatalog;
 
 // Single discovery/date implementation lives in crate::engine; re-export for callers.
-pub use crate::engine::{discover_context_files, today};
 use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 use hya_plugin::HostInfo;
 use hya_plugin::config::PluginSpec;
@@ -633,7 +633,7 @@ pub async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
         .map_err(RuntimeStoreOpenError::into_anyhow)
 }
 
-pub use crate::server::RuntimeTaskOwner;
+use crate::server::RuntimeTaskOwner;
 
 /// Public aggregate returned by [`build_session_engine`].
 ///

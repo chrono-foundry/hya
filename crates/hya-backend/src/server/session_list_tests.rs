@@ -365,7 +365,8 @@ async fn busy_tracker_seeds_archive_state_and_ignores_older_publication() {
 
 #[tokio::test]
 async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start() {
-    use crate::engine::{BoundSidecarFactory, CoreError, SidecarEnvironment, TurnBinding};
+    use crate::core::CoreError;
+    use crate::engine::{BoundSidecarFactory, SidecarEnvironment, TurnBinding};
 
     struct FailingSidecar;
 

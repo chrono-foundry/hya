@@ -31,9 +31,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
+use crate::core::error::CoreError;
 pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
 use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
-use crate::engine::error::CoreError;
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
 

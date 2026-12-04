@@ -8,9 +8,10 @@ use hya_tool::{AgentDef, ResolvedTool};
 use super::{
     SessionEngine, SideCallOptions, projection_workdir, side_call_options_from_definition,
 };
+use crate::core::CoreError;
 use crate::engine::agent_catalog::AgentDefinition;
 use crate::engine::runtime_registry::CompiledResourceView;
-use crate::engine::{AgentResourcePolicy, CoreError, TurnBinding};
+use crate::engine::{AgentResourcePolicy, TurnBinding};
 
 /// Turn-time agent identity: name, model, prompt, workdir, and reasoning effort.
 #[derive(Clone)]

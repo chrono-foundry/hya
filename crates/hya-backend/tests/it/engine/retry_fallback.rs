@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::stream;
+use hya_backend::core::CoreError;
+use hya_backend::core::kernel::{self, View, request::AttachmentData};
 use hya_backend::engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
-use hya_backend::engine::kernel::{self, View, request::AttachmentData};
-use hya_backend::engine::{
-    AgentSpec, CoreError, EventBus, ModelFailureClass, NativeHook, SessionEngine,
-};
+use hya_backend::engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
     Projection, Role, SessionId, ToolCallId, ToolName,

@@ -535,7 +535,7 @@ impl crate::engine::RuntimeCatalogRefresh for RefreshProbe {
     async fn refresh_if_changed(
         &self,
         _: &crate::engine::RuntimeRegistry,
-    ) -> Result<bool, crate::engine::CoreError> {
+    ) -> Result<bool, crate::core::CoreError> {
         Ok(false)
     }
 }
@@ -2168,7 +2168,7 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
 async fn parallel_step_2560_noop_latency_and_commits() {
     use super::super::super::roots::SessionWorkspace;
     use super::{ToolState, TurnToolGate};
-    use crate::engine::kernel::ToolCall;
+    use crate::core::kernel::ToolCall;
     use hya_native_v3_wire::domain::{MessageId, PartId, ToolCallId};
 
     use hya_native_v3_wire::domain::bench::phase;

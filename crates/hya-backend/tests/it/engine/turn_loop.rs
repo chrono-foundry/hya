@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_backend::engine::{AgentSpec, CoreError, CreateSession, EventBus, SessionEngine};
+use hya_backend::core::CoreError;
+use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
     Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,

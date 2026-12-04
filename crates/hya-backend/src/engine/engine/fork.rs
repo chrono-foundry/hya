@@ -4,7 +4,7 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::SessionEngine;
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 
 /// Where a fork cuts the source transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

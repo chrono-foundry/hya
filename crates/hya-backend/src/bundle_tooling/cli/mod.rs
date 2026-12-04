@@ -363,7 +363,7 @@ async fn run_inner(
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<()> {
-    crate::bundle_tooling::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     match command {
         BundleCommand::Install {
             package,

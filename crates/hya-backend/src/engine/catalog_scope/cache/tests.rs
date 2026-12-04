@@ -277,8 +277,9 @@ async fn silent_service_protects_idle_scope_before_watcher_discovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work() {
+    use crate::core::CoreError;
+    use crate::engine::RuntimeRegistry;
     use crate::engine::engine::{CreateSession, RuntimeCatalogRefresh};
-    use crate::engine::{CoreError, RuntimeRegistry};
     use hya_native_v3_wire::domain::{SessionId, SessionKind};
     use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};

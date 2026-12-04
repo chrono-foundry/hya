@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::core::CoreError;
 use crate::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
-    CoreError, SourceApi,
+    SourceApi,
 };
 use crate::tool_loader::{Attachment, CallOptions, LoadedV3, Slab, V3Client, V3LoadError};
 use hya_bundle::Bundle;

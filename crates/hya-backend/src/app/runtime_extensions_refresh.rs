@@ -19,7 +19,7 @@ impl RuntimeExtensionsRefresh {
         catalogs: crate::app::ProjectScopeRefresh,
         reconciler: Arc<RuntimeReconciler>,
         pure: bool,
-    ) -> Result<Self, crate::engine::CoreError> {
+    ) -> Result<Self, crate::core::CoreError> {
         let config_file = catalogs.installed().config_file().to_path_buf();
         let applied = read_plugin_config(&config_file)?;
         Ok(Self {
@@ -32,17 +32,17 @@ impl RuntimeExtensionsRefresh {
     }
 }
 
-fn read_plugin_config(path: &Path) -> Result<Option<String>, crate::engine::CoreError> {
+fn read_plugin_config(path: &Path) -> Result<Option<String>, crate::core::CoreError> {
     let report = crate::app::config::load_existing_layers(path, &[]).map_err(|error| {
-        crate::engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+        crate::core::CoreError::Invalid(format!("load plugin config: {error:#}"))
     })?;
     toml::to_string(&report.table).map(Some).map_err(|error| {
-        crate::engine::CoreError::Invalid(format!("serialize plugin config: {error}"))
+        crate::core::CoreError::Invalid(format!("serialize plugin config: {error}"))
     })
 }
 
 impl RuntimeExtensionsRefresh {
-    async fn refresh_plugins(&self, explicit: bool) -> Result<(), crate::engine::CoreError> {
+    async fn refresh_plugins(&self, explicit: bool) -> Result<(), crate::core::CoreError> {
         if self.pure {
             return Ok(());
         }
@@ -57,7 +57,7 @@ impl RuntimeExtensionsRefresh {
                 next.as_deref()
                     .map_or_else(|| Ok(Vec::new()), crate::app::config::parse_plugin_config)
                     .map_err(|error| {
-                        crate::engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+                        crate::core::CoreError::Invalid(format!("load plugin config: {error:#}"))
                     })
             }
             Err(error) => Err(error),
@@ -70,13 +70,13 @@ impl RuntimeExtensionsRefresh {
         let plan = self
             .reconciler
             .replace_plugins(specs, explicit)
-            .map_err(|error| crate::engine::CoreError::Invalid(error.to_string()))?;
+            .map_err(|error| crate::core::CoreError::Invalid(error.to_string()))?;
         let result = self
             .reconciler
             .reconcile_plan(plan, tokio_util::sync::CancellationToken::new())
             .await
             .map(|_| ())
-            .map_err(|error| crate::engine::CoreError::Invalid(error.to_string()));
+            .map_err(|error| crate::core::CoreError::Invalid(error.to_string()));
         if let Some(error) = config_error {
             return Err(error);
         }
@@ -115,14 +115,14 @@ impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         workdir: &Path,
         roots: &[PathBuf],
-    ) -> Result<(), crate::engine::CoreError> {
+    ) -> Result<(), crate::core::CoreError> {
         self.catalogs.validate_scope_trust(workdir, roots)
     }
 
     async fn refresh_if_changed(
         &self,
         runtime: &RuntimeRegistry,
-    ) -> Result<bool, crate::engine::CoreError> {
+    ) -> Result<bool, crate::core::CoreError> {
         if self.pure {
             return Ok(false);
         }
@@ -137,7 +137,7 @@ impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     async fn refresh_explicit(
         &self,
         runtime: &RuntimeRegistry,
-    ) -> Result<bool, crate::engine::CoreError> {
+    ) -> Result<bool, crate::core::CoreError> {
         if self.pure {
             return Ok(false);
         }
@@ -153,7 +153,7 @@ impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         runtime: &RuntimeRegistry,
         scope: &crate::engine::CatalogScope,
-    ) -> Result<bool, crate::engine::CoreError> {
+    ) -> Result<bool, crate::core::CoreError> {
         self.catalogs.refresh_scope(runtime, scope).await
     }
 
@@ -161,7 +161,7 @@ impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         runtime: &RuntimeRegistry,
         scope: &crate::engine::CatalogScope,
-    ) -> Result<bool, crate::engine::CoreError> {
+    ) -> Result<bool, crate::core::CoreError> {
         self.catalogs.refresh_scope_explicit(runtime, scope).await
     }
 

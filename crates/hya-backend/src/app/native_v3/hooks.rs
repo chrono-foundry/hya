@@ -34,11 +34,11 @@ pub(crate) fn entries(
     loaded: &LoadedV3,
     host: &Arc<AppHostRuntime>,
     requires_approver: bool,
-) -> std::result::Result<Vec<HookEntry>, crate::engine::CoreError> {
+) -> std::result::Result<Vec<HookEntry>, crate::core::CoreError> {
     use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
     let invalid = |error: HostError| {
-        crate::engine::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
+        crate::core::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
     };
     let mut entries = Vec::new();
     let mut has_approver = false;

@@ -97,7 +97,7 @@ pub(super) async fn verify(
     protocol_smoke: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    crate::bundle_tooling::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     if package.is_dir() {
         return verify_directory(package, policy, scope, strict, protocol_smoke, json).await;
     }

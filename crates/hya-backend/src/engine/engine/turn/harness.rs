@@ -27,15 +27,15 @@ use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
 use super::tool_gate::{ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
+use crate::core::error::CoreError;
+use crate::core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
+use crate::core::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::TurnBinding;
-use crate::engine::error::CoreError;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
     ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
     activation_hook_for, replace_activation_hooks,
 };
-use crate::engine::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
-use crate::engine::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::prompt::{
     PromptEnv, discover_context_files, render_environment_and_context, today,
 };

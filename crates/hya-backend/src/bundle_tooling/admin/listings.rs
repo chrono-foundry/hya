@@ -97,7 +97,7 @@ pub async fn listings_for(
     project_dir: Option<&Path>,
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
-    crate::bundle_tooling::install_source_preparer();
+    hya_bundle::prepare::install_source_preparer();
     let registry = existing_registry().await?;
     let (disabled, installed, unreadable) = match &registry {
         Some(registry) => {

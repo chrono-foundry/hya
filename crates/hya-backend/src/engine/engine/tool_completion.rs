@@ -44,7 +44,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
         cancel: &CancellationToken,
-    ) -> Result<OwnedMutexGuard<()>, crate::engine::CoreError> {
+    ) -> Result<OwnedMutexGuard<()>, crate::core::CoreError> {
         let lock = Arc::clone(
             self.tool_completion
                 .lock()
@@ -58,7 +58,7 @@ impl SessionEngine {
             Err(_) => {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(crate::engine::CoreError::Cancelled),
+                    () = cancel.cancelled() => Err(crate::core::CoreError::Cancelled),
                     guard = lock.lock_owned() => Ok(guard),
                 }
             }

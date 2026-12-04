@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use clap::Subcommand;
 use hya_provider::{ProviderCatalogSnapshot, ProviderModel};
 
-use crate::config;
+use crate::app::config;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModelCommand {

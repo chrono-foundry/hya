@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
+use hya_backend::core::CoreError;
 use hya_backend::engine::{
-    AgentSpec, BoundSidecarFactory, CoreError, CreateSession, DrivenTurn, EventBus, FencedSidecars,
+    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };

@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
 
 tokio::task_local! {

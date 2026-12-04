@@ -498,7 +498,7 @@ async fn apply_session_update(
             .set_permission_mode(session, &mode)
             .await
             .map_err(|error| match error {
-                crate::engine::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+                crate::core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
                 other => V2Error::from(other),
             })?;
         st.permission_requests
@@ -523,9 +523,9 @@ async fn apply_session_update(
     Ok(Json(projection_info(st, session).await?))
 }
 
-fn archive_error(error: crate::engine::CoreError) -> V2Error {
+fn archive_error(error: crate::core::CoreError) -> V2Error {
     match error {
-        crate::engine::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+        crate::core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
         other => V2Error::from(other),
     }
 }
@@ -697,7 +697,7 @@ async fn compact_session(
                     _ => None,
                 })
                 .ok_or_else(|| {
-                    V2Error::from(crate::engine::CoreError::Invalid(
+                    V2Error::from(crate::core::CoreError::Invalid(
                         "compaction record missing".to_string(),
                     ))
                 })?;
@@ -707,7 +707,7 @@ async fn compact_session(
                 strategy: strategy.as_str().to_owned(),
             }))
         }
-        Err(crate::engine::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -723,7 +723,7 @@ async fn summarize_session(
         Ok(summary) => Ok(Json(pb::SummarizeSessionResponse {
             summary_message: summary.to_string(),
         })),
-        Err(crate::engine::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -748,10 +748,10 @@ async fn refresh_session_context(
     let _run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
     match st.engine.refresh_initial_context(session).await {
         Ok(pending) => Ok(Json(pb::RefreshSessionContextResponse { pending })),
-        Err(crate::engine::CoreError::Invalid(message)) if message == "session busy" => {
+        Err(crate::core::CoreError::Invalid(message)) if message == "session busy" => {
             Err(V2Error::session_busy())
         }
-        Err(crate::engine::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),

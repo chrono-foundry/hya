@@ -8,7 +8,8 @@ use hya_provider::{ProviderCatalogSnapshot, ProviderModel, ProviderRouter, Reaso
 use hya_tool::AgentDef;
 
 use super::SessionEngine;
-use crate::engine::{CoreError, TurnBinding};
+use crate::core::CoreError;
+use crate::engine::TurnBinding;
 
 /// The router and display catalog from one provider publication.
 pub struct ProviderSnapshot {

@@ -18,7 +18,7 @@ use super::{
     ExplicitTurnRoute, SessionEngine, TurnActivation, TurnLease, TurnRequestContext,
     scope_activation_hooks,
 };
-use crate::engine::error::CoreError;
+use crate::core::error::CoreError;
 use crate::engine::hooks::HookChain;
 use crate::engine::sidecar::{SidecarHandle, SidecarStart};
 use crate::engine::{AgentResourcePolicy, AgentSpec, TurnBinding};

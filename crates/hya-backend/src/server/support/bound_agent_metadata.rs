@@ -10,7 +10,8 @@
 use std::path::Path;
 const BARE_PROVIDER: &str = "hya";
 
-use crate::engine::{CoreError, TurnBinding};
+use crate::core::CoreError;
+use crate::engine::TurnBinding;
 use hya_api::error::Code;
 use hya_bundle::BundleError;
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
