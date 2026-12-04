@@ -5,12 +5,10 @@
 //! handlers, event projection reducers, custom URI scheme handlers, and
 //! drivers.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{Action, Decision, Resource};
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::bundle::{ApiMethod, ApiScope};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
     SessionId, ToolCallId,
@@ -795,71 +793,6 @@ pub trait NativeHook: Send + Sync {
     async fn runtime_restored(&self) -> Result<(), HostError> {
         Ok(())
     }
-}
-
-// ---------------------------------------------------------------------------
-// NativeBundleApiHandler
-// ---------------------------------------------------------------------------
-
-/// Endpoint metadata declared by a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeApiEndpoint {
-    /// Endpoint identifier matching the bundle manifest `apis:` entry.
-    pub id: String,
-    /// HTTP method.
-    pub method: ApiMethod,
-    /// Mount scope (`session` or `global`).
-    pub scope: ApiScope,
-    /// Path template relative to the bundle mount (e.g. `"/runs/{id}"`).
-    pub path: String,
-    /// Optional human-readable description.
-    pub description: String,
-}
-
-/// Routed bundle API request delivered to a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeBundleApiRequest {
-    /// Matched endpoint id.
-    pub api: String,
-    /// HTTP method.
-    pub method: ApiMethod,
-    /// Mount scope (`session` or `global`).
-    pub scope: ApiScope,
-    /// Concrete request path below the bundle mount.
-    pub path: String,
-    /// Path template parameters extracted from `path`.
-    pub path_params: BTreeMap<String, String>,
-    /// Query string parameters.
-    pub query: BTreeMap<String, String>,
-    /// JSON request body (`Value::Null` when absent).
-    pub body: Value,
-    /// Bound session id for session-scoped endpoints.
-    pub session: Option<SessionId>,
-}
-
-/// Response returned by a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeBundleApiReply {
-    /// HTTP status code (`200..=599`).
-    pub status: u16,
-    /// JSON response body (`Value::Null` for empty responses).
-    pub body: Value,
-}
-
-/// Request handler for native bundle HTTP/gRPC `BundleApi` routes.
-#[async_trait]
-pub trait NativeBundleApiHandler: Send + Sync {
-    /// Handler identifier within the bundle.
-    fn id(&self) -> &str;
-
-    /// Endpoints served by this handler.
-    fn endpoints(&self) -> &[NativeApiEndpoint];
-
-    /// Serve one routed request.
-    async fn handle(
-        &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError>;
 }
 
 // ---------------------------------------------------------------------------

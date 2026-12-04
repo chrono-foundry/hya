@@ -279,21 +279,21 @@ impl PreparedJsRuntimeMode {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreparedNativeCapability {
-    /// Registers native tools via ABI v1 or v2.
+    /// Registers native tools.
     Tools,
-    /// Registers native hooks via ABI v1 or v2.
+    /// Registers native hooks.
     Hooks,
-    /// Registers native context rewriters via ABI v1 or v2.
+    /// Registers native context rewriters.
     Rewriters,
-    /// Registers long-lived native services via ABI v2 (`NativeService`).
+    /// Registers long-lived native services.
     Services,
-    /// Registers headless iteration drivers via ABI v2 (`GoalDriver` or `LoopDriver`).
+    /// Registers headless iteration drivers.
     Drivers,
-    /// Registers custom URI scheme handlers via ABI v2 (`UriSchemaHandler`).
+    /// Registers custom URI scheme handlers.
     Schemas,
-    /// Registers native HTTP/gRPC bundle API endpoints via ABI v2 (`NativeBundleApiHandler`).
+    /// Registers native HTTP/gRPC bundle API endpoints.
     Apis,
-    /// Registers model provider kinds via ABI v2 (`ProviderKindEntry`).
+    /// Registers model provider kinds.
     Providers,
 }
 

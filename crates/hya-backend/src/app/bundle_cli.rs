@@ -14,7 +14,9 @@ use hya_bundle::{
     PreparedRuntimeKind,
 };
 use hya_native_v3_wire::domain::SessionId;
-use hya_tool::host_runtime::{HostError, HostRuntime, NativeBundleApiReply, ScopeCatalogSnapshot};
+use hya_tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
+
+use crate::engine::BundleApiReply;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -111,7 +113,7 @@ pub(crate) async fn invoke_read_only_bundle_api(
     project_roots: Vec<PathBuf>,
     bare: bool,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_read_only_bundle_api_for(
         bundle_id,
         api_id,
@@ -140,7 +142,7 @@ pub(crate) async fn invoke_read_only_bundle_api_for(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_offline_bundle_api(
         bundle_id,
         api_id,
@@ -168,7 +170,7 @@ pub(crate) async fn invoke_stateless_bundle_api_for(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_offline_bundle_api(
         bundle_id,
         api_id,
@@ -194,7 +196,7 @@ async fn invoke_offline_bundle_api(
     bundles: Option<&str>,
     pure: bool,
     read_only: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
     // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
     // errors still surface.
@@ -246,7 +248,7 @@ async fn invoke_v3_global(
     api_id: &str,
     body: Value,
     stateless: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     let bundle_id = &bundle.identity().id;
     let missing = || format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`");
     let (apis, provider) = crate::app::native_v3::apis(bundle, loaded)?.with_context(missing)?;
@@ -272,7 +274,7 @@ async fn invoke_v3_global(
             body,
         })
         .await?;
-    Ok(Some(NativeBundleApiReply {
+    Ok(Some(BundleApiReply {
         status: reply.status,
         body: reply.body,
     }))
