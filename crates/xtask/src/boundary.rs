@@ -1,30 +1,23 @@
 //! Core/bundle boundary guard (ADR-0040), run by `cargo test -p xtask`.
 //!
-//! Fails when a crate under `crates/` depends on a crate from `bundles/`, or
-//! when core source names a bundle domain identifier. Both rules start from
-//! the allowlist in `crates/xtask/boundary.toml`; an allowlist entry that no
-//! longer matches a violation also fails, so the list only shrinks.
+//! Core source must not name a bundle domain word in an identifier (comments
+//! and string literals do not count), and no ring may depend on an outer ring.
+//! Both rules read `crates/xtask/boundary.toml` and allow no exceptions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::Deserialize;
 
-/// The guard configuration file, relative to the workspace root.
-pub const CONFIG: &str = "crates/xtask/boundary.toml";
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+struct Config {
     scan: Scan,
     identifiers: Identifiers,
-    /// The ring map; absent in configs that only check the bundle boundary.
-    rings: Option<crate::rings::Rings>,
-    #[serde(default)]
-    allow: Allow,
+    rings: crate::rings::Rings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,148 +36,12 @@ struct Identifiers {
     exempt: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Allow {
-    #[serde(default)]
-    dependencies: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default)]
-    identifiers: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default)]
-    rings: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// Violations found in a tree, keyed like the allowlist.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Findings {
-    /// Crate directory → bundle crates it depends on.
-    pub dependencies: BTreeMap<String, BTreeSet<String>>,
-    /// Source file → denied words it names.
-    pub identifiers: BTreeMap<String, BTreeSet<String>>,
-    /// Crate directory → workspace crates of an outer ring it depends on.
-    pub rings: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl Config {
-    /// Read the guard configuration from `root`.
-    pub fn load(root: &Path) -> anyhow::Result<Self> {
-        let text =
-            std::fs::read_to_string(root.join(CONFIG)).with_context(|| format!("read {CONFIG}"))?;
-        toml::from_str(&text).with_context(|| format!("parse {CONFIG}"))
-    }
-}
-
-/// `cargo run -p xtask -- boundary-check [--print-findings]`.
-pub fn run(args: Vec<String>) -> anyhow::Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let config = Config::load(&root)?;
-    match args.as_slice() {
-        [] => check(&root, &config),
-        [flag] if flag == "--print-findings" => {
-            print!("{}", scan(&root, &config)?.to_toml());
-            Ok(())
-        }
-        _ => bail!("usage: boundary-check [--print-findings]"),
-    }
-}
-
-/// `cargo run -p xtask -- ring-report`: production lines per ring (ADR-0040).
-pub fn ring_report(args: Vec<String>) -> anyhow::Result<()> {
-    anyhow::ensure!(args.is_empty(), "usage: ring-report");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let config = Config::load(&root)?;
-    let rings = config
-        .rings
-        .as_ref()
-        .with_context(|| format!("{CONFIG} has no [rings] map"))?;
-    print!("{}", crate::rings::report(&root, rings)?);
-    Ok(())
-}
-
-impl Findings {
-    /// The findings in allowlist form, for seeding `boundary.toml`.
-    pub fn to_toml(&self) -> String {
-        let mut out = String::new();
-        for (table, entries) in [
-            ("allow.dependencies", &self.dependencies),
-            ("allow.identifiers", &self.identifiers),
-            ("allow.rings", &self.rings),
-        ] {
-            out.push_str(&format!("[{table}]\n"));
-            for (path, names) in entries {
-                let names: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
-                out.push_str(&format!("\"{path}\" = [{}]\n", names.join(", ")));
-            }
-        }
-        out
-    }
-}
-
-/// Scan `root` and compare the findings with the allowlist.
-pub fn check(root: &Path, config: &Config) -> anyhow::Result<()> {
-    let found = scan(root, config)?;
-    let mut problems = Vec::new();
-    diff(
-        "depends on bundle crate",
-        &found.dependencies,
-        &config.allow.dependencies,
-        &mut problems,
-    );
-    diff(
-        "names bundle domain word",
-        &found.identifiers,
-        &config.allow.identifiers,
-        &mut problems,
-    );
-    diff(
-        "depends on an outer ring's crate",
-        &found.rings,
-        &config.allow.rings,
-        &mut problems,
-    );
-    if problems.is_empty() {
-        return Ok(());
-    }
-    bail!(
-        "core/bundle boundary guard ({CONFIG}):\n  {}",
-        problems.join("\n  ")
-    )
-}
-
-fn diff(
-    what: &str,
-    found: &BTreeMap<String, BTreeSet<String>>,
-    allowed: &BTreeMap<String, BTreeSet<String>>,
-    problems: &mut Vec<String>,
-) {
-    let empty = BTreeSet::new();
-    for (path, names) in found {
-        let allow = allowed.get(path).unwrap_or(&empty);
-        for name in names.difference(allow) {
-            problems.push(format!("{path} {what} `{name}`"));
-        }
-    }
-    for (path, names) in allowed {
-        let have = found.get(path).unwrap_or(&empty);
-        for name in names.difference(have) {
-            problems.push(format!(
-                "{path}: stale allowlist entry `{name}`; remove it from {CONFIG}"
-            ));
-        }
-    }
-}
-
-/// Collect every violation under `root`, ignoring the allowlist.
-pub fn scan(root: &Path, config: &Config) -> anyhow::Result<Findings> {
-    let bundle_crates = bundle_crates(root)?;
-    let mut findings = Findings::default();
-    for manifest in crate_manifests(root)? {
-        let crate_dir = relative(root, manifest.parent().unwrap_or(root));
-        let deps = bundle_dependencies(&manifest, &bundle_crates)?;
-        if !deps.is_empty() {
-            findings.dependencies.insert(crate_dir, deps);
-        }
-    }
+/// Source file → denied words it names.
+fn identifier_findings(
+    root: &Path,
+    config: &Config,
+) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut findings = BTreeMap::new();
     let deny: Vec<Vec<String>> = config.identifiers.deny.iter().map(|d| words(d)).collect();
     for file in source_files(root, &config.scan)? {
         let path = relative(root, &file);
@@ -212,11 +69,8 @@ pub fn scan(root: &Path, config: &Config) -> anyhow::Result<Findings> {
             }
         }
         if !hits.is_empty() {
-            findings.identifiers.insert(path, hits);
+            findings.insert(path, hits);
         }
-    }
-    if let Some(rings) = &config.rings {
-        findings.rings = crate::rings::violations(root, rings)?;
     }
     Ok(findings)
 }
@@ -236,68 +90,6 @@ fn relative(root: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-/// Package names of every crate under `bundles/`.
-fn bundle_crates(root: &Path) -> anyhow::Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    for manifest in walk(&root.join("bundles"), &|p| p.ends_with("Cargo.toml"))? {
-        let value: toml::Value = toml::from_str(&std::fs::read_to_string(&manifest)?)
-            .with_context(|| format!("parse {}", manifest.display()))?;
-        if let Some(name) = value
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str)
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    Ok(names)
-}
-
-fn crate_manifests(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut manifests = Vec::new();
-    for entry in std::fs::read_dir(root.join("crates")).context("read crates/")? {
-        let manifest = entry?.path().join("Cargo.toml");
-        if manifest.is_file() {
-            manifests.push(manifest);
-        }
-    }
-    manifests.sort();
-    Ok(manifests)
-}
-
-fn bundle_dependencies(
-    manifest: &Path,
-    bundle_crates: &BTreeSet<String>,
-) -> anyhow::Result<BTreeSet<String>> {
-    let value: toml::Value = toml::from_str(&std::fs::read_to_string(manifest)?)
-        .with_context(|| format!("parse {}", manifest.display()))?;
-    let mut found = BTreeSet::new();
-    let mut tables = Vec::new();
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        tables.extend(value.get(key).and_then(toml::Value::as_table));
-    }
-    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values() {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                tables.extend(target.get(key).and_then(toml::Value::as_table));
-            }
-        }
-    }
-    for table in tables {
-        for (key, spec) in table {
-            let name = spec
-                .get("package")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(key);
-            let path = spec.get("path").and_then(toml::Value::as_str);
-            if bundle_crates.contains(name) || path.is_some_and(|p| p.contains("bundles/")) {
-                found.insert(name.to_owned());
-            }
-        }
-    }
-    Ok(found)
 }
 
 fn source_files(root: &Path, scan: &Scan) -> anyhow::Result<Vec<PathBuf>> {
@@ -325,7 +117,7 @@ fn source_files(root: &Path, scan: &Scan) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Tests, fixtures, and generated code are not core production source.
-pub(crate) fn is_test_or_generated(path: &Path) -> bool {
+fn is_test_or_generated(path: &Path) -> bool {
     let components: Vec<_> = path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -571,15 +363,30 @@ mod tests {
 
     use super::*;
 
-    fn workspace_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    fn repository() -> (PathBuf, Config) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("crates/xtask/boundary.toml")).unwrap();
+        (root, toml::from_str(&text).unwrap())
     }
 
     #[test]
-    fn repository_respects_the_boundary_allowlist() {
-        let root = workspace_root();
-        let config = Config::load(&root).unwrap();
-        check(&root, &config).unwrap();
+    fn core_names_no_bundle_domain_word() {
+        let (root, config) = repository();
+        let found = identifier_findings(&root, &config).unwrap();
+        assert!(
+            found.is_empty(),
+            "core source names bundle domain words (crates/xtask/boundary.toml): {found:?}"
+        );
+    }
+
+    #[test]
+    fn rings_depend_only_inward() {
+        let (root, config) = repository();
+        let found = crate::rings::violations(&root, &config.rings).unwrap();
+        assert!(
+            found.is_empty(),
+            "crates depend on an outer ring (crates/xtask/boundary.toml): {found:?}"
+        );
     }
 
     #[test]
@@ -644,49 +451,5 @@ mod tests {
         for absent in ["team", "subagent", "workflow", "lsp", "text"] {
             assert!(!idents.iter().any(|i| i == absent), "{absent} leaked");
         }
-    }
-
-    /// A fresh violation, and an allowlist entry that no longer matches, both fail.
-    #[test]
-    fn new_violation_and_stale_entry_fail() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let write = |rel: &str, text: &str| {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        write(
-            "bundles/builtin/demo/native/Cargo.toml",
-            "[package]\nname = \"hya-demo\"\n",
-        );
-        write(
-            "crates/core/Cargo.toml",
-            "[package]\nname = \"core\"\n[dependencies]\nhya-demo = { workspace = true }\n",
-        );
-        write("crates/core/src/lib.rs", "pub struct MailboxPlane;\n");
-        let config = |allow: &str| -> Config {
-            toml::from_str(&format!(
-                "[scan]\nroots = [\"crates\"]\n[identifiers]\ndeny = [\"mailbox\", \"team\"]\n{allow}"
-            ))
-            .unwrap()
-        };
-        let allowed = "[allow.dependencies]\n\"crates/core\" = [\"hya-demo\"]\n\
-                       [allow.identifiers]\n\"crates/core/src/lib.rs\" = [\"mailbox\"]\n";
-        check(root, &config(allowed)).unwrap();
-
-        let error = check(root, &config("")).unwrap_err().to_string();
-        assert!(
-            error.contains("crates/core depends on bundle crate `hya-demo`"),
-            "{error}"
-        );
-        assert!(
-            error.contains("crates/core/src/lib.rs names bundle domain word `mailbox`"),
-            "{error}"
-        );
-
-        write("crates/core/src/lib.rs", "pub struct Plane;\n");
-        let error = check(root, &config(allowed)).unwrap_err().to_string();
-        assert!(error.contains("stale allowlist entry `mailbox`"), "{error}");
     }
 }

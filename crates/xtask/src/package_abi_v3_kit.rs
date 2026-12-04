@@ -5,21 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use flate2::{Compression, GzBuilder, read::GzDecoder};
+use flate2::{Compression, GzBuilder};
 use hya_version::{ABI_VERSION, TARGET};
 
 pub(crate) const RUNNER: &str = "hya-abi-v3-conformance";
-pub(crate) const RUST_EXAMPLE: &str = "conformance_v3";
-
-pub(crate) fn rust_fixture_name() -> String {
-    format!(
-        "{}{}{}",
-        std::env::consts::DLL_PREFIX,
-        RUST_EXAMPLE,
-        std::env::consts::DLL_SUFFIX
-    )
-}
-
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let [out_flag, out, runner_flag, runner, rust_flag, rust] = args.as_slice() else {
         bail!(
@@ -82,45 +71,4 @@ pub(crate) fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Re
     let path = out.join(format!("hya-abi-v3-kit-{ABI_VERSION}-{TARGET}.tar.gz"));
     archive.persist(&path)?;
     Ok(path)
-}
-
-/// Compile and run from a new directory that contains only the kit.
-pub(crate) fn smoke(archive: &Path, hya: &Path) -> Result<()> {
-    let scratch = tempfile::tempdir().context("create standalone ABI v3 kit directory")?;
-    tar::Archive::new(GzDecoder::new(File::open(archive)?)).unpack(scratch.path())?;
-    let cdylib = format!("conformance{}", std::env::consts::DLL_SUFFIX);
-    let checked = |command: &mut Command| -> Result<()> {
-        command.current_dir(scratch.path());
-        let output = command
-            .output()
-            .with_context(|| format!("start {command:?}"))?;
-        ensure!(
-            output.status.success(),
-            "{command:?} exited with {}\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
-    checked(Command::new("cc").args([
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-shared",
-        "-fPIC",
-        "-pthread",
-        "conformance.c",
-        "-o",
-        &cdylib,
-    ]))?;
-    checked(Command::new(scratch.path().join(RUNNER)).arg(&cdylib))?;
-    checked(Command::new(hya).args(["bundle", "verify", "--conformance", &cdylib]))?;
-    for peer in ["conformance-c", "conformance-rust"] {
-        let library = format!("{peer}{}", std::env::consts::DLL_SUFFIX);
-        checked(Command::new(scratch.path().join(RUNNER)).arg(library))?;
-    }
-    println!("ABI v3 kit: standalone C and Rust fixtures and hya CLI passed");
-    Ok(())
 }

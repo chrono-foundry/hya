@@ -19,6 +19,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
 
+# CI builds it with the SDK MSRV toolchain; `cargo test` need not.
 [[example]]
 name = "native_v3"
 crate-type = ["cdylib"]
+test = false

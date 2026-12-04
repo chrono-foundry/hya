@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
-use hya_app::bundle_registry::{BundleRegistry, NamespaceInstallPolicy};
-use hya_bundle_tooling::admin::{self, InstallTarget};
+use anyhow::{Context as _, bail, ensure};
 use serde_json::{Value, json};
 use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
@@ -43,7 +41,7 @@ impl Backend {
             fs::create_dir(dir)?;
         }
         if matches!(args.mode, Mode::Default) {
-            stage_default(args, &data, root.path()).await?;
+            stage_default(args, &binary, &data, root.path()).await?;
             let profiles = config.join("profiles");
             fs::create_dir(&profiles)?;
             fs::write(
@@ -72,8 +70,7 @@ impl Backend {
         )?;
         fs::write(project.join("fixture.txt"), "synthetic tool result\n")?;
         let db = root.path().join("sessions.db");
-        let mut command = Command::new(binary);
-        command.env_clear();
+        let mut command = isolated(&binary, root.path())?;
         match args.mode {
             Mode::Bare => {
                 command.arg("--bare");
@@ -89,15 +86,6 @@ impl Backend {
             .args(["--yolo", "server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(&db)
             .current_dir(&project)
-            .env("HOME", root.path())
-            .env(
-                "PATH",
-                std::env::var_os("PATH").context("PATH is unavailable")?,
-            )
-            .env("HYA_HOME", root.path())
-            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
-            .env("HYA_DISABLE_MODELS_FETCH", "1")
-            .env("HYA_REGISTRY_URL", "http://127.0.0.1:0")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::null())
             .process_group(0);
@@ -214,12 +202,35 @@ impl Drop for Backend {
     }
 }
 
-async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<()> {
-    let registry_dir = data.join("bundles");
-    fs::create_dir(&registry_dir)?;
-    let db = registry_dir.join("registry.sqlite3");
-    if let Some(data) = &args.data_dir {
-        let source = data.join("bundles/registry.sqlite3");
+/// `hya` with only the environment of the scratch home `root`.
+fn isolated(binary: &Path, root: &Path) -> anyhow::Result<Command> {
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("HOME", root)
+        .env(
+            "PATH",
+            std::env::var_os("PATH").context("PATH is unavailable")?,
+        )
+        .env("HYA_HOME", root)
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
+        .env("HYA_REGISTRY_URL", "http://127.0.0.1:0");
+    Ok(command)
+}
+
+/// [`isolated`] `hya` whose stdout stays out of the load report.
+fn quiet(binary: &Path, root: &Path) -> anyhow::Result<Command> {
+    let mut command = isolated(binary, root)?;
+    command.stdout(Stdio::null());
+    Ok(command)
+}
+
+async fn stage_default(args: &Args, binary: &Path, data: &Path, root: &Path) -> anyhow::Result<()> {
+    if let Some(installed) = &args.data_dir {
+        let registry_dir = data.join("bundles");
+        fs::create_dir(&registry_dir)?;
+        let source = installed.join("bundles/registry.sqlite3");
         let mut conn = SqliteConnection::connect_with(
             &SqliteConnectOptions::new()
                 .filename(&source)
@@ -228,7 +239,12 @@ async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<
         .await
         .with_context(|| format!("open installed bundle registry {}", source.display()))?;
         sqlx::query("VACUUM INTO ?")
-            .bind(db.to_str().context("registry path is not UTF-8")?)
+            .bind(
+                registry_dir
+                    .join("registry.sqlite3")
+                    .to_str()
+                    .context("registry path is not UTF-8")?,
+            )
             .execute(&mut conn)
             .await?;
         return Ok(());
@@ -250,8 +266,6 @@ async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<
         })?
         .collect::<Result<Vec<_>, _>>()?;
     dirs.sort_by_key(std::fs::DirEntry::file_name);
-    let registry =
-        BundleRegistry::connect(db.to_str().context("registry path is not UTF-8")?).await?;
     for dir in dirs {
         let path = dir.path();
         let manifest = path.join("bundle.yaml");
@@ -259,7 +273,7 @@ async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<
             continue;
         }
         let bundle: Value = serde_norway::from_slice(&fs::read(manifest)?)?;
-        let archive = temp.join("bundle.hyabundle");
+        let archive = root.join("bundle.hyabundle");
         let runtime = &bundle["runtime"];
         if runtime["kind"] == "native" {
             let crate_dir = runtime["crate_dir"]
@@ -277,23 +291,25 @@ async fn stage_default(args: &Args, data: &Path, temp: &Path) -> anyhow::Result<
             let library = checkout
                 .join("target/release")
                 .join(format!("lib{}.so", name.replace('-', "_")));
-            crate::package_bundle::package_native_library(&path, &library, &archive)
-                .with_context(|| format!("package {}", path.display()))?;
+            crate::package_bundle::package_native_library(
+                quiet(binary, root)?,
+                &path,
+                &library,
+                &archive,
+            )
         } else {
-            crate::package_bundle::run(vec![
-                path.to_string_lossy().into_owned(),
-                archive.to_string_lossy().into_owned(),
-            ])?;
+            crate::package_bundle::pack(quiet(binary, root)?, &path, &archive)
         }
-        let package = hya_bundle_tooling::stage_package(&archive, &registry_dir.join("staging"))?
-            .inspect()?;
-        admin::install(
-            package,
-            NamespaceInstallPolicy::DenyConflicts,
-            InstallTarget::User(&registry),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("install {}: {error:?}", path.display()))?;
+        .with_context(|| format!("package {}", path.display()))?;
+        let status = quiet(binary, root)?
+            .args(["bundle", "install", "--yes"])
+            .arg(&archive)
+            .status()?;
+        ensure!(
+            status.success(),
+            "install {}: hya bundle install exited {status}",
+            path.display()
+        );
         fs::remove_file(archive)?;
     }
     Ok(())

@@ -89,6 +89,10 @@ jobs:
           test "$manifest_version" = "$VERSION"
           frontend_version="$(awk -F '"' '/export const frontendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
           test "$frontend_version" = "$VERSION"
+          minimum_backend="$(awk -F '"' '/^minimum_backend_version[[:space:]]*=/{print $2; exit}' versions.toml)"
+          frontend_minimum="$(awk -F '"' '/export const minimumBackendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
+          test -n "$minimum_backend" && test "$frontend_minimum" = "$minimum_backend"
+          python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("-")[0].split("."))); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))' "$VERSION" "$minimum_backend"
           test -s CHANGELOG.md
           first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
           test "$first_heading" = "# $VERSION"

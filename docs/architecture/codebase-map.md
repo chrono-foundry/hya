@@ -63,7 +63,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-bundle-tooling`** | Offline bundle tooling: the deterministic package writer, staging of untrusted packages, install/remove/enable administration and listings (`BundleManager`, the server's `BundleControl`), and the `hya bundle` CLI. Only `hya-backend` and repository tooling depend on it. |
 | **`hya-backend`** | Unified `hya` CLI binary: global `--bare`/`--pure`, subcommand dispatch (`exec`, `-p`, `loop`, `workflow`, `serve`, `bundle` through `hya-bundle-tooling`, `relay`, `acp`), detached daemon manager (`daemon.rs`), and Bun TUI/WebUI process supervisor (`frontend.rs`). |
 | **`hya-e2e`** | Process-level E2E test harness (Track P: real `hya` binary + scripted `FakeLlm`, registered in `matrix.toml`). |
-| **`xtask`** | Developer CLI for `gen-api`, `gen-relay`, `gen-plugin`, `package-bundle`, `matrix-check`, benchmarks, and `release-rehearsal`. |
+| **`xtask`** | Developer CLI for `gen-api`, `gen-relay`, `gen-plugin`, `package-bundle`, `matrix-check`, and the performance gate and load driver. |
 
 ---
 

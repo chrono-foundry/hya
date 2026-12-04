@@ -136,7 +136,9 @@ jobs:
       # separate `cargo build --workspace` adds nothing here.
       - name: clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p xtask --all-targets --all-features -- -D warnings
 
   build-bin:
     needs: changes
@@ -168,6 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-run --workspace
+          cargo build --locked -p xtask --features codegen
           cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
           cargo nextest archive --locked --profile ci --workspace \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst"
@@ -184,24 +187,21 @@ jobs:
           cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
           cargo run --locked -p hya-tool-loader --bin hya-abi-v3-conformance -- "$HYA_V3_CONFORMANCE_LIBRARY"
           cargo test --locked -p hya-tool-loader --lib sdk_example_uses_real_tool_conduit -- --ignored
-      - name: deterministic performance gate
-        if: ${{ needs.changes.outputs.rust == 'true' }}
-        run: target/debug/xtask perf-gate --structural
       # Frontend-only changes still need the core binaries for the PTY gate.
       - name: build hya and xtask binaries
         id: build-only
         if: ${{ needs.changes.outputs.rust != 'true' }}
         run: |
-          cargo build --locked -p hya-backend -p hya-migration -p xtask --bins
+          cargo build --locked -p hya-backend -p hya-migration -p xtask --bins --features xtask/codegen
           cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
       - name: verify pinned source builds and ABI SDK packaging offline
         if: ${{ needs.changes.outputs.rust == 'true' }}
         env:
           CARGO_NET_OFFLINE: "true"
         run: |
-          cargo test --locked -p xtask --bin xtask v3_sdk_contains_only_the_two_v3_crates
-          # Uses the vendored protoc, which the archive-only test job lacks.
-          cargo test --locked -p xtask --bin xtask -- abi_v3::tests gen_native::tests
+          # The archive holds xtask without its features; the codegen tests use
+          # the vendored protoc, which the archive-only test job lacks.
+          cargo test --locked -p xtask --all-features --bin xtask
           cargo test --locked -p hya-bundle-tooling --lib native_registry_and_git_source_builds_use_the_released_sdk
       - name: generated v2 API drift check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
@@ -276,7 +276,7 @@ jobs:
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst" \
             --workspace-remap . \
             --profile ci \
-            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(v3_sdk_contains_only_the_two_v3_crates) and not (package(xtask) and test(/^(abi_v3|gen_native)::tests::/))'
+            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not package(xtask)'
 
   e2e:
     needs: [changes, build-bin]

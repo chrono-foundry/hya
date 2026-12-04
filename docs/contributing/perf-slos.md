@@ -1,8 +1,10 @@
 # Performance SLOs and regression gates
 
-`xtask perf-gate` catches regressions during the high-throughput milestones.
-PR CI checks deterministic operation counts in a small offline fixture.
-Release checks use optimized builds and repeated whole-process measurements.
+Performance gates catch regressions during the high-throughput milestones.
+PR CI checks deterministic operation counts in a small offline fixture
+(the `hya-app` test `structural_counters_stay_within_the_baseline`).
+Release checks (`xtask perf-gate --release`) use optimized builds and
+repeated whole-process measurements.
 The HT-0 budgets describe the measured starting point. The experience SLOs
 describe acceptance at target load.
 
@@ -26,7 +28,7 @@ From the repository root:
 
 ```sh
 # Deterministic PR fixture (also run by Rust CI).
-cargo run -p xtask -- perf-gate --structural
+cargo test -p hya-app --test counters structural
 
 # Compare the default release profiles against HT-0.
 cargo run -p xtask -- perf-gate --release
@@ -142,14 +144,15 @@ observed commit progress while work is active after warm-up.
 
 ## Interface
 
-Exactly one of `--structural` or `--release` is required. Both accept
-`--milestone KEY`, defaulting to `ht-0`. Release accepts `--reps N`
+`perf-gate` requires `--release` and accepts `--milestone KEY`,
+defaulting to `ht-0`, `--reps N`
 (integer, minimum and default 5), `--profile NAME`, `--hya-bin PATH`,
 `--record`, and `--enforce-slos` (aliases `--check-slo` and
 `--strict-slo`). Pass `--slo-evidence PATH` together with enforcement. `--record` and SLO enforcement are mutually exclusive.
 The command exits 1 on invalid evidence or a failed budget.
 
-The structural table compares integer operation counts with ceilings.
+The structural test compares integer operation counts with the
+`structural.ht-0` ceilings and prints the table.
 Current checks cover SQLite statements, committed event transactions,
 projection clones, emitted live text deltas at the engine bus, and peak
 allocations for an individual decoder frame. The SSE probe counts live

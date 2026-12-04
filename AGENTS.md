@@ -1,7 +1,7 @@
 # AGENTS.md — hya
 
-Rules a check can enforce live in code: `cargo test -p xtask` (crate rings and
-core/bundle boundary, `repo_rules`, release/version metadata), workspace
+Rules a check can enforce live in code: `cargo test -p xtask --all-features`
+(crate rings and core/bundle boundary, `repo_rules`, version metadata), workspace
 clippy lints, and the docs-site link check. This file holds only what those
 checks cannot catch.
 

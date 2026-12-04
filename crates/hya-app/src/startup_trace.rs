@@ -2,7 +2,6 @@
 //!
 //! Each mark is one newline-delimited JSON object on stderr:
 //! `{"hya_startup":true,"mark":"<name>","wall_ms":<unix millis>[,"detail":"<text>"]}`.
-//! `cargo run -p xtask -- startup-bench` parses them into a per-phase waterfall.
 //! Marks never change behavior; with the variable unset they cost one
 //! environment lookup per opt-in variable. `HYA_STARTUP_TRACE_FILE` appends the
 //! same JSONL to a file shared with frontend processes.

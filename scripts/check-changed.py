@@ -47,7 +47,8 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
         if crate == "hya-e2e":
             out.append((".", "echo 'hya-e2e: run the touched module: cargo test -p hya-e2e --test it <pNN_module>::'"))
             continue
-        out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate} && cargo clippy -p {crate} --all-targets -- -D warnings"))
+        features = " --all-features" if crate == "xtask" else ""
+        out.append((".", f"cargo fmt -p {crate} --check && cargo test -p {crate}{features} && cargo clippy -p {crate} --all-targets{features} -- -D warnings"))
     if any(f.endswith(("Cargo.toml", "Cargo.lock", ".md")) or "/tests/" in f for f in files):
         out.append((".", "cargo test -p xtask --bin xtask -- repo_rules boundary"))
     return out

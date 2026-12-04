@@ -143,7 +143,6 @@ ABI_V3_FILES = {
     "rust-toolchain.toml",
     "versions.toml",
     "crates/xtask/src/package_abi_v3_kit.rs",
-    "crates/xtask/src/release_rehearsal.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep

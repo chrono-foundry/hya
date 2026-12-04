@@ -1,11 +1,10 @@
-//! Deterministic public `.hyabundle` packaging.
+//! Deterministic public `.hyabundle` packaging through `hya bundle pack`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context as _, bail};
-use hya_bundle::BundleSource;
-use hya_bundle_tooling::write_public_package;
+use anyhow::{Context as _, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,9 +31,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     let [source, output] = args.as_slice() else {
         bail!("usage: cargo run -p xtask -- package-bundle <source-directory> <output.hyabundle>");
     };
-    let source = BundleSource::read_directory(source)
-        .with_context(|| format!("read bundle source directory {source}"))?;
-    write_package(source, PathBuf::from(output))
+    pack(hya()?, source.as_ref(), output.as_ref())
 }
 
 /// Add a target-specific Rust dynamic library to a native bundle source.
@@ -44,7 +41,36 @@ pub fn run_native_library(args: Vec<String>) -> anyhow::Result<()> {
             "usage: cargo run -p xtask -- package-native-tool-library <source-directory> <built-library> <output.hyabundle>"
         );
     };
-    package_native_library(source.as_ref(), library.as_ref(), output.as_ref())
+    package_native_library(hya()?, source.as_ref(), library.as_ref(), output.as_ref())
+}
+
+/// The `hya` built next to this xtask, else `cargo run` of this checkout's `hya`.
+pub(crate) fn hya() -> anyhow::Result<Command> {
+    let sibling = std::env::current_exe()?.with_file_name("hya");
+    if sibling.is_file() {
+        return Ok(Command::new(sibling));
+    }
+    let mut cargo = Command::new("cargo");
+    cargo
+        .args(["run", "--quiet", "--manifest-path"])
+        .arg(crate::root().join("Cargo.toml"))
+        .args(["-p", "hya-backend", "--bin", "hya"]);
+    if !cfg!(debug_assertions) {
+        cargo.arg("--release");
+    }
+    cargo.arg("--");
+    Ok(cargo)
+}
+
+pub(crate) fn pack(mut hya: Command, source: &Path, output: &Path) -> anyhow::Result<()> {
+    let status = hya
+        .args(["bundle", "pack"])
+        .arg(source)
+        .arg(output)
+        .status()
+        .context("run hya bundle pack")?;
+    ensure!(status.success(), "hya bundle pack exited {status}");
+    Ok(())
 }
 
 /// Package a native bundle source with its built dynamic library at `output`.
@@ -54,10 +80,17 @@ pub fn run_native_library(args: Vec<String>) -> anyhow::Result<()> {
 /// entries in `bundle.yaml`) and legacy `exposure.yaml` + `extensions:`
 /// manifests.
 pub(crate) fn package_native_library(
+    hya: Command,
     source: &Path,
     library: &Path,
     output: &Path,
 ) -> anyhow::Result<()> {
+    let staged = stage_native_library(source, library)?;
+    pack(hya, staged.path(), output)
+}
+
+/// Copy `source` with `library` under `native/` and the manifest naming it.
+fn stage_native_library(source: &Path, library: &Path) -> anyhow::Result<tempfile::TempDir> {
     let source_root = source;
     let manifest_path = source_root.join("bundle.yaml");
     let exposure_path = source_root.join("exposure.yaml");
@@ -116,9 +149,8 @@ pub(crate) fn package_native_library(
         );
     }
 
-    let mut source = BundleSource::read_directory(source_root)
-        .with_context(|| format!("read bundle source directory {}", source_root.display()))?;
-
+    let staged = tempfile::tempdir().context("create native bundle staging directory")?;
+    copy_tree(source_root, staged.path())?;
     let existing_tools = root
         .get("resources")
         .and_then(|res| res.get("tools"))
@@ -160,7 +192,7 @@ pub(crate) fn package_native_library(
             .context("resources must be a mapping")?;
         resources.insert("tools".into(), Value::Array(entries));
         if needs_placeholder {
-            source = source.with_file("declarations/tool.json", b"{}".to_vec());
+            write_staged(staged.path(), "declarations/tool.json", b"{}")?;
         }
     } else {
         let discovered = discover_structured_tools(source_root)?;
@@ -182,17 +214,45 @@ pub(crate) fn package_native_library(
         }
     }
 
-    let source = source
-        .with_file(
-            "bundle.yaml",
-            serde_norway::to_string(&manifest)?.into_bytes(),
-        )
-        .with_file(
-            library_path,
-            std::fs::read(library)
-                .with_context(|| format!("read built native library {}", library.display()))?,
+    write_staged(
+        staged.path(),
+        "bundle.yaml",
+        serde_norway::to_string(&manifest)?.as_bytes(),
+    )?;
+    let bytes = std::fs::read(library)
+        .with_context(|| format!("read built native library {}", library.display()))?;
+    write_staged(staged.path(), &library_path, &bytes)?;
+    Ok(staged)
+}
+
+/// Copy the regular files of a bundle source tree; symlinks are not sources.
+fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("create {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        ensure!(
+            !kind.is_symlink(),
+            "bundle source contains a symlink: {}",
+            path.display()
         );
-    write_package(source, output.to_path_buf())
+        if kind.is_dir() {
+            copy_tree(&path, &to.join(entry.file_name()))?;
+        } else if kind.is_file() {
+            std::fs::copy(&path, to.join(entry.file_name()))
+                .with_context(|| format!("copy {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_staged(root: &Path, relative: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 /// Look for a structured tool descriptor under `tools/` matching `tool_name`.
@@ -264,188 +324,116 @@ fn parse_tool_descriptor_header(rel: &str, bytes: &[u8]) -> anyhow::Result<ToolD
     }
 }
 
-fn write_package(source: BundleSource, output: PathBuf) -> anyhow::Result<()> {
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create package output directory {}", parent.display()))?;
-
-    let bytes = write_public_package(&source).context("write deterministic public bundle")?;
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}",
-        output
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("bundle.hyabundle"),
-        std::process::id()
-    ));
-    std::fs::write(&temporary, bytes)
-        .with_context(|| format!("write temporary package {}", temporary.display()))?;
-    if let Err(error) = std::fs::rename(&temporary, &output) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("activate package output {}", output.display()));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod native_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use hya_bundle::{PreparedRuntimeKind, inspect_public_package};
-
     use super::*;
 
-    fn library_fixture() -> Vec<u8> {
-        if cfg!(target_os = "macos") {
-            let cpu = if cfg!(target_arch = "aarch64") {
-                0x0100_000cu32
-            } else {
-                0x0100_0007
-            };
-            let mut bytes = vec![0; 32];
-            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
-            bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
-            bytes
-        } else {
-            let mut bytes = vec![0; 64];
-            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-            bytes[16] = 3;
-            bytes[18] = if cfg!(target_arch = "aarch64") {
-                0xb7
-            } else {
-                0x3e
-            };
-            bytes
+    fn source(manifest: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_staged(dir.path(), "bundle.yaml", manifest.as_bytes()).unwrap();
+        for (path, text) in files {
+            write_staged(dir.path(), path, text.as_bytes()).unwrap();
         }
+        dir
+    }
+
+    fn stage(source: &Path) -> anyhow::Result<(tempfile::TempDir, Value)> {
+        let library_dir = tempfile::tempdir().unwrap();
+        let library = library_dir.path().join("libfixture.so");
+        std::fs::write(&library, b"\x7fELF fixture").unwrap();
+        let staged = stage_native_library(source, &library)?;
+        let manifest =
+            serde_norway::from_slice(&std::fs::read(staged.path().join("bundle.yaml")).unwrap())
+                .unwrap();
+        Ok((staged, manifest))
     }
 
     #[test]
-    fn native_tool_library_package_has_no_process_and_keeps_binary_bytes() {
-        let root = std::env::temp_dir().join(format!(
-            "hya-native-library-package-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::write(source.join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nnamespace: multi-agent\nruntime:\n  kind: native\n  abi_version: 3\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n").unwrap();
-        std::fs::write(source.join("tools/task.json"), r#"{"schema_version":1,"name":"task","description":"Run a delegated task.","permission":"task"}"#).unwrap();
-        let library = root.join(format!(
-            "libhya_multi_agent{}",
-            std::env::consts::DLL_SUFFIX
-        ));
-        let bytes = library_fixture();
-        std::fs::write(&library, &bytes).unwrap();
-        let package = root.join("multi-agent.hyabundle");
-        run_native_library(vec![
-            source.to_string_lossy().into_owned(),
-            library.to_string_lossy().into_owned(),
-            package.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
-        let catalog = inspect_public_package(&std::fs::read(&package).unwrap()).unwrap();
-        assert!(catalog.process_extensions().is_empty());
-        let [bundle] = catalog.bundles() else {
-            panic!("one bundle")
-        };
-        assert_eq!(bundle.tools()[0].local_id, "task");
-        let resource = bundle
-            .extensions()
-            .iter()
-            .find(|item| item.local_id == "runtime")
-            .unwrap();
-        assert!(resource.stable_id.contains("/library/runtime"));
-        assert_eq!(resource.source_bytes().unwrap(), bytes);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn standardized_native_bundle_packages_structured_tools_without_native_sources() {
-        let root =
-            std::env::temp_dir().join(format!("hya-native-v2-package-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::create_dir_all(source.join("native/src")).unwrap();
-        std::fs::write(
-            source.join("bundle.yaml"),
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: webfetch, path: tools/webfetch.json }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("tools/webfetch.json"),
-            r#"{"schema_version":1,"name":"webfetch","description":"Fetch a URL.","permission":"tool","entrypoint":{"native":"webfetch"}}"#,
-        )
-        .unwrap();
-        // Rust source files exist on disk, NOT declared in bundle.yaml.
-        std::fs::write(
-            source.join("native/Cargo.toml"),
-            "[package]\nname=\"net\"\n",
-        )
-        .unwrap();
-        std::fs::write(source.join("native/src/lib.rs"), "pub fn register() {}\n").unwrap();
-
-        let library = root.join(format!("libacme_net{}", std::env::consts::DLL_SUFFIX));
-        let bytes = library_fixture();
-        std::fs::write(&library, &bytes).unwrap();
-        let package = root.join("net.hyabundle");
-
-        package_native_library(&source, &library, &package).unwrap();
-        let catalog = inspect_public_package(&std::fs::read(&package).unwrap()).unwrap();
-        let [bundle] = catalog.bundles() else {
-            panic!("one bundle");
-        };
-        assert_eq!(bundle.runtime().unwrap().kind, PreparedRuntimeKind::Native);
-        assert_eq!(bundle.tools().len(), 1);
-        assert_eq!(bundle.tools()[0].source_path, "tools/webfetch.json");
-        assert!(
-            !bundle
-                .extensions()
-                .iter()
-                .any(|item| item.source_path.ends_with(".rs"))
+    fn staged_source_names_the_library_and_keeps_declared_tools_and_bytes() {
+        let dir = source(
+            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nruntime:\n  kind: native\n  abi_version: 3\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n",
+            &[
+                ("tools/task.json", r#"{"name":"task"}"#),
+                ("native/src/lib.rs", ""),
+            ],
         );
-        let lib = bundle
-            .extensions()
-            .iter()
-            .find(|item| item.stable_id.contains("/library/runtime"))
-            .unwrap();
-        assert_eq!(lib.source_bytes().unwrap(), bytes);
-        std::fs::remove_dir_all(root).unwrap();
+        let (staged, manifest) = stage(dir.path()).unwrap();
+        assert_eq!(manifest["runtime"]["library"], "native/libfixture.so");
+        assert_eq!(manifest["runtime"]["abi_version"], 3);
+        assert_eq!(
+            manifest["resources"]["tools"],
+            json!([{"id": "task", "path": "tools/task.json"}])
+        );
+        assert_eq!(
+            std::fs::read(staged.path().join("native/libfixture.so")).unwrap(),
+            b"\x7fELF fixture"
+        );
+        assert!(staged.path().join("tools/task.json").is_file());
+        assert!(staged.path().join("native/src/lib.rs").is_file());
     }
 
     #[test]
-    fn exposure_yaml_is_rejected_by_package_native_library() {
-        let root = std::env::temp_dir().join(format!(
-            "hya-native-hybrid-package-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::write(
-            source.join("bundle.yaml"),
-            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nruntime:\n  kind: native\nassets: [{ id: exposure, path: exposure.yaml }]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("exposure.yaml"),
-            "schema_version: 1\nidentity: hya/multi-agent\nprotected_names: []\ntools:\n  - { name: fetch, schema_version: 1, permission: read_only }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("tools/fetch.json"),
-            r#"{"schema_version":1,"name":"fetch","description":"Fetch web content.","permission":"read_only"}"#,
-        )
-        .unwrap();
-        let library = root.join(format!("libhya_hybrid{}", std::env::consts::DLL_SUFFIX));
-        std::fs::write(&library, library_fixture()).unwrap();
-        let package = root.join("hybrid.hyabundle");
+    fn structured_tool_descriptors_are_declared_when_the_manifest_has_none() {
+        let dir = source(
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n",
+            &[
+                ("tools/webfetch.json", r#"{"name":"webfetch"}"#),
+                ("tools/pair.yaml", "tools: [{ name: b }, { name: a }]\n"),
+            ],
+        );
+        let (_staged, manifest) = stage(dir.path()).unwrap();
+        assert_eq!(
+            manifest["resources"]["tools"],
+            json!([
+                {"id": "a", "path": "tools/pair.yaml"},
+                {"id": "b", "path": "tools/pair.yaml"},
+                {"id": "webfetch", "path": "tools/webfetch.json"},
+            ])
+        );
+    }
 
-        assert!(package_native_library(&source, &library, &package).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn exposure_tools_get_descriptors_or_a_placeholder() {
+        let dir = source(
+            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/x, version: 1.0.0, publisher: hya }\n",
+            &[
+                (
+                    "exposure.yaml",
+                    "tools: [{ name: fetch }, { name: other }]\n",
+                ),
+                ("tools/fetch.json", r#"{"name":"fetch"}"#),
+            ],
+        );
+        let (staged, manifest) = stage(dir.path()).unwrap();
+        assert_eq!(
+            manifest["runtime"],
+            json!({"kind": "native", "library": "native/libfixture.so"})
+        );
+        assert_eq!(
+            manifest["resources"]["tools"],
+            json!([
+                {"id": "fetch", "path": "tools/fetch.json"},
+                {"id": "other", "path": "declarations/tool.json"},
+            ])
+        );
+        assert_eq!(
+            std::fs::read(staged.path().join("declarations/tool.json")).unwrap(),
+            b"{}"
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_extensions_and_a_declared_library() {
+        for manifest in [
+            "kind: Bundle\nextensions: []\n",
+            "kind: Bundle\nruntime: { kind: native, library: native/old.so }\n",
+            "kind: Bundle\nruntime: { kind: process }\n",
+            "kind: Profile\n",
+        ] {
+            let dir = source(manifest, &[]);
+            assert!(stage(dir.path()).is_err(), "{manifest}");
+        }
     }
 }

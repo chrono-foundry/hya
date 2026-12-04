@@ -1,10 +1,8 @@
 # Core/bundle boundary guard (ADR-0040), checked by `cargo test -p xtask`.
 #
-# A crate under `crates/` must not depend on a crate from `bundles/`, and core
-# source must not name a bundle domain word in an identifier (comments and
-# string literals do not count). The allowlist is empty: any finding fails the
-# guard. `cargo run -p xtask -- boundary-check --print-findings` prints the
-# current violations.
+# Core source must not name a bundle domain word in an identifier (comments
+# and string literals do not count), and no ring may depend on an outer ring.
+# There is no allowlist: any finding fails the guard.
 
 [scan]
 roots = ["crates", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2", "proto/hya/native/v3", "crates/hya-native-v3-wire/include/hya_bundle.h"]
@@ -45,7 +43,6 @@ exempt = [
 # Rings (ADR-0040): each ring depends only on rings inside it; no ring depends
 # on a client or on tooling. Every directory under `crates/` and `packages/`
 # is in exactly one group, and every mapped directory must exist on disk.
-# `cargo run -p xtask -- ring-report` sizes them.
 [rings]
 r0 = ["crates/hya-proto", "crates/hya-version", "crates/hya-paths", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-native-v3-wire"]
 r1 = ["crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-bundle-trust", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "crates/hya-code-mode"]
@@ -55,7 +52,3 @@ clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packag
 bundle_sdk = ["crates/hya-bundle-sdk"]
 bundle_tooling = ["crates/hya-bundle-prepare", "crates/hya-bundle-tooling"]
 repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "crates/hya-provider-test-support"]
-# The five standard tools are counted on their own row.
-rows = { "standard tools" = ["crates/hya-core/src/kernel/tools/read.rs", "crates/hya-core/src/kernel/tools/write.rs", "crates/hya-core/src/kernel/tools/edit.rs", "crates/hya-core/src/kernel/tools/bash.rs", "crates/hya-core/src/kernel/tools/grep.rs"] }
-# The TUI's copy of `proto/`.
-exclude = ["packages/hya-tui/src/proto"]

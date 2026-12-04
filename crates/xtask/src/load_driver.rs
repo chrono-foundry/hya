@@ -15,13 +15,15 @@ use std::time::Duration;
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, ValueEnum};
 use hya_api::v2::{
-    CreateTurnRequest, PromptTurn, create_turn_request::Kind, turn_client::TurnClient,
+    CreateTurnRequest, CreateTurnResponse, PromptTurn, StreamFrame, StreamGlobalEventsRequest,
+    create_turn_request::Kind, stream_frame::Frame,
 };
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
+use tonic::codegen::http::uri::PathAndQuery;
 
 use self::metrics::StreamMetrics;
 use self::provider::PROMPT;
@@ -314,6 +316,17 @@ struct Activity {
     rotated_sessions: AtomicU64,
 }
 
+/// A gRPC client of the backend; the generated `hya.v2` message types are
+/// enough, so no generated service client is needed.
+type Grpc = tonic::client::Grpc<tonic::transport::Channel>;
+
+async fn grpc(url: &str) -> anyhow::Result<Grpc> {
+    let channel = tonic::transport::Endpoint::from_shared(url.to_owned())?
+        .connect()
+        .await?;
+    Ok(Grpc::new(channel))
+}
+
 async fn request_json(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
     decode_reply(request.send().await?).await
 }
@@ -357,7 +370,7 @@ struct TurnWorker {
     shared: Arc<Shared>,
     base: String,
     offer_overload: bool,
-    grpc: Option<TurnClient<tonic::transport::Channel>>,
+    grpc: Option<Grpc>,
 }
 
 impl TurnWorker {
@@ -443,14 +456,20 @@ impl TurnWorker {
         let text = format!("{PROMPT}{index}");
         shared.activity.offered_turns.fetch_add(1, Relaxed);
         let id = if let Some(grpc) = grpc.as_mut() {
+            let request = CreateTurnRequest {
+                session: session.to_owned(),
+                kind: Some(Kind::Prompt(PromptTurn {
+                    text,
+                    ..Default::default()
+                })),
+            };
+            grpc.ready().await.context("gRPC turn channel")?;
             match grpc
-                .create_turn(CreateTurnRequest {
-                    session: session.to_owned(),
-                    kind: Some(Kind::Prompt(PromptTurn {
-                        text,
-                        ..Default::default()
-                    })),
-                })
+                .unary::<_, CreateTurnResponse, _>(
+                    tonic::Request::new(request),
+                    PathAndQuery::from_static("/hya.v2.Turn/CreateTurn"),
+                    tonic::codec::ProstCodec::default(),
+                )
                 .await
             {
                 Ok(reply) => reply.into_inner().turn.context("missing gRPC turn")?.id,
@@ -627,19 +646,24 @@ async fn measure(args: &Args, load: Load, deadline: Instant) -> anyhow::Result<(
             .clone_from(session);
     }
     if args.grpc_subscriber {
-        let mut events = hya_api::v2::events_client::EventsClient::connect(url.clone()).await?;
+        let mut events = grpc(&url).await?;
+        events.ready().await?;
         let mut stream = events
-            .stream_global_events(hya_api::v2::StreamGlobalEventsRequest::default())
+            .server_streaming::<_, StreamFrame, _>(
+                tonic::Request::new(StreamGlobalEventsRequest::default()),
+                PathAndQuery::from_static("/hya.v2.Events/StreamGlobalEvents"),
+                tonic::codec::ProstCodec::default(),
+            )
             .await?
             .into_inner();
         let shared = shared.clone();
         subscriptions.spawn(async move {
             while let Some(frame) = stream.message().await? {
                 match frame.frame {
-                    Some(hya_api::v2::stream_frame::Frame::Event(_)) => {
+                    Some(Frame::Event(_)) => {
                         shared.activity.grpc_frames.fetch_add(1, Relaxed);
                     }
-                    Some(hya_api::v2::stream_frame::Frame::Resync(_)) => {
+                    Some(Frame::Resync(_)) => {
                         shared.activity.grpc_resyncs.fetch_add(1, Relaxed);
                     }
                     None => bail!("gRPC event stream delivered an empty frame"),
@@ -690,7 +714,7 @@ async fn measure(args: &Args, load: Load, deadline: Instant) -> anyhow::Result<(
     observer.sample(&shared, started).await?;
     let mut turns = JoinSet::new();
     let grpc_turns = if args.offer_overload {
-        Some(TurnClient::connect(url.clone()).await?)
+        Some(grpc(&url).await?)
     } else {
         None
     };
