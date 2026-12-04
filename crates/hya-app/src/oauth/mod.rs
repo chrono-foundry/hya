@@ -658,6 +658,11 @@ mod tests {
         assert_eq!(result.account, 1);
         assert!(store.accounts("acme").unwrap()[0].active);
         assert!(store.load("acme").unwrap().unwrap().signed_in());
+        let registrations: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("auth-registrations.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(registrations, serde_json::json!({}));
     }
 
     #[tokio::test]

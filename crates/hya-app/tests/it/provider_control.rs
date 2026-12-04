@@ -428,6 +428,12 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         Some("Bearer sk-second")
     );
 
+    let registrations = env.auth.join("auth-registrations.json");
+    std::fs::write(
+        &registrations,
+        r#"{"gw":{"2":{"oauth_type":"chatgpt-plan","client_id":"saved-client"}}}"#,
+    )
+    .unwrap();
     let (status, body) = send(&app, Method::DELETE, "/v2/auth/gw", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["provider"]["summary"]["keySource"], "none");
@@ -436,6 +442,15 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         "AUTH_STATUS_UNAUTHENTICATED"
     );
     assert_eq!(hya_app::auth::load_token_in(&env.auth, "gw").unwrap(), None);
+    assert!(
+        hya_app::auth::accounts_in(&env.auth, "gw")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(registrations).unwrap()).unwrap(),
+        json!({})
+    );
     assert_eq!(
         send(
             &app,

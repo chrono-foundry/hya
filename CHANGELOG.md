@@ -1,7 +1,7 @@
 ## Unreleased
 
 - OAuth revision 3 supports renewable-session revocation and browser-only ID-token hints for saved accounts.
-- **Breaking:** `hya auth logout` retains OAuth registrations with issued client IDs. Use `--forget` to delete them. Hya 0.57.0 cannot read an `auth.json` containing a signed-out account. `hya auth list --json` adds `signed_in`.
+- `hya auth logout` keeps token-free OAuth registrations in `auth-registrations.json`. Use `--forget` to delete them. `hya auth list --json` adds `signed_in`.
 - **Breaking:** Legacy `openai-codex` providers migrate to `hya/openai-oauth` and require a new `chatgpt-plan` sign-in.
 
 # 0.57.0

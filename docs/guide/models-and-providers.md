@@ -55,7 +55,7 @@ hya auth login chatgpt --oauth chatgpt-plan --account 1
 hya auth logout chatgpt 1 --forget
 ```
 
-Logout attempts to revoke the renewable session and then clears the local tokens. Hya keeps the issued client ID, saved identity, and host ID for a later sign-in. Use `--forget` to delete the account registration locally. If remote revocation could not be confirmed, you can disconnect the app in ChatGPT Settings. The lowest-numbered signed-in account takes over when the active one signs out.
+Logout attempts to revoke the renewable session and then clears the local tokens. Hya keeps the issued client ID and saved identity in `auth-registrations.json` alongside `auth.json`. Hya also keeps its host ID for a later sign-in. Use `--forget` to delete the account registration locally. If remote revocation could not be confirmed, you can disconnect the app in ChatGPT Settings. The lowest-numbered signed-in account takes over when the active one signs out.
 
 ### Upgrade from the retired Codex login
 

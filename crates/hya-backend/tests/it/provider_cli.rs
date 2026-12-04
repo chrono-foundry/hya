@@ -280,11 +280,16 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert_eq!(
         auth["fake"],
-        serde_json::json!({"active": 2, "accounts": {
-            "1": {"type": "signed_out", "oauth_type": "chatgpt-plan", "client_id": "client-alice",
-                  "account_id": "alice", "email": "me@example.invalid"},
-            "2": oauth("bob"),
-        }})
+        serde_json::json!({"active": 2, "accounts": {"2": oauth("bob")}})
+    );
+    let registrations_path = key_file.with_file_name("auth-registrations.json");
+    let registrations: serde_json::Value = serde_json::from_slice(&fs::read(&registrations_path)?)?;
+    assert_eq!(
+        registrations["fake"]["1"],
+        serde_json::json!({
+            "oauth_type": "chatgpt-plan", "client_id": "client-alice",
+            "account_id": "alice", "email": "me@example.invalid",
+        })
     );
     let status = hya(&s).args(["auth", "list", "fake", "--json"]).output()?;
     assert_success("auth list signed-out account", &status);
@@ -310,15 +315,20 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
             .output()?,
     );
     assert_success(
-        "forget signed-in account",
+        "sign out last account",
         &hya(&s)
-            .args(["--bare", "--pure", "auth", "logout", "fake", "--forget"])
+            .args(["--bare", "--pure", "auth", "logout", "fake"])
             .output()?,
     );
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert!(auth.get("fake").is_none());
+    let registrations: serde_json::Value = serde_json::from_slice(&fs::read(&registrations_path)?)?;
+    assert!(registrations["fake"].get("1").is_none());
+    assert_eq!(registrations["fake"]["2"]["client_id"], "client-bob");
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);
+    let registrations: serde_json::Value = serde_json::from_slice(&fs::read(&registrations_path)?)?;
+    assert!(registrations.get("fake").is_none());
     assert!(!config(root).contains("[providers.fake]"));
     let missing = provider(&s, &["remove", "fake", "--yes"], "")?;
     assert!(!missing.status.success() && combined_text(&missing).contains("not configured"));
