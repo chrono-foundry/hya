@@ -1509,7 +1509,6 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "notify",
- "rand_core 0.9.5",
  "reqwest",
  "schemars 1.2.3",
  "secrecy",
@@ -1608,7 +1607,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2",
 ]
 
 [[package]]
@@ -1652,7 +1650,6 @@ dependencies = [
  "hya-tool",
  "hya-tool-loader",
  "hya-version",
- "libc",
  "rcgen",
  "reqwest",
  "ring",
@@ -1790,13 +1787,11 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
- "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
- "tokio-util",
 ]
 
 [[package]]
@@ -1977,7 +1972,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tower",
- "tracing",
  "url",
 ]
 
@@ -2086,7 +2080,6 @@ dependencies = [
  "pbjson-types",
  "prost",
  "rand_core 0.9.5",
- "regex",
  "serde",
  "serde_json",
  "serde_norway",
@@ -2150,8 +2143,6 @@ dependencies = [
  "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
  "hya-store",
  "hya-tool",
  "hya-version",

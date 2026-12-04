@@ -39,7 +39,6 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 url = "2"
 secrecy = { workspace = true }
-tracing = { workspace = true }
 
 
 [dev-dependencies]
