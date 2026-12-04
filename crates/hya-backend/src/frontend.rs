@@ -352,14 +352,11 @@ pub(crate) async fn connect(
     }
     // Validate `--bundles` / `HYA_BUILTIN_BUNDLES` before spawning a daemon so
     // invalid specs fail immediately instead of waiting on daemon exit.
-    let _ = crate::app::builtin_selection_for(request.bare, request.bundles.as_deref())?;
+    let runtime = &request.flags.runtime;
+    let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
         db: request.db.clone(),
-        model: request.model.clone(),
-        yolo: request.yolo,
-        bare: request.bare,
-        bundles: request.bundles.clone(),
-        pure: request.pure,
+        flags: request.flags.clone(),
         allow_hosts: request.allow_hosts.clone(),
         exe: exe.to_path_buf(),
     };
@@ -450,11 +447,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) backend: Option<String>,
     /// `--resume [id]`: passed to the terminal TUI.
     pub(crate) resume: Option<Resume>,
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) bare: bool,
-    pub(crate) bundles: Option<String>,
-    pub(crate) pure: bool,
+    pub(crate) flags: crate::startup::RunFlags,
     /// `$XDG_STATE_HOME/hya` (created), home of the log file.
     pub(crate) state_dir: PathBuf,
     /// `--connect <link>`: a remote backend through the relay, instead of
@@ -1085,11 +1078,7 @@ mod tests {
             db: "/nonexistent/hya/sessions.db".into(),
             backend,
             resume: None,
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: None,
-            pure: false,
+            flags: Default::default(),
             state_dir: PathBuf::from("/nonexistent/hya"),
             connect: None,
             connect_relay_ca: None,

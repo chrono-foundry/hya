@@ -50,11 +50,7 @@ pub(crate) struct DaemonSpec {
     pub(crate) db: String,
     /// `--model`, `--yolo`, `--bare`, `--bundles`, `--pure` of the command that
     /// starts it; they shape that daemon for every client until it stops.
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) bare: bool,
-    pub(crate) bundles: Option<String>,
-    pub(crate) pure: bool,
+    pub(crate) flags: crate::startup::RunFlags,
     /// `--allow-host` names the daemon accepts besides loopback (Host
     /// allowlist; docs/cli.md "Allowed Host names").
     pub(crate) allow_hosts: Vec<String>,
@@ -228,19 +224,20 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     if let Some(profile) = crate::app::config::cli_profile() {
         command.args(["--profile", &profile]);
     }
-    if let Some(model) = &spec.model {
+    let flags = &spec.flags;
+    if let Some(model) = &flags.model {
         command.args(["--model", model]);
     }
-    if spec.yolo {
+    if flags.yolo {
         command.arg("--yolo");
     }
-    if spec.bare {
+    if flags.runtime.bare {
         command.arg("--bare");
     }
-    if let Some(bundles) = &spec.bundles {
+    if let Some(bundles) = &flags.runtime.bundles {
         command.args(["--bundles", bundles]);
     }
-    if spec.pure {
+    if flags.runtime.pure {
         command.arg("--pure");
     }
     for host in &spec.allow_hosts {
@@ -530,11 +527,15 @@ mod tests {
 
         let spec = DaemonSpec {
             db: "/state/hya/sessions.db".into(),
-            model: Some("hya/echo".into()),
-            yolo: true,
-            bare: true,
-            bundles: None,
-            pure: true,
+            flags: crate::startup::RunFlags {
+                model: Some("hya/echo".into()),
+                yolo: true,
+                runtime: crate::app::RuntimeFlags {
+                    bare: true,
+                    bundles: None,
+                    pure: true,
+                },
+            },
             allow_hosts: vec!["hya.example.lan".into()],
             exe: PathBuf::from("/bin/hya"),
         };
@@ -564,11 +565,13 @@ mod tests {
         );
 
         let selective = DaemonSpec {
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: Some("workflow,tui".into()),
-            pure: false,
+            flags: crate::startup::RunFlags {
+                runtime: crate::app::RuntimeFlags {
+                    bundles: Some("workflow,tui".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             allow_hosts: Vec::new(),
             ..spec.clone()
         };
@@ -584,11 +587,7 @@ mod tests {
         );
 
         let plain = DaemonSpec {
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: None,
-            pure: false,
+            flags: crate::startup::RunFlags::default(),
             allow_hosts: Vec::new(),
             ..spec
         };
@@ -612,11 +611,7 @@ mod tests {
     async fn an_in_memory_database_cannot_have_a_daemon() {
         let spec = DaemonSpec {
             db: String::new(),
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: None,
-            pure: false,
+            flags: crate::startup::RunFlags::default(),
             allow_hosts: Vec::new(),
             exe: PathBuf::from("/nonexistent/hya"),
         };

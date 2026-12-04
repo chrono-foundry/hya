@@ -6,7 +6,8 @@ use anyhow::Context as _;
 use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 
-/// The model and runtime flags a headless command composes its engine with.
+/// The model and runtime flags a command composes its engine (or daemon) with.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RunFlags {
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,

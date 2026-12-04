@@ -6,15 +6,10 @@ use crate::cli_args::RelayFlags;
 use crate::stop_signals::HangupSignals;
 use crate::{db_lock, serve_relay};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_serve(
     bind: String,
     db: String,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay: RelayFlags,
     allow_hosts: Vec<String>,
 ) -> anyhow::Result<()> {
@@ -22,18 +17,7 @@ pub(crate) async fn cmd_serve(
     let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
     // Restored turns can run tools during bootstrap, so catch stop signals already.
     let terminate = HangupSignals::install().context("install termination handlers")?;
-    let prepared = prepare_server(
-        &bind,
-        db,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        &relay,
-        &hosts,
-    )
-    .await?;
+    let prepared = prepare_server(&bind, db, flags, &relay, &hosts).await?;
     let link = match relay_settings {
         Some(settings) => match prepared.relay.connect(settings).await {
             Ok(link) => Some(link),
@@ -59,15 +43,10 @@ pub(crate) async fn cmd_serve(
 
 /// `hya server start|stop|restart|status|logs` (ADR-0023): control the backend
 /// daemon of `db` (already resolved to the durable default when unset).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_server_action(
     action: crate::cli_args::ServerCommand,
     db: String,
-    model: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
 ) -> anyhow::Result<()> {
     use crate::cli_args::ServerCommand;
     let validate_relay = |flags: RelayFlags| -> anyhow::Result<RelayFlags> {
@@ -97,14 +76,11 @@ pub(crate) async fn cmd_server_action(
     };
     use crate::daemon;
     let spec = |allow_hosts: Vec<String>| -> anyhow::Result<daemon::DaemonSpec> {
-        let _ = crate::app::builtin_selection_for(bare, bundles.as_deref())?;
+        let runtime = &flags.runtime;
+        let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
         Ok(daemon::DaemonSpec {
             db: db.clone(),
-            model: model.clone(),
-            yolo,
-            bare,
-            bundles: bundles.clone(),
-            pure,
+            flags: flags.clone(),
             allow_hosts,
             exe: std::env::current_exe().context("find the hya binary")?,
         })
@@ -420,16 +396,10 @@ async fn shutdown_prepared(prepared: PreparedServer) {
 }
 
 /// Compose the runtime, bind fresh listeners, and publish discovery.
-// The composition inputs of one server; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_server(
     bind: &str,
     db: String,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay_flags: &RelayFlags,
     hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
@@ -447,20 +417,7 @@ pub(crate) async fn prepare_server(
         Err(error) => return Err(error.into()),
     };
     let exit_store = store.clone();
-    match prepare_server_with_store(
-        store,
-        bind,
-        &db,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        relay_flags,
-        hosts,
-    )
-    .await
-    {
+    match prepare_server_with_store(store, bind, &db, flags, relay_flags, hosts).await {
         Ok(prepared) => Ok(prepared),
         Err(error) => {
             exit_store
@@ -471,32 +428,21 @@ pub(crate) async fn prepare_server(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prepare_server_with_store(
     store: hya_store::SessionStore,
     bind: &str,
     db: &str,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay_flags: &RelayFlags,
     hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
     let has_file_store = store.paths().is_some();
     crate::app::startup_trace::mark("store_open", None);
     crate::app::config::first_run_config_bootstrap(false)?;
-    let config = crate::app::resolve_runtime(
-        model_override,
-        crate::app::RuntimeFlags {
-            bare,
-            bundles,
-            pure,
-        },
-    )
-    .await?
-    .with_yolo(yolo);
+    let yolo = flags.yolo;
+    let config = crate::app::resolve_runtime(flags.model, flags.runtime)
+        .await?
+        .with_yolo(yolo);
     crate::app::startup_trace::mark("runtime_resolved", None);
     let selection = config.settings.builtin_bundles().clone();
     let engine = crate::app::ServerEngine::build(store, config).await?;
@@ -605,11 +551,14 @@ mod tests {
         let prepared: PreparedServer = prepare_server(
             "127.0.0.1:0",
             db.to_string_lossy().into_owned(),
-            Some("hya/offline".into()),
-            false,
-            false,
-            None,
-            true,
+            crate::startup::RunFlags {
+                model: Some("hya/offline".into()),
+                yolo: false,
+                runtime: crate::app::RuntimeFlags {
+                    pure: true,
+                    ..Default::default()
+                },
+            },
             &RelayFlags::default(),
             &hosts,
         )
