@@ -1,10 +1,10 @@
 //! Host-only conversions on top of the shared v3 codec.
 use super::*;
 // The bundle SDK compiles the same source as `hya_native_v3_wire::conversion`.
-#[allow(
+#[expect(
     dead_code,
     unused_imports,
-    reason = "the host uses a subset of the shared codec"
+    reason = "the host never decodes agents, projections, envelopes or bundles"
 )]
 #[path = "../../../../hya-native-v3-wire/src/codec.rs"]
 mod shared;
