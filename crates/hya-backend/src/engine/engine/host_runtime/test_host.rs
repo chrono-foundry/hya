@@ -269,11 +269,6 @@ impl HostRuntime for EngineHostRuntime {
         Ok(None)
     }
 
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        self.bus.publish(envelope);
-        Ok(())
-    }
-
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.bus.subscribe())
     }

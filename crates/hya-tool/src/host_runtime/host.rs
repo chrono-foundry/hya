@@ -767,11 +767,6 @@ pub trait HostRuntime: Send + Sync {
         unavailable("model catalog snapshot is unavailable in this runtime")
     }
 
-    /// Publish a live envelope.
-    fn publish(&self, _envelope: Envelope) -> Result<(), HostError> {
-        unavailable("event bus unavailable")
-    }
-
     /// Subscribe to live envelopes.
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         unavailable("event bus unavailable")

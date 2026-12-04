@@ -681,12 +681,11 @@ mod tests {
                     host.append_events(session, None, vec![title(session, "callback")])
                         .await
                         .unwrap();
-                    host.publish(Envelope {
+                    engine.bus().publish(Envelope {
                         seq: EventSeq(0),
                         ts_millis: 0,
                         event: title(session, "callback broadcast"),
-                    })
-                    .unwrap();
+                    });
                 });
                 Handle::current().block_on(callback).unwrap();
             }

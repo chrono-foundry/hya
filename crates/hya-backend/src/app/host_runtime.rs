@@ -20,7 +20,7 @@ use hya_native_v3_wire::domain::{
     MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
     SessionId, SessionKind, TokenUsage,
 };
-use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
+use hya_provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
 use hya_tool::AgentDef;
 use hya_tool::host_runtime::{
@@ -738,20 +738,13 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
     }
 }
 
-async fn complete_with_router(
-    engine: &SessionEngine,
+/// Open one unbound model stream on `router` for a bundle model call.
+async fn open_model_stream(
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
-    cancel: CancellationToken,
-) -> Result<ModelCallResponse, HostError> {
-    if cancel.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    let _permit = engine
-        .admit_unbound_stream(&cancel)
-        .await
-        .map_err(HostError::from)?;
+    cancel: &CancellationToken,
+) -> Result<(ModelRef, EventStream), HostError> {
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model: model.clone(),
@@ -766,13 +759,31 @@ async fn complete_with_router(
             .and_then(ReasoningEffort::parse),
         headers: Default::default(),
     };
-    let mut stream = tokio::select! {
+    let stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(HostError::Cancelled),
         res = router.stream(completion, SessionId::new(), MessageId::new()) => {
             res.map_err(|error| HostError::Unavailable(error.to_string()))?
         }
     };
+    Ok((model, stream))
+}
+
+async fn complete_with_router(
+    engine: &SessionEngine,
+    router: &ProviderRouter,
+    default_model: &ModelRef,
+    request: ModelCallRequest,
+    cancel: CancellationToken,
+) -> Result<ModelCallResponse, HostError> {
+    if cancel.is_cancelled() {
+        return Err(HostError::Cancelled);
+    }
+    let _permit = engine
+        .admit_unbound_stream(&cancel)
+        .await
+        .map_err(HostError::from)?;
+    let (model, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -831,27 +842,7 @@ async fn stream_with_router(
         .admit_unbound_stream(&cancel)
         .await
         .map_err(HostError::from)?;
-    let model = request.model.unwrap_or_else(|| default_model.clone());
-    let completion = CompletionRequest {
-        model,
-        system: request.system,
-        messages: request.messages,
-        tools: request.tools,
-        temperature: request.temperature,
-        max_output_tokens: request.max_tokens,
-        reasoning: request
-            .reasoning_effort
-            .as_deref()
-            .and_then(ReasoningEffort::parse),
-        headers: Default::default(),
-    };
-    let mut stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(HostError::Cancelled),
-        res = router.stream(completion, SessionId::new(), MessageId::new()) => {
-            res.map_err(|error| HostError::Unavailable(error.to_string()))?
-        }
-    };
+    let (_, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         let pump = async {
@@ -1444,11 +1435,6 @@ impl HostRuntime for AppHostRuntime {
             })
         })
         .await
-    }
-
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        self.engine()?.bus().publish(envelope);
-        Ok(())
     }
 
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
