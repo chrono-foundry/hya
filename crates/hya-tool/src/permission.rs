@@ -1495,7 +1495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_allow_always_is_exact() {
+    async fn native_allow_always_is_exact_and_deny_stays_authoritative() {
         let policy = InvocationPolicy::default();
         let (plane, mut rx) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
 
@@ -1527,6 +1527,15 @@ mod tests {
         let req = rx.recv().await.expect("command asks");
         req.reply.send(Decision::AllowAlways).expect("send reply");
         task.await.expect("join").expect("command authorized");
+
+        // A remembered grant only answers asks: a Deny of the same subject stays denied.
+        assert!(matches!(
+            plane
+                .authorize(&Invocation::tool("write", Mode::Deny))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+        assert!(rx.try_recv().is_err());
 
         let other = plane.clone();
         let task = tokio::spawn(async move {

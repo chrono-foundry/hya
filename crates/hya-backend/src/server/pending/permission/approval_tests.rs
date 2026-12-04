@@ -609,44 +609,57 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
 }
 
 #[tokio::test]
-async fn ready_work_runs_ahead_of_disjoint_writes() {
-    let (plane, asks) = PermissionPlane::new(PermissionRules::default());
-    let plane = plane.with_policy(
-        PermissionPolicy::compile(PermissionRuleSpec {
-            allow: vec!["Read(independent)".into()],
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let calls = vec![
-        call("edit", json!({"path":"shared"})),
-        call("read", json!({"path":"independent"})),
-    ];
-    let (app, engine, agent, session) = approval_fixture(vec![calls], plane, asks, None).await;
-    let st = app.server_state();
-    let mut requests = st.permission_requests.subscribe();
-    let mut events = engine.bus().subscribe();
-    let client = async {
-        let ask = next_ask(&mut requests).await;
-        assert_eq!(ask.resource, "shared");
-        loop {
-            if let Event::ToolResult { call, .. } = events.recv().await.unwrap().event {
-                assert_ne!(Some(call), ask.call_id);
-                break;
+async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_disjoint_writes() {
+    for legacy in [false, true] {
+        // Without a compiled policy the gate takes `legacy_call_approval`:
+        // under the Default model `edit` asks and `read` is allowed.
+        let (plane, asks) = if legacy {
+            PermissionPlane::new_with_policy(
+                PermissionRules::default(),
+                hya_tool::InvocationPolicy::default(),
+            )
+        } else {
+            let (plane, asks) = PermissionPlane::new(PermissionRules::default());
+            let plane = plane.with_policy(
+                PermissionPolicy::compile(PermissionRuleSpec {
+                    allow: vec!["Read(independent)".into()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            (plane, asks)
+        };
+        let calls = vec![
+            call("edit", json!({"path":"shared"})),
+            call("read", json!({"path":"independent"})),
+        ];
+        let (app, engine, agent, session) = approval_fixture(vec![calls], plane, asks, None).await;
+        let st = app.server_state();
+        let mut requests = st.permission_requests.subscribe();
+        let mut events = engine.bus().subscribe();
+        let client = async {
+            let ask = next_ask(&mut requests).await;
+            // The legacy ask names the tool's exact subject, not the path.
+            assert_eq!(ask.resource, if legacy { "edit" } else { "shared" });
+            loop {
+                if let Event::ToolResult { call, .. } = events.recv().await.unwrap().event {
+                    assert_ne!(Some(call), ask.call_id);
+                    break;
+                }
             }
-        }
-        assert!(respond(&app, &ask.id, true, false).await);
-    };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            engine.run_turn(session, &agent, CancellationToken::new()),
-            client
-        )
-    })
-    .await
-    .unwrap();
-    result.unwrap();
-    assert_eq!(outcomes(&engine, session).await.0, 2);
+            assert!(respond(&app, &ask.id, true, false).await);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                engine.run_turn(session, &agent, CancellationToken::new()),
+                client
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(outcomes(&engine, session).await.0, 2);
+    }
 }
 
 #[tokio::test]
