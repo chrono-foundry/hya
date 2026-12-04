@@ -3,7 +3,7 @@
 //! `UninstallBundle`, `SetBundleEnabled`).
 //!
 //! The server owns the wire contract and route-facing error codes. The
-//! application runtime (`hya-app`) supplies the implementation, which owns
+//! application runtime (`crate::app`) supplies the implementation, which owns
 //! the user bundle registry, `<directory>/.hya/bundles`, and package
 //! validation; `hya bundle` uses the same implementation. The server
 //! refreshes the scope's runtime catalog after every change.

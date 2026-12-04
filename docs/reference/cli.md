@@ -198,7 +198,7 @@ hya -p <PROMPT | ->
 hya exec "summarize the failing unit tests"
 hya exec -c "now fix the first failure"
 hya exec --ephemeral --json "benchmark prompt"
-hya -p "explain crates/hya-core/src/lib.rs"
+hya -p "explain crates/hya-backend/src/core/mod.rs"
 hya exec --time-budget 900 'Run `cd /tmp && nohup sleep 30 >job.log 2>&1 &` using bash, then report the result.'
 ```
 

@@ -6,14 +6,14 @@ This page lists every tool, agent role, first-party bundle, and optional extra b
 
 ## 1. Core `hya-bare` Tools & Code Mode (including `--bare`)
 
-The standard tools live in `hya-core`. Hya registers the native runtime in `crates/hya-code-mode` when [Code Mode is enabled](configuration.md#toolscode-and-toolscodejudge).
+The standard tools live in `hya_backend::core`. Hya registers the native runtime in `crates/hya-code-mode` when [Code Mode is enabled](configuration.md#toolscode-and-toolscodejudge).
 
 | Tool | Default permission | What it does |
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Read text files (with `LINE#HASH` anchors when `hya/hashline` is enabled; standard verbatim/offset text when disabled or under `--bare`), images (`png`/`jpeg`/`gif`/`webp`), directories, internal handles (`artifact://`, `skill://`, `local://`), and any registered custom URI scheme via `HandleRouter`. |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or any registered writable custom URI scheme (post-edit formatting/LSP run via hooks rather than hardcoded calls). |
 | `edit` | Ask | Edit an existing file via standard exact text replacement (`hya-bare`) or content-hashed `LINE#HASH` anchors (`hya/hashline`). |
-| `bash` | Ask (`command`, alias `shell`) | Execute a shell command (`hya-core` kernel primitive; supports `timeout`, `cwd`, run-budget yielding, and coding output caps). |
+| `bash` | Ask (`command`, alias `shell`) | Execute a shell command (`hya_backend::core` kernel primitive; supports `timeout`, `cwd`, run-budget yielding, and coding output caps). |
 | `grep` | Allow | Search file contents with a regex or literal pattern (returns `path:line:text` in `hya-bare` or hashline-anchored matches when `hya/hashline` is enabled). |
 | `todo` | Allow | Replace/update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Permanently kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps in the current turn behind a clean marker while preserving user messages and todos. Permanently kernel-exclusive; cannot be overridden. |
@@ -64,10 +64,10 @@ limited to 1 MiB and 10,000 physical lines, including comments and blank lines.
 An explicit descendant deny such as `Read(private/**)` can prune a directory.
 Filename rules such as `Read(.env)` and `Read(*.pem)` are checked per file.
 
-For tool implementations, `hya_core::scan_pool::schedule` takes a
+For tool implementations, `hya_backend::core::scan_pool::schedule` takes a
 `Send + 'static` step returning `Poll<T>` and returns a Tokio oneshot
 receiver. A pending step rejoins the queue and a dropped receiver stops the
-scan at the next step boundary. `hya_core::line_window::read_line_window`
+scan at the next step boundary. `hya_backend::core::line_window::read_line_window`
 takes a buffered reader, a zero-based half-open line range, a byte cap, and
 a cancellation token. It returns the retained UTF-8 prefix and the exact
 line count. These host-side helpers are available for the `hya/hashline`
@@ -191,7 +191,7 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
 
 ### `hya/plan` (Interactive Plan Mode — Native ABI v3)
 
-`hya/plan` packages Hya's read-only planning workflow as a self-contained native ABI v3 bundle ([`hya/plan`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/plan), `id: hya/plan`), combining the `hya-plan` agent, the `plan_exit` approval tool, and its `tool.visibility` native hook so plan mode can be enabled or disabled independently without hardcoding plan logic in `hya-engine`.
+`hya/plan` packages Hya's read-only planning workflow as a self-contained native ABI v3 bundle ([`hya/plan`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/plan), `id: hya/plan`), combining the `hya-plan` agent, the `plan_exit` approval tool, and its `tool.visibility` native hook so plan mode can be enabled or disabled independently without hardcoding plan logic in `hya_backend::engine`.
 
 **Usage:**
 - In interactive TUI/WebUI sessions, switch to the planner with `/agent hya-plan` (or configure `default_agent = "hya-plan"`). When planning finishes, `hya-plan` calls `plan_exit` to request user approval before implementation begins.
@@ -211,7 +211,7 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
 
 ### `hya/network` (Web Access & Air-Gapped Control)
 
-`hya/network` ([`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network), native ABI v3) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya-app`.
+`hya/network` ([`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network), native ABI v3) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya_backend::app`.
 
 | Tool | Hidden Alias | Default permission | What it does |
 | --- | --- | --- | --- |
@@ -259,7 +259,7 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
   - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active. An agent whose view has no `read` still gets one that serves only the registered URI schemes (no file access); its description lists each scheme with the handler's own description.
   - Example:
     ```json
-    { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-engine" } }
+    { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-backend/src/engine" } }
     { "tool": "read", "input": { "path": "channel://DM-aB12Cd34?last=5" } }
     ```
 - **Interface definitions:**

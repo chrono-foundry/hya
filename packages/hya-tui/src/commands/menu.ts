@@ -1,7 +1,7 @@
 /**
  * The command pane's suggestions: merges the local command registry with the backend
  * command catalog (`ListCommands`, which already includes skills and custom
- * commands — see `crates/hya-server/src/support/command_catalog.rs`) into one
+ * commands — see `crates/hya-backend/src/server/support/command_catalog.rs`) into one
  * deduplicated, sorted list, and fuzzy-filters it as the user types a command
  * name.
  */

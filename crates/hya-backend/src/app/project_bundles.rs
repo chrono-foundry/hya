@@ -6,7 +6,7 @@
 //! installed bundle with the same identity id **or** the same namespace, and
 //! content changes are republished by explicit refresh via a content
 //! fingerprint (see [`crate::app::ProjectScopeRefresh`]). Installing into and
-//! removing from this tier is bundle tooling (`hya-bundle-tooling`).
+//! removing from this tier is bundle tooling (`crate::bundle_tooling`).
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};

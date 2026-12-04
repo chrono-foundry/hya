@@ -1,4 +1,4 @@
-//! Standard `bash` tool for `hya-core`.
+//! Standard `bash` tool for `crate::core`.
 //!
 //! Executes shell commands in isolated process groups with
 //! [`hya_tool::PermissionPlane`] (`Action::Bash`) authorization, run-budget

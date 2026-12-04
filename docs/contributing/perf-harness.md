@@ -24,16 +24,16 @@ binary if needed. Capture stdout separately for each run.
 
 | Experiment | Command |
 | --- | --- |
-| E1 tool fan-out | `cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
+| E1 tool fan-out | `cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture` |
 | E2a closed-loop SQLite writer | `cargo test --release -p hya-store --test it perf_writer_closed -- --ignored --nocapture` |
 | E2b SQLite writer overload | `cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture` |
 | E3 round-robin projection reads | `cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture` |
-| E4 cold request preparation | `cargo test --release -p hya-core --test perf_request perf_request_passes -- --ignored --nocapture` |
-| E4 warm request preparation | `cargo test --release -p hya-core --test perf_request perf_request_incremental_passes -- --ignored --nocapture` |
+| E4 cold request preparation | `cargo test --release -p hya-backend --test perf_request perf_request_passes -- --ignored --nocapture` |
+| E4 warm request preparation | `cargo test --release -p hya-backend --test perf_request perf_request_incremental_passes -- --ignored --nocapture` |
 | E5a SSE frame decoder | `cargo test --release -p hya-provider --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
 | E5b SSE loopback transport | `cargo test --release -p hya-provider --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
-| E6 event hub | `cargo test --release -p hya-server --lib hub_cost_per_event -- --ignored --nocapture` |
-| E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture` |
+| E6 event hub | `cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture` |
+| E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture` |
 
 The warm E4 check appends 10 KB to an active assistant after stocking the
 render, token, digest, and OpenAI Chat wire caches with 0.64, 1.31 or 2.41 MB of projected text.
@@ -54,7 +54,7 @@ native chat-params hook. Supply the ABI v3 workspace-files package.
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target" HYA_BENCH_WORKSPACE_PACKAGE=/path/to/hya-workspace-files.hyabundle \
-  cargo test --release -p hya-app --lib e4_request_setup -- --ignored --nocapture
+  cargo test --release -p hya-backend --lib e4_request_setup -- --ignored --nocapture
 ```
 
 Each E4 row reports the median and range over 21 samples after warm-up.
@@ -75,7 +75,7 @@ For example, run E1 five times at 16 and 64 calls, then group the records by
 call count and report the median and range for each metric.
 
 ```sh
-PERF_N=16,64 PERF_REPS=5 cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture > e1.txt
+PERF_N=16,64 PERF_REPS=5 cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture > e1.txt
 python3 scripts/perf-summarize.py e1.txt E1 n wall_ms,dispatch_to_last_ms
 ```
 
@@ -90,12 +90,12 @@ binary, then trace a second run. Count successful Git `status` and
 repository also runs `init`, `add`, and `commit` during setup.
 
 ```sh
-PERF_TOOL=bash strace -f -e trace=execve -o e7-execve.txt cargo test --release -p hya-engine --test it perf_fanout -- --ignored --nocapture
+PERF_TOOL=bash strace -f -e trace=execve -o e7-execve.txt cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture
 ```
 
 ## Interfaces
 
-`hya_proto::bench::phase` is disabled at process startup. The harness enables it
+`hya_native_v3_wire::domain::bench::phase` is disabled at process startup. The harness enables it
 with `set_enabled(bool)`. Environment variables configure the tests. Runtime
 code uses `Timer::new(phase: usize)` to time a scope through drop, or pairs
 `start() -> Option<Instant>` with `end(phase: usize, started: Option<Instant>)`.

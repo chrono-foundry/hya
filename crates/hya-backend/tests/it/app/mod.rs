@@ -1,4 +1,4 @@
-//! Integration tests for `hya-app`, built as one binary; each module covers one area.
+//! Integration tests for `hya_backend::app`; each module covers one area.
 
 mod support;
 

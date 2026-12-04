@@ -1,4 +1,4 @@
-//! Standard `read` tool for `hya-core`.
+//! Standard `read` tool for `crate::core`.
 //!
 //! Reads UTF-8 text files, directories, images (PNG, JPEG, GIF, WebP), internal
 //! handles (`artifact://`, `skill://`, `local://`), and dynamic custom URI

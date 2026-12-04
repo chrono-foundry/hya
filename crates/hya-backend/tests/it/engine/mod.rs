@@ -1,4 +1,4 @@
-//! Integration tests for `hya-engine`, built as one binary; each module covers one domain.
+//! Integration tests for `hya_backend::engine`; each module covers one domain.
 
 mod support;
 

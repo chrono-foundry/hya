@@ -1,4 +1,4 @@
-//! Standard `write` tool for `hya-core`.
+//! Standard `write` tool for `crate::core`.
 //!
 //! Creates or overwrites workspace files, `local://` scratch handles, or
 //! writable custom URI schemes registered on [`hya_tool::handle::HandleRouter`].

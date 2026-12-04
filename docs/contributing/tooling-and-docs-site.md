@@ -10,7 +10,7 @@ Run `cargo run -p xtask -- --help` to list all available tasks. A plain `cargo b
 
 | Command | When to run it & what it does |
 | --- | --- |
-| `cargo run -p xtask -- gen-api` | **After editing `proto/hya/v2/*.proto`.** Uses vendored `protoc` to regenerate Rust `hya-api` types, `hya-server` gRPC adapters, `docs/protocol/api-reference.md`, `docs/protocol/openapi.json`, and `packages/hya-tui`'s operation catalog + proto copies. Commit all generated files; CI checks for drift. |
+| `cargo run -p xtask -- gen-api` | **After editing `proto/hya/v2/*.proto`.** Uses vendored `protoc` to regenerate Rust `hya-api` types, `hya_backend::server` gRPC adapters, `docs/protocol/api-reference.md`, `docs/protocol/openapi.json`, and `packages/hya-tui`'s operation catalog + proto copies. Commit all generated files; CI checks for drift. |
 | `cargo run -p xtask -- gen-relay` | **After editing `proto/hya/relay/v1/*.proto`.** Regenerates `crates/hya-relay` bindings. |
 | `cargo run -p xtask -- gen-plugin` | **After editing plugin hook types in `crates/hya-plugin/src/messages.rs`.** Regenerates TypeScript `wire.gen.ts` guards and syncs shared stdio runtime files across Bun and Claude adapters. |
 | `cargo test -p xtask --bin xtask boundary` | **When touching crate dependencies or core identifiers.** Runs the core/bundle and ring boundary guard from `crates/xtask/boundary.toml`: no crate may depend on an outer ring, and core identifiers may not name a denied bundle domain word. There is no allowlist; fix the code instead. |

@@ -1,4 +1,4 @@
-//! Integration tests for `hya-server`, built as one binary; each module covers one contract area.
+//! Integration tests for `hya_backend::server`; each module covers one contract area.
 
 #[path = "support/harness.rs"]
 mod harness;

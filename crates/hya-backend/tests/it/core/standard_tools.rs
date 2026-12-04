@@ -1,4 +1,4 @@
-//! Unit and integration tests for all seven standard `hya-core` kernel tools:
+//! Unit and integration tests for all seven standard `hya_backend::core` kernel tools:
 //! `read`, `write`, `edit`, `bash`, `grep`, `todo`, and `rewrite`.
 //!
 //! Covers pure-Rust `grep` (regex/literal, `.gitignore`/`.ignore`, glob,
@@ -1372,7 +1372,7 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
         "{ro_write_err:?}"
     );
 
-    // 6. Unregistered scheme (including `channel://` — ZERO hardcoding in hya-core!) fails cleanly.
+    // 6. Unregistered scheme (including `channel://` — ZERO hardcoding in hya_backend::core!) fails cleanly.
     let unknown_err = read
         .execute(&ctx, json!({"path": "channel://main?last=5"}))
         .await

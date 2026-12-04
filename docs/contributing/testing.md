@@ -8,7 +8,7 @@ Hya's test suite is fast when you run the right layer. **Locally, verify only th
 
 | Tier | Where it lives | What it tests |
 | --- | --- | --- |
-| **Track I (In-process Rust)** | Each crate's `src/` unit tests + single `tests/it/main.rs` integration binary | Deep engine logic, `Projection` replay, SQLite locks, provider decoders, permission math, boundary guards (`xtask`), and `/v2` HTTP ↔ gRPC parity (`hya-server`). |
+| **Track I (In-process Rust)** | Each crate's `src/` unit tests + single `tests/it/main.rs` integration binary | Deep engine logic, `Projection` replay, SQLite locks, provider decoders, permission math, boundary guards (`xtask`), and `/v2` HTTP ↔ gRPC parity (`hya_backend::server`). |
 | **Track P (Process E2E)** | `crates/hya-e2e` (`tests/it/pNN_*.rs` + `matrix.toml`) | Real `hya` binary + scripted local `FakeLlm`: end-to-end tools, skills, MCP, `.hyabundle` fixtures, offline migration, headless `exec`, and encrypted Relay tunnels. |
 | **TUI In-Memory UI** | `packages/hya-tui/test/` (`testRender` + `FakeBackend`) | Layout presets, keybindings, overlays, Vim/composer, streaming cards, subagent panes, and management views (`/key`, `/project`, `/diff`, etc.) in milliseconds. |
 | **TUI Real-PTY Seam (`tui-exp`)** | `packages/hya-tui-web/e2e/*.spec.ts` on Bun PTY + `@xterm/headless` | Real OS PTY, OSC 52/9/0 terminal sequences, bare `hya` launcher, daemon auto-start/restart, gRPC, Relay bridge, and confined Bun VM extensions. |
@@ -27,9 +27,9 @@ Then run fmt, clippy, and tests for the touched crate(s):
 
 ```sh
 cargo fmt --all --check
-cargo clippy -p hya-engine -p hya-server --all-targets -- -D warnings
-cargo test -p hya-engine --test it turn_loop::           # fast iteration on one module
-cargo test -p hya-engine -p hya-server                   # full crate tests before finishing
+cargo clippy -p hya-backend --all-targets -- -D warnings
+cargo test -p hya-backend --test it turn_loop::           # fast iteration on one module
+cargo test -p hya-backend                   # full crate tests before finishing
 ```
 
 > **Integration test binary rule:** Each crate keeps one `tests/it/main.rs` binary with submodules (`tests/it/<area>.rs`) so Cargo links one test binary per crate instead of dozens. Keep PR tests event-driven—never add `sleep`s over 1 second (heavy OS fault/soak tests carry `#[ignore = "nightly OS fault/soak"]` for `.github/workflows/nightly.yml`).
@@ -108,7 +108,7 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
 | **`public/**` & `docs/**`** (GitHub Pages landing page + non-generated Starlight docs) | `docs` (`.github/scripts/check_web.py` fast-fail on `public/` JS/CSS/anchors + Astro tests, typecheck, assembled `dist-pages` build & link check) |
 | **Pure Bun/TUI frontend** (`packages/**` excluding manifests/generated contract) | `frontend`, `build-bin`, `tui` (skips Rust `lint`, `test`, `e2e`) |
 | **Pure Rust internals** (`crates/**`, etc.) | `lint`, `test`, `build-bin`, `e2e`, `tui` (keeps real backend ↔ TUI integration) |
-| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-native-v3-wire`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
+| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, the `hya-native-v3-wire` domain, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
 | **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
 The official bundle repository owns official bundle implementation checks. This workspace uses local packages and fake providers to verify host contracts. See the **[Open Static Registry Protocol](../extend/registry-protocol.md)** for release verification.

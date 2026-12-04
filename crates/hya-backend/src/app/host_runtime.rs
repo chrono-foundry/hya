@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 
-/// [`HostRuntime`] backed by `hya-app`'s [`SessionStore`], [`ProviderRouter`],
+/// [`HostRuntime`] backed by `crate::app`'s [`SessionStore`], [`ProviderRouter`],
 /// active `config.toml` path, and late-attached [`SessionEngine`] + native drivers.
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,

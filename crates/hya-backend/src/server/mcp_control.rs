@@ -1,6 +1,6 @@
 //! Dependency-inverted MCP control handle for Compat MCP HTTP routes.
 //!
-//! The server does not own an MCP manager. `hya-app` (or tests) supply an
+//! The server does not own an MCP manager. `crate::app` (or tests) supply an
 //! [`McpControl`] implementation that mutates desired state and composes status
 //! from desired/observed state plus the effective registry.
 

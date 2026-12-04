@@ -200,11 +200,11 @@ This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeSc
 | Component | Description |
 | --- | --- |
 | **[`crates/hya-backend`](crates/hya-backend)** | Unified `hya` CLI binary, detached daemon manager, and Bun TUI/WebUI process supervisor |
-| **[`crates/hya-core`](crates/hya-core)** | Three-primitive context kernel (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and 80% rewrite trigger; links zero bundles |
-| **[`crates/hya-engine`](crates/hya-engine)** | `SessionEngine`, hook chains, catalog overlays, and extension lifecycle adapters |
+| **[`crates/hya-backend/src/core`](crates/hya-backend/src/core)** | Three-primitive context kernel (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and 80% rewrite trigger; links zero bundles |
+| **[`crates/hya-backend/src/engine`](crates/hya-backend/src/engine)** | `SessionEngine`, hook chains, catalog overlays, and extension lifecycle adapters |
 | **[`crates/hya-store`](crates/hya-store)** | SQLite WAL v2 event log (`event_log`), projection snapshots, `bundle_state`, `bundle_claim`, and runtime locks |
 | **[`crates/hya-bundle-sdk`](crates/hya-bundle-sdk)** | Rust SDK for the Native ABI v3 C boundary and scoped RPCs |
-| **[`crates/hya-server`](crates/hya-server)** | Single-port `hya.v2` Axum HTTP/SSE/WS + gRPC router (`BundleApi`, host allowlist, relay connector) |
+| **[`crates/hya-backend/src/server`](crates/hya-backend/src/server)** | Single-port `hya.v2` Axum HTTP/SSE/WS + gRPC router (`BundleApi`, host allowlist, relay connector) |
 | **[`crates/hya-relay`](crates/hya-relay)** | Standalone `Noise_NKpsk0` encrypted tunnel and stateless blind room proxy |
 | **[`crates/hya-sdk`](crates/hya-sdk)** | Typed Rust `/v2` HTTP + SSE client and `SessionMirror` reducer |
 | **[`packages/hya-tui`](packages/hya-tui)** | Interactive Bun/OpenTUI terminal frontend (`hya.v2` client + modular panes) |

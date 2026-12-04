@@ -91,7 +91,7 @@ pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCata
     stand_ins::fixture_catalog(id)
 }
 
-/// Tool ids every first-party manifest declares, as hya-app hands them to
+/// Tool ids every first-party manifest declares, as crate::app hands them to
 /// [`RuntimeRegistry::set_known_bundle_tools`].
 pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
     [

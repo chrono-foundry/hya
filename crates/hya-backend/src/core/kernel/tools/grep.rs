@@ -1,4 +1,4 @@
-//! Standard pure-Rust `grep` tool for `hya-core`.
+//! Standard pure-Rust `grep` tool for `crate::core`.
 //!
 //! Performs regex or literal traversal with `.gitignore` / `.ignore` respect,
 //! [`hya_tool::ProjectScope`] enforcement, [`hya_tool::Action::Grep`]

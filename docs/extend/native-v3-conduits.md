@@ -109,7 +109,7 @@ loop {
 The installed C definitions are in
 [hya_bundle.h](../../crates/hya-native-v3-wire/include/hya_bundle.h).
 Rust mirrors them in `hya_native_v3_wire::ffi`. The host endpoint is
-`hya_tool_loader::Conduit`.
+`hya_backend::tool_loader::Conduit`.
 
 ### C tables
 

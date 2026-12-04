@@ -1,4 +1,4 @@
-//! Integration tests for `hya-app`: installed bundle refresh, generation
+//! Integration tests for `hya_backend::app`: installed bundle refresh, generation
 //! pinning, schema claims, process tool/hook retention, and config restarts.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]

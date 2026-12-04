@@ -1,4 +1,4 @@
-//! Full-mode agent runtime on the `hya-core` kernel: session engine, turn
+//! Full-mode agent runtime on the `crate::core` kernel: session engine, turn
 //! loop, extension host, and live event fan-out.
 //!
 //! This crate owns:

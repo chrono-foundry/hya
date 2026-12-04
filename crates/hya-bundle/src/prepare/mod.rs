@@ -1,7 +1,7 @@
 //! Offline/authoring bundle source preparation for hyabundle v2.
 //!
-//! Lives outside R1 (`bundle_tooling`) so R1 `hya-bundle` only decodes and
-//! verifies pre-prepared catalogs. Call [`install_source_preparer`] at process
+//! The runtime reaches it only through the source-preparer hook, so a process
+//! that does not install it only decodes and verifies pre-prepared catalogs. Call [`install_source_preparer`] at process
 //! startup when dev-mode source directories or project `.hya/bundles` hot-reload
 //! need on-the-fly preparation.
 

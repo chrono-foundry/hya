@@ -1,4 +1,4 @@
-//! Integration tests for `hya-app`: skill tool execution and catalog precedence.
+//! Integration tests for `hya_backend::app`: skill tool execution and catalog precedence.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 

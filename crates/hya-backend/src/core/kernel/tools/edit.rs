@@ -1,4 +1,4 @@
-//! Standard `edit` tool for `hya-core`.
+//! Standard `edit` tool for `crate::core`.
 //!
 //! Performs exact unique literal-text replacement with
 //! [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], `local://`

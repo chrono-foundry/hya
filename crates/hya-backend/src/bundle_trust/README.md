@@ -1,11 +1,11 @@
 # Bundle trust verification
 
-This Rust library implements Hya's bundle trust policy (see [Open Static Registry Protocol v1](../../docs/extend/registry-protocol.md)). It verifies signed artifact digests offline and classifies artifacts that satisfy the official release policy. The caller supplies the artifact digest, detached Sigstore bundle, trust root and release policy.
+This module implements Hya's bundle trust policy (see [Open Static Registry Protocol v1](../../../../docs/extend/registry-protocol.md)). It verifies signed artifact digests offline and classifies artifacts that satisfy the official release policy. The caller supplies the artifact digest, detached Sigstore bundle, trust root and release policy.
 
 ## Verify an artifact
 
 ```rust
-use hya_bundle_trust::{
+use hya_backend::bundle_trust::{
     OfficialPolicy, TrustError, load_trusted_root, verify_artifact_bundle,
 };
 use sha2::{Digest, Sha256};

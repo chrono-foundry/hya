@@ -1,7 +1,7 @@
 //! Host runtime capability traits used by native RPC dispatch.
 //!
 //! Native bundle dynamic libraries must never depend on `hya-store`, `sqlx`,
-//! `hya-engine`, `hya-server`, `axum`, or `tonic`. Instead, the host injects an
+//! `hya_backend::engine`, `hya_backend::server`, `axum`, or `tonic`. Instead, the host injects an
 //! `Arc<dyn HostRuntime>` providing typed access to session logs, generic bundle
 //! KV/claim storage, turn execution, model calls, the event bus, catalogs, and
 //! registered extensions.
@@ -577,7 +577,7 @@ pub trait TurnAdmission: Send + Sync {
     async fn admit(&self) -> Result<Option<MessageId>, HostError>;
 }
 
-/// Session creation and turn-driving capability without linking `hya-engine`.
+/// Session creation and turn-driving capability without linking `hya_backend::engine`.
 #[async_trait]
 pub trait HostTurnRunner: Send + Sync {
     /// Create a session according to `request` without starting a turn.

@@ -195,7 +195,7 @@ From the Hya repository root, build the local release artifacts before
 running the release gate or the acceptance harness.
 
 ```sh
-cargo test -p hya-app --test counters structural
+cargo test -p hya-backend --test counters structural
 cargo build --release -p hya-backend -p xtask --features xtask/perf
 cargo run -p xtask -- perf-gate --release --hya-bin target/release/hya
 ```

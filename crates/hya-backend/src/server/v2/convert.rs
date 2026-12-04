@@ -1,4 +1,4 @@
-//! Conversions between the event-sourced domain types (`hya-proto`) and
+//! Conversions between the event-sourced domain types (`hya_native_v3_wire::domain`) and
 //! the generated `hya.v2` wire types, plus the curated envelope →
 //! `StreamEvent` projection used by replay and both live streams.
 

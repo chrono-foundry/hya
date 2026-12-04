@@ -26,7 +26,7 @@ use hya_native_v3_wire::{
     rpc::Packet,
     wire::bundle::ExportRef,
 };
-use hya_tool_loader::CallOptions;
+use hya_backend::tool_loader::CallOptions;
 
 let options = CallOptions {
     interface_id: service::ID,
@@ -58,7 +58,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 cargo run -p xtask -- gen-native
 CARGO_NET_OFFLINE=true cargo run -p xtask -- check-abi-v3
 cargo run -p xtask -- check-native
-cargo test -p xtask -p hya-native-v3-wire -p hya-tool-loader --features xtask/codegen
+cargo test -p xtask -p hya-native-v3-wire -p hya-backend --features xtask/codegen
 ```
 
 `gen-native` uses vendored `protoc` and writes the Rust bindings, C

@@ -94,7 +94,7 @@ methods in the seven `HostRuntime` planes have 50 active wire operations.
 The 13 deferred rows were unused in production at the inventory pin. Seven
 getters resolve negotiated interfaces and `TurnAdmission::admit` makes the
 71st method. The three defining crates declare 33 public traits at the pin.
-The linked `hya-proto` reducer is included as the 34th contract, and the
+The linked `hya_native_v3_wire::domain` reducer is included as the 34th contract, and the
 local tokenizer seam is listed for reference.
 ### HostRuntime and admission
 
@@ -313,13 +313,13 @@ local tokenizer seam is listed for reference.
 
 | ABI v2 method | ABI v3 contract |
 | --- | --- |
-| `hya_proto::ProjectionReducer::bundle_id` | Local fold adapter identity corresponds to `bundle.ReducerRegistration.owner_bundle`. |
-| `hya_proto::ProjectionReducer::version` | Local fold version corresponds to `bundle.ReducerRegistration.schema_version`. |
-| `hya_proto::ProjectionReducer::snapshot_key` | Host derives a cache signature from the owner and observer registrations. |
-| `hya_proto::ProjectionReducer::fold_extension` | Local and fixture fold logic. Native extensions receive ordered batches in `bundle.Reducer.Apply`. |
-| `hya_proto::ProjectionReducer::fold_extension_with_meta` | Local and fixture fold logic. The wire batch carries event sequence and time in `Envelope`. |
-| `hya_proto::Tokenizer::name` | Linked tokenizer diagnostic name. |
-| `hya_proto::Tokenizer::count_text` | Linked token estimate. Rewriters receive pressure and accounting mode as data. |
+| `hya_native_v3_wire::domain::ProjectionReducer::bundle_id` | Local fold adapter identity corresponds to `bundle.ReducerRegistration.owner_bundle`. |
+| `hya_native_v3_wire::domain::ProjectionReducer::version` | Local fold version corresponds to `bundle.ReducerRegistration.schema_version`. |
+| `hya_native_v3_wire::domain::ProjectionReducer::snapshot_key` | Host derives a cache signature from the owner and observer registrations. |
+| `hya_native_v3_wire::domain::ProjectionReducer::fold_extension` | Local and fixture fold logic. Native extensions receive ordered batches in `bundle.Reducer.Apply`. |
+| `hya_native_v3_wire::domain::ProjectionReducer::fold_extension_with_meta` | Local and fixture fold logic. The wire batch carries event sequence and time in `Envelope`. |
+| `hya_native_v3_wire::domain::Tokenizer::name` | Linked tokenizer diagnostic name. |
+| `hya_native_v3_wire::domain::Tokenizer::count_text` | Linked token estimate. Rewriters receive pressure and accounting mode as data. |
 
 ## Host type and nested-shape inventory
 
@@ -330,7 +330,7 @@ operation or deferred capability takes the place of the v2 Rust type.
 Source files identify defining symbols and disambiguate types with the same
 name. Counts follow the inventory's static source index.
 
-### `hya-proto`
+### `hya_native_v3_wire::domain`
 
 | V2 type | Defining source | Class | V3 representation |
 | --- | --- | --- | --- |

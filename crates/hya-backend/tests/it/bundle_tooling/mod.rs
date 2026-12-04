@@ -1,4 +1,4 @@
-//! Integration tests for `hya-bundle-tooling`, built as one binary.
+//! Integration tests for `hya_backend::bundle_tooling`.
 
 mod package;
 mod project_install;

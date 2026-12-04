@@ -42,7 +42,7 @@ conduit and closes it after all submitted calls finish.
 The mode 18 C fixture runs the protocol inside an engine step:
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-app --lib v3_tool_ -- --nocapture
+CARGO_TARGET_DIR="$PWD/target" cargo test -p hya-backend --lib v3_tool_ -- --nocapture
 ```
 
 ## Interface definitions

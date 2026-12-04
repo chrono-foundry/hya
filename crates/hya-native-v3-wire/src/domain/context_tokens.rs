@@ -194,7 +194,7 @@ impl Tokenizer for CalibratedTokenizer {
 }
 
 // The mode and provenance enums are wire types: events, projections, and
-// clients all spell them the same way, so hya-proto owns the single definition.
+// clients all spell them the same way, so hya_native_v3_wire::domain owns the single definition.
 pub use crate::domain::tokens::{TokenAccountingMode, TokenSource};
 
 /// A window-occupancy measurement and how it was derived.

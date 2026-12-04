@@ -2,7 +2,7 @@
 
 Performance gates catch regressions during the high-throughput milestones.
 PR CI checks deterministic operation counts in a small offline fixture
-(the `hya-app` test `structural_counters_stay_within_the_baseline`).
+(the `hya_backend::app` test `structural_counters_stay_within_the_baseline`).
 Release checks (`xtask perf-gate --release`) use optimized builds and
 repeated whole-process measurements.
 The HT-0 budgets describe the measured starting point. The experience SLOs
@@ -28,7 +28,7 @@ From the repository root:
 
 ```sh
 # Deterministic PR fixture (also run by Rust CI).
-cargo test -p hya-app --test counters structural
+cargo test -p hya-backend --test counters structural
 
 # Compare the default release profiles against HT-0.
 cargo run -p xtask -- perf-gate --release
@@ -86,7 +86,7 @@ for milestone acceptance.
 Run the Linux release probe serially from the repository root:
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-engine --lib \
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
   round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
 ```
 

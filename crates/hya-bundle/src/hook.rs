@@ -1,8 +1,8 @@
-//! Optional runtime hooks for preparing bundle source trees outside R1.
+//! Optional runtime hooks for preparing bundle source trees.
 //!
-//! R1 `hya-bundle` only decodes and verifies pre-prepared bundle catalogs.
-//! Offline/dev-mode tooling (`hya-bundle-prepare` / `hya-bundle-tooling`)
-//! registers these hooks at process startup when source-directory preparation
+//! Without these hooks `hya-bundle` only decodes and verifies pre-prepared
+//! bundle catalogs. Offline/dev-mode tooling (`crate::prepare`, installed by
+//! `hya_backend::bundle_tooling`) registers these hooks at process startup when source-directory preparation
 //! (in-tree Cargo builds or project `.hya/bundles` hot-reload) is enabled.
 
 use std::path::Path;

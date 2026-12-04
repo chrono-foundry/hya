@@ -18,7 +18,7 @@ use crate::engine::{
 use anyhow::Context as _;
 use hya_bundle::BundleCatalog;
 
-// Single discovery/date implementation lives in hya-engine; re-export for callers.
+// Single discovery/date implementation lives in crate::engine; re-export for callers.
 pub use crate::engine::{discover_context_files, today};
 use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 use hya_plugin::HostInfo;

@@ -554,7 +554,7 @@ mod tests {
 
         // Headless surface omits human tools (canonical or aliased) from schemas and exclusive docs.
         // Both `ask_user` (`hya/coding-extras`) and `plan_exit` (`hya/plan`) visibility are
-        // controlled by `tool.visibility` native hooks (never hardcoded in `hya-engine`).
+        // controlled by `tool.visibility` native hooks (never hardcoded in `crate::engine`).
         for aliases in [
             "",
             ", aliases: { ask: 'harness:tool/ask_user', approve: 'harness:tool/plan_exit' }",

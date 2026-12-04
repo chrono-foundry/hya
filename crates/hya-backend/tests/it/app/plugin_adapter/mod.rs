@@ -1,4 +1,4 @@
-//! Integration tests for `hya-app`'s `PluginHostAdapter` and `PluginHost`
+//! Integration tests for `hya_backend::app`'s `PluginHostAdapter` and `PluginHost`
 //! wire dispatch, evaluator chains, bundle capabilities, and process lifecycle.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

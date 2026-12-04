@@ -4,7 +4,7 @@
 
 Hya v2 is a clean-sheet modular release: the runtime speaks only `hya.v2`, `hya-store` enforces SQLite `format_version = 2`, `config.yaml` requires `schema_version: 2`, `hyabundle` accepts `schema_version: 2` only, and `packages/hya-tui` requires `tui.json` `paneLayout` `version: 4` and `@hya/tui-sdk` v2 (`api_version: 2`).
 
-Rather than carrying legacy v1 compatibility shims inside the runtime crates, **100% of v1-to-v2 upgrade logic is isolated in the `hya-migration` CLI** (`crates/hya-migration`). Release archives ship it as `bin/hya-migration`, a link to `bin/hya`: the `hya` binary runs the migration CLI when invoked under that name.
+Rather than carrying legacy v1 compatibility shims inside the runtime crates, **100% of v1-to-v2 upgrade logic is isolated in the `hya-migration` CLI** (`crates/hya-backend/src/migration`). Release archives ship it as `bin/hya-migration`, a link to `bin/hya`: the `hya` binary runs the migration CLI when invoked under that name.
 
 If you open an unmigrated v1 database or config with Hya v2, `hya` fails fast with an explicit error directing you to run `hya-migration`:
 
@@ -197,7 +197,7 @@ Used when rewriting `config.yaml` (`bundles.builtin.{enable,disable}`), `tui.jso
 
 ### 3.4 `config.yaml` Domain Section Extraction
 
-Every bundle config leaf is percent-encoded (`/` → `%2F`, matching `hya_app::bundle_config::bundle_config_location`):
+Every bundle config leaf is percent-encoded (`/` → `%2F`, matching `hya_backend::app::bundle_config::bundle_config_location`):
 
 | Legacy `config.yaml` Section | Target v2 Per-Bundle File | Section Key Written |
 | --- | --- | --- |

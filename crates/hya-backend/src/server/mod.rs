@@ -1,4 +1,4 @@
-//! `hya-server` — Axum HTTP and SSE surface over `hya-core`.
+//! `crate::server` — Axum HTTP and SSE surface over `crate::core`.
 //!
 //! Serves the consolidated `hya.v2` contract:
 //!

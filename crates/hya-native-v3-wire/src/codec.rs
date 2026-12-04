@@ -1,7 +1,7 @@
 //! Conversions between the domain model and the generated v3 transport.
 //!
 //! One source compiled twice: as `hya_native_v3_wire::conversion` for bundles and
-//! inside the host's `hya-tool-loader`. Each includer names its concrete
+//! inside the host's `hya_backend::tool_loader`. Each includer names its concrete
 //! `Attachment` type in the parent module, so packet types infer as before.
 
 use super::Attachment;

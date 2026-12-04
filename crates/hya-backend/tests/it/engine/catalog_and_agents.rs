@@ -1,4 +1,4 @@
-//! Integration tests for `hya-engine`: agent catalogs, builtins, fixed system
+//! Integration tests for `hya_backend::engine`: agent catalogs, builtins, fixed system
 //! agents, historical identity, resource views, effort/model/category routing,
 //! catalog scopes, runtime registry/generations/refresh/rebind, root turn
 //! bundle precedence & sidecar lifecycle, and bundle API routing.

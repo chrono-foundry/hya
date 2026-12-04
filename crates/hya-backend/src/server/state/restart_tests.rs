@@ -185,7 +185,7 @@ async fn cancel_before_spawn_keeps_user_cause_and_a_drain_before_the_claim_admit
             // The engine drain alone refuses the prompt's turn claim, so
             // nothing is admitted, as under the server's own stop
             // (`stop_while_a_run_is_reserved_...`). A drain during the
-            // admission keeps the user's cause: hya-engine's
+            // admission keeps the user's cause: crate::engine's
             // `a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission`.
             engine
                 .stop_for_restart(Duration::from_secs(1))

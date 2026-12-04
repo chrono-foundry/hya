@@ -1,4 +1,4 @@
-//! Consolidated integration tests for `hya-engine`: hook seam, command/text
+//! Consolidated integration tests for `hya_backend::engine`: hook seam, command/text
 //! hooks, bundle hook generations, scoped session hook lifecycle, grant scope,
 //! session project/kind inheritance, and workspace roots.
 

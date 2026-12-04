@@ -13,7 +13,7 @@ const PUBLIC_MAGIC: &[u8; 6] = &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c];
 pub const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Archive entry holding the pre-prepared canonical [`PreparedCatalog`] JSON bytes.
 ///
-/// Emitted at package time by `hya-bundle-tooling` so runtime package loading
+/// Emitted at package time by `hya_backend::bundle_tooling` so runtime package loading
 /// decodes and verifies the prepared catalog directly without source parsing.
 pub const PREPARED_ARCHIVE_ENTRY: &str = ".hya-prepared.json";
 const PUBLIC_MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;

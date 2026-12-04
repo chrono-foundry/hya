@@ -1,7 +1,8 @@
 //! Prepared installable-bundle catalog model, archive verification, and runtime decoding.
 //!
-//! Source manifest parsing and authoring preparation live outside R1 in
-//! `hya-bundle-prepare` (`bundle_tooling`). Runtime callers decode immutable
+//! Source manifest parsing and authoring preparation live in [`prepare`], which
+//! the runtime reaches only through the hook a process installs with
+//! [`prepare::install_source_preparer`]. Runtime callers decode immutable
 //! pre-prepared data via [`PreparedCatalog::decode`] or [`read_public_package`].
 
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ pub use selection::{
 pub use source::{BundleSource, SourceFile};
 
 /// Shared prepared-level validation primitives used by both runtime decoding
-/// and build-time preparation (`hya-bundle-prepare`).
+/// and build-time preparation (`crate::prepare`).
 #[doc(hidden)]
 pub mod validation {
     pub use crate::cli_validation::validate_cli;

@@ -1,7 +1,7 @@
 //! Prepared-catalog decoding and runtime integrity verification.
 //!
-//! Source manifest parsing and authoring preparation live outside R1 in
-//! `hya-bundle-prepare` (`bundle_tooling`). This module verifies already-prepared
+//! Source manifest parsing and authoring preparation live in `crate::prepare`.
+//! This module verifies already-prepared
 //! canonical JSON catalogs and exposes the shared prepared-level invariant
 //! validators used by both runtime decoding and build-time preparation.
 

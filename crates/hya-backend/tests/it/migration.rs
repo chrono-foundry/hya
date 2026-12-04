@@ -1358,7 +1358,7 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
     }
 
     // -----------------------------------------------------------------------
-    // 7. Verify v2 `hya-bundle` and `hya-app::BundleRegistry` load upgraded artifacts
+    // 7. Verify v2 `hya-bundle` and `hya_backend::app::BundleRegistry` load upgraded artifacts
     // -----------------------------------------------------------------------
     {
         let js_prepared =

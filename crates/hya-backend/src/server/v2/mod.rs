@@ -1,4 +1,4 @@
-//! `hya-server` v2 HTTP binding: the `/v2` routes generated from the
+//! `crate::server` v2 HTTP binding: the `/v2` routes generated from the
 //! `hya.v2` contract (`crates/hya-api`).
 //!
 //! Every handler speaks the generated protojson types directly, renders

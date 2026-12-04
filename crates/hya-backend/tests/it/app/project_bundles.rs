@@ -1,4 +1,4 @@
-//! Integration tests for `hya-app`: project bundle sources (`.hya/bundles`)
+//! Integration tests for `hya_backend::app`: project bundle sources (`.hya/bundles`)
 //! loaded per registered Project from every Project root.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]

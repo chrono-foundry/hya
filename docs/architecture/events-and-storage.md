@@ -1,10 +1,10 @@
 # Event Model & SQLite Storage
 
-`crates/hya-proto` (source in `crates/hya-native-v3-wire/src/domain`) defines Hya's wire/domain event vocabulary, and `crates/hya-store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
+`crates/hya-native-v3-wire/src/domain` defines Hya's wire/domain event vocabulary, and `crates/hya-store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
 
 ---
 
-## 1. Envelopes, Sequence Numbers & `Projection` (`hya-proto`)
+## 1. Envelopes, Sequence Numbers & `Projection` (`hya_native_v3_wire::domain`)
 
 Every event travels inside an `Envelope`:
 
@@ -69,7 +69,7 @@ unarchived sessions holds a busy reference. See the
 
 ### Deterministic `Projection` Reducer & `Event::Extension`
 
-`hya_proto::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
+`hya_native_v3_wire::domain::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
 - Core kernel events fold messages, parts (`Text`, `Reasoning`, `Tool` with status/output/eviction notice), per-round & total `TokenUsage`, active `todo` items ($g$), and `revert` overlay state.
 - Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v2 `ProjectionReducer` into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
 - `Projection::apply` is idempotent on `seq <= last_seq`, allowing `hya-store` to cache serialized `projection_snapshot` checkpoints in SQLite and replay only the tail of new events on read.
@@ -493,7 +493,7 @@ claim key, owner, optional TTL in milliseconds, and JSON metadata. The
 returned claims follow acquisition order and envelopes follow event order.
 
 ```rust
-use hya_proto::Event;
+use hya_native_v3_wire::domain::Event;
 use hya_store::GuardedAppend;
 
 let (envelopes, _) = store.append_guarded(GuardedAppend {

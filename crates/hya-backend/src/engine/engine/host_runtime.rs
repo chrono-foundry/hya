@@ -2,7 +2,7 @@
 //! and lightweight [`EngineHostRuntime`] backed by [`SessionEngine`]'s shared
 //! store, bus, and turn-gate handles.
 //!
-//! Both `hya-engine` and `hya-app` delegate their session-store, `bundle_state`,
+//! Both `crate::engine` and `crate::app` delegate their session-store, `bundle_state`,
 //! and `bundle_claim` operations to [`StoreHostAdapter`] so storage encoding,
 //! paged event reads, indexed child-session lookups, optimistic-concurrency CAS,
 //! and batch validation live in one place.

@@ -121,7 +121,7 @@ impl Drop for BashArtifactGuard {
 /// Validate a pre-hook Bash output path without trusting hook-provided metadata.
 ///
 /// Accepts either:
-/// - `hya-core`'s per-call private temp spill `<temp_dir>/hya-bash-XXXXXX/output`
+/// - `crate::core`'s per-call private temp spill `<temp_dir>/hya-bash-XXXXXX/output`
 ///   inside a `0o700` directory, or
 /// - `<workdir>/.hya/tool-output/tool_*.txt` (`0o600`).
 fn validated_bash_artifact(output: &Value, workdir: &Path) -> Option<OwnedBashArtifact> {

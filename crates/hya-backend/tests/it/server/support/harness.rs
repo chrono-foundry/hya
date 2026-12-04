@@ -1,4 +1,4 @@
-//! Shared HTTP, gRPC, SSE, and provider helpers for `hya-server` integration tests.
+//! Shared HTTP, gRPC, SSE, and provider helpers for `hya_backend::server` integration tests.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 

@@ -2,7 +2,7 @@
 //! provider upsert, remote model refresh, and config model overrides.
 //!
 //! The server owns the wire contract and route-facing error codes. The
-//! application runtime (`hya-app`) supplies the implementation, which owns
+//! application runtime (`crate::app`) supplies the implementation, which owns
 //! `config.yaml`, the auth directory, the model cache, and the live
 //! route/catalog rebuild on the shared engine. Every mutating call returns
 //! only after the rebuilt router and catalog are published on the engine, so

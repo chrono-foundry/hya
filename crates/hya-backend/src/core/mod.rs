@@ -2,7 +2,7 @@
 //! event log (ADR-0033), the internal native bundle loader, and the shared
 //! [`CoreError`].
 //!
-//! The full-mode session engine runs on this kernel from `hya-engine`.
+//! The full-mode session engine runs on this kernel from `crate::engine`.
 
 /// Shared error type for the kernel and the engine built on it.
 pub mod error;

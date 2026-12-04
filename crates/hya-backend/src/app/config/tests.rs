@@ -70,7 +70,7 @@ fn no_key() -> ProviderCredential {
 }
 
 /// A kind with the metadata of a provider bundle's protocol (`cargo test -p
-/// hya-app` cannot load the bundles) over the OpenAI Chat wire: the
+/// crate::app` cannot load the bundles) over the OpenAI Chat wire: the
 /// partition, merge, and catalog logic reads only this metadata.
 struct TestKind {
     label: &'static str,

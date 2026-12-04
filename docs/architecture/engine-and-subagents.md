@@ -1,6 +1,6 @@
 # Session Engine, Subagents & Channels
 
-`crates/hya-engine` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v3 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
+`crates/hya-backend/src/engine` provides the single-agent `SessionEngine` and extension host on top of the `hya_backend::core` kernel, while modular native ABI v3 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
 
 ---
 
@@ -58,7 +58,7 @@ Inter-agent mail is event-sourced on the **team-root** session's `event_log` as 
 
 ## 5. Ordered Shutdown & Crash Recovery
 
-`hya_app::BuiltSessionEngine::shutdown` and `hya_server::ServerRuntime::drain` tear down services in strict order so no SQLite writes or orphan child processes leak:
+`hya_backend::app::BuiltSessionEngine::shutdown` and `hya_backend::server::ServerRuntime::drain` tear down services in strict order so no SQLite writes or orphan child processes leak:
 
 1. Fence new turn/Workflow admissions and close open SSE/gRPC streams with `serverStopping { reason }`.
 2. Cancel in-flight root and subagent turns (5s `DRAIN_DEADLINE`), recording `pending_resume` rows on graceful server stops.
