@@ -115,7 +115,7 @@ regex = "1"
 rand_core = { version = "0.9", features = ["os_rng"] }
 libc = "0.2"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "migrate"] }
-thiserror = "1"
+thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
