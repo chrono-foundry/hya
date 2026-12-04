@@ -1,6 +1,5 @@
 //! Integration tests for `hya-backend`, built as one binary; each module covers one area.
 
-mod app;
 mod bare_launch;
 mod bare_runtime;
 mod break_glass;
@@ -31,8 +30,6 @@ mod serve_lock;
 mod serve_relay;
 mod server;
 mod sessions_cli;
-#[cfg(unix)]
-mod update_abi;
 mod workflow_cli;
 
 #[test]

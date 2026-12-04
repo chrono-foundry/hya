@@ -268,7 +268,7 @@ async fn remote_registry_cli_lifecycle() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "cli::install::tests::remote::remote_registry_cli_lifecycle",
+                "bundle_tooling::cli::install::tests::remote::remote_registry_cli_lifecycle",
                 "--nocapture",
             ])
             .current_dir(temp.path())
@@ -654,7 +654,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
             .find(|path| path.extension().is_some_and(|ext| ext == "gz"))
             .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cli::install::tests::remote::native_registry_and_git_source_builds_use_the_released_sdk", "--nocapture"])
+            .args(["--exact", "bundle_tooling::cli::install::tests::remote::native_registry_and_git_source_builds_use_the_released_sdk", "--nocapture"])
             .current_dir(scratch.path())
             .env(CHILD, "1")
             .env("RUST_MIN_STACK", "8388608")

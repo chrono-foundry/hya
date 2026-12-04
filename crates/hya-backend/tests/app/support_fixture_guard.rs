@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hya_bundle::AgentRole;
 
-use crate::app::support;
+use crate::support;
 
 #[test]
 fn test_runtime_rejects_yaml_hazards_and_accepts_bareword_ids() {

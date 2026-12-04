@@ -1,7 +1,13 @@
-//! Exercise the update CLI against local release and bundle mirrors.
+//! Exercise the update CLI against local release and bundle mirrors. A
+//! separate binary: it needs a process where no test installed the bundle
+//! source preparer.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
-use super::common::hya_bin;
+#[path = "it/common.rs"]
+mod common;
+
+use common::hya_bin;
 use std::{
     fs,
     io::Cursor,

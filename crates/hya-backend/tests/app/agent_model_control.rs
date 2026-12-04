@@ -2,7 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::app::support;
+use crate::support;
 
 use std::sync::Arc;
 

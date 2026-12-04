@@ -17,7 +17,7 @@ use hya_tool::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::support::{EnvVarGuard, env_lock};
+use crate::support::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);

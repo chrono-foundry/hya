@@ -753,7 +753,7 @@ for line in sys.stdin:
             vec![FakeStep::Text("done".into())],
         ]));
         let workdir = tempfile::tempdir().unwrap();
-        let runtime = crate::app::support::test_runtime(tools, &[]);
+        let runtime = crate::support::test_runtime(tools, &[]);
         let engine = SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(provider)),

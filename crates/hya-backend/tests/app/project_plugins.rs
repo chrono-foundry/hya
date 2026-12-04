@@ -208,8 +208,8 @@ async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decisio
 
 #[tokio::test]
 async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
-    let _lock = crate::app::support::env_lock().await;
-    let mut env = crate::app::support::EnvVarGuard::new();
+    let _lock = crate::support::env_lock().await;
+    let mut env = crate::support::EnvVarGuard::new();
     let state = temp_path("iso-state");
     let first = temp_path("iso-first");
     let second = temp_path("iso-second");
@@ -408,7 +408,7 @@ async fn event_pids(root: &Path, marker: &str) -> Vec<u32> {
 
 #[tokio::test]
 async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::support::env_read_lock().await;
     let state = temp_path("life-state");
     let root = temp_path("life-follow");
     let root_evict = temp_path("life-evict");
@@ -504,7 +504,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
 
 #[tokio::test]
 async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retries() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::support::env_read_lock().await;
     let state = temp_path("failed-state");
     let root = temp_path("failed-plugin");
     write_plugin(&root, "alpha", "alpha", "original");
@@ -543,8 +543,8 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement() {
-    let _lock = crate::app::support::env_lock().await;
-    let mut env = crate::app::support::EnvVarGuard::new();
+    let _lock = crate::support::env_lock().await;
+    let mut env = crate::support::EnvVarGuard::new();
     let state = temp_path("config-override-state");
     let workdir = temp_path("config-override-root");
     let config = state.join("config.toml");

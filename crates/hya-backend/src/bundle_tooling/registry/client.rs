@@ -711,7 +711,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "registry::client::tests::warns_when_discovery_falls_back_to_registry_v1",
+                "bundle_tooling::registry::client::tests::warns_when_discovery_falls_back_to_registry_v1",
                 "--nocapture",
             ])
             .env(CHILD, "1")

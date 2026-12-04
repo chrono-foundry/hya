@@ -158,7 +158,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "cli::install::tests::sigstore_install_binds_full_plane_to_the_exact_archive",
+                "bundle_tooling::cli::install::tests::sigstore_install_binds_full_plane_to_the_exact_archive",
                 "--nocapture",
             ])
             .current_dir(temp.path())

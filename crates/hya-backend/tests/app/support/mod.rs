@@ -1,8 +1,6 @@
 #![allow(dead_code, clippy::expect_used)]
 
-// The engine test support loads the same file into the same test binaries.
-#[allow(clippy::duplicate_mod)]
-#[path = "../../../../../../tests/fixtures/catalogs.rs"]
+#[path = "../../../../../tests/fixtures/catalogs.rs"]
 pub(crate) mod fixture_catalogs;
 
 use std::ffi::{OsStr, OsString};

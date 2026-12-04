@@ -1,4 +1,6 @@
-//! Integration tests for `hya_backend::app`; each module covers one area.
+//! Integration tests for `hya_backend::app`; each module covers one area. A
+//! separate binary: its tests mutate process environment (`HOME`, `XDG_*`,
+//! `HYA_*`) that other host tests and the `hya` processes they spawn read.
 
 mod support;
 

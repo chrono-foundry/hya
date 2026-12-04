@@ -2678,7 +2678,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "kernel::bash_unbudgeted_shutdown_child",
+            "engine::kernel::bash_unbudgeted_shutdown_child",
             "--nocapture",
         ])
         .env("HYA_BASH_UNBUDGETED_SHUTDOWN", "1")

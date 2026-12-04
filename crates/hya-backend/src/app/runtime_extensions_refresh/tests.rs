@@ -650,7 +650,7 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
         let child = command
             .args([
                 "--exact",
-                "runtime_extensions_refresh::tests::steady_rebind_with_real_app_runtime",
+                "app::runtime_extensions_refresh::tests::steady_rebind_with_real_app_runtime",
                 "--nocapture",
             ])
             .env(CHILD, "1")

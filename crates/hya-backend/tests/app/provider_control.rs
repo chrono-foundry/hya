@@ -19,7 +19,7 @@ use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::app::support::{self, EnvVarGuard, env_lock};
+use crate::support::{self, EnvVarGuard, env_lock};
 
 #[derive(Default)]
 struct Seen {

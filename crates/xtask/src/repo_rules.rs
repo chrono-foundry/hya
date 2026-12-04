@@ -108,11 +108,13 @@ fn integration_tests_are_consolidated() {
     // Existing separate binaries (process-global state, fault injection, or a
     // published-contract check); add here only with the same justification.
     let isolated: BTreeSet<&str> = [
+        "crates/hya-backend/tests/app/main.rs",
         "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
         "crates/hya-backend/tests/bundle_trust_verification.rs",
         "crates/hya-backend/tests/counters/main.rs",
         "crates/hya-backend/tests/http_retry_body.rs",
         "crates/hya-backend/tests/perf_request.rs",
+        "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-backend/tests/v2_no_process_cwd.rs",
         "crates/hya-backend/tests/v3_conformance.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
