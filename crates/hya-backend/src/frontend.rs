@@ -55,8 +55,6 @@ const WEB_READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Wait after SIGTERM before SIGKILL for the web host (it gives its tabs'
 /// TUIs a few seconds itself) and for the terminal TUI.
 const STOP_GRACE: Duration = Duration::from_secs(8);
-/// The log file is rotated to `hya.log.1` at startup once it is this large.
-const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 /// Most bytes of the web host's stderr kept to explain a failed start.
 const STDERR_KEEP: usize = 4096;
 /// One health probe of an explicit `--backend`.
@@ -528,9 +526,11 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
         }
     };
     let log_file = log_path(&request.state_dir);
-    let log =
-        open_log(&log_file).with_context(|| format!("open the log file {}", log_file.display()))?;
-    let mut signals = StopSignals::install().context("install signal handlers")?;
+    let log = std::fs::create_dir_all(&request.state_dir)
+        .and_then(|()| crate::daemon::open_log(&log_file))
+        .with_context(|| format!("open the log file {}", log_file.display()))?;
+    let mut signals =
+        crate::stop_signals::HangupSignals::install().context("install signal handlers")?;
     let terminal = Terminal::detach(&log).context("hand the terminal to the TUI")?;
     eprintln!(
         "hya {}: bare launch pid {} in {} (backend {}, db {})",
@@ -575,7 +575,7 @@ async fn run_frontends(
     backend: &BackendLink,
     resume: Option<&Resume>,
     terminal: &Terminal,
-    signals: &mut StopSignals,
+    signals: &mut crate::stop_signals::HangupSignals,
 ) -> anyhow::Result<i32> {
     let Resolved { bun, tui, web, cwd } = resolved;
     crate::app::startup_trace::mark("frontend_backend_ready", None);
@@ -693,7 +693,7 @@ async fn run_tui(
     cwd: &Path,
     terminal: &Terminal,
     backend: &BackendLink,
-    signals: &mut StopSignals,
+    signals: &mut crate::stop_signals::HangupSignals,
 ) -> anyhow::Result<i32> {
     anyhow::ensure!(argv.len() >= 2, "TUI command needs Bun and an entry script");
     let mut child = spawn_tui(argv, cwd, terminal, backend)?;
@@ -750,47 +750,6 @@ async fn stop_child(child: &mut Child, name: &str) {
             let _ = child.kill().await;
         }
     }
-}
-
-/// SIGINT, SIGTERM, and SIGHUP, installed before any child starts.
-struct StopSignals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-}
-
-impl StopSignals {
-    fn install() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    /// The next stop signal's number.
-    async fn recv(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.interrupt.recv() => libc::SIGINT,
-            _ = self.terminate.recv() => libc::SIGTERM,
-            _ = self.hangup.recv() => libc::SIGHUP,
-        }
-    }
-}
-
-/// Append-only log; rotated once to `hya.log.1` when it grows too large.
-fn open_log(path: &Path) -> std::io::Result<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        let _ = std::fs::rename(path, path.with_extension("log.1"));
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
 }
 
 /// The terminal's stdin/stdout/stderr, saved while this process's own fds

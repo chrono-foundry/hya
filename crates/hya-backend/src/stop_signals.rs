@@ -132,6 +132,33 @@ impl StopSignals {
     }
 }
 
+/// `SIGINT`, `SIGTERM`, and `SIGHUP` for long-lived processes, where a terminal hangup
+/// should drain rather than kill. Install before any work starts so an early signal is caught.
+pub(crate) struct HangupSignals {
+    interrupt: Signal,
+    terminate: Signal,
+    hangup: Signal,
+}
+
+impl HangupSignals {
+    pub(crate) fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// The next stop signal's number.
+    pub(crate) async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.interrupt.recv() => libc::SIGINT,
+            _ = self.terminate.recv() => libc::SIGTERM,
+            _ = self.hangup.recv() => libc::SIGHUP,
+        }
+    }
+}
+
 /// Start a [`crate::startup::HeadlessSession`] while guarding the startup window with
 /// `signals`; on signal, drains and reports the store before exiting with 130/143.
 pub(crate) async fn start_headless_with_signals(

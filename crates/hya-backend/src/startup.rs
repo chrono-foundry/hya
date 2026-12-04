@@ -21,7 +21,7 @@ pub(crate) struct StartedEngine {
 
 pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Result<StartedEngine> {
     let exit_store = store.clone();
-    if let Err(error) = crate::first_run_config_bootstrap(false) {
+    if let Err(error) = crate::app::config::first_run_config_bootstrap(false) {
         exit_store
             .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
             .await;

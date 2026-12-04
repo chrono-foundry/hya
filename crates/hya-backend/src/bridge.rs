@@ -860,7 +860,8 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> anyhow::Result<()> {
         log(ARGV_WARNING);
     }
     let link = with_transport(read_link(&source, "hya bridge")?, transport);
-    let mut signals = StopSignals::install().context("install signal handlers")?;
+    let mut signals =
+        crate::stop_signals::HangupSignals::install().context("install signal handlers")?;
     let options = BridgeOptions {
         listen,
         client: ClientConfig {
@@ -904,32 +905,6 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> anyhow::Result<()> {
     }
     bridge.shutdown().await;
     Ok(())
-}
-
-/// SIGINT, SIGTERM, and SIGHUP.
-struct StopSignals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-}
-
-impl StopSignals {
-    fn install() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    async fn recv(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.interrupt.recv() => libc::SIGINT,
-            _ = self.terminate.recv() => libc::SIGTERM,
-            _ = self.hangup.recv() => libc::SIGHUP,
-        }
-    }
 }
 
 #[cfg(test)]

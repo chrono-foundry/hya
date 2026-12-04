@@ -67,10 +67,6 @@ use cli_args::{
 };
 use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
 
-pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
-    config::first_run_config_bootstrap(interactive)
-}
-
 /// Resolve `--db`: an explicit path (including `""` / `:memory:`) is kept as
 /// given; omitted defaults uniformly to `$XDG_STATE_HOME/hya/sessions.db`.
 fn resolve_default_db(cli_db: Option<&str>) -> String {
@@ -1240,7 +1236,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 json,
             } => {
                 validate_flag_caps(&cli, "hya model list", FlagCaps::BUNDLES_AND_DB)?;
-                first_run_config_bootstrap(false)?;
+                config::first_run_config_bootstrap(false)?;
                 let db = absolute_db(resolve_default_db(cli.db.as_deref()));
                 let refreshed = if refresh && !cli.bare && cli.bundles.is_none() && !cli.pure {
                     provider_cmd::refresh_through_backend(&db, provider.as_deref()).await?

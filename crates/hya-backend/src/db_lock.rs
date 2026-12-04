@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::server::ShutdownReason;
-pub(crate) use hya_store::DatabasePaths as DbPaths;
+use hya_store::DatabasePaths;
 use serde::{Deserialize, Serialize};
 
 /// `hya server`'s exit status when another process holds the database
@@ -61,7 +61,7 @@ fn auto_transport() -> String {
 
 /// The lock and discovery paths of `db`, or `None` for stores that are not
 /// locked (in-memory).
-pub(crate) fn paths(db: &str) -> Option<DbPaths> {
+pub(crate) fn paths(db: &str) -> Option<DatabasePaths> {
     // Best-effort paths for optional log/relay display. Ownership callers use
     // the fallible store resolver directly so filesystem errors surface.
     hya_store::database_paths(db).ok().flatten()
@@ -70,7 +70,7 @@ pub(crate) fn paths(db: &str) -> Option<DbPaths> {
 /// Discovery lifecycle held inside the store runtime-owner claim.
 #[derive(Debug)]
 pub(crate) struct DbLock {
-    paths: DbPaths,
+    paths: DatabasePaths,
     published: bool,
 }
 
@@ -78,7 +78,7 @@ pub(crate) struct DbLock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Busy {
     pub(crate) db: String,
-    pub(crate) paths: DbPaths,
+    pub(crate) paths: DatabasePaths,
     /// The pid recorded in the lock file, if readable.
     pub(crate) holder_pid: Option<u32>,
     /// The published discovery file, if the holder is already listening.
@@ -179,7 +179,7 @@ pub(crate) struct StopNotice {
 
 /// Write the stop/restart reason atomically before signalling the daemon.
 pub(crate) fn request_stop(
-    paths: &DbPaths,
+    paths: &DatabasePaths,
     pid: u32,
     reason: ShutdownReason,
 ) -> std::io::Result<()> {

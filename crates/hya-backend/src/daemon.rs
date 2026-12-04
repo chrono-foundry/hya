@@ -38,7 +38,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
 /// Probe promptly on launch; back off while a slow daemon is composing.
 const START_POLL_MIN: Duration = Duration::from_millis(1);
-/// The daemon log is rotated to `<log>.1` before a start once this large.
+/// Daemon and frontend logs are rotated to `<log>.1` on open once this large.
 const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 /// Wait after SIGKILL (`stop --force`) for the kernel to release the lock.
 const KILL_WAIT: Duration = Duration::from_secs(5);
@@ -271,19 +271,21 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     command
 }
 
-/// [`serve_command`] in [`daemon_dir`], in its own session, output appended
-/// to `log`.
-fn spawn(spec: &DaemonSpec, relay: &RelayFlags, log: &std::path::Path) -> anyhow::Result<Child> {
+/// Open `log` for appending, first rotating it once to `<log>.1` when it grew too large.
+pub(crate) fn open_log(log: &std::path::Path) -> std::io::Result<std::fs::File> {
     if std::fs::metadata(log).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
         let mut rotated = log.as_os_str().to_owned();
         rotated.push(".1");
         let _ = std::fs::rename(log, rotated);
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .with_context(|| format!("open the daemon log {}", log.display()))?;
+    OpenOptions::new().create(true).append(true).open(log)
+}
+
+/// [`serve_command`] in [`daemon_dir`], in its own session, output appended
+/// to `log`.
+fn spawn(spec: &DaemonSpec, relay: &RelayFlags, log: &std::path::Path) -> anyhow::Result<Child> {
+    let mut file =
+        open_log(log).with_context(|| format!("open the daemon log {}", log.display()))?;
     let _ = writeln!(
         file,
         "--- hya {} daemon start by pid {} at {} ms (db {})",
