@@ -8,8 +8,7 @@
 import type { RGBA } from "@opentui/core"
 import type { KeyInput, MouseButton } from "@opentui/core/testing"
 import { testRender } from "@opentui/solid"
-import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { App } from "../../src/app/App"
@@ -24,6 +23,7 @@ import { setCustomKeybindings } from "../../src/keys/custom"
 import { loadPreferences, type TuiPreferences } from "../../src/prefs"
 import { createAppStore, type AppStore } from "../../src/state/store"
 import { autoThemeSetting, setTerminalThemeMode, setThemeSetting } from "../../src/theme"
+import { tuiCatalogEntry, type TuiCatalogEntry } from "../../dev/bundles"
 import { FakeBackend, type FakeBackendSeed } from "../../dev/mock/backend"
 
 export type KeyModifiers = { shift?: boolean; ctrl?: boolean; meta?: boolean; super?: boolean; hyper?: boolean }
@@ -315,34 +315,9 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
 
 let basicComponentsDir: string | undefined
 
-/** Build a `ListTuiExtensions` catalog entry from an offline extension fixture. */
-export function builtinTuiCatalogEntry(name: string): Record<string, unknown> {
-  const bundleDir = join(import.meta.dir, "../fixtures/registry-bundles", name)
-  const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
-  const idMatch = /^  id:\s*(.+)$/m.exec(yaml)
-  const bundleId = idMatch?.[1]?.trim() ?? `hya/${name}`
-  const tuiBlock = yaml.slice(yaml.indexOf("\ntui:"))
-  const entryMatch = /^  entry:\s*(.+)$/m.exec(tuiBlock)
-  const entry = entryMatch?.[1]?.trim() ?? "tui/main.ts"
-  const files = [...yaml.matchAll(/path:\s*(tui\/[^ }\r\n]+)/g)].map((m) => m[1]!)
-  const permissions = [...tuiBlock.matchAll(/^    -\s*(.+)$/gm)].map((m) => m[1]!.trim())
-  const sha = (text: string) => createHash("sha256").update(text).digest("hex")
-  const fileEntries = files.map((path) => {
-    const content = readFileSync(join(bundleDir, path), "utf8")
-    return { path, sha256: sha(content), content }
-  })
-  const digest = sha(fileEntries.map((f) => `${f.path}:${f.sha256}`).join("\n"))
-  return {
-    bundleId,
-    bundleVersion: "1.0.0",
-    preparedDigest: digest,
-    apiVersion: 2,
-    entry,
-    sdk: /^  sdk: "([^"]+)"$/m.exec(tuiBlock)?.[1] ?? "2.0.0",
-    permissions,
-    firstParty: true,
-    files: fileEntries,
-  }
+/** The `ListTuiExtensions` row of an offline fixture bundle (test/fixtures/registry-bundles/<name>). */
+export function builtinTuiCatalogEntry(name: string): TuiCatalogEntry {
+  return tuiCatalogEntry(join(import.meta.dir, "../fixtures/registry-bundles", name))
 }
 
 /** Load the fixture for `hya/basic-tui-components` extension once for suites testing Sessions/Projects/Todos/Context panes. */
