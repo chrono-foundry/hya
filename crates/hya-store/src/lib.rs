@@ -1724,8 +1724,8 @@ pub(crate) fn decode_event(
 }
 
 /// Serialize unit tests in this binary that open file-backed `SessionStore`s
-/// so `lifecycle-bench`'s process-wide SQLite trace counters observe only the
-/// benchmark test's own statements.
+/// so the process-wide SQLite trace counters observe only the benchmark
+/// test's own statements.
 #[cfg(test)]
 pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

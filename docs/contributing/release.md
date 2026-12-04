@@ -29,7 +29,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
 - **Host release** (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
   - **Stable release:** `v0.53.0` → publishes a GitHub Release (`Latest`, picked up by default `install.sh` and `hya update`).
   - **Pre-release:** `v0.53.0-dev.1` or `v0.53.0-rc.1` → publishes a GitHub Pre-release (installed only when pinned with `--version v0.53.0-dev.1`).
-- **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.53.0`), and `+` build metadata are rejected by `xtask` and CI and must never exist locally or on `origin`.
+- **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.53.0`), and `+` build metadata are rejected by CI and must never exist locally or on `origin`.
 
 ---
 
@@ -40,11 +40,8 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
    cargo test -p xtask -p hya-bundle -p hya-bundle-tooling
    actionlint .github/workflows/release.yml   # if installed
    bash tests/hya_install_script.sh
-   cargo run -p xtask -- release-rehearsal \
-     --version <semver> \
-     --target "$(rustc -vV | sed -n 's/^host: //p')" \
-     --no-publish
    ```
+   The tag build's metadata step rejects a release whose `Cargo.toml`, `versions.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`, `minimumBackendVersion`), or newest `CHANGELOG.md` heading disagree.
 2. **Push the version + `CHANGELOG.md` commit to `main` first, then tag and push:**
    ```sh
    git push origin main
