@@ -87,9 +87,10 @@ pub use prompt::{
     render_environment_and_context, today,
 };
 pub use runtime_registry::{
-    AgentModelConfiguration, AgentResourcePolicy, RuntimeCandidate, RuntimeEffectiveManifest,
-    RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
-    RuntimeSourceKind, RuntimeSourceManifest, RuntimeSourceOwner, SourceSchema, TurnBinding,
+    AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, RuntimeCandidate,
+    RuntimeEffectiveManifest, RuntimeRefreshError, RuntimeRegistry, RuntimeSource,
+    RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest,
+    RuntimeSourceOwner, SourceSchema, TurnBinding,
 };
 pub use sidecar::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,

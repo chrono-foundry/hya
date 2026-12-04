@@ -89,5 +89,6 @@ export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo 
   const merged: SessionInfo = { ...current, ...row }
   if (!row.revert) delete merged.revert
   if (!row.forkedFrom) delete merged.forkedFrom
+  if (!row.bundlesOutdated) delete merged.bundlesOutdated
   return merged
 }

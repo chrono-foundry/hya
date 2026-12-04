@@ -30,12 +30,20 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use super::SessionEngine;
+use super::{SessionEngine, turn_gate::TurnLease};
 pub use crate::catalog_scope::CatalogScopeCacheConfig;
 use crate::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::error::CoreError;
 use crate::runtime_registry::TurnBinding;
 use crate::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
+
+#[derive(Clone, Copy)]
+enum BundleBind<'a> {
+    Read,
+    Work,
+    Turn,
+    Round(&'a TurnBinding),
+}
 
 /// Engine-shared scope invalidation fan-out.
 pub(crate) struct ScopeInvalidations {
@@ -91,6 +99,7 @@ pub struct SessionScopeWorkLease {
     work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
     bus: crate::EventBus,
     cancel: CancellationToken,
+    _bundle_work: super::bundle_sessions::BundleWork,
 }
 
 impl SessionScopeWorkLease {
@@ -147,6 +156,7 @@ struct ServiceScopeWait {
     waiters: Arc<Mutex<HashSet<(SessionId, ScopeKey)>>>,
     key: (SessionId, ScopeKey),
     _pin: ScopePin,
+    _bundle_work: Option<super::bundle_sessions::BundleWork>,
 }
 
 impl Drop for ServiceScopeWait {
@@ -176,6 +186,7 @@ impl SessionEngine {
 
     /// Forget scope placement for session trees deleted directly by the host.
     pub fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
+        self.turn_gate.bundle_sessions.forget(sessions);
         let mut bound = self
             .scope_invalidations
             .bound
@@ -218,6 +229,9 @@ impl SessionEngine {
             waiters: Arc::clone(waiters),
             key,
             _pin: pin,
+            _bundle_work: self
+                .has_legacy_service_work(session)
+                .then(|| self.turn_gate.bundle_sessions.start(session, false)),
         };
         let engine = self.clone();
         runtime.spawn(async move {
@@ -242,7 +256,12 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Result<SessionScopeWorkLease, CoreError> {
-        let binding = self.acquire_session_catalog(session).await?;
+        let root = self.bundle_root(session).await?;
+        let bundle_work = self.turn_gate.bundle_sessions.start(session, false);
+        let (scope, workdir) = self.catalog_place_for_session(session).await?;
+        let binding = self
+            .bind_selected_scope(&scope, &workdir, session, root, BundleBind::Work)
+            .await?;
         let work = &self.scope_invalidations.admitted_work;
         let (first, cancel) = {
             let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
@@ -264,6 +283,7 @@ impl SessionEngine {
             work: Arc::clone(work),
             bus: self.bus.clone(),
             cancel,
+            _bundle_work: bundle_work,
         })
     }
 
@@ -409,7 +429,7 @@ impl SessionEngine {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, CoreError> {
-        self.bind_scope_runtime_for(scope, workdir, None).await
+        self.bind_scope_current(scope, workdir).await
     }
 
     /// Explicitly refresh the base and `scope`, retrying failed sources even
@@ -445,7 +465,6 @@ impl SessionEngine {
             }
         }
         let binding = self.bind_scope_unrefreshed(scope, workdir, pin)?;
-        self.follow_scope_session_hooks(&binding, None).await;
         Ok(BundleRefresh {
             binding,
             changed: self.runtime.publication_generation() != before,
@@ -453,15 +472,10 @@ impl SessionEngine {
         })
     }
 
-    /// [`Self::bind_scope_runtime`] on behalf of session `own`: after the
-    /// bind, `own`'s captured hook chain follows the new binding and other
-    /// sessions of the scope release retired processes
-    /// ([`super::session_hooks`]).
-    pub(crate) async fn bind_scope_runtime_for(
+    async fn bind_scope_current(
         &self,
         scope: &CatalogScope,
         workdir: &Path,
-        own: Option<SessionId>,
     ) -> Result<TurnBinding, CoreError> {
         let pin = self.runtime.pin_catalog_scope(scope.key());
         if let Some(refresh) = &self.catalog_refresh {
@@ -478,23 +492,95 @@ impl SessionEngine {
                 tracing::warn!(scope = %scope.key(), %error, "scope refresh failed; retaining published sources");
             }
         }
-        let binding = self.bind_scope_unrefreshed(scope, workdir, pin)?;
-        if let Some(session) = own {
-            self.note_scope_binding(session, scope.key());
-        }
-        self.follow_scope_session_hooks(&binding, own).await;
-        Ok(binding)
+        self.bind_scope_unrefreshed(scope, workdir, pin)
     }
 
-    /// [`Self::bind_scope_runtime`] whose refresh failures are only logged
-    /// (bundle API and catalog listings must not fail because an unrelated
-    /// bundle cannot start).
-    pub(crate) async fn bind_scope_runtime_lenient(
+    async fn bind_selected_scope(
         &self,
         scope: &CatalogScope,
         workdir: &Path,
+        session: SessionId,
+        root: SessionId,
+        mode: BundleBind<'_>,
     ) -> Result<TurnBinding, CoreError> {
-        self.bind_scope_runtime_for(scope, workdir, None).await
+        let current = self.bind_scope_current(scope, workdir).await?;
+        let sessions = &self.turn_gate.bundle_sessions;
+        let (pin, stateless_only) = match mode {
+            BundleBind::Read => (sessions.pin(root), true),
+            BundleBind::Work | BundleBind::Turn => (
+                Some(sessions.select(
+                    root,
+                    matches!(mode, BundleBind::Turn) && session == root,
+                    self.bundle_session_idle,
+                    || current.bundle_selection(true),
+                )),
+                true,
+            ),
+            BundleBind::Round(previous) => {
+                (Some(Arc::new(previous.bundle_selection(false))), false)
+            }
+        };
+        let binding = if let Some(pin) = pin {
+            self.runtime
+                .bind_bundle_selection(current, &pin, stateless_only)
+                .map_err(CoreError::runtime_refresh)?
+        } else {
+            current
+        };
+        self.note_scope_binding(session, scope.key());
+        let binding = self
+            .runtime
+            .bind_session_sources(session, binding)
+            .map_err(CoreError::runtime_refresh)?;
+        if !matches!(mode, BundleBind::Read) || !self.turn_active(session) {
+            self.follow_session_hooks(session, &binding).await;
+        }
+        Ok(binding)
+    }
+
+    /// Refresh and request activation for the session's lineage root.
+    /// When the root tree is busy, its next root turn consumes the request.
+    ///
+    /// # Errors
+    /// Returns session lookup, trust or binding errors.
+    pub async fn refresh_session_bundles(
+        &self,
+        session: SessionId,
+    ) -> Result<BundleRefresh, CoreError> {
+        let root = self.bundle_root(session).await?;
+        let (scope, workdir) = self.catalog_place_for_session(root).await?;
+        let refreshed = self.refresh_bundles(&scope, &workdir).await?;
+        if self
+            .turn_gate
+            .bundle_sessions
+            .request_reload(root, || refreshed.binding.bundle_selection(true))
+        {
+            self.follow_session_hooks(root, &refreshed.binding).await;
+        }
+        Ok(refreshed)
+    }
+
+    /// Report whether a session's root uses an older stateless bundle selection.
+    /// This reads existing publications and never refreshes or changes the pin.
+    ///
+    /// # Errors
+    /// Returns lookup errors for the lineage or its catalog scope.
+    pub async fn session_bundles_outdated(
+        &self,
+        session: SessionId,
+        projection: &Projection,
+    ) -> Result<bool, CoreError> {
+        let root = self.bundle_root(session).await?;
+        let Some(pin) = self.turn_gate.bundle_sessions.pin(root) else {
+            return Ok(false);
+        };
+        let scope = if root == session {
+            let workdir = session_workdir(session, projection)?;
+            self.scope_for_projection(projection, &workdir).await?
+        } else {
+            self.catalog_scope_for_session(root).await?
+        };
+        Ok(self.runtime.bundles_outdated(&scope.key(), &pin))
     }
 
     /// Acquire the session's catalog binding under the scope admission gate.
@@ -507,9 +593,9 @@ impl SessionEngine {
         session: SessionId,
     ) -> Result<TurnBinding, CoreError> {
         let (scope, workdir) = self.catalog_place_for_session(session).await?;
-        let binding = self.bind_scope_runtime_lenient(&scope, &workdir).await?;
-        self.note_scope_binding(session, scope.key());
-        Ok(binding)
+        let root = self.bundle_root(session).await?;
+        self.bind_selected_scope(&scope, &workdir, session, root, BundleBind::Read)
+            .await
     }
 
     /// The skills `session`'s current agent can load with the `skill` tool
@@ -527,13 +613,25 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Result<Vec<hya_tool::SkillCatalogEntry>, CoreError> {
+        let binding = self.acquire_session_catalog(session).await?;
+        self.session_skills_for_binding(session, &binding).await
+    }
+
+    /// Resolve the session's skill view in a binding already held by the caller.
+    ///
+    /// # Errors
+    /// Returns projection lookup or resource view errors.
+    pub async fn session_skills_for_binding(
+        &self,
+        session: SessionId,
+        binding: &TurnBinding,
+    ) -> Result<Vec<hya_tool::SkillCatalogEntry>, CoreError> {
         let projection = self.read_projection_shared(session).await?;
         if projection.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
         }
         let agent = projection.session.agent.clone();
         drop(projection);
-        let binding = self.acquire_session_catalog(session).await?;
         let Some(agent) = agent else {
             return Ok(binding.skills().to_vec());
         };
@@ -624,6 +722,7 @@ impl SessionEngine {
             projection,
             workdir.as_deref().unwrap_or(binding.workdir()),
             router,
+            BundleBind::Round(binding),
         )
         .await
         .map(Some)
@@ -714,7 +813,7 @@ impl SessionEngine {
                     }
                     tracing::debug!(scope = %key, "evicting cached catalog scope");
                     let overlay = self.runtime.detach_scope(&key);
-                    let hooks = self.detach_scope_session_hooks(&key);
+                    let hooks = self.detach_scope_session_hooks(&key, true);
                     let extensions = self
                         .catalog_refresh
                         .as_ref()
@@ -845,19 +944,75 @@ impl SessionEngine {
         if projection.session.id != Some(session) {
             return Err(CoreError::Invalid(format!("session not found: {session}")));
         }
-        self.bind_projected_session_runtime(session, &projection, workdir, router)
+        self.bind_projected_session_runtime(session, &projection, workdir, router, BundleBind::Read)
             .await
     }
 
-    pub(super) async fn bind_projected_session_runtime(
+    /// Prepare the runtime for a held turn lease. Subsequent phases of its
+    /// admission and activation use the same binding.
+    ///
+    /// # Errors
+    /// Returns session lookup, trust or runtime binding errors.
+    pub async fn prepare_turn_runtime(&self, lease: &TurnLease) -> Result<TurnBinding, CoreError> {
+        let session = lease.session();
+        if let Some(binding) = self.active_turn_binding(session) {
+            return Ok(binding);
+        }
+        let projection = self.read_projection_shared(session).await?;
+        let workdir = session_workdir(session, &projection)?;
+        let router = self.provider_router();
+        let binding = self
+            .bind_projected_session_runtime(
+                session,
+                &projection,
+                &workdir,
+                &router,
+                BundleBind::Turn,
+            )
+            .await?;
+        lease.set_binding(binding.clone());
+        Ok(binding)
+    }
+
+    /// Bind a fenced member through its parent, keeping the parent's admitted
+    /// binding while that turn is active. The member's lease keeps the root
+    /// tree busy for the whole inherited binding.
+    ///
+    /// # Errors
+    /// Returns lineage lookup, trust or runtime binding errors.
+    pub async fn prepare_fenced_turn_runtime(
+        &self,
+        lease: &TurnLease,
+        parent: SessionId,
+        workdir: &Path,
+    ) -> Result<TurnBinding, CoreError> {
+        let binding = if let Some(binding) = self.active_turn_binding(parent) {
+            binding
+        } else {
+            let projection = self.read_projection_shared(parent).await?;
+            self.bind_projected_session_runtime(
+                parent,
+                &projection,
+                workdir,
+                &self.provider_router(),
+                BundleBind::Work,
+            )
+            .await?
+        };
+        lease.set_binding(binding.clone());
+        Ok(binding)
+    }
+
+    async fn bind_projected_session_runtime(
         &self,
         session: SessionId,
         projection: &Projection,
         workdir: &Path,
         router: &ProviderRouter,
+        mode: BundleBind<'_>,
     ) -> Result<TurnBinding, CoreError> {
+        let root = self.bundle_root(session).await?;
         let overrides = if projection.session.parent.is_some() {
-            let (root, _) = self.session_lineage(session).await?;
             let root_projection = self.read_projection_shared(root).await?;
             if root_projection.session.id != Some(root) {
                 return Err(CoreError::Invalid(format!(
@@ -870,16 +1025,12 @@ impl SessionEngine {
         };
         let scope = self.scope_for_projection(projection, workdir).await?;
         let binding = self
-            .bind_scope_runtime_for(&scope, workdir, Some(session))
+            .bind_selected_scope(&scope, workdir, session, root, mode)
             .await?;
         let overrides = overrides
             .into_iter()
             .filter(|(_, model)| router.resolve(model).is_some())
             .collect::<BTreeMap<_, _>>();
-        let binding = self
-            .runtime
-            .bind_session_sources(session, binding)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?;
         Ok(binding.with_session_agent_models(overrides))
     }
 
@@ -1007,14 +1158,15 @@ impl SessionEngine {
         {
             return Err(crate::BundleApiError::SessionNotFound(session));
         }
-        let binding = match call.session {
-            Some(session) => Some(self.acquire_session_catalog(session).await?),
+        let work = match call.session {
+            Some(session) => Some(self.admit_session_scope_work(session).await?),
             None => {
                 self.refresh_catalog_for_bundle_api().await;
                 None
             }
         };
-        let apis = match &binding {
+        let binding = work.as_ref().map(SessionScopeWorkLease::binding);
+        let apis = match binding {
             Some(binding) => binding.bundle_apis(&call.bundle),
             None => self.runtime.bundle_apis(&call.bundle),
         };
@@ -1025,7 +1177,7 @@ impl SessionEngine {
         })?;
         let _handoff = call
             .session
-            .zip(binding.as_ref())
+            .zip(binding)
             .map(|(session, binding)| self.scope_service_handoff(session, binding));
         apis.invoke(call).await
     }

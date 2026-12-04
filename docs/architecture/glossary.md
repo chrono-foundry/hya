@@ -11,7 +11,7 @@ Shared terms used across Hya's codebase, APIs, and documentation.
 - **Tool append:** Adding a deterministic outside observation (a tool result/error paired with a call, or user input).
 - **Rewrite:** The kernel's destructive context reset (triggered past 80% window occupancy or via the `rewrite` tool) that drops earlier steps behind a marker repeating all removed user prompts and the current `todo` list.
 - **Compaction (`hya/compaction`):** Full-mode native extension steps (`shake` tool-output eviction to `artifact://` and `remote` provider `/responses/compact`) that run *before* the kernel's `Rewrite`.
-- **Bare mode (`hya --bare`, `hya serve --bare`, `hya exec --bare`):** Running the unified `SessionEngine` with the empty built-in bundle set—zero built-in bundles loaded, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), optional native Code Mode, the minimal `hya-bare` default agent, and standard `AGENTS.md`/skills/MCP/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to skip external context and plugins.
+- **Bare mode (`hya --bare`, `hya server run --bare`, `hya exec --bare`):** Running the unified `SessionEngine` with the empty built-in bundle set—zero built-in bundles loaded, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), optional native Code Mode, the minimal `hya-bare` default agent, and standard `AGENTS.md`/skills/MCP/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to skip external context and plugins.
 
 ---
 
@@ -38,8 +38,8 @@ Shared terms used across Hya's codebase, APIs, and documentation.
 
 ## Workspaces, Daemon & Relay
 
-- **Backend daemon:** The detached `hya serve` process owning a SQLite database via `<db>.runtime-owner.lock` and `<db>.server.json`.
+- **Backend daemon:** The detached `hya server` process owning a SQLite database via `<db>.runtime-owner.lock` and `<db>.server.json`.
 - **Project (`prj_...`) & Project roots:** A client-chosen workspace consisting of one or more ordered absolute folders on the backend host. File tools access paths inside any root freely and prompt `ExternalDirectory` outside (`ProjectScope`).
 - **Catalog scope:** The `Global`, `Directory(path)`, or `Project { id, roots }` key used to lazily compose and cache active bundles, plugins, skills, commands, and `AGENTS.md`.
 - **Temporary vs. Ephemeral session:** A **Temporary session** (`--temp`) works in `~/.cache/hya/scratch/<id>` outside any Project (never auto-deleted). An **Ephemeral session** (`ephemeral: true`) is an unused pre-opened root session that the daemon reaps ~5s after the last client disconnects.
-- **Relay, Room, Relay link & Bridge:** Remote access pieces (`hya-relay`): `hya proxy` hosts blind **Rooms**; `hya serve --relay` registers the Room and prints the secret **`hya://` link**; `hya bridge` / `hya --connect` opens a local loopback listener tunneling `hya.v2` inside end-to-end **`Noise_NKpsk0`** encryption.
+- **Relay, Room, Relay link & Bridge:** Remote access pieces (`hya-relay`): `hya proxy` hosts blind **Rooms**; `hya server run --relay` registers the Room and prints the secret **`hya://` link**; `hya bridge` / `hya --connect` opens a local loopback listener tunneling `hya.v2` inside end-to-end **`Noise_NKpsk0`** encryption.

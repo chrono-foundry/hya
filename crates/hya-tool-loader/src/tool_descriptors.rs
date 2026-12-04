@@ -91,7 +91,8 @@ pub fn tool_effect_selector(resource: &PreparedResource) -> Result<Option<Effect
 }
 
 /// One tool a bundle declares, with everything its registry entry records.
-struct DeclaredTool {
+#[derive(Clone)]
+pub(crate) struct DeclaredTool {
     name: String,
     permission: ToolPermission,
     effects: Option<EffectSelector>,
@@ -107,7 +108,7 @@ struct DeclaredTool {
     file_operations_rule: Option<String>,
 }
 
-fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
+pub(crate) fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
     let identity = bundle.identity().id.as_str();
     let mut declared = Vec::with_capacity(bundle.tools().len());
     for resource in bundle.tools() {
@@ -167,19 +168,13 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
 #[cfg(unix)]
 pub(crate) fn register_native_tools(
     registry: &ToolRegistry,
-    bundle: &Bundle,
+    bundle_id: &str,
+    declared: Vec<DeclaredTool>,
     tools: Vec<Arc<dyn Tool>>,
     queries: HashMap<String, Arc<dyn hya_tool::effects::EffectQuery>>,
     bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Result<(), String> {
-    register_declared_with_queries(
-        registry,
-        &bundle.identity().id,
-        declared_tools(bundle)?,
-        tools,
-        queries,
-        bundle_slots,
-    )
+    register_declared_with_queries(registry, bundle_id, declared, tools, queries, bundle_slots)
 }
 
 /// The registry origin of `identity`, interned once per process.

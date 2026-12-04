@@ -1,6 +1,6 @@
 /**
  * Start the TUI: the backend (src/launch.ts; ADR-0023: the database's
- * running daemon, else one started with `hya serve start`) unless
+ * running daemon, else one started with `hya server start`) unless
  * `--server` names one, the preferences file (src/prefs.ts: the saved theme
  * and vim mode), `tui.toml` (app/structure.ts: the component structure and
  * pane tree), then the renderer, store, controller, Solid tree, and the
@@ -34,7 +34,7 @@
  * watches it (a kill included). A backend that
  * cannot be reached or started is reported on stderr with the tail of its
  * output, and the TUI exits with status 1 before it takes over the terminal.
- * After `hya serve restart` a supervised TUI (src/main.ts) reloads: it asks
+ * After `hya server restart` a supervised TUI (src/main.ts) reloads: it asks
  * its supervisor to start it again on the open session with the unsent
  * draft (src/reload.ts) and exits with status 75, leaving the session as a
  * signal does. A supervisor that disappears ends the TUI (SIGHUP's status).
@@ -78,7 +78,7 @@ export interface Launch {
 }
 
 /** The status notice of an app a reload started. */
-export const reloadedNotice = "TUI reloaded (hya serve restart)"
+export const reloadedNotice = "TUI reloaded (hya server restart)"
 
 export async function run(options: Options, launch: Launch = { argv: [] }): Promise<void> {
   startupMark("tui_modules_loaded")
@@ -145,7 +145,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
       backend = { explicit: true }
     }
   } catch (error) {
-    const detail = error instanceof BackendError && error.detail ? `\n--- hya serve start output (last lines) ---\n${error.detail}\n` : ""
+    const detail = error instanceof BackendError && error.detail ? `\n--- hya server start output (last lines) ---\n${error.detail}\n` : ""
     process.stderr.write(`hya-tui: could not reach or start the hya server: ${error instanceof Error ? error.message : String(error)}${detail}\n`)
     process.exit(1)
   }
@@ -205,7 +205,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     }
   }
   // Start this TUI again from its files (src/reload.ts), on the open session with the unsent draft:
-  // after `hya serve restart` replaced the backend, and on `/reload-tui`.
+  // after `hya server restart` replaced the backend, and on `/reload-tui`.
   const reloadTui = supervision
     ? () => {
         const draft = controller?.ui.composerInput
@@ -227,12 +227,12 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     quit: (mode, message) => void shutdown(message ? 1 : 0, mode, message),
     startup: { continue: options.continue, ...(options.session ? { session: options.session } : {}), ...(options.resume ? { resume: options.resume } : {}) },
     connectionHint: db
-      ? `the hya server daemon of ${db} did not answer · hya serve status`
+      ? `the hya server daemon of ${db} did not answer · hya server status`
       : options.grpc
-        ? `the gRPC listener ${options.grpc} did not answer · check hya serve and HYA_GRPC_BIND`
+        ? `the gRPC listener ${options.grpc} did not answer · check hya server and HYA_GRPC_BIND`
       : options.serverLabel
-        ? "the remote backend did not answer · check the link and that its hya serve --relay runs"
-        : "start hya serve or drop --server",
+        ? "the remote backend did not answer · check the link and that its hya server run --relay runs"
+        : "run hya server start or drop --server",
     bridge: (link, flags, onLine) => startBridge({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, link, flags, onLine }),
     ...(db
       ? {
@@ -267,7 +267,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
             store.setBackend(daemonInfo(connection))
             return { url: connection.url, pid: connection.pid, started: connection.started, generation: `${connection.pid}:${connection.startedAt}`, version: connection.version, startedAt: connection.startedAt }
           },
-          // Never starts one: after `hya serve stop` / `restart` (app/reconnect.ts).
+          // Never starts one: after `hya server stop` / `restart` (app/reconnect.ts).
           find: async () => {
             const found = await findRunningServer(db, options.directory)
             if (!found) return undefined

@@ -198,8 +198,8 @@ impl std::fmt::Display for ScopeKey {
 /// Everything one scope adds on top of the base snapshot.
 ///
 /// The scope snapshot is the base snapshot with `catalog` replacing the
-/// catalog, `bundle_sources` replacing every Bundle-kind source, and
-/// `plugin_sources` added (a scope Plugin source whose id the base already
+/// catalog, `bundle_sources` replacing the Bundle-kind sources except matching
+/// installed stateful sources inherited from the base, and `plugin_sources` added (a scope Plugin source whose id the base already
 /// publishes is skipped: configured plugins beat project manifests). The
 /// same validation as a base publication applies.
 #[derive(Clone)]
@@ -207,8 +207,8 @@ pub struct ScopeOverlay {
     /// The complete Agent/Bundle catalog of this scope (installed plus
     /// scope bundles).
     pub catalog: Arc<AgentCatalog>,
-    /// Every Bundle-kind source of this scope (installed plus scope
-    /// bundles); replaces the base's Bundle sources.
+    /// The scope's Bundle-kind sources, including inherited stateless bundles.
+    /// Matching installed stateful sources are inherited when a binding is made.
     pub bundle_sources: Vec<RuntimeSource>,
     /// Extra Plugin-kind sources (typically project plugins carrying hooks).
     /// Their hooks reach only bindings of this scope.

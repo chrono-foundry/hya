@@ -616,6 +616,7 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
     const START: &str = "hya-rebind-measure-start";
     const STOP: &str = "hya-rebind-measure-stop";
     if std::env::var_os(CHILD).is_none() {
+        let _env = StableEnvGuard::new();
         let trace = tempfile::NamedTempFile::new()?;
         let home = tempfile::tempdir()?;
         let traced = cfg!(target_os = "linux")

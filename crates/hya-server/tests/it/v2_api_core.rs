@@ -361,18 +361,21 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
     let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
     let agent_catalog = Arc::new(hya_engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let source = hya_engine::RuntimeSource::new(
+        hya_engine::RuntimeSourceId::bundle("hya/workflow"),
+        [0; 32],
+        Arc::new(()),
+        Vec::new(),
+    )
+    .with_native_apis(vec![wf_api.clone()])
+    .unwrap();
     state
         .engine
         .runtime_registry()
         .refresh(|candidate| {
             candidate.replace_catalog(agent_catalog);
-            Ok(())
+            candidate.upsert_sources(vec![source])
         })
-        .unwrap();
-    state
-        .engine
-        .runtime_registry()
-        .register_native_bundle_apis("hya/workflow", vec![wf_api.clone()])
         .unwrap();
     let app = router(state);
 
@@ -560,4 +563,133 @@ async fn pagination_preserves_contents_and_cursors() {
             next
         );
     }
+}
+
+#[tokio::test]
+async fn refresh_bundles_activates_only_the_named_session_tree() {
+    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
+    use hya_engine::AgentCatalog;
+
+    let state = hello_state().await;
+    let engine = Arc::clone(&state.engine);
+    let runtime = engine.runtime_registry();
+    let base = runtime.base_catalog();
+    let publish = |version: u8| {
+        let bundle = hya_bundle_prepare::prepare_package(BundleSource::new(
+            "command-bundle",
+            vec![
+                SourceFile::new("bundle.yaml", format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/commands, version: {version}.0.0, publisher: acme }}\nassets: [{{ id: commands, path: commands.yaml }}, {{ id: greet, path: greet.md }}]")),
+                SourceFile::new("commands.yaml", "schema_version: 1\ncommands: [{ name: greet, description: Say hello, template: greet }]"),
+                SourceFile::new("greet.md", format!("Greeting {version} $ARGUMENTS")),
+            ],
+        )).unwrap();
+        let templates = hya_server::commands_from_bundles(bundle.bundles()).unwrap();
+        runtime
+            .refresh(|candidate| {
+                let commands = BundleCatalog::from_verified_catalogs(&[&bundle]).unwrap();
+                let catalog =
+                    BundleCatalog::from_entries(base.bundles().entries().chain(commands.entries()))
+                        .unwrap();
+                candidate.replace_catalog(Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()));
+                candidate.upsert_sources(vec![
+                    hya_engine::RuntimeSource::new(
+                        hya_engine::RuntimeSourceId::bundle("acme/commands"),
+                        [version; 32],
+                        Arc::new(()),
+                        Vec::new(),
+                    )
+                    .with_commands(templates),
+                ])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    publish(1);
+    let app = router(state);
+    let dir = support::tempdir("session-bundle-pin");
+    let target = create_session(&app, &dir).await;
+    let other = create_session(&app, &dir).await;
+    publish(2);
+
+    let template = |commands: Value| {
+        commands["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "greet")
+            .unwrap()["template"]
+            .clone()
+    };
+    let target_url = format!("/v2/sessions/{target}");
+    let target_commands = format!("/v2/commands?session={target}");
+    let other_commands = format!("/v2/commands?session={other}");
+    assert_eq!(
+        template(ok_get(&app, "/v2/commands").await),
+        "Greeting 2 $ARGUMENTS"
+    );
+    assert_eq!(
+        template(ok_get(&app, &target_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    assert_eq!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    let listed = ok_get(&app, "/v2/sessions").await;
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["id"] == target && row["bundlesOutdated"] == true })
+    );
+
+    // A refresh without a session publishes the catalog without re-pinning.
+    ok_post(&app, "/v2/bundles:refresh", json!({})).await;
+    assert_eq!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    let refreshed = ok_post(&app, "/v2/bundles:refresh", json!({ "session": target })).await;
+    assert!(
+        refreshed["bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|bundle| bundle["id"] == "acme/commands" && bundle["version"] == "2.0.0")
+    );
+    assert_eq!(refreshed["sessionIdleSecs"], "3600");
+    assert_ne!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    assert_eq!(
+        template(ok_get(&app, &target_commands).await),
+        "Greeting 2 $ARGUMENTS"
+    );
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    assert_eq!(
+        ok_get(&app, &format!("/v2/sessions/{other}")).await["bundlesOutdated"],
+        true
+    );
+    let other_id = other.parse().unwrap();
+    let lease = engine.try_begin_session_turn(other_id).await.unwrap();
+    ok_post(&app, "/v2/bundles:refresh", json!({ "session": other })).await;
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    drop(lease);
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+
+    let turn = crate::harness::start_turn(
+        &app,
+        &other,
+        json!({"command": {"command": "greet", "arguments": "Sam"}}),
+    )
+    .await;
+    let completed = crate::harness::wait_turn(&app, &other, &turn).await;
+    assert_eq!(completed["state"], "TURN_STATE_FINISHED");
+    let messages = ok_get(&app, &format!("/v2/sessions/{other}/messages")).await;
+    assert!(
+        messages.to_string().contains("Greeting 2 Sam"),
+        "{messages}"
+    );
 }

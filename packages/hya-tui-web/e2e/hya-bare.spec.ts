@@ -228,7 +228,7 @@ test.describe("bare hya", () => {
     })
   }
 
-  browserOnly("after `hya serve stop` the terminal TUI and the WebUI tab stay stopped; /reconnect in one starts the next, the other attaches", { tag: "@browser-only" }, async ({ tui, workspace, page }, testInfo) => {
+  browserOnly("after `hya server stop` the terminal TUI and the WebUI tab stay stopped; /reconnect in one starts the next, the other attaches", { tag: "@browser-only" }, async ({ tui, workspace, page }, testInfo) => {
     const port = await freePort()
     const term = await tui(...bareHya(workspace, port))
     await term.waitForText("Message, !shell, or @file · / commands", 60_000)

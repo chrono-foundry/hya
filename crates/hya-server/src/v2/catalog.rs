@@ -92,16 +92,25 @@ async fn refresh_bundles(
     State(st): State<ServerState>,
     Json(request): Json<pb::RefreshBundlesRequest>,
 ) -> Result<Json<pb::RefreshBundlesResponse>, V2Error> {
-    Ok(Json(refresh_scope(&st, &request.directory).await?))
+    let session = super::scope_session(&st, request.session.as_deref().unwrap_or_default()).await?;
+    Ok(Json(refresh_scope(&st, &request.directory, session).await?))
 }
 
 /// Refresh `directory`'s scope and describe what is published (`RefreshBundles`).
 async fn refresh_scope(
     st: &ServerState,
     directory: &str,
+    session: Option<hya_proto::SessionId>,
 ) -> Result<pb::RefreshBundlesResponse, V2Error> {
-    let place = catalog_scope(st, directory).await?;
-    let refreshed = place.refresh_bundles(st).await?;
+    let refreshed = match session {
+        Some(session) => st.engine.refresh_session_bundles(session).await?,
+        None => {
+            catalog_scope(st, directory)
+                .await?
+                .refresh_bundles(st)
+                .await?
+        }
+    };
     let binding = &refreshed.binding;
     let project = binding.project_bundle_dirs();
     let bundles = binding
@@ -123,17 +132,18 @@ async fn refresh_scope(
             }
         })
         .collect();
-    if refreshed.changed {
+    if refreshed.changed || session.is_some() {
         st.notify_catalog_updated();
     }
     Ok(pb::RefreshBundlesResponse {
-        scope: match place.scope() {
+        scope: match binding.scope() {
             hya_engine::CatalogScope::Global => "global",
             hya_engine::CatalogScope::Directory(_) => "directory",
             hya_engine::CatalogScope::Project { .. } => "project",
         }
         .to_string(),
         generation: binding.generation().get(),
+        session_idle_secs: Some(st.engine.bundle_session_idle_secs()),
         bundles,
         errors: refreshed
             .errors
@@ -261,7 +271,7 @@ async fn install_bundle(
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();
-    let refresh = refresh_scope(&st, &request.directory).await?;
+    let refresh = refresh_scope(&st, &request.directory, None).await?;
     Ok(Json(pb::BundleChange {
         bundle_id,
         refresh: Some(refresh),
@@ -280,7 +290,7 @@ async fn uninstall_bundle(
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();
-    let refresh = refresh_scope(&st, &request.directory).await?;
+    let refresh = refresh_scope(&st, &request.directory, None).await?;
     Ok(Json(pb::BundleChange {
         bundle_id: request.bundle_id,
         refresh: Some(refresh),
@@ -298,7 +308,7 @@ async fn set_bundle_enabled(
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();
-    let refresh = refresh_scope(&st, &request.directory).await?;
+    let refresh = refresh_scope(&st, &request.directory, None).await?;
     Ok(Json(pb::BundleChange {
         bundle_id: request.bundle_id,
         refresh: Some(refresh),
@@ -722,26 +732,17 @@ async fn list_commands(
     let request: pb::ListCommandsRequest = super::query_request(&[], &query)?;
     // A session's own catalog (its workdir, Project, and agent's bundle
     // skills) wins over the request directory.
-    let listing = match super::scope_session(&st, &request.session).await? {
-        Some(session) => {
-            let place = CatalogPlace::for_session(&st, session).await?;
-            let skills = crate::support::skill_catalog::session_listing(&st, session, &place)
-                .await
-                .skills;
-            crate::support::command_catalog::listing_with_skills_and_templates(
-                &place,
-                skills,
-                &st.bundle_commands,
-            )
-        }
+    let session = super::scope_session(&st, &request.session).await?;
+    let place = match session {
+        Some(session) => CatalogPlace::for_session(&st, session).await?,
         None => {
-            let place = catalog_scope(&st, &request.directory)
+            catalog_scope(&st, &request.directory)
                 .await?
                 .with_trust(&st)
-                .await?;
-            crate::support::command_catalog::listing(&st, &place)
+                .await?
         }
     };
+    let listing = crate::support::command_catalog::listing(&st, &place, session).await?;
     let diagnostics = listing
         .diagnostics
         .iter()
@@ -760,8 +761,15 @@ async fn list_commands(
 }
 
 /// Command rows shared with the bootstrap snapshot.
-pub(crate) fn command_rows(st: &ServerState, place: &CatalogPlace) -> Vec<pb::CommandSummary> {
-    command_summaries(crate::support::command_catalog::list(st, place))
+pub(crate) async fn command_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+) -> Result<Vec<pb::CommandSummary>, V2Error> {
+    Ok(command_summaries(
+        crate::support::command_catalog::listing(st, place, None)
+            .await?
+            .commands,
+    ))
 }
 
 fn command_summaries(

@@ -97,7 +97,7 @@ export function createReloader({ store, client, structure, preferencesPath, refr
         return ok(target, plural(extensions.length, "TUI extension"))
       }
       case "bundles": {
-        await client.refreshBundles()
+        await client.refreshBundles(undefined, store.state.selected?.id)
         // The extension catalog follows the bundles, unless `extensions` reloads it next.
         if (!plan.has("extensions")) await refreshExtensions?.()
         return ok(target, "bundles")
@@ -118,7 +118,7 @@ export function createReloader({ store, client, structure, preferencesPath, refr
         return failedNames.length ? failed(target, `MCP (${summary}: ${failedNames.join(", ")}; /mcp to fix)`) : ok(target, `MCP (${summary})`)
       }
       case "commands": {
-        const commands = readCommands ? await readCommands() : await client.listCommands()
+        const commands = readCommands ? await readCommands() : await client.listCommands(store.state.selected?.id)
         if (!readCommands) store.setBackendCommands(commands)
         return ok(target, plural(commands.filter((command) => command.source !== "skill").length, "command"))
       }

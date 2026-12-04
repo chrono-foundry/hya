@@ -102,14 +102,14 @@ test("after `serverStopping {stop}` the TUI does not start a server: it stays st
   expect(h.switched).toEqual([])
   expect(h.reconnector.stopped()).toBe(true)
   expect(h.stoppedStates).toEqual([true])
-  expect(h.statuses.at(-1)).toBe("Backend stopped (hya serve stop) · /reconnect starts it again")
+  expect(h.statuses.at(-1)).toBe("Backend stopped (hya server stop) · /reconnect starts it again")
   // The streams keep retrying: later losses never start one, and never probe the dead URL again.
   const probes = h.probes.length
   await h.reconnector.lost()
   await h.reconnector.lost()
   expect(h.reconnects()).toBe(0)
   expect(h.probes.length).toBe(probes)
-  expect(h.statuses.at(-1)).toBe("Backend stopped (hya serve stop) · /reconnect starts it again")
+  expect(h.statuses.at(-1)).toBe("Backend stopped (hya server stop) · /reconnect starts it again")
 })
 
 test("a plain signal (and an unknown reason) is treated like stop", async () => {
@@ -180,7 +180,7 @@ test("after `serverStopping {restart}` the TUI waits for the next server and att
   expect(h.reconnects()).toBe(0)
   expect(h.finds()).toBe(4)
   expect(h.switched).toEqual([moved])
-  expect(h.statuses).toContain("Backend restarting (hya serve restart) · waiting for the new one…")
+  expect(h.statuses).toContain("Backend restarting (hya server restart) · waiting for the new one…")
   expect(h.statuses.at(-1)).toBe("Server moved · now pid 22")
   expect(h.reconnector.stopped()).toBe(false)
 })
@@ -217,7 +217,7 @@ test("a restart that never brings a server back ends stopped after about 60 s", 
   expect(h.clock()).toBeGreaterThanOrEqual(60_000)
   expect(h.clock()).toBeLessThan(62_000)
   expect(h.reconnector.stopped()).toBe(true)
-  expect(h.statuses.at(-1)).toBe("Backend did not come back after hya serve restart · /reconnect starts it again")
+  expect(h.statuses.at(-1)).toBe("Backend did not come back after hya server restart · /reconnect starts it again")
 })
 
 test("only an attach after `restart` reports the restart (the TUI reloads then); crash recovery and /reconnect do not", async () => {
@@ -257,6 +257,6 @@ test("a reason told by another server does not apply to this one", async () => {
 })
 
 test("stopped notices", () => {
-  expect(stoppedNotice("stop")).toBe("Backend stopped (hya serve stop) · /reconnect starts it again")
+  expect(stoppedNotice("stop")).toBe("Backend stopped (hya server stop) · /reconnect starts it again")
   expect(stoppedNotice("signal")).toBe("Backend stopped (signal) · /reconnect starts it again")
 })

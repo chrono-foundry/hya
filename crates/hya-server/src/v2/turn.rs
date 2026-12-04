@@ -61,7 +61,7 @@ enum Admission {
         text: String,
         attachments: Vec<PromptAttachment>,
     },
-    /// An expanded slash command, under the id the response already names.
+    /// A slash command to expand against the runtime admitted for the turn.
     Command {
         message: MessageId,
         command: String,
@@ -98,6 +98,9 @@ async fn admit(
             text,
             attachments,
         } => {
+            if !attachments.is_empty() {
+                ensure_image_input(st, session, &turn.agent).await?;
+            }
             super::session::unarchive_for_turn(st, session).await?;
             st.engine
                 .admit_user_prompt_with_attachments(session, message, text, attachments)
@@ -109,6 +112,26 @@ async fn admit(
             arguments,
             text,
         } => {
+            let text = if text.is_empty() {
+                let binding = st
+                    .engine
+                    .active_turn_binding(session)
+                    .ok_or_else(|| V2Error::internal("command turn has no admitted binding"))?;
+                let place = crate::support::catalog_place::CatalogPlace::from_binding(st, binding);
+                crate::support::command_catalog::expand_session_prompt(
+                    st, session, &place, &command, &arguments,
+                )
+                .await?
+                .unwrap_or_else(|| {
+                    if arguments.trim().is_empty() {
+                        format!("/{command}")
+                    } else {
+                        format!("/{command} {arguments}")
+                    }
+                })
+            } else {
+                text
+            };
             super::session::unarchive_for_turn(st, session).await?;
             if let Some(model) = &turn.explicit_model {
                 st.engine.switch_model(session, model.clone()).await?;
@@ -423,9 +446,6 @@ async fn create_turn(
         Some(Kind::Prompt(prompt)) => {
             let attachments = prompt_attachments(prompt.attachments)?;
             let turn = prepare_turn(&st, session, None).await?;
-            if !attachments.is_empty() {
-                ensure_image_input(&st, session, &turn.agent).await?;
-            }
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             let message = MessageId::new();
             let admission = Admission::Prompt {
@@ -439,30 +459,6 @@ async fn create_turn(
         Some(Kind::Command(command)) => {
             let explicit_model =
                 (!command.model.trim().is_empty()).then(|| ModelRef::new(command.model.trim()));
-            // Custom slash commands from the session's catalog (its workdir,
-            // then its Project's roots) expand server-side; unknown commands
-            // keep the literal slash.
-            let text = if !command.text.is_empty() {
-                command.text.clone()
-            } else {
-                let place =
-                    crate::support::catalog_place::CatalogPlace::for_session(&st, session).await?;
-                crate::support::command_catalog::expand_session_prompt(
-                    &st,
-                    session,
-                    &place,
-                    &command.command,
-                    &command.arguments,
-                )
-                .await
-                .unwrap_or_else(|| {
-                    if command.arguments.trim().is_empty() {
-                        format!("/{}", command.command)
-                    } else {
-                        format!("/{} {}", command.command, command.arguments)
-                    }
-                })
-            };
             let turn = prepare_turn(&st, session, explicit_model).await?;
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             let message = MessageId::new();
@@ -470,17 +466,12 @@ async fn create_turn(
                 message,
                 command: command.command,
                 arguments: command.arguments,
-                text,
+                text: command.text,
             };
             spawn_turn_run(&st, session, run, turn, admission).await?;
             Ok(Json(running_turn(session, &message.to_string())))
         }
         Some(Kind::Shell(shell)) => {
-            // Verify a hook claims `!` BEFORE mutating model or archive state.
-            let claimed = st
-                .engine
-                .claim_shell_command(session, shell.command.clone())
-                .await?;
             let mut agent = crate::support::session_turn::session_agent(&st, session, None).await?;
             let explicit_agent = shell.agent.trim();
             let agent_override = if explicit_agent.is_empty() {
@@ -500,7 +491,13 @@ async fn create_turn(
             let info = tokio::spawn(async move {
                 let outcome = async {
                     refuse_if_stopping(&task)?;
-                    let lease = task.engine.try_begin_turn(session)?;
+                    let lease = task.engine.try_begin_session_turn(session).await?;
+                    task.engine.prepare_turn_runtime(&lease).await?;
+                    // An unclaimed ! leaves model and archive state alone.
+                    let claimed = task
+                        .engine
+                        .claim_shell_command(session, shell.command.clone())
+                        .await?;
                     crate::support::session_turn::keep_shell_model(&task, session, &shell).await?;
                     super::session::unarchive_for_turn(&task, session).await?;
                     Ok::<_, V2Error>(

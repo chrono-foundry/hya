@@ -26,6 +26,7 @@ impl SessionEngine {
         let workdir = projection_workdir(&projection).ok_or_else(|| {
             CoreError::Invalid("session workdir required for summarize_session".to_string())
         })?;
+        let binding = self.bind_session_runtime(session, &workdir).await?;
         let model = projection
             .session
             .model
@@ -69,7 +70,18 @@ impl SessionEngine {
             models: Some(&models),
             hooks: Some(self),
         };
-        let changed = hya_core::kernel::rewrite_now(cx, &self.rewriters).await;
+        let agent = projection.session.agent.as_ref().map_or(
+            binding.agent_catalog().default_agent_id(),
+            hya_proto::AgentName::as_str,
+        );
+        let hooks =
+            std::sync::Arc::new(crate::HookChain::new(binding.bundle_hooks_for_agent(agent)));
+        let changed = crate::hooks::scope_activation_hooks(
+            session,
+            hooks,
+            hya_core::kernel::rewrite_now(cx, binding.rewriters()),
+        )
+        .await;
         if !changed.map_err(|error| errors.into_error(error))? {
             return Err(CoreError::Invalid("nothing to summarize".to_string()));
         }

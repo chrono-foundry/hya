@@ -231,7 +231,7 @@ struct BundleRecord {
 struct PublishedBundle {
     enabled: bool,
     catalog: PreparedCatalog,
-    sources: BTreeMap<SourceKey, hya_engine::RuntimeSource>,
+    sources: BTreeMap<SourceKey, crate::bundle_runtime::CachedBundleSource>,
 }
 
 impl ProjectScopeRefresh {
@@ -696,10 +696,14 @@ impl ProjectScopeRefresh {
                 project_bundle_dirs.insert(id.clone(), dir.clone());
                 sources.extend(published.sources.clone());
             }
-            let mut bundle_sources = sources.values().cloned().collect::<Vec<_>>();
+            let mut bundle_sources = sources
+                .values()
+                .map(|cached| cached.source.clone())
+                .collect::<Vec<_>>();
             bundle_sources.extend(runtime.published_bundle_sources().into_iter().filter(
                 |source| {
-                    ids.contains(source.id().configured_id())
+                    !source.is_stateful()
+                        && ids.contains(source.id().configured_id())
                         && !project_bundle_dirs.contains_key(source.id().configured_id())
                 },
             ));
@@ -1357,13 +1361,19 @@ mod tests {
                 ("test/scope-cache".into(), digest)
             };
             let shared_key = ("test/shared".into(), [0; 32]);
+            let cached = |fingerprint| crate::bundle_runtime::CachedBundleSource {
+                fingerprint,
+                source: source.clone(),
+                #[cfg(unix)]
+                native: None,
+            };
             let publish = |key: &ScopeKey, index: usize| {
                 // Cover a victim-owned source and a source shared across scopes.
                 source_cache.commit_scope(
                     key.clone(),
                     BTreeMap::from([
-                        (source_key(index), source.clone()),
-                        (shared_key.clone(), source.clone()),
+                        (source_key(index), cached(source_key(index).1)),
+                        (shared_key.clone(), cached(shared_key.1)),
                     ]),
                     &runtime.scope_keys(),
                 );

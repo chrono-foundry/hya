@@ -17,7 +17,7 @@ mod prerequisites;
 mod selection;
 mod source;
 
-pub use catalog::BundleCatalog;
+pub use catalog::{BundleCatalog, BundleCatalogEntry};
 pub use catalog_document::{PreparedBundleIndex, PreparedCatalog};
 pub use chat_params::{ChatParamsScope, native_chat_params_scope};
 pub use cli_validation::{

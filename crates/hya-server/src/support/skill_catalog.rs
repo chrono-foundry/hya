@@ -142,7 +142,14 @@ pub(crate) async fn session_listing(
     place: &CatalogPlace,
 ) -> SkillListing {
     let mut listing = listing(st, place);
-    match st.engine.session_skill_catalog(session).await {
+    let entries = async {
+        let binding = place.bind(st).await?;
+        st.engine
+            .session_skills_for_binding(session, &binding)
+            .await
+    }
+    .await;
+    match entries {
         Ok(entries) => {
             for entry in entries {
                 if entry.origin == SkillCatalogOrigin::Virtual

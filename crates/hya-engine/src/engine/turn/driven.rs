@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use hya_proto::{ActorClaim, FinishReason, MessageId, SessionId};
+use hya_proto::{ActorClaim, AgentName, FinishReason, MessageId, SessionId};
 use hya_tool::{AgentDef, ResolvedTool};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,7 @@ use super::{
 };
 use crate::error::CoreError;
 use crate::hooks::HookChain;
+use crate::runtime_registry::BundleSourceIdentity;
 use crate::sidecar::{SidecarHandle, SidecarStart};
 use crate::{AgentResourcePolicy, AgentSpec, TurnBinding};
 
@@ -67,6 +68,8 @@ pub enum DrivenTurnEnd {
 
 struct FencedSidecar {
     claim: ActorClaim,
+    agent: AgentName,
+    source: Option<(String, BundleSourceIdentity)>,
     handle: Box<dyn SidecarHandle>,
     tools: Arc<[ResolvedTool]>,
     hooks: Option<Arc<HookChain>>,
@@ -137,12 +140,22 @@ impl FencedSidecars {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Remove `session`'s kept sidecar when another fence started it or it
-    /// is unhealthy.
-    fn take_stale(&self, session: SessionId, claim: &ActorClaim) -> Option<FencedSidecar> {
+    /// Remove a kept sidecar when the next turn uses a different source or fence.
+    fn take_stale(
+        &self,
+        session: SessionId,
+        claim: &ActorClaim,
+        agent: &AgentName,
+        source: &Option<(String, BundleSourceIdentity)>,
+    ) -> Option<FencedSidecar> {
         let mut slots = self.lock();
         match slots.get(&session) {
-            Some(SidecarSlot::Ready(kept)) if kept.claim != *claim || !kept.handle.is_healthy() => {
+            Some(SidecarSlot::Ready(kept))
+                if kept.claim != *claim
+                    || kept.agent != *agent
+                    || kept.source != *source
+                    || !kept.handle.is_healthy() =>
+            {
                 match slots.remove(&session) {
                     Some(SidecarSlot::Ready(sidecar)) => Some(sidecar),
                     _ => None,
@@ -200,7 +213,7 @@ impl FencedSidecars {
         &self,
         mut guard: StartGuard<'_>,
         sidecar: FencedSidecar,
-    ) -> Result<SharedSidecar, FencedSidecar> {
+    ) -> Result<SharedSidecar, Box<FencedSidecar>> {
         guard.armed = false;
         let mut slots = self.lock();
         let still_starting = matches!(
@@ -213,7 +226,7 @@ impl FencedSidecars {
             }
             drop(slots);
             guard.done.notify_waiters();
-            return Err(sidecar);
+            return Err(Box::new(sidecar));
         }
         let shared = sidecar.share();
         slots.insert(guard.session, SidecarSlot::Ready(sidecar));
@@ -385,7 +398,8 @@ impl SessionEngine {
             },
         };
         self.validate_actor_claim(Some(claim)).await?;
-        if let Some(mut stale) = sidecars.take_stale(session, claim) {
+        let source = binding.sidecar_source_identity(agent.name.as_str());
+        if let Some(mut stale) = sidecars.take_stale(session, claim, &agent.name, &source) {
             let _ = stale.handle.terminate().await;
         }
         // The sidecar stays kept while turns use it, so `release` reaches it
@@ -400,7 +414,7 @@ impl SessionEngine {
                 let guard = sidecars.begin_start(session, *claim, &cancel);
                 let start_cancel = guard.cancel.clone();
                 let started = self
-                    .start_fenced_sidecar(&binding, &agent, *claim, &start_cancel)
+                    .start_fenced_sidecar(&binding, &agent, *claim, source, &start_cancel)
                     .await?;
                 match started {
                     Some(sidecar) => match sidecars.finish_start(guard, sidecar) {
@@ -504,6 +518,7 @@ impl SessionEngine {
         binding: &TurnBinding,
         agent: &AgentSpec,
         claim: ActorClaim,
+        source: Option<(String, BundleSourceIdentity)>,
         cancel: &CancellationToken,
     ) -> Result<Option<FencedSidecar>, CoreError> {
         let Some(environment) = self.sidecar_environment.as_ref() else {
@@ -528,6 +543,8 @@ impl SessionEngine {
         }
         Ok(Some(FencedSidecar {
             claim,
+            agent: agent.name.clone(),
+            source,
             tools: handle.tool_bindings(),
             hooks: handle
                 .hook_dispatcher()

@@ -23,17 +23,19 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 
+mod bundle_selection;
 mod compile;
 mod fingerprint;
 mod prompt;
 mod sources;
 
+pub(crate) use bundle_selection::{BundleSelection, BundleSourceIdentity};
 use compile::BindingPlace;
 pub use compile::{AgentResourcePolicy, AgentToolPlane, TurnBinding};
 pub(crate) use compile::{BoundAgentHook, CompiledResourceView};
 pub use sources::{
-    RuntimeCandidate, RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
-    RuntimeSourceManifest, RuntimeSourceOwner, RuntimeSourceSkill, SourceSchema,
+    BundleCommandTemplate, RuntimeCandidate, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
+    RuntimeSourceKind, RuntimeSourceManifest, RuntimeSourceOwner, RuntimeSourceSkill, SourceSchema,
 };
 
 /// Complete user-file model configuration captured by a runtime binding.
@@ -50,6 +52,8 @@ pub struct AgentModelConfiguration {
 }
 
 type SkillDiscover = fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery;
+type ConfigureTools = Arc<dyn Fn(&ToolRegistry) -> Result<(), RuntimeRefreshError> + Send + Sync>;
+
 type SharedSkillDiscover = Arc<dyn Fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery + Send + Sync>;
 
 type AgentModelPreferenceSnapshot = Arc<BTreeMap<String, ModelRef>>;
@@ -67,19 +71,32 @@ type SnapshotMasks = Arc<BTreeMap<String, String>>;
 /// source claims at publication time and immutable per snapshot.
 type SnapshotSchemes = Arc<BTreeMap<String, SchemeBinding>>;
 
+#[derive(Default)]
+struct NativeTurn {
+    rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
+    post_write: hya_tool::PostWritePlane,
+    uri_plane: hya_tool::handle::UriSchemaPlane,
+    uri_schemes: Arc<BTreeMap<String, String>>,
+    hooks: Option<Arc<HookChain>>,
+    stateful_hooks: Option<Arc<HookChain>>,
+}
+
 /// A complete immutable configuration view. Turns retain its `Arc` for their
 /// whole lifetime, so publication cannot alter an in-flight lookup.
 struct RuntimeSnapshot {
     generation: ConfigGeneration,
     catalog: Arc<AgentCatalog>,
+    base_tools: ToolRegistrySnapshot,
     basic_tools: ToolRegistrySnapshot,
+    configure_tools: Option<ConfigureTools>,
+    source_tools: ToolRegistrySnapshot,
     tools: ToolRegistrySnapshot,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     global_plugin_hooks: Option<Arc<HookChain>>,
     masks: SnapshotMasks,
     schemes: SnapshotSchemes,
-    native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
+    native: Arc<NativeTurn>,
 }
 
 /// The sole owner and publisher of the effective tool/skill/MCP runtime view.
@@ -115,8 +132,8 @@ pub struct RuntimeRegistry {
     builtin_skills: Arc<dyn Fn() -> Vec<SkillCatalogEntry> + Send + Sync>,
     session_sources: Mutex<SessionSourceCache>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
-    native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
     /// Native URI schemes the engine's `read` resolves (scheme → description).
+    #[cfg(test)]
     uri_schemes: RwLock<Arc<BTreeMap<String, String>>>,
     /// Tool ids known bundles declare under `resources.tools`, as the host
     /// supplies them (see [`Self::set_known_bundle_tools`]).
@@ -265,17 +282,7 @@ impl RuntimeRegistry {
         }
         let mut candidate = RuntimeCandidate::from_snapshot(&binding.snapshot);
         candidate.upsert_sources(entry.sources.clone())?;
-        let generation = allocate_generation(
-            &mut self
-                .publication
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )?;
-        binding.snapshot = Arc::new(candidate.into_snapshot(
-            generation,
-            binding.snapshot.basic_tools.clone(),
-            Arc::clone(&self.native_bundle_apis),
-        ));
+        self.compose_binding(&mut binding, candidate)?;
         let previous = entry
             .composed
             .replace((base, scope.clone(), Arc::clone(&binding.snapshot)));
@@ -288,6 +295,22 @@ impl RuntimeRegistry {
         drop(entries);
         drop(previous);
         Ok(binding)
+    }
+
+    fn compose_binding(
+        &self,
+        binding: &mut TurnBinding,
+        candidate: RuntimeCandidate,
+    ) -> Result<(), RuntimeRefreshError> {
+        let generation = allocate_generation(
+            &mut self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )?;
+        binding.snapshot =
+            Arc::new(candidate.into_snapshot(generation, binding.snapshot.base_tools.clone())?);
+        Ok(())
     }
 
     /// Start a registry from a builder tools map and bundle catalog.
@@ -361,7 +384,6 @@ impl RuntimeRegistry {
         } else {
             tools
         };
-        let native_bundle_apis = Arc::new(RwLock::new(BTreeMap::new()));
         Self {
             publication: Mutex::new(ConfigGeneration::INITIAL),
             binding_revision: AtomicU64::new(0),
@@ -371,14 +393,17 @@ impl RuntimeRegistry {
             active: RwLock::new(Arc::new(RuntimeSnapshot {
                 generation: ConfigGeneration::INITIAL,
                 catalog,
+                base_tools: tools.clone(),
                 basic_tools: tools.clone(),
+                configure_tools: None,
+                source_tools: tools.clone(),
                 tools,
                 skills: BTreeMap::new(),
                 sources: BTreeMap::new(),
                 global_plugin_hooks: None,
                 masks: Arc::new(BTreeMap::new()),
                 schemes: Arc::new(BTreeMap::new()),
-                native_bundle_apis: Arc::clone(&native_bundle_apis),
+                native: Arc::default(),
             })),
             agent_model_preferences: watch::Sender::new(Arc::new(BTreeMap::new())),
             agent_model_configuration: watch::Sender::new(Arc::new(
@@ -390,7 +415,7 @@ impl RuntimeRegistry {
             builtin_skills: Arc::new(Vec::new),
             session_sources: Default::default(),
             source_owners: Mutex::new(Vec::new()),
-            native_bundle_apis,
+            #[cfg(test)]
             uri_schemes: RwLock::default(),
             known_bundle_tools: RwLock::default(),
         }
@@ -408,6 +433,28 @@ impl RuntimeRegistry {
                 owners.push(owner);
             }
         }
+    }
+
+    /// Configure a host tool whose exposure depends on the composed registry.
+    ///
+    /// # Errors
+    /// Returns the configuration error if the tool cannot be registered.
+    pub fn with_tool_configuration(
+        mut self,
+        configure: impl Fn(&ToolRegistry) -> Result<(), RuntimeRefreshError> + Send + Sync + 'static,
+    ) -> Result<Self, RuntimeRefreshError> {
+        let snapshot = self
+            .active
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = Arc::get_mut(snapshot)
+            .unwrap_or_else(|| unreachable!("the initial snapshot has one owner"));
+        let tools = ToolRegistry::from_snapshot(&snapshot.base_tools);
+        configure(&tools)?;
+        snapshot.tools = tools.snapshot();
+        snapshot.basic_tools = snapshot.tools.clone();
+        snapshot.configure_tools = Some(Arc::new(configure));
+        Ok(self)
     }
 
     /// Stop and join current and retired source connections retained by bindings.
@@ -577,7 +624,13 @@ impl RuntimeRegistry {
         if existing != discovered {
             let mut candidate = RuntimeCandidate::from_snapshot(&base);
             candidate.replace_skills(workdir, discovered);
-            base = self.publish_candidate(&mut last_generation, &base, candidate, &mut retired)?;
+            base = self.publish_candidate(
+                &mut last_generation,
+                &base,
+                candidate,
+                &mut retired,
+                || Ok(()),
+            )?;
         }
 
         let mut scopes = self
@@ -637,6 +690,7 @@ impl RuntimeRegistry {
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,
+                #[cfg(test)]
                 uri_schemes: Arc::clone(
                     &self
                         .uri_schemes
@@ -869,6 +923,16 @@ impl RuntimeRegistry {
         &self,
         build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,
     ) -> Result<ConfigGeneration, RuntimeRefreshError> {
+        self.refresh_prepared(build, || Ok(()))
+    }
+
+    /// Apply prepared process-wide state after validation and immediately before
+    /// a new base snapshot becomes visible.
+    pub fn refresh_prepared(
+        &self,
+        build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,
+        before_publish: impl FnOnce() -> Result<(), RuntimeRefreshError>,
+    ) -> Result<ConfigGeneration, RuntimeRefreshError> {
         let mut last_generation = self
             .publication
             .lock()
@@ -887,8 +951,13 @@ impl RuntimeRegistry {
             return Ok(current.generation);
         }
         let mut retired = Vec::new();
-        let published =
-            self.publish_candidate(&mut last_generation, &current, candidate, &mut retired)?;
+        let published = self.publish_candidate(
+            &mut last_generation,
+            &current,
+            candidate,
+            &mut retired,
+            before_publish,
+        )?;
         drop(last_generation);
         drop(retired);
         Ok(published.generation)
@@ -912,14 +981,17 @@ impl RuntimeRegistry {
         let published = Arc::new(RuntimeSnapshot {
             generation,
             catalog,
+            base_tools: current.base_tools.clone(),
             basic_tools: current.basic_tools.clone(),
+            configure_tools: current.configure_tools.clone(),
+            source_tools: current.source_tools.clone(),
             tools: current.tools.clone(),
             skills: current.skills.clone(),
             sources: current.sources.clone(),
             global_plugin_hooks: current.global_plugin_hooks.clone(),
             masks: Arc::clone(&current.masks),
             schemes: Arc::clone(&current.schemes),
-            native_bundle_apis: Arc::clone(&self.native_bundle_apis),
+            native: Arc::clone(&current.native),
         });
         *self
             .active
@@ -958,39 +1030,12 @@ impl RuntimeRegistry {
 
     /// Replace the native URI schemes (scheme → model-facing description)
     /// that bindings made from now on see.
+    #[cfg(test)]
     pub fn set_uri_schemes(&self, schemes: BTreeMap<String, String>) {
         *self
             .uri_schemes
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(schemes);
-    }
-
-    /// Register ABI v2 native [`NativeBundleApiHandler`](hya_tool::host_runtime::NativeBundleApiHandler)
-    /// implementations for `bundle_id`. They survive catalog refreshes and are
-    /// exposed whenever `bundle_id` is present in the active scope catalog.
-    ///
-    /// # Errors
-    /// Returns [`crate::BundleApiError`] if endpoint declarations are invalid or overlap.
-    pub fn register_native_bundle_apis(
-        &self,
-        bundle_id: &str,
-        handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
-    ) -> Result<(), crate::BundleApiError> {
-        let apis = crate::bundle_apis::SourceApis::from_native_handlers(bundle_id, handlers)?;
-        self.register_native_api_source(bundle_id, apis);
-        Ok(())
-    }
-
-    /// Publish a checked native API source for the bundle's active scopes.
-    pub fn register_native_api_source(
-        &self,
-        bundle_id: &str,
-        apis: crate::bundle_apis::SourceApis,
-    ) {
-        self.native_bundle_apis
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(bundle_id.to_string(), apis);
     }
 
     /// The API endpoints `bundle_id` serves in the live generation.
@@ -1037,6 +1082,14 @@ impl RuntimeRegistry {
                                 .exports
                                 .iter()
                                 .map(|export| export.canonical_name.clone())
+                                .chain(
+                                    source
+                                        .owner
+                                        .native_tools()
+                                        .into_iter()
+                                        .flat_map(ToolRegistrySnapshot::canonical_tools)
+                                        .map(|(name, _)| name),
+                                )
                                 .collect(),
                             skills: source
                                 .skills
@@ -1098,6 +1151,87 @@ impl RuntimeRegistry {
         self.active().global_plugin_hooks.clone()
     }
 
+    pub(crate) fn native_hook_chain(&self, stateful_only: bool) -> Option<Arc<HookChain>> {
+        let active = self.active();
+        if stateful_only {
+            active.native.stateful_hooks.clone()
+        } else {
+            active.native.hooks.clone()
+        }
+    }
+
+    /// Whether the latest base publication declares a native hook point.
+    #[must_use]
+    pub fn declares_native_hook(&self, point: &str) -> bool {
+        self.active()
+            .sources
+            .values()
+            .flat_map(|source| &source.native_hooks)
+            .any(|entry| {
+                entry
+                    .hook()
+                    .declared_points()
+                    .iter()
+                    .any(|declared| declared == point)
+            })
+    }
+
+    /// Prepared prompt-template commands in the newest base publication.
+    #[must_use]
+    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+        self.active()
+            .sources
+            .values()
+            .flat_map(|source| source.commands.iter().cloned())
+            .collect()
+    }
+
+    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
+        self.active()
+            .sources
+            .values()
+            .flat_map(|source| source.owner.push_services())
+            .collect()
+    }
+
+    /// The qualified driver names in the newest base publication.
+    #[must_use]
+    pub fn native_driver_names(&self) -> Vec<(String, String)> {
+        self.active()
+            .sources
+            .values()
+            .flat_map(|source| {
+                source.owner.drivers().iter().map(|driver| {
+                    (
+                        source.id.configured_id().to_owned(),
+                        driver.name().to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Look up a driver in the newest base publication, retaining its source.
+    #[must_use]
+    pub fn native_driver(
+        &self,
+        qualified_name: &str,
+    ) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {
+        let (bundle, name) = qualified_name.split_once(':')?;
+        let active = self.active();
+        let owner = &active.sources.get(&RuntimeSourceId::bundle(bundle))?.owner;
+        let driver = Arc::clone(
+            owner
+                .drivers()
+                .iter()
+                .find(|driver| driver.name() == name)?,
+        );
+        Some(Arc::new(BoundDriver {
+            driver,
+            _owner: Arc::clone(owner),
+        }))
+    }
+
     pub(crate) fn plugin_hook_generation(&self) -> u64 {
         self.plugin_hook_generation.load(Ordering::Acquire)
     }
@@ -1140,6 +1274,7 @@ impl RuntimeRegistry {
         current: &RuntimeSnapshot,
         candidate: RuntimeCandidate,
         retired: &mut Vec<Arc<RuntimeSnapshot>>,
+        before_publish: impl FnOnce() -> Result<(), RuntimeRefreshError>,
     ) -> Result<Arc<RuntimeSnapshot>, RuntimeRefreshError> {
         let global_plugin_hooks: Vec<_> = candidate
             .sources
@@ -1147,24 +1282,25 @@ impl RuntimeRegistry {
             .filter(|source| source.id.kind() == RuntimeSourceKind::Plugin)
             .flat_map(|source| source.hooks.iter().cloned())
             .collect();
-        let mut published = candidate.into_snapshot(
-            allocate_generation(last_generation)?,
-            current.basic_tools.clone(),
-            Arc::clone(&self.native_bundle_apis),
-        );
+        let generation = last_generation
+            .checked_next()
+            .ok_or(RuntimeRefreshError::GenerationExhausted)?;
+        let mut published = candidate.into_snapshot(generation, current.base_tools.clone())?;
         published.global_plugin_hooks = (!global_plugin_hooks.is_empty())
             .then(|| Arc::new(HookChain::new(global_plugin_hooks)));
         let published = Arc::new(published);
-        self.remember_source_owners(published.sources.values());
         {
             let mut active = self
                 .active
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            before_publish()?;
+            *last_generation = generation;
             *active = Arc::clone(&published);
             self.plugin_hook_generation
                 .store(published.generation.get(), Ordering::Release);
         }
+        self.remember_source_owners(published.sources.values());
         // Cached compositions must not pin retired global sources. The
         // overlay and live turn bindings survive; the next bind recomposes.
         retired.extend(
@@ -1184,6 +1320,27 @@ impl RuntimeRegistry {
 
     pub(crate) fn invalidate_bindings(&self) {
         self.binding_revision.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct BoundDriver {
+    driver: Arc<dyn hya_tool::host_runtime::NativeDriver>,
+    _owner: Arc<dyn RuntimeSourceOwner>,
+}
+
+#[async_trait::async_trait]
+impl hya_tool::host_runtime::NativeDriver for BoundDriver {
+    fn name(&self) -> &str {
+        self.driver.name()
+    }
+
+    async fn run(
+        &self,
+        runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
+        request: hya_tool::host_runtime::DriverRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<hya_tool::host_runtime::DriverReport, hya_tool::host_runtime::HostError> {
+        self.driver.run(runtime, request, cancel).await
     }
 }
 
@@ -1226,9 +1383,25 @@ fn compose_scope(
     }
     let mut candidate = RuntimeCandidate::from_snapshot(base);
     if !inherits_base_catalog {
+        let mut sources = overlay.bundle_sources.clone();
+        // An idle Project overlay must not retain an installed stateful instance.
+        // Inherit the matching source from the current base when composing a binding.
+        for bundle in overlay.catalog.bundles().bundles() {
+            let id = RuntimeSourceId::bundle(&bundle.identity().id);
+            if sources.iter().all(|source| source.id != id)
+                && !overlay.project_bundle_dirs.contains_key(id.configured_id())
+                && base.catalog.bundles().bundles().iter().any(|installed| {
+                    installed.identity().id == id.configured_id()
+                        && installed.digest() == bundle.digest()
+                })
+                && let Some(source) = base.sources.get(&id).filter(|source| source.is_stateful())
+            {
+                sources.push(source.clone());
+            }
+        }
         candidate.replace_catalog(Arc::clone(&overlay.catalog));
         candidate
-            .replace_sources_of_kind(RuntimeSourceKind::Bundle, overlay.bundle_sources.clone())
+            .replace_sources_of_kind(RuntimeSourceKind::Bundle, sources)
             .map_err(failed)?;
     }
     let plugins = overlay
@@ -1245,11 +1418,11 @@ fn compose_scope(
         candidate.upsert_sources(plugins).map_err(failed)?;
     }
     let generation = allocate_generation(last_generation).map_err(failed)?;
-    Ok(Arc::new(candidate.into_snapshot(
-        generation,
-        base.basic_tools.clone(),
-        Arc::clone(&base.native_bundle_apis),
-    )))
+    Ok(Arc::new(
+        candidate
+            .into_snapshot(generation, base.base_tools.clone())
+            .map_err(failed)?,
+    ))
 }
 
 /// The base model configuration as seen by one scope: scope bundle ids drop
@@ -1296,19 +1469,10 @@ fn snapshot_bundle_apis(
     {
         return None;
     }
-    if let Some(apis) = snapshot
+    snapshot
         .sources
         .get(&RuntimeSourceId::bundle(bundle_id))
         .and_then(|source| source.apis.clone())
-    {
-        return Some(apis);
-    }
-    snapshot
-        .native_bundle_apis
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(bundle_id)
-        .cloned()
 }
 
 fn snapshot_published_bundle_apis(
@@ -1322,16 +1486,6 @@ fn snapshot_published_bundle_apis(
         .iter()
         .map(|bundle| bundle.identity().id.as_str())
         .collect();
-    for (bundle_id, apis) in snapshot
-        .native_bundle_apis
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-    {
-        if active_ids.contains(bundle_id.as_str()) {
-            by_bundle.insert(bundle_id.clone(), apis.apis.clone());
-        }
-    }
     for (id, source) in &snapshot.sources {
         if id.kind() != RuntimeSourceKind::Bundle || !active_ids.contains(id.configured_id()) {
             continue;

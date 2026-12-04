@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_engine::RuntimeRegistry;
+use hya_engine::{CoreError, RuntimeCatalogRefresh, RuntimeRegistry};
 
 use crate::runtime_reconcile::RuntimeReconciler;
 
@@ -42,10 +42,23 @@ fn read_plugin_config(path: &Path) -> Result<Option<String>, hya_engine::CoreErr
 }
 
 impl RuntimeExtensionsRefresh {
-    async fn refresh_plugins(&self, explicit: bool) -> Result<(), hya_engine::CoreError> {
+    async fn refresh(&self, runtime: &RuntimeRegistry, explicit: bool) -> Result<bool, CoreError> {
         if self.pure {
-            return Ok(());
+            return Ok(false);
         }
+        let before = runtime.effective_manifest().generation;
+        let catalogs = if explicit {
+            self.catalogs.refresh_explicit(runtime).await
+        } else {
+            self.catalogs.refresh_if_changed(runtime).await
+        };
+        let plugins = self.refresh_plugins(explicit).await;
+        catalogs?;
+        plugins?;
+        Ok(runtime.effective_manifest().generation != before)
+    }
+
+    async fn refresh_plugins(&self, explicit: bool) -> Result<(), hya_engine::CoreError> {
         let mut applied = self.applied.lock().await;
         let loaded = match read_plugin_config(&self.config_file) {
             Ok(next) => {
@@ -85,7 +98,7 @@ impl RuntimeExtensionsRefresh {
 }
 
 #[async_trait::async_trait]
-impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
+impl RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     fn input_generation(&self) -> Option<u64> {
         self.catalogs.input_generation()
     }
@@ -123,30 +136,14 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, hya_engine::CoreError> {
-        if self.pure {
-            return Ok(false);
-        }
-        let before = runtime.effective_manifest().generation;
-        let catalogs = self.catalogs.refresh_if_changed(runtime).await;
-        let plugins = self.refresh_plugins(false).await;
-        catalogs?;
-        plugins?;
-        Ok(runtime.effective_manifest().generation != before)
+        self.refresh(runtime, false).await
     }
 
     async fn refresh_explicit(
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, hya_engine::CoreError> {
-        if self.pure {
-            return Ok(false);
-        }
-        let before = runtime.effective_manifest().generation;
-        let catalogs = self.catalogs.refresh_explicit(runtime).await;
-        let plugins = self.refresh_plugins(true).await;
-        catalogs?;
-        plugins?;
-        Ok(runtime.effective_manifest().generation != before)
+        self.refresh(runtime, true).await
     }
 
     async fn refresh_scope(

@@ -31,6 +31,7 @@ pub(super) struct BindingPlace {
     pub(super) project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
     pub(super) bundle_efforts: Arc<BTreeMap<String, BTreeMap<String, ReasoningEffort>>>,
     /// Native URI schemes the engine's `read` resolves (scheme → description).
+    #[cfg(test)]
     pub(super) uri_schemes: Arc<BTreeMap<String, String>>,
     /// Tool ids the host's known bundles declare (see
     /// [`RuntimeRegistry::set_known_bundle_tools`]).
@@ -59,6 +60,65 @@ impl BindingPlace {
 }
 
 impl TurnBinding {
+    /// Prepared prompt-template commands in this bound catalog.
+    #[must_use]
+    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+        self.snapshot
+            .sources
+            .values()
+            .flat_map(|source| source.commands.iter().cloned())
+            .collect()
+    }
+
+    pub(crate) fn rewriters(&self) -> &[Arc<dyn hya_tool::rewrite::Rewriter>] {
+        &self.snapshot.native.rewriters
+    }
+
+    pub(crate) fn post_write(&self) -> &hya_tool::PostWritePlane {
+        &self.snapshot.native.post_write
+    }
+
+    pub(crate) fn uri_plane(&self) -> &hya_tool::handle::UriSchemaPlane {
+        &self.snapshot.native.uri_plane
+    }
+
+    fn uri_schemes(&self) -> &Arc<BTreeMap<String, String>> {
+        #[cfg(test)]
+        if self.snapshot.native.uri_schemes.is_empty() {
+            return &self.place.uri_schemes;
+        }
+        &self.snapshot.native.uri_schemes
+    }
+
+    pub(crate) fn stateful_native_hook_chain(&self) -> Option<Arc<HookChain>> {
+        if self.project_bundle_dirs().is_empty() {
+            return self.snapshot.native.stateful_hooks.clone();
+        }
+        let hooks: Vec<_> = self.installed_stateful_hooks().cloned().collect();
+        (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)))
+    }
+
+    fn installed_stateful_hooks(&self) -> impl Iterator<Item = &crate::hooks::HookEntry> {
+        self.snapshot
+            .sources
+            .values()
+            .filter(|source| {
+                source.is_stateful()
+                    && !self
+                        .project_bundle_dirs()
+                        .contains_key(source.id.configured_id())
+            })
+            .flat_map(|source| &source.native_hooks)
+    }
+
+    /// Native hooks retained by the bound bundle sources.
+    pub fn native_hooks(&self) -> impl Iterator<Item = &crate::hooks::HookEntry> {
+        self.snapshot
+            .sources
+            .values()
+            .flat_map(|source| source.native_hooks.iter())
+    }
+
     pub(crate) fn scope_pin(&self) -> Option<ScopePin> {
         self.place.scope_pin.clone()
     }

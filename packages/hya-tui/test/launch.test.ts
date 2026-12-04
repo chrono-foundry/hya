@@ -199,7 +199,7 @@ test("a failed start is reported, not retried", async () => {
   let starts = 0
   const error = await connectOrStart({ bin: "/b/hya", directory: "/w", db: "/s/sessions.db" }, {
     readText: () => undefined, alive: () => false, fetcher: refused,
-    start: async () => { starts++; throw new BackendError("hya serve start exited with code 1", "database is held", 1) },
+    start: async () => { starts++; throw new BackendError("hya server start exited with code 1", "database is held", 1) },
   }).catch((caught: unknown) => caught)
   expect(starts).toBe(1)
   expect((error as Error).message).toContain("code 1")

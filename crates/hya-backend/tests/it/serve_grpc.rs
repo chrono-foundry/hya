@@ -1,4 +1,4 @@
-//! `hya serve` answers HTTP/1.1 and h2c gRPC on its readiness URL, shares
+//! `hya server` answers HTTP/1.1 and h2c gRPC on its readiness URL, shares
 //! state with `HYA_GRPC_BIND`, and ends gRPC streams with `serverStopping` on SIGTERM.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

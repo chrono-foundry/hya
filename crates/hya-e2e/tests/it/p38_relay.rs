@@ -1,5 +1,5 @@
 //! T2.35–T2.37 — the secure relay golden path, process level (ADR-0025,
-//! docs/relay.md): a real `hya proxy`, a real `hya serve --relay` backed by
+//! docs/relay.md): a real `hya proxy`, a real `hya server run --relay` backed by
 //! FakeLlm, and a real `hya bridge`, with every client request going through
 //! the bridge's loopback URL only.
 //!
@@ -366,7 +366,7 @@ fn link_of(env: &E2eEnv) -> String {
     let line = tokio::task::block_in_place(|| {
         env.backend
             .wait_stderr_line("hya relay link: ", WAIT)
-            .expect("hya serve --relay prints its link")
+            .expect("hya server run --relay prints its link")
     });
     line.strip_prefix("hya relay link: ").unwrap().to_owned()
 }
@@ -376,13 +376,13 @@ fn relay_cli(env: &E2eEnv, args: &[&str]) -> Value {
     let db = env.backend.db.display().to_string();
     let mut argv = vec!["--db", db.as_str(), "relay"];
     argv.extend_from_slice(args);
-    let output = tokio::task::block_in_place(|| env.backend.cli(&argv)).expect("hya serve relay");
+    let output = tokio::task::block_in_place(|| env.backend.cli(&argv)).expect("hya relay");
     assert!(
         output.status.success(),
-        "hya serve relay {args:?}: {}",
+        "hya relay {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).expect("hya serve relay --json output")
+    serde_json::from_slice(&output.stdout).expect("hya relay --json output")
 }
 
 async fn wait_relay_connected(env: &E2eEnv) {

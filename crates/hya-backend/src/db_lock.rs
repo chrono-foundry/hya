@@ -8,7 +8,7 @@ use hya_server::ShutdownReason;
 pub(crate) use hya_store::DatabasePaths as DbPaths;
 use serde::{Deserialize, Serialize};
 
-/// `hya serve`'s exit status when another process holds the database
+/// `hya server`'s exit status when another process holds the database
 /// (sysexits `EX_TEMPFAIL`).
 pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 
@@ -24,8 +24,8 @@ pub(crate) struct Discovery {
     pub(crate) version: String,
     /// Unix time in milliseconds when the server started listening.
     pub(crate) started_at: u64,
-    /// The relay the server is joined to (`hya serve --relay`, `hya serve
-    /// relay connect`), so `hya serve restart` can rejoin it. Never the
+    /// The relay the server is joined to (`hya server run --relay`, `hya server
+    /// relay connect`), so `hya server restart` can rejoin it. Never the
     /// link or any key; absent while not joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) relay: Option<DiscoveredRelay>,
@@ -86,15 +86,15 @@ pub(crate) struct Busy {
 }
 
 impl Busy {
-    /// The `hya serve` error for a database that is already in use.
+    /// The `hya server` error for a database that is already in use.
     pub(crate) fn serve_message(&self) -> String {
         match &self.discovery {
             Some(found) => format!(
-                "hya serve: database {} is already in use by hya server pid {} at {} (hya {}); connect to it (`hya-tui --server {}`, or run bare `hya`, which attaches), stop it, or pass another --db",
+                "hya server: database {} is already in use by hya server pid {} at {} (hya {}); connect to it (`hya-tui --server {}`, or run bare `hya`, which attaches), stop it, or pass another --db",
                 self.db, found.pid, found.url, found.version, found.url
             ),
             None => format!(
-                "hya serve: database {} is already in use by pid {} (lock {}); it is still starting or does not serve HTTP; stop it or pass another --db",
+                "hya server: database {} is already in use by pid {} (lock {}); it is still starting or does not serve HTTP; stop it or pass another --db",
                 self.db,
                 self.holder_pid
                     .map_or_else(|| "unknown".to_string(), |pid| pid.to_string()),
@@ -162,7 +162,7 @@ fn with_path(error: std::io::Error, path: &Path) -> std::io::Error {
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-/// `<db>.server.stop`: why `hya serve stop|restart` stopped the holder.
+/// `<db>.server.stop`: why `hya server stop|restart` stopped the holder.
 #[derive(Debug, Serialize, Deserialize)]
 struct StopRequest {
     /// The lock holder it is addressed to.

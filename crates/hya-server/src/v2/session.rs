@@ -336,6 +336,10 @@ async fn projection_info_at(
         } as i32;
     }
     info.busy = st.is_busy(session);
+    info.bundles_outdated = st
+        .engine
+        .session_bundles_outdated(session, &projection)
+        .await?;
     info.permission_mode = st
         .engine
         .permission_mode_for_binding(session, permission_binding.as_ref())

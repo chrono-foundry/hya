@@ -86,6 +86,28 @@ idle_ttl_secs = 600
 
 ---
 
+### `bundles.session_idle_secs`
+
+A session tree activates the latest published stateless bundles when a new
+root session opens, when you run `/reload` or `/reload-bundles`, or when the
+root starts another turn after the whole tree has been idle for longer than
+this setting. A turn, scoped background work, or service lease in any child
+keeps the tree busy. The default is 3600 seconds. A value of zero allows
+activation after any positive idle interval.
+
+```toml
+[bundles]
+session_idle_secs = 3600
+```
+
+Reload activates immediately if the tree is idle. While the tree is busy,
+reload schedules activation for the next root turn. In-flight work retains
+its admitted bundle versions. Stateful bundles follow the latest
+publication for each new turn. Bundle selections are held in memory and
+start fresh when the server restarts. An archived session keeps its
+selection, and the bundle versions it holds, until the session is deleted
+or the server restarts.
+
 ### `bundles.builtin` (Selecting installed bundles)
 
 Install bundles with `hya bundle install`. The [official `default` profile](../extend/registry-protocol.md) installs 21 bundles. The `bundles.builtin` configuration controls which installed bundles the runtime loads.

@@ -64,6 +64,15 @@ async function runCmd(rendered: RenderedApp, text: string): Promise<void> {
 }
 
 describe("presets, statusline, dock, and clean input", () => {
+  test("shows the bundle reload hint only while the active session is outdated", async () => {
+    const session = { id: "hysec_pinned", agent: "hya-main", workdir: "/workspace", bundlesOutdated: true }
+    app = await renderApp({ width: 100, seed: { sessions: [session] }, startup: { continue: false, session: session.id } })
+    const hint = "newer bundles installed · /reload to use them"
+    await app.waitForText(hint)
+    app.store.setSelected({ ...session, bundlesOutdated: undefined })
+    await app.waitForGone(hint)
+  })
+
   test("statusline default shows no headings, one status row below input, elides in order across 120 -> 80 -> 40 cols", async () => {
     app = await renderApp({
       width: 120,

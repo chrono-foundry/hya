@@ -829,6 +829,7 @@ pub async fn resolve(
         permission,
         pending_discovery,
         settings: EngineSettings {
+            startup_provider_kinds: None,
             file,
             config_file: Some(path),
             permissions_store: Some(permissions_store),

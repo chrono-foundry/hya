@@ -57,8 +57,18 @@ impl TurnBinding {
         {
             return None;
         }
-        let hooks = self.bundle_hook_entries(bundle_id);
-        (!hooks.is_empty()).then(|| Arc::new(crate::hooks::HookChain::new(hooks.to_vec())))
+        let hooks = if source.native_hooks.is_empty() {
+            source.hooks.clone()
+        } else {
+            let approve = [format!("{bundle_id}/hook/permission.approve")];
+            source
+                .native_hooks
+                .iter()
+                .cloned()
+                .map(|entry| entry.restrict(&approve))
+                .collect()
+        };
+        (!hooks.is_empty()).then(|| Arc::new(crate::hooks::HookChain::new(hooks)))
     }
 
     /// Retain the first dispatcher for an explicitly selected bundle.
@@ -83,7 +93,13 @@ impl TurnBinding {
         self.snapshot
             .sources
             .get(&RuntimeSourceId::bundle(bundle_id))
-            .map_or(&[], |source| &source.hooks)
+            .map_or(&[], |source| {
+                if source.native_hooks.is_empty() {
+                    &source.hooks
+                } else {
+                    &source.native_hooks
+                }
+            })
     }
 
     /// Read a bundle-owned Skill from this immutable generation.
@@ -143,8 +159,9 @@ impl TurnBinding {
         let owner = agent.origin.bundle_id();
         let global = self.global_plugin_hooks();
         let mut hooks = self
-            .plugin_bundle_hooks(owner)
-            .into_iter()
+            .native_hooks()
+            .cloned()
+            .chain(self.plugin_bundle_hooks(owner))
             .map(|entry| BoundAgentHook {
                 source: Arc::clone(entry.hook()),
                 // Global events have one unconditional delivery path in
@@ -165,8 +182,11 @@ impl TurnBinding {
             && !policy.canonical_hook_ids.is_empty()
         {
             hooks.extend(
-                self.bundle_hook_entries(bundle_id)
-                    .iter()
+                self.snapshot
+                    .sources
+                    .get(&RuntimeSourceId::bundle(bundle_id))
+                    .into_iter()
+                    .flat_map(|source| &source.hooks)
                     .cloned()
                     .map(|entry| BoundAgentHook {
                         source: Arc::clone(entry.hook()),
@@ -194,11 +214,13 @@ impl TurnBinding {
     /// Captured idle-session hooks exclude process-wide config plugins.
     pub(crate) fn scope_hooks_for_agent(&self, agent: &str) -> Vec<BoundAgentHook> {
         let global = self.global_plugin_hooks();
+        let stateful_hooks: Vec<_> = self.installed_stateful_hooks().collect();
         self.bound_hooks_for_agent(agent)
             .into_iter()
             .filter(|hook| {
                 !global
                     .iter()
+                    .chain(stateful_hooks.iter().copied())
                     .any(|source| Arc::ptr_eq(source.hook(), &hook.source))
             })
             .collect()

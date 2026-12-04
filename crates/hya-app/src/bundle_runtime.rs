@@ -27,6 +27,38 @@ pub(crate) mod source;
 pub(crate) struct CachedBundleSource {
     pub(crate) fingerprint: [u8; 32],
     pub(crate) source: RuntimeSource,
+    #[cfg(unix)]
+    pub(crate) native: Option<Arc<NativeGeneration>>,
+}
+
+#[cfg(unix)]
+pub(crate) struct NativeGeneration {
+    pub(crate) loaded: Arc<hya_tool_loader::LoadedV3>,
+    pub(crate) providers: Option<Arc<crate::provider_kinds::BundleKinds>>,
+    pub(crate) services: Vec<Arc<crate::native_v3::Service>>,
+    pub(crate) reducer: Option<Arc<dyn hya_store::StatefulReducer>>,
+    pub(crate) governor: Option<Arc<crate::native_v3::governor::Instance>>,
+    drivers: Vec<Arc<dyn hya_tool::host_runtime::NativeDriver>>,
+    tools: hya_tool_loader::NativeTools,
+}
+
+#[cfg(unix)]
+impl NativeGeneration {
+    pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
+        for service in &self.services {
+            if let Err(error) = service.start().await {
+                if let Some(instance) = &self.governor {
+                    instance.retire();
+                }
+                self.loaded.shutdown().await;
+                return Err(CoreError::Invalid(format!(
+                    "start native v3 service `{}`: {error}",
+                    service.name()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One bundle's configuration location plus, for bundles that start a
@@ -98,9 +130,10 @@ fn spawns_runtime(bundle: &Bundle, process: Option<&PreparedProcessExtension>) -
 pub(crate) fn fingerprint(
     bundle: &Bundle,
     config: &BundleRuntimeConfig,
+    official: bool,
 ) -> Result<[u8; 32], CoreError> {
     let config = config.watched.then_some(config);
-    let bytes = serde_json::to_vec(&(bundle.digest(), config))
+    let bytes = serde_json::to_vec(&(bundle.digest(), config, official))
         .map_err(|error| CoreError::Invalid(format!("encode bundle runtime identity: {error}")))?;
     Ok(Sha256::digest(bytes).into())
 }
@@ -115,7 +148,8 @@ impl Drop for MaterializedRoot {
 struct BundleOwner {
     // Drop clients before removing their restart files.
     plugin: Option<Arc<PluginHostAdapter>>,
-    _native_v3: Option<Arc<hya_tool_loader::LoadedV3>>,
+    #[cfg(unix)]
+    native: Option<Arc<NativeGeneration>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
     _root: Option<MaterializedRoot>,
 }
@@ -131,8 +165,51 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
             .map(|plugin| plugin as &dyn hya_engine::hooks::ChatParamsHook)
     }
 
+    #[cfg(unix)]
+    fn register_native_tools(&self, registry: &hya_tool::ToolRegistry) -> Result<(), String> {
+        if let Some(native) = &self.native {
+            native.tools.register(registry)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn native_tools(&self) -> Option<&hya_tool::ToolRegistrySnapshot> {
+        Some(self.native.as_ref()?.tools.exports())
+    }
+
+    #[cfg(unix)]
+    fn push_services(&self) -> Vec<Arc<dyn hya_engine::PushService>> {
+        self.native
+            .iter()
+            .flat_map(|native| native.services.iter().cloned())
+            .map(|service| service as Arc<dyn hya_engine::PushService>)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn drivers(&self) -> &[Arc<dyn hya_tool::host_runtime::NativeDriver>] {
+        self.native.as_ref().map_or(&[], |native| &native.drivers)
+    }
+
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(native) = &self.native {
+                for service in &native.services {
+                    if let Err(error) = service.stop(hya_proto::FinishCause::Shutdown).await {
+                        tracing::warn!(service = service.name(), %error, "native v3 service stop failed");
+                    }
+                }
+                let report = native.loaded.shutdown().await;
+                if !report.service_errors.is_empty() {
+                    tracing::warn!(
+                        bundle = native.loaded.description.bundle_id,
+                        ?report,
+                        "native v3 service stop failed"
+                    );
+                }
+            }
             if let Some(plugin) = &self.plugin {
                 plugin.shutdown().await;
             }
@@ -311,9 +388,9 @@ pub(crate) struct BundleRuntimeParts<'a> {
     /// Read-only host services behind the process's capabilities.
     pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
-    pub(crate) startup_native_hooks: Option<&'a [hya_engine::HookEntry]>,
-    /// Project native hooks are bound to the scope. Installed hooks use the startup chain.
-    pub(crate) project_native_hooks: bool,
+    pub(crate) official: bool,
+    #[cfg(unix)]
+    pub(crate) preload: Option<Arc<crate::native_v3::Negotiated>>,
 }
 
 /// Publishable endpoint declarations: parsed path templates plus the JSON
@@ -373,12 +450,14 @@ pub(crate) async fn prepare_source(
         permission_modes,
         reads,
         host_runtime,
-        startup_native_hooks,
-        project_native_hooks,
+        official,
+        #[cfg(unix)]
+        preload,
     } = parts;
     let bundle_config = config.location();
     let id = &bundle.identity().id;
-    let fingerprint = fingerprint(bundle, config)?;
+    let fingerprint = fingerprint(bundle, config, official)?;
+    let commands = hya_server::commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
     // A shared JavaScript Plugin has no agent activation to own a Bun sidecar.
     // Promote its explicit executable entrypoints to a generation-owned process.
     let implicit_process =
@@ -433,20 +512,76 @@ pub(crate) async fn prepare_source(
     if let Some(runtime) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
         hya_bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
     }
+    let declares_providers = bundle.runtime().is_some_and(|runtime| {
+        runtime
+            .capabilities
+            .contains(&hya_bundle::PreparedNativeCapability::Providers)
+    });
+    #[cfg(unix)]
+    let (native, registrations, native_hooks, native_apis, stateful) =
+        if hya_tool_loader::is_v3_bundle(bundle) {
+            let host = host_runtime.ok_or_else(|| {
+                CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
+            })?;
+            let (generation, mut registrations, services) =
+                crate::native_v3::load_generation(bundle, host, official, preload)
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let loaded = Arc::clone(&generation.loaded);
+            let providers = declares_providers.then(|| {
+                Arc::new(crate::provider_kinds::BundleKinds::negotiated(
+                    bundle, official, generation,
+                ))
+            });
+            let stateful = crate::native_v3::is_stateful(bundle, &loaded);
+            let tools =
+                hya_tool_loader::prepare_v3_tools(bundle, &loaded).map_err(CoreError::Invalid)?;
+            let native_hooks = crate::native_v3::hooks::entries(
+                bundle,
+                &loaded,
+                host,
+                !permission_modes.is_empty(),
+            )?;
+            let native_apis = crate::native_v3::apis(bundle, &loaded)?;
+            let reducer = loaded.stateful_reducer()?;
+            let governor = registrations.governor.take();
+            let drivers = std::mem::take(&mut registrations.drivers);
+            (
+                Some(Arc::new(NativeGeneration {
+                    loaded,
+                    providers,
+                    services,
+                    reducer,
+                    governor,
+                    drivers,
+                    tools,
+                })),
+                registrations,
+                native_hooks,
+                native_apis,
+                stateful,
+            )
+        } else {
+            (
+                None,
+                Default::default(),
+                Vec::new(),
+                None,
+                declares_providers,
+            )
+        };
+    #[cfg(not(unix))]
+    let stateful = {
+        let _ = host_runtime;
+        if hya_tool_loader::is_v3_bundle(bundle) {
+            hya_tool_loader::load_bundle_v3(bundle)
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        }
+        declares_providers
+    };
     let mut owner = BundleOwner {
         plugin: None,
-        _native_v3: (startup_native_hooks.is_none() && hya_tool_loader::is_v3_bundle(bundle))
-            .then(|| {
-                #[cfg(unix)]
-                return crate::native_v3::load_scoped(bundle, host_runtime);
-                #[cfg(not(unix))]
-                {
-                    let _ = host_runtime;
-                    hya_tool_loader::load_bundle_v3(bundle).map(Arc::new)
-                }
-            })
-            .transpose()
-            .map_err(|error| CoreError::Invalid(error.to_string()))?,
+        #[cfg(unix)]
+        native: native.clone(),
         _mcp: Vec::new(),
         _root: None,
     };
@@ -685,23 +820,6 @@ pub(crate) async fn prepare_source(
         }
         owner._root = Some(root);
     }
-    #[cfg(unix)]
-    let native_apis = owner
-        ._native_v3
-        .as_ref()
-        .map(|loaded| crate::native_v3::apis(bundle, loaded))
-        .transpose()?
-        .flatten();
-    #[cfg(unix)]
-    let native_hooks = match (startup_native_hooks, &owner._native_v3, host_runtime) {
-        (Some(entries), _, _) if !permission_modes.is_empty() => entries.to_vec(),
-        (_, Some(loaded), Some(host)) if project_native_hooks || !permission_modes.is_empty() => {
-            crate::native_v3::hooks::entries(bundle, loaded, host, !permission_modes.is_empty())?
-        }
-        _ => Vec::new(),
-    };
-    #[cfg(not(unix))]
-    let _ = project_native_hooks;
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         declaration.finalize().into(),
@@ -710,24 +828,38 @@ pub(crate) async fn prepare_source(
     )
     .with_skills(skills)
     .with_resources(resources)
-    .with_schemas(claims);
+    .with_schemas(claims)
+    .with_stateful(stateful)
+    .with_commands(commands);
     let mut publishes_modes = hooks.is_some();
     if let Some(hooks) = hooks {
         source = source.with_hooks(hooks);
     }
     #[cfg(unix)]
-    if !native_hooks.is_empty() {
-        publishes_modes = true;
-        let native_hooks = if project_native_hooks && startup_native_hooks.is_none() {
-            native_hooks
-        } else {
-            let approve = [format!("{id}/hook/permission.approve")];
-            native_hooks
-                .into_iter()
-                .map(|entry| entry.restrict(&approve))
-                .collect()
-        };
-        source = source.with_hook_entries(native_hooks);
+    {
+        publishes_modes |= !native_hooks.is_empty();
+        let uri_handlers = registrations
+            .uri_schema_handlers
+            .into_iter()
+            .map(|handler| {
+                let description = handler.description().to_owned();
+                (
+                    description,
+                    hya_tool::host_runtime::adapt_uri_schema_handler(
+                        handler,
+                        host_runtime.map(|host| {
+                            host.clone() as Arc<dyn hya_tool::host_runtime::HostRuntime>
+                        }),
+                    ),
+                )
+            })
+            .collect();
+        source = source.with_native_integrations(
+            native_hooks,
+            registrations.rewriters,
+            registrations.post_write_normalizers,
+            uri_handlers,
+        );
     }
     if publishes_modes {
         // Preparation requires a declared approver and activation verifies its hook.
@@ -752,6 +884,8 @@ pub(crate) async fn prepare_source(
     Ok(CachedBundleSource {
         fingerprint,
         source,
+        #[cfg(unix)]
+        native,
     })
 }
 
@@ -829,8 +963,9 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
-                startup_native_hooks: None,
-                project_native_hooks: false,
+                official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -882,12 +1017,13 @@ for line in sys.stdin:
             let loc = test_config(id);
             let absent = BundleRuntimeConfig::capture(bundle, process, loc.clone());
             assert_eq!(absent.watched(), watched);
-            let before = fingerprint(bundle, &absent).unwrap();
+            let before = fingerprint(bundle, &absent, false).unwrap();
             std::fs::create_dir_all(loc.dir()).unwrap();
             std::fs::write(loc.file(), "key = \"value\"\n").unwrap();
             let after = fingerprint(
                 bundle,
                 &BundleRuntimeConfig::capture(bundle, process, loc.clone()),
+                false,
             )
             .unwrap();
             assert_eq!(before != after, watched, "{id}");
@@ -967,8 +1103,9 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
-                startup_native_hooks: None,
-                project_native_hooks: false,
+                official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -1044,8 +1181,9 @@ for line in sys.stdin:
                 permission_modes: modes,
                 reads: None,
                 host_runtime: None,
-                startup_native_hooks: None,
-                project_native_hooks: false,
+                official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
         )

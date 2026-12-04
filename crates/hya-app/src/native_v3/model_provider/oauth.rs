@@ -29,10 +29,10 @@ use super::super::{Peer, attach_json, decode_json, scope_token};
 use crate::oauth::decode_jwt_payload;
 
 #[derive(Default)]
-pub(super) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
+pub(in crate::native_v3) struct Flows(Mutex<HashMap<u64, Arc<Operation>>>);
 
 impl Flows {
-    pub(super) fn offer(self: &Arc<Self>) -> HostRpc {
+    pub(in crate::native_v3) fn offer(self: &Arc<Self>) -> HostRpc {
         let flows = self.clone();
         HostRpc {
             interfaces: vec![(

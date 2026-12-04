@@ -415,7 +415,7 @@ export function createBackendLifecycle({
       status(`Local backend unavailable: ${error instanceof Error ? error.message : String(error)} · /reconnect tries again`)
       return
     }
-    // Whatever the local server said before (`hya serve stop`) no longer holds for this one.
+    // Whatever the local server said before (`hya server stop`) no longer holds for this one.
     reconnector?.reset()
     const entered = await enterServer(next.url)
     status(entered.ok ? `Back on the local backend${next.pid ? ` · pid ${next.pid}` : ""}${entered.detail}` : `Local backend did not answer${entered.detail} · /reconnect tries again`)

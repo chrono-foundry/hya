@@ -427,3 +427,19 @@ fn legacy_config_blocks_default_bootstrap_but_explicit_path_takes_precedence() -
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn bundle_session_idle_secs_is_separate_from_inline_bundle_config() {
+    let default = parse_config("schema_version = 3").unwrap();
+    assert_eq!(default.bundles.session_idle_secs, 3600);
+    let file = parse_config(
+        "schema_version = 3\n[bundles]\nsession_idle_secs = 12\n[bundles.\"acme/tools\"]\ntimeout = 10",
+    ).unwrap();
+    assert_eq!(file.bundles.session_idle_secs, 12);
+    assert_eq!(file.bundles.inline.len(), 1);
+    assert_eq!(
+        file.bundles.inline["acme/tools"]["timeout"].as_integer(),
+        Some(10)
+    );
+    assert!(parse_config("schema_version = 3\n[bundles]\nsession_idle_secs = -1").is_err());
+}

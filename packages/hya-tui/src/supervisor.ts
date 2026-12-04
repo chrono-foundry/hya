@@ -3,7 +3,7 @@
  * `bun src/main.ts`. It runs the app as a child Bun process on the same
  * terminal and starts it again when it asks to reload (src/reload.ts), so a
  * host keeps one process for the TUI's whole life while the app code is
- * replaced (docs/tui.md "Hot update after `hya serve restart`").
+ * replaced (docs/tui.md "Hot update after `hya server restart`").
  *
  * The supervisor never touches the terminal: the app inherits stdin, stdout,
  * and stderr. SIGINT, SIGTERM, and SIGHUP go to the running app, and once one

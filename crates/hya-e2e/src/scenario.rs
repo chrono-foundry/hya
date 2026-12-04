@@ -158,7 +158,7 @@ impl E2eEnvBuilder {
         self
     }
 
-    /// Append an extra argument to `hya serve` (after `--bind 127.0.0.1:0`),
+    /// Append an extra argument to `hya server` (after `--bind 127.0.0.1:0`),
     /// e.g. `--relay <url>`.
     #[must_use]
     pub fn serve_arg(mut self, arg: impl Into<String>) -> Self {
@@ -276,7 +276,7 @@ impl E2eEnvBuilder {
     }
 
     /// Start FakeLlm and materialize isolated project/XDG roots WITHOUT booting
-    /// `hya serve`. Intended for headless `hya exec` and CLI scenarios.
+    /// `hya server`. Intended for headless `hya exec` and CLI scenarios.
     pub async fn build_headless(self) -> Result<HeadlessEnv, E2eError> {
         let fake = FakeLlm::start(self.scripts).await?;
         for (marker, steps) in self.routes {
@@ -313,7 +313,7 @@ impl E2eEnvBuilder {
 }
 
 /// Isolated `FakeLlm` + project/XDG roots for headless `hya exec` / CLI runs
-/// without the overhead of spawning a live `hya serve` daemon.
+/// without the overhead of spawning a live `hya server` daemon.
 pub struct HeadlessEnv {
     /// Scripted OpenAI-compatible completions server.
     pub fake: FakeLlm,
@@ -393,7 +393,7 @@ impl Drop for HeadlessEnv {
 pub struct E2eEnv {
     /// Scripted OpenAI-compatible completions server backing the backend.
     pub fake: FakeLlm,
-    /// Live `hya serve` process and isolation roots.
+    /// Live `hya server` process and isolation roots.
     pub backend: BackendProcess,
     /// Typed native API client pointed at [`Self::backend`].
     pub client: Client,

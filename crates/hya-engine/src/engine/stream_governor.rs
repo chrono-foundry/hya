@@ -669,6 +669,19 @@ impl SessionEngine {
         Ok(())
     }
 
+    /// Restore the configured host policy and its stream authority.
+    pub fn reset_stream_governor(
+        &self,
+        policy: StreamGovernorPolicy,
+        host_owned: bool,
+    ) -> Result<(), crate::CoreError> {
+        self.configure_stream_governor(policy)?;
+        self.stream_governor
+            .host_owned
+            .store(host_owned, Ordering::Release);
+        Ok(())
+    }
+
     /// Snapshot admission counters and occupancy for each depth, starting at root.
     pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
         self.stream_governor.state().pools.each_ref().map(|pools| {

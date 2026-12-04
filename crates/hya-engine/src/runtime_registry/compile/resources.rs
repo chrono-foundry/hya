@@ -500,14 +500,18 @@ impl TurnBinding {
                                 .sources
                                 .get(&RuntimeSourceId::bundle(owner))
                                 .and_then(|source| {
-                                    source.exports.iter().find(|export| {
-                                        export.declared_id == local
-                                            && export.permission != ToolPermission::Mcp
-                                    })
+                                    source
+                                        .exports
+                                        .iter()
+                                        .find(|export| {
+                                            export.declared_id == local
+                                                && export.permission != ToolPermission::Mcp
+                                        })
+                                        .map(RuntimeSourceExport::resolved_tool)
+                                        .or_else(|| source.owner.native_tools()?.resolve(local))
                                 })
                         })
-                        .map(|export| {
-                            let mut resolved = export.resolved_tool();
+                        .map(|mut resolved| {
                             resolved.tool =
                                 Arc::new(NamedTool::new(canonical_id.clone(), resolved.tool));
                             resolved
@@ -654,7 +658,7 @@ impl TurnBinding {
         // A view without its own `read` still reads the registered native URI
         // schemes (never files); injected after scheme dispatch so no tool
         // scheme can reach through it.
-        if !self.place.uri_schemes.is_empty()
+        if !self.uri_schemes().is_empty()
             && !selected.tool.contains(&harness_id("tool", "read"))
             && !tools.contains_key("read")
             && let Some(ResourceCandidate::HarnessTool { resolved, .. }) =
@@ -662,7 +666,7 @@ impl TurnBinding {
         {
             let uri_read: Arc<dyn Tool> = Arc::new(uri_read::UriReadTool::new(
                 Arc::clone(&resolved.tool),
-                Arc::clone(&self.place.uri_schemes),
+                Arc::clone(self.uri_schemes()),
             ));
             schemas.push(uri_read.schema());
             let mut resolved = resolved.clone();
