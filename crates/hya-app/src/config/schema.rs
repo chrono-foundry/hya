@@ -209,6 +209,7 @@ pub(super) fn bundles(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": "object",
         "properties": {
+            "session_idle_secs": {"type": "integer", "minimum": 0, "default": 3600},
             "builtin": {
                 "type": "object",
                 "properties": {
@@ -219,7 +220,7 @@ pub(super) fn bundles(_: &mut SchemaGenerator) -> Schema {
                 "additionalProperties": false
             }
         },
-        "propertyNames": {"anyOf": [{"const": "builtin"}, {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"}]},
+        "propertyNames": {"anyOf": [{"enum": ["builtin", "session_idle_secs"]}, {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"}]},
         "additionalProperties": {"type": "object"}
     })
 }

@@ -124,17 +124,24 @@ pub(crate) struct CommandListing {
 /// skill. The global view (no directory) has the builtins, the user's
 /// commands, and user skills, with `${path}` left unexpanded since there is
 /// no directory to name.
-pub(crate) fn list(st: &crate::ServerState, place: &CatalogPlace) -> Vec<CommandInfo> {
-    listing(st, place).commands
-}
-
-/// [`list`] with the diagnostics of the command files it skipped.
-pub(crate) fn listing(st: &crate::ServerState, place: &CatalogPlace) -> CommandListing {
-    listing_with_skills_and_templates(
-        place,
-        crate::support::skill_catalog::list(st, place),
-        &st.bundle_commands(),
-    )
+pub(crate) async fn listing(
+    st: &crate::ServerState,
+    place: &CatalogPlace,
+    session: Option<hya_proto::SessionId>,
+) -> Result<CommandListing, crate::v2::V2Error> {
+    let skills = match session {
+        Some(session) => {
+            crate::support::skill_catalog::session_listing(st, session, place)
+                .await
+                .skills
+        }
+        None => crate::support::skill_catalog::list(st, place),
+    };
+    let templates = match &st.bundle_commands {
+        Some(templates) => templates.to_vec(),
+        None => place.bind(st).await?.bundle_commands(),
+    };
+    Ok(listing_with_skills_and_templates(place, skills, &templates))
 }
 
 /// [`listing`] with `skills` as the `skill:<name>` rows (a session's own
@@ -158,6 +165,7 @@ pub(crate) fn listing_with_skills_and_templates(
     let mut commands = templates
         .iter()
         .map(|command| CommandInfo {
+            expansion: Expansion::Template,
             hints: command.hints.clone(),
             ..command_info(
                 command.name.clone(),
@@ -243,32 +251,20 @@ enum Expansion {
     },
 }
 
-/// Expand `command` against the catalog `session`'s turns see
-/// ([`CatalogPlace::for_session`]): a `skill:<name>` also finds the bundle
-/// and plugin skills its agent can load.
+/// Expand a disk, skill or bundle template from the admitted session catalog.
 pub(crate) async fn expand_session_prompt(
     st: &crate::ServerState,
     session: hya_proto::SessionId,
     place: &CatalogPlace,
     command: &str,
     arguments: &str,
-) -> Option<String> {
-    let templates = st
-        .session_bundle_commands(session, place.workdir()?)
-        .await
-        .ok()?;
-    let skills = if command.starts_with(SKILL_COMMAND_PREFIX) {
-        crate::support::skill_catalog::session_listing(st, session, place)
-            .await
-            .skills
-    } else {
-        Vec::new()
-    };
-    expand_in(
-        listing_with_skills_and_templates(place, skills, &templates).commands,
+) -> Result<Option<String>, crate::v2::V2Error> {
+    let skill_session = command.starts_with(SKILL_COMMAND_PREFIX).then_some(session);
+    Ok(expand_in(
+        listing(st, place, skill_session).await?.commands,
         command,
         arguments,
-    )
+    ))
 }
 
 fn expand_in(commands: Vec<CommandInfo>, command: &str, arguments: &str) -> Option<String> {

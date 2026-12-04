@@ -1129,6 +1129,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_runtime_owner(owner_run_id)
         .with_global_reasoning(settings.reasoning())
         .with_catalog_scope_cache(settings.scopes())
+        .with_bundle_session_idle(settings.bundle_session_idle())
         .with_catalog_refresh(catalog_refresh.clone())
         .with_sidecar_environment(sidecar_environment.clone())
         .with_fenced_sidecars(app_host_runtime.fenced_sidecars.clone())

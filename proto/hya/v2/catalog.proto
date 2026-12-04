@@ -341,6 +341,9 @@ message RefreshProviderRequest {
 message RefreshBundlesRequest {
   // Directory scope: its Project's bundles are refreshed too; empty: global.
   string directory = 1;
+  // Session whose root tree should activate the refreshed stateless bundles.
+  // When set, the session determines the scope and directory.
+  optional string session = 2;
 }
 
 message RefreshBundlesResponse {
@@ -353,6 +356,8 @@ message RefreshBundlesResponse {
   // `global`, `directory` (not inside a registered Project: no project
   // bundles load), or `project`.
   string scope = 4;
+  // The backend's idle interval for stateless bundle activation.
+  optional uint64 session_idle_secs = 5;
 }
 
 message RefreshedBundle {

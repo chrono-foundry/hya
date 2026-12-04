@@ -278,6 +278,25 @@ impl AppHostRuntime {
                 .agent
                 .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
                 .unwrap_or_else(|| self.default_agent.name.clone());
+            let fenced = request.actor_claim.is_some();
+            let active = || HostError::Conflict(format!("session `{session}` has an active turn"));
+            let has_admission = admission.is_some();
+            let lease = match request.start {
+                TurnStart::Always => engine
+                    .begin_turn(session, &cancel)
+                    .await
+                    .map_err(map_turn_error)?,
+                TurnStart::IfIdle => match engine.try_begin_session_turn(session).await {
+                    Ok(lease) => Some(lease),
+                    // A draining engine still closes an unfenced wake's prompt.
+                    Err(CoreError::Cancelled) if !fenced && request.prompt.is_none() => None,
+                    Err(CoreError::TurnAlreadyActive { .. }) => return Err(active()),
+                    Err(error) => return Err(map_turn_error(error)),
+                },
+            };
+            if lease.is_none() && (fenced || request.prompt.is_some() || cancel.is_cancelled()) {
+                return Err(HostError::Cancelled);
+            }
             let (binding, spec, resolved) = match request.actor_claim {
                 // A fenced turn runs as a child of its parent's binding.
                 Some(_) => {
@@ -286,7 +305,11 @@ impl AppHostRuntime {
                             "fenced turn on `{session}`, which has no parent session"
                         ))
                     })?;
-                    let parent_binding = self.bind_or_active(&engine, parent, &workdir).await?;
+                    let lease = lease.as_ref().ok_or(HostError::Cancelled)?;
+                    let parent_binding = engine
+                        .prepare_fenced_turn_runtime(lease, parent, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
                     let (mut spec, roster, resources) = self.resolve_managed_member_runtime(
                         &engine,
                         &parent_binding,
@@ -304,10 +327,12 @@ impl AppHostRuntime {
                     (parent_binding, spec, Some((roster, resources)))
                 }
                 None => {
-                    let binding = engine
-                        .bind_session_runtime(session, &workdir)
-                        .await
-                        .map_err(map_core_error)?;
+                    let binding = if let Some(lease) = &lease {
+                        engine.prepare_turn_runtime(lease).await
+                    } else {
+                        engine.bind_session_runtime(session, &workdir).await
+                    }
+                    .map_err(map_core_error)?;
                     let model = request
                         .model
                         .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
@@ -324,62 +349,30 @@ impl AppHostRuntime {
                     (binding, spec, None)
                 }
             };
-            let fenced = request.actor_claim.is_some();
-            let active = || HostError::Conflict(format!("session `{session}` has an active turn"));
-            let has_admission = admission.is_some();
-            // A fenced turn answers the prompt admitted here however it ends;
-            // an unfenced one (a lead wake) answers the prompt admitted under
-            // its turn lease (or appended by its caller when `admission` is `None`).
-            let (lease, admitted_prompt) = match request.prompt {
-                Some(prompt) => {
-                    let admitted = engine
-                        .admit_turn(session, request.start, &cancel, async {
-                            engine
-                                .admit_user_prompt_with_binding(
-                                    request.actor_claim.as_ref(),
-                                    session,
-                                    prompt,
-                                    &binding,
-                                    agent_name.as_str(),
-                                )
-                                .await
-                                .map(Some)
-                        })
-                        .await
-                        .map_err(|error| match error {
-                            CoreError::TurnAlreadyActive { .. } => active(),
-                            other => map_turn_error(other),
-                        })?;
-                    let (lease, prompt) = admitted.ok_or(HostError::Cancelled)?.into_parts();
-                    (Some(lease), fenced.then_some(prompt))
-                }
-                None => {
-                    let lease = match request.start {
-                        TurnStart::Always => None,
-                        TurnStart::IfIdle => match engine.try_begin_turn(session) {
-                            Ok(lease) => Some(lease),
-                            // Draining: queue the turn so the drain ends it and
-                            // answers the wake prompt.
-                            Err(CoreError::Cancelled) if !fenced => None,
-                            Err(CoreError::Cancelled) => return Err(HostError::Cancelled),
-                            Err(_) => return Err(active()),
-                        },
-                    };
-                    let admitted_prompt = if fenced || has_admission {
-                        None
-                    } else {
-                        engine
-                            .read_projection_shared(session)
-                            .await
-                            .map_err(map_core_error)?
-                            .session
-                            .messages
-                            .last()
-                            .filter(|message| message.role == hya_proto::Role::User)
-                            .map(|message| message.id)
-                    };
-                    (lease, admitted_prompt)
-                }
+            let admitted_prompt = if let Some(prompt) = request.prompt {
+                let prompt = engine
+                    .admit_user_prompt_with_binding(
+                        request.actor_claim.as_ref(),
+                        session,
+                        prompt,
+                        &binding,
+                        agent_name.as_str(),
+                    )
+                    .await
+                    .map_err(map_turn_error)?;
+                fenced.then_some(prompt)
+            } else if fenced || has_admission {
+                None
+            } else {
+                engine
+                    .read_projection_shared(session)
+                    .await
+                    .map_err(map_core_error)?
+                    .session
+                    .messages
+                    .last()
+                    .filter(|message| message.role == hya_proto::Role::User)
+                    .map(|message| message.id)
             };
             let admission_error: Arc<std::sync::Mutex<Option<HostError>>> = Arc::default();
             let driven_admission = admission.map(|admission| {

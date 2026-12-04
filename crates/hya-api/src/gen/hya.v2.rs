@@ -1263,6 +1263,10 @@ pub struct RefreshBundlesRequest {
     /// Directory scope: its Project's bundles are refreshed too; empty: global.
     #[prost(string, tag = "1")]
     pub directory: ::prost::alloc::string::String,
+    /// Session whose root tree should activate the refreshed stateless bundles.
+    /// When set, the session determines the scope and directory.
+    #[prost(string, optional, tag = "2")]
+    pub session: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshBundlesResponse {
@@ -1279,6 +1283,9 @@ pub struct RefreshBundlesResponse {
     /// bundles load), or `project`.
     #[prost(string, tag = "4")]
     pub scope: ::prost::alloc::string::String,
+    /// The backend's idle interval for stateless bundle activation.
+    #[prost(uint64, optional, tag = "5")]
+    pub session_idle_secs: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshedBundle {
@@ -14040,6 +14047,9 @@ pub struct SessionInfo {
     /// the server deletes it, used or not, once no client watches it.
     #[prost(bool, tag = "24")]
     pub temp_chat: bool,
+    /// The session tree is still using an older selection of stateless bundles.
+    #[prost(bool, tag = "25")]
+    pub bundles_outdated: bool,
 }
 /// Where a forked session came from.
 #[derive(Clone, PartialEq, ::prost::Message)]

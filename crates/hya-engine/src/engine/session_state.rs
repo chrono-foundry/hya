@@ -347,9 +347,20 @@ impl SessionEngine {
             }
         }
         self.emit_batch_for_actor(None, id, initial_events).await?;
+        let root = match spec.parent {
+            Some(parent) => self.bundle_root(parent).await?,
+            None => id,
+        };
+        self.turn_gate.bundle_sessions.register(id, root);
         if is_root {
             match self.bind_session_runtime(id, &workdir).await {
                 Ok(binding) => {
+                    self.turn_gate.bundle_sessions.select(
+                        id,
+                        false,
+                        self.bundle_session_idle,
+                        || binding.bundle_selection(true),
+                    );
                     self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
                         .await;
                 }

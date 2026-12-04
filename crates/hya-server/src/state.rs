@@ -450,28 +450,6 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
-    pub(crate) fn bundle_commands(&self) -> Vec<crate::BundleCommandTemplate> {
-        self.bundle_commands.as_ref().map_or_else(
-            || self.engine.runtime_registry().bundle_commands(),
-            |commands| commands.to_vec(),
-        )
-    }
-
-    pub(crate) async fn session_bundle_commands(
-        &self,
-        session: hya_proto::SessionId,
-        workdir: &std::path::Path,
-    ) -> Result<Vec<crate::BundleCommandTemplate>, hya_engine::CoreError> {
-        if let Some(commands) = &self.bundle_commands {
-            return Ok(commands.to_vec());
-        }
-        Ok(self
-            .engine
-            .bind_session_runtime(session, workdir)
-            .await?
-            .bundle_commands())
-    }
-
     /// Reserved for interactive handlers shared by HTTP and gRPC.
     pub(crate) async fn interactive<T>(
         &self,

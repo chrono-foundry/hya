@@ -18,6 +18,7 @@ use crate::{CategoryRegistry, RuntimeRegistry};
 
 mod admission;
 mod agent_binding;
+pub(crate) mod bundle_sessions;
 mod events;
 mod file_snapshot;
 mod fork;
@@ -169,6 +170,7 @@ pub struct SessionEngine {
     runtime_owner: hya_proto::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
+    bundle_session_idle: Duration,
     stream_governor: Arc<stream_governor::StreamGovernor>,
     permission_mode_revisions: permissions::ModeRevisions,
     /// Per-retry backoff schedule for transient/interrupted provider rounds.
@@ -208,6 +210,7 @@ impl Clone for SessionEngine {
             fenced_sidecars: self.fenced_sidecars.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
+            bundle_session_idle: self.bundle_session_idle,
             stream_governor: Arc::clone(&self.stream_governor),
             permission_mode_revisions: self.permission_mode_revisions.clone(),
             round_retry_waits: self.round_retry_waits,
@@ -274,6 +277,7 @@ impl SessionEngine {
             fenced_sidecars: Arc::default(),
             runtime_owner,
             turn_gate,
+            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
@@ -530,8 +534,19 @@ impl SessionEngine {
     }
 
     /// Hold a busy reference from acquisition until the service releases it.
-    pub fn acquire_service_lease(&self, session: SessionId) -> crate::ServiceLease {
-        self.service_leases.acquire(self.bus.clone(), session)
+    ///
+    /// # Errors
+    /// Returns store errors resolving the session's lineage.
+    pub async fn acquire_service_lease(
+        &self,
+        session: SessionId,
+    ) -> Result<crate::ServiceLease, CoreError> {
+        self.bundle_root(session).await?;
+        let work = self.turn_gate.bundle_sessions.start(session, false);
+        Ok(self
+            .service_leases
+            .acquire(self.bus.clone(), session)
+            .with_bundle_work(work))
     }
 
     /// Query only services on the legacy pull interface.

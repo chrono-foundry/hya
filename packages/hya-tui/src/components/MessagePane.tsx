@@ -1,6 +1,7 @@
 import { Show } from "solid-js"
 import { useApp } from "../app/context"
 import { statusLineShown } from "../state/statusline"
+import { colors } from "../theme"
 import { Composer } from "./Composer"
 import { Dock } from "./Dock"
 import { StatusLine } from "./StatusLine"
@@ -15,6 +16,11 @@ export function MessagePane(props: { width: number }) {
   return <box width="100%" height="100%" flexDirection="column" justifyContent="flex-end">
     <Dock width={props.width} />
     <Composer width={props.width} />
+    <Show when={store.state.selected?.bundlesOutdated}>
+      <box width="100%" height={1} flexShrink={0} paddingX={1}>
+        <text height={1} wrapMode="none" fg={colors.warning}>newer bundles installed · /reload to use them</text>
+      </box>
+    </Show>
     <Show when={statusLineShown(store.state, store.state.columns)}>
       <StatusLine width={props.width} />
     </Show>

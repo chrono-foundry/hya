@@ -12,6 +12,8 @@ export interface SessionInfo {
   title?: string
   model?: { providerId?: string; modelId?: string; variant?: string }
   busy?: boolean
+  /** This session tree can activate newer stateless bundles with /reload. */
+  bundlesOutdated?: boolean
   lastSeq?: string
   /** A built-in or `<bundle-id>/<mode-id>` permission mode. Older sessions may report `manual` or `yolo`. */
   permissionMode?: string
@@ -1008,8 +1010,8 @@ export class HyaClient {
   }
 
   /** `RefreshBundles`: publish disk edits before reloading catalogs. Shared by HTTP and gRPC. */
-  async refreshBundles(signal?: AbortSignal): Promise<void> {
-    const result = await this.request<{ errors?: Array<{ bundleId: string; message: string }> }>("POST", "/v2/bundles:refresh", { directory: this.directory }, signal)
+  async refreshBundles(signal?: AbortSignal, session?: string): Promise<void> {
+    const result = await this.request<{ errors?: Array<{ bundleId: string; message: string }> }>("POST", "/v2/bundles:refresh", { directory: this.directory, session }, signal)
     if (result.errors?.length) throw new Error(result.errors.map((error) => `${error.bundleId}: ${error.message}`).join("; "))
   }
 

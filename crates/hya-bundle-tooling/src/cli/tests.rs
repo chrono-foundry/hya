@@ -60,6 +60,7 @@ async fn hot_reload_cli_reports_refresh_response_errors() {
                 axum::Json(hya_api::v2::RefreshBundlesResponse {
                     scope: "global".into(),
                     generation: 1,
+                    session_idle_secs: None,
                     bundles: Vec::new(),
                     errors: vec![hya_api::v2::BundleRefreshError {
                         bundle_id: "alpha".into(),

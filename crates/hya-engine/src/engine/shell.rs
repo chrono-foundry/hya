@@ -111,7 +111,7 @@ impl SessionEngine {
         self.ensure_external_turn_allowed(session).await?;
         let lease = match lease {
             Some(lease) => lease,
-            None => self.try_begin_turn(session)?,
+            None => self.try_begin_session_turn(session).await?,
         };
         lease.set_message(message, false);
         if cancel.is_cancelled() {
@@ -162,6 +162,8 @@ impl SessionEngine {
         command: String,
         cancel: CancellationToken,
     ) -> Result<ShellTurnOutcome, CoreError> {
+        let lease = self.try_begin_session_turn(session).await?;
+        self.prepare_turn_runtime(&lease).await?;
         let claimed = self.claim_shell_command(session, command).await?;
         self.run_claimed_shell(
             session,
@@ -170,7 +172,7 @@ impl SessionEngine {
             None,
             claimed,
             cancel,
-            None,
+            Some(lease),
         )
         .await
     }

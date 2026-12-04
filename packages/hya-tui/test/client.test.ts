@@ -468,9 +468,12 @@ for (const errors of [[], [{ bundleId: "acme/tools", message: "bad config" }]]) 
       calls.push([String(input), init?.method, JSON.parse(String(init?.body))])
       return Response.json({ generation: "2", errors })
     })
-    if (errors.length) await expect(client.refreshBundles()).rejects.toThrow("acme/tools: bad config")
+    const session = errors.length ? "hysec_1" : undefined
+    if (errors.length) await expect(client.refreshBundles(undefined, session)).rejects.toThrow("acme/tools: bad config")
     else await client.refreshBundles()
-    expect(calls).toEqual([["http://backend/v2/bundles:refresh", "POST", { directory: "/work" }]])
+    expect(calls).toEqual([["http://backend/v2/bundles:refresh", "POST", {
+      directory: "/work", ...(session ? { session } : {}),
+    }]])
   })
 }
 

@@ -23,11 +23,13 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 
+mod bundle_selection;
 mod compile;
 mod fingerprint;
 mod prompt;
 mod sources;
 
+pub(crate) use bundle_selection::{BundleSelection, BundleSourceIdentity};
 use compile::BindingPlace;
 pub use compile::{AgentResourcePolicy, AgentToolPlane, TurnBinding};
 pub(crate) use compile::{BoundAgentHook, CompiledResourceView};
@@ -280,14 +282,7 @@ impl RuntimeRegistry {
         }
         let mut candidate = RuntimeCandidate::from_snapshot(&binding.snapshot);
         candidate.upsert_sources(entry.sources.clone())?;
-        let generation = allocate_generation(
-            &mut self
-                .publication
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )?;
-        binding.snapshot =
-            Arc::new(candidate.into_snapshot(generation, binding.snapshot.base_tools.clone())?);
+        self.compose_binding(&mut binding, candidate)?;
         let previous = entry
             .composed
             .replace((base, scope.clone(), Arc::clone(&binding.snapshot)));
@@ -300,6 +295,22 @@ impl RuntimeRegistry {
         drop(entries);
         drop(previous);
         Ok(binding)
+    }
+
+    fn compose_binding(
+        &self,
+        binding: &mut TurnBinding,
+        candidate: RuntimeCandidate,
+    ) -> Result<(), RuntimeRefreshError> {
+        let generation = allocate_generation(
+            &mut self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )?;
+        binding.snapshot =
+            Arc::new(candidate.into_snapshot(generation, binding.snapshot.base_tools.clone())?);
+        Ok(())
     }
 
     /// Start a registry from a builder tools map and bundle catalog.

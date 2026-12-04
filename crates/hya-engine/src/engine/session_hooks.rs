@@ -22,14 +22,10 @@
 //!   get nothing; dropped ones get no `session.end` (the session did not end)
 //!   and are released, so a retired process exits once no binding or scope
 //!   overlay holds it.
-//! - *Idle sessions never pin a retired process.* When any bind of scope `K`
-//!   yields a new generation, the captured chains of other sessions in `K`
-//!   whose entries differ from `K`'s current snapshot are released
-//!   (dropped, identities remembered); they recapture at their own next bind,
-//!   where only processes new to them get `session.start`.
-//! - *Invalidation and eviction release at once.* When scope `K` is
-//!   invalidated or evicted, every captured chain from `K` is released
-//!   immediately.
+//! - A session follows the bundle selection of its own lineage root.
+//!   Binds by other sessions do not retire its captured hooks.
+//! - Trust invalidation releases captures immediately. Ordinary scope
+//!   eviction keeps the stateless bundle hooks retained by a session pin.
 //! - A released session's out-of-turn events and lifecycle hooks reach no
 //!   bundle/scope hooks until its next bind. Process-wide (config) hooks are
 //!   separate and unaffected by all of this.
@@ -154,26 +150,6 @@ impl SessionHookMap {
         self.generation.fetch_add(1, Ordering::Release);
         result
     }
-
-    fn edit_scope<R>(
-        &self,
-        prepare: impl FnOnce(&Captures) -> (Vec<(SessionId, CapturedSessionHooks)>, R),
-    ) -> (Vec<CapturedSessionHooks>, R) {
-        let edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
-        let (replacement, result) = prepare(&self.read());
-        let retired = if replacement.is_empty() {
-            Vec::new()
-        } else {
-            self.publish(|captures| {
-                replacement
-                    .into_iter()
-                    .filter_map(|(session, value)| captures.insert(session, value))
-                    .collect()
-            })
-        };
-        drop(edit);
-        (retired, result)
-    }
 }
 
 fn same_members(members: &[CapturedIdentity], hooks: &[BoundAgentHook]) -> bool {
@@ -230,7 +206,6 @@ impl SessionEngine {
 
     /// Swap the maps synchronously so a resident can hold its slot's claim
     /// check through the write, then notify the returned hooks outside the lock.
-    #[expect(clippy::nonminimal_bool, reason = "preserve the upstream predicate")]
     pub(crate) fn replace_session_hooks(
         &self,
         session: SessionId,
@@ -244,7 +219,11 @@ impl SessionEngine {
         let edit = map.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = map.read().get(&session).cloned();
         if let Some(previous) = &previous
-            && previous.chain.is_some() == !hooks.is_empty()
+            && previous
+                .chain
+                .as_ref()
+                .map_or(0, |chain| chain.entries().len())
+                == hooks.len()
             && previous.agent == stable_agent_id
             && same_members(&previous.members, &hooks)
         {
@@ -289,53 +268,28 @@ impl SessionEngine {
         HookChain::new(fresh)
     }
 
-    /// After a bind of `binding`'s scope: swap `own`'s captured chain (when
-    /// it has one) and release other sessions' chains in that scope whose
-    /// entries the new snapshot retired.
-    pub(crate) async fn follow_scope_session_hooks(
-        &self,
-        binding: &TurnBinding,
-        own: Option<SessionId>,
-    ) {
-        let scope = binding.scope().key();
-        let generation = binding.generation();
-        let own_agent = self
+    /// Follow the selected binding of the session that owns the capture.
+    pub(crate) async fn follow_session_hooks(&self, session: SessionId, binding: &TurnBinding) {
+        let agent = self
             .session_bundle_hooks
-            .edit_scope(|map| {
-                let mut replacement = Vec::new();
-                for session in map.by_scope.get(&scope).into_iter().flatten() {
-                    let captured = &map.entries[session];
-                    if Some(*session) == own
-                        || captured.generation == generation
-                        || captured.chain.is_none()
-                    {
-                        continue;
-                    }
-                    let hooks = binding.scope_hooks_for_agent(&captured.agent);
-                    let mut next = captured.clone();
-                    if same_members(&captured.members, &hooks) {
-                        next.generation = generation;
-                    } else {
-                        next.chain = None;
-                    }
-                    replacement.push((*session, next));
-                }
-                let own_agent = own.and_then(|own| map.get(&own).map(|c| c.agent.clone()));
-                (replacement, own_agent)
-            })
-            .1;
-        if let (Some(own), Some(agent)) = (own, own_agent) {
-            self.swap_session_hooks(own, binding, &agent).await;
+            .read()
+            .get(&session)
+            .map(|c| c.agent.clone());
+        if let Some(agent) = agent {
+            self.swap_session_hooks(session, binding, &agent).await;
         }
     }
 
-    /// Release every captured chain from scope `key` (invalidated or
-    /// evicted) at once.
+    /// Release every captured chain from an invalidated scope at once.
     pub(super) fn release_scope_session_hooks(&self, key: &ScopeKey) {
-        drop(self.detach_scope_session_hooks(key));
+        drop(self.detach_scope_session_hooks(key, false));
     }
 
-    pub(super) fn detach_scope_session_hooks(&self, key: &ScopeKey) -> impl Send + use<> {
+    pub(super) fn detach_scope_session_hooks(
+        &self,
+        key: &ScopeKey,
+        preserve_pinned: bool,
+    ) -> impl Send + use<> {
         let map = &self.session_bundle_hooks;
         let _edit = map.edits.lock().unwrap_or_else(PoisonError::into_inner);
         if !map.read().by_scope.contains_key(key) {
@@ -345,7 +299,28 @@ impl SessionEngine {
             let Captures { entries, by_scope } = captures;
             by_scope[key]
                 .iter()
-                .filter_map(|session| entries.get_mut(session)?.chain.take())
+                .filter_map(|session| {
+                    let captured = entries.get_mut(session)?;
+                    let pins = &self.turn_gate.bundle_sessions;
+                    let pin = preserve_pinned
+                        .then(|| pins.known_root(*session).and_then(|root| pins.pin(root)))
+                        .flatten();
+                    let Some(pin) = pin else {
+                        return captured.chain.take();
+                    };
+                    let chain = captured.chain.as_ref()?;
+                    let kept = chain
+                        .entries()
+                        .iter()
+                        .filter(|entry| pin.retains_hook(entry.hook()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if kept.len() == chain.entries().len() {
+                        return None;
+                    }
+                    let replacement = (!kept.is_empty()).then(|| Arc::new(HookChain::new(kept)));
+                    std::mem::replace(&mut captured.chain, replacement)
+                })
                 .collect::<Vec<_>>()
         })
     }
@@ -478,13 +453,14 @@ mod tests {
         let (resume, waiting) = std::sync::mpsc::sync_channel(1);
         let captures = Arc::clone(&engine.session_bundle_hooks);
         let refresh = tokio::task::spawn_blocking(move || {
-            captures.edit_scope(|map| {
-                let mut replacement = map.get(&session).unwrap().clone();
-                replacement.chain = None;
-                editing.send(()).unwrap();
-                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-                (vec![(session, replacement)], ())
-            });
+            let edit = captures.edits.lock().unwrap();
+            let mut replacement = captures.read().get(&session).unwrap().clone();
+            replacement.chain = None;
+            editing.send(()).unwrap();
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let retired = captures.publish(|map| map.insert(session, replacement));
+            drop(edit);
+            drop(retired);
         });
         ready.await.unwrap();
 

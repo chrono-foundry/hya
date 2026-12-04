@@ -155,6 +155,8 @@ message SessionInfo {
   // Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
   // the server deletes it, used or not, once no client watches it.
   bool temp_chat = 24;
+  // The session tree is still using an older selection of stateless bundles.
+  bool bundles_outdated = 25;
 }
 
 // Source of a session's effective reasoning effort.

@@ -147,6 +147,7 @@ pub(crate) fn session_info(
         workdir: session.workdir.clone().unwrap_or_default(),
         background: false,
         busy: false,
+        bundles_outdated: false,
         time_created: timestamp(started_millis),
         time_updated: timestamp(updated_millis),
         last_seq: projection.last_seq,

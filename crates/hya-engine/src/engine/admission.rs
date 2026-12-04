@@ -75,7 +75,10 @@ impl SessionEngine {
             .as_deref()
             .map(std::path::PathBuf::from)
             .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
-        let binding = self.bind_session_runtime(session, &workdir).await?;
+        let binding = match self.active_turn_binding(session) {
+            Some(binding) => binding,
+            None => self.bind_session_runtime(session, &workdir).await?,
+        };
         let stable_id = projection
             .session
             .agent

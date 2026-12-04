@@ -213,6 +213,43 @@ async fn a_fenced_session_keeps_one_sidecar_until_its_fence_is_released() {
 }
 
 #[tokio::test]
+async fn a_fenced_sidecar_is_replaced_when_its_bundle_pin_activates() {
+    let fx = fixture(3, false).await;
+    let sidecars = FencedSidecars::default();
+    driven(&fx, &sidecars).await.unwrap();
+
+    let registry = fx.engine.runtime_registry();
+    let catalog = registry.base_catalog();
+    let id = catalog
+        .resolve(catalog.default_agent_id())
+        .unwrap()
+        .origin
+        .bundle_id()
+        .unwrap()
+        .to_owned();
+    registry
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![crate::RuntimeSource::new(
+                crate::RuntimeSourceId::bundle(id),
+                [12; 32],
+                Arc::new(()),
+                Vec::new(),
+            )])
+        })
+        .unwrap();
+
+    driven(&fx, &sidecars).await.unwrap();
+    assert_eq!(fx.counts.started.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.counts.stopped.load(Ordering::SeqCst), 0);
+
+    fx.engine.refresh_session_bundles(fx.child).await.unwrap();
+    driven(&fx, &sidecars).await.unwrap();
+    assert_eq!(fx.counts.started.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.counts.stopped.load(Ordering::SeqCst), 1);
+    sidecars.release(&fx.claim).await;
+}
+
+#[tokio::test]
 async fn concurrent_fenced_turns_on_a_session_start_one_sidecar() {
     let fx = fixture(2, false).await;
     let sidecars = FencedSidecars::default();

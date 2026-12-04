@@ -1267,6 +1267,7 @@ Provider detail with its model rows.
 | Field | Type | Description |
 |---|---|---|
 | `directory` (1) | `string` | Directory scope: its Project's bundles are refreshed too; empty: global. |
+| `session` (2) | `optional string` | Session whose root tree should activate the refreshed stateless bundles. When set, the session determines the scope and directory. |
 
 ### `RefreshBundlesResponse`
 
@@ -1277,6 +1278,7 @@ Provider detail with its model rows.
 | `bundles` (2) | `repeated RefreshedBundle` | Every bundle published for the scope after the refresh. |
 | `errors` (3) | `repeated BundleRefreshError` | Refresh failures; each kept the previous generation published. |
 | `scope` (4) | `string` | `global`, `directory` (not inside a registered Project: no project bundles load), or `project`. |
+| `session_idle_secs` (5) | `optional uint64` | The backend's idle interval for stateless bundle activation. |
 
 ### `RefreshedBundle`
 
@@ -3041,6 +3043,7 @@ Projection summary of one session.
 | `effective_effort` (22) | `string` | Effective reasoning effort selected for the current model. Empty means no effort. |
 | `effort_source` (23) | `EffortSource` | Precedence layer that selected effective_effort. |
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
+| `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 
 ### `ForkSource`
 

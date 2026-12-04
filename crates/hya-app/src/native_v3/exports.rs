@@ -112,6 +112,10 @@ impl busy_leases::Handler<Incoming, Attachment> for BusyHost {
         {
             return Err(STATUS_NOT_FOUND.into());
         }
+        let activity = engine
+            .acquire_service_lease(session)
+            .await
+            .map_err(|_| hya_native_v3_wire::ffi::STATUS_INTERNAL)?;
         let mut state = self
             .leases
             .0
@@ -125,11 +129,7 @@ impl busy_leases::Handler<Incoming, Attachment> for BusyHost {
         let lease = state.next;
         state.held.insert(
             lease,
-            (
-                handle,
-                engine.acquire_service_lease(session),
-                engine.store().pin_projection(session),
-            ),
+            (handle, activity, engine.store().pin_projection(session)),
         );
         Ok(Packet::new(h::AcquireResponse { lease }))
     }
