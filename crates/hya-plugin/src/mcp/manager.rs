@@ -246,10 +246,8 @@ async fn connect_server(
             (client, None)
         }
         None => {
-            let (client, guard) = match bundle_root.as_deref() {
-                Some(root) => McpClient::spawn_bundle(&config.command, root, config.env.as_ref())?,
-                None => McpClient::spawn(&config.command, config.env.as_ref())?,
-            };
+            let (client, guard) =
+                McpClient::spawn(&config.command, config.env.as_ref(), bundle_root.as_deref())?;
             (client, Some(guard))
         }
     };

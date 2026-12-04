@@ -82,21 +82,17 @@ pub(super) async fn start_client(
     }
     let env = (!env.is_empty()).then_some(&env);
     let (client, mut guard) = match &spec.launch {
-        ProcessLaunch::Config => PluginClient::spawn(&spec.command, env)?,
-        ProcessLaunch::Project(root) => PluginClient::spawn_in(&spec.command, root, env)?,
-        ProcessLaunch::Bundle { root, .. } => PluginClient::spawn_bundle(&spec.command, root, env)?,
-    };
-    let initialized = match &spec.launch {
-        ProcessLaunch::Bundle {
-            activation: Some(metadata),
-            ..
-        } => {
-            client
-                .initialize_activation(host.clone(), metadata.clone())
-                .await
+        ProcessLaunch::Config => PluginClient::spawn(&spec.command, None, env, false)?,
+        ProcessLaunch::Project(root) => PluginClient::spawn(&spec.command, Some(root), env, false)?,
+        ProcessLaunch::Bundle { root, .. } => {
+            PluginClient::spawn(&spec.command, Some(root), env, true)?
         }
-        _ => client.initialize(host.clone()).await,
     };
+    let activation = match &spec.launch {
+        ProcessLaunch::Bundle { activation, .. } => activation.clone(),
+        _ => None,
+    };
+    let initialized = client.initialize(host.clone(), activation).await;
     let initialized = initialized.and_then(|init| {
         validate_initialize(spec, &init)?;
         Ok(init)

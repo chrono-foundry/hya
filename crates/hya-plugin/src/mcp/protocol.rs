@@ -1,48 +1,7 @@
-//! JSON-RPC 2.0 and MCP tools wire shapes used on the stdio transport.
+//! MCP tools wire shapes; the JSON-RPC frames are [`crate::protocol`]'s.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Outbound JSON-RPC request written as one newline-delimited line on MCP stdin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonRpcRequest {
-    /// Protocol version string; always `"2.0"` for this client.
-    pub jsonrpc: String,
-    /// Correlation id matched against the response `id`.
-    pub id: u64,
-    /// MCP method name (for example `tools/list`, `tools/call`, `initialize`).
-    pub method: String,
-    /// Method parameters object (or other JSON value).
-    #[serde(default)]
-    pub params: Value,
-}
-
-/// Inbound JSON-RPC response demuxed by `id` from MCP stdout.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonRpcResponse {
-    /// Protocol version string from the server.
-    pub jsonrpc: String,
-    /// Must match the request id waiting in the client pending map.
-    pub id: u64,
-    /// Successful result payload when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    /// JSON-RPC error object when the call failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-/// JSON-RPC error object from a failed MCP call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JsonRpcError {
-    /// Numeric error code from the server.
-    pub code: i64,
-    /// Human-readable error message.
-    pub message: String,
-    /// Optional structured error data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
 
 /// One tool advertised by `tools/list` (MCP camelCase on the wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

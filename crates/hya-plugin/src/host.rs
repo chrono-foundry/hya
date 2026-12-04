@@ -349,7 +349,7 @@ impl PluginConn {
         {
             crate::messages::FULL_HISTORY_FRAME_BYTES
         } else {
-            crate::codec::MAX_LINE_BYTES
+            crate::child_io::codec::MAX_LINE_BYTES
         };
         let client = self.ensure_client().await?;
         match client
@@ -375,22 +375,13 @@ impl PluginConn {
         let client = self.ensure_client().await?;
         // Every installed-bundle process (any kind) receives a call-scoped,
         // read-only / permission-checked capability; configured plugins never do.
-        let reply = if self.spec.has_capabilities() {
-            client
-                .call_tool_with_capability_timeout(
-                    tool,
-                    session,
-                    call,
-                    input,
-                    Arc::new(BundleCapability::tool_call(ctx, self.host_reads.clone())),
-                    self.timeout,
-                )
-                .await
-        } else {
-            client
-                .call_tool_with_timeout(tool, session, call, input, self.timeout)
-                .await
-        };
+        let capability = self.spec.has_capabilities().then(|| {
+            Arc::new(BundleCapability::tool_call(ctx, self.host_reads.clone()))
+                as Arc<dyn crate::client::HostCapabilityHandler>
+        });
+        let reply = client
+            .call_tool(tool, session, call, input, capability, self.timeout)
+            .await;
         match reply {
             Ok(reply) => Ok(reply),
             Err(error) => {

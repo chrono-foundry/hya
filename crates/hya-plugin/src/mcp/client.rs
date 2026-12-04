@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp::http::{ClassicSseTransport, StreamableHttpTransport};
-use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
+use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 /// Default timeout for ordinary MCP method calls (`tools/list`, `tools/call`, …).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -239,32 +239,15 @@ impl McpClient {
     /// Returns the client plus a `ChildGuard` that must be retained for the
     /// process lifetime. Stderr is discarded. Fails with [`McpError::EmptyCommand`]
     /// when `command` is empty.
+    /// Spawn a stdio server; a bundle server (`bundle_root`) starts there with only `env`.
     pub fn spawn(
         command: &[String],
         env: Option<&std::collections::BTreeMap<String, String>>,
-    ) -> Result<(Self, ChildGuard), McpError> {
-        Self::spawn_with_options(command, env, None, false)
-    }
-
-    /// Spawn a packaged MCP server in its private materialized root with only
-    /// the explicitly supplied environment.
-    pub fn spawn_bundle(
-        command: &[String],
-        root: &Path,
-        env: Option<&std::collections::BTreeMap<String, String>>,
-    ) -> Result<(Self, ChildGuard), McpError> {
-        Self::spawn_with_options(command, env, Some(root), true)
-    }
-
-    fn spawn_with_options(
-        command: &[String],
-        env: Option<&std::collections::BTreeMap<String, String>>,
-        cwd: Option<&Path>,
-        clear_env: bool,
+        bundle_root: Option<&Path>,
     ) -> Result<(Self, ChildGuard), McpError> {
         let (program, args) = command.split_first().ok_or(McpError::EmptyCommand)?;
         let mut cmd = Command::new(program);
-        if clear_env {
+        if bundle_root.is_some() {
             cmd.env_clear();
         }
         cmd.args(args)
@@ -275,7 +258,7 @@ impl McpClient {
         if let Some(env) = env {
             cmd.envs(env);
         }
-        if let Some(cwd) = cwd {
+        if let Some(cwd) = bundle_root {
             cmd.current_dir(cwd);
         }
         let mut child = cmd.spawn().map_err(|e| McpError::Io(e.to_string()))?;
@@ -372,12 +355,7 @@ impl McpClient {
             match &self.transport {
                 Transport::Stdio(inner) => {
                     let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
-                    let request = JsonRpcRequest {
-                        jsonrpc: "2.0".to_string(),
-                        id,
-                        method: method.to_string(),
-                        params,
-                    };
+                    let request = JsonRpcRequest::new(id, method, params);
                     let (tx, rx) = oneshot::channel();
                     let _pending = inner.pending.register(id, tx).ok_or(McpError::Closed)?;
                     inner
@@ -461,15 +439,7 @@ async fn read_frames(
         let response: JsonRpcResponse =
             serde_json::from_value(value).map_err(|error| McpError::Json(error.to_string()))?;
         if let Some(tx) = pending.take(response.id) {
-            let result = match (response.result, response.error) {
-                (Some(value), None) => Ok(value),
-                (_, Some(error)) => Err(McpError::Rpc {
-                    code: error.code,
-                    message: error.message,
-                }),
-                (None, None) => Err(McpError::Closed),
-            };
-            let _ = tx.send(result);
+            let _ = tx.send(crate::mcp::http::response_result(response));
         }
     }
 }
@@ -516,7 +486,7 @@ mod tests {
                 let server = tokio::spawn(async move {
                     let mut lines = BufReader::new(peer_read).lines();
                     for _ in 0..concurrency * CALLS {
-                        let request: crate::mcp::protocol::JsonRpcRequest =
+                        let request: crate::protocol::JsonRpcRequest =
                             serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
                                 .unwrap();
                         assert_eq!(request.method, method);
@@ -661,9 +631,9 @@ mod tests {
         let client = McpClient::new(r, w);
         let server = tokio::spawn(async move {
             let mut lines = BufReader::new(sr).lines();
-            let first: crate::mcp::protocol::JsonRpcRequest =
+            let first: crate::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let second: crate::mcp::protocol::JsonRpcRequest =
+            let second: crate::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             let (big, peer) = if first.method == "big" {
                 (first, second)
@@ -686,7 +656,7 @@ mod tests {
             .await
             .unwrap();
 
-            let next: crate::mcp::protocol::JsonRpcRequest =
+            let next: crate::protocol::JsonRpcRequest =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             codec::write_frame(
                 &mut sw,

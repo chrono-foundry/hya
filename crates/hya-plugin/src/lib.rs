@@ -10,8 +10,6 @@
 
 pub mod child_io;
 pub mod client;
-/// Newline-delimited frame reader/writer over async stdio.
-pub mod codec;
 /// Config entries, manifests, and the merged [`config::PluginSpec`] list.
 pub mod config;
 /// Errors from spawn, transport, handshake, and protocol mismatch.
