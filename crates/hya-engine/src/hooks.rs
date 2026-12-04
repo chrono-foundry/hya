@@ -11,7 +11,7 @@ use hya_provider::ProviderError;
 mod activation;
 mod chain;
 mod tool;
-pub use hya_tool::hook_matcher::{HookMatcher, HookMode};
+pub use hya_proto::hook_matcher::{HookMatcher, HookMode};
 pub(crate) use tool::TurnHookGrants;
 pub use tool::{BeforeHookOutcome, HostHook, HostToolHook};
 

@@ -391,7 +391,7 @@ pub(crate) struct SourceToolDescriptor {
     pub permission: Option<SourceToolPermission>,
     #[allow(dead_code)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effects: Option<hya_tool::effects::EffectSelector>,
+    pub effects: Option<hya_proto::effects::EffectSelector>,
     #[serde(default)]
     pub aliases: Vec<SourceToolDescriptorAlias>,
     #[allow(dead_code)]
@@ -470,7 +470,7 @@ pub(crate) struct SourceHookEntry {
     #[serde(default)]
     pub matcher: Option<String>,
     #[serde(default)]
-    pub mode: Option<hya_tool::hook_matcher::HookMode>,
+    pub mode: Option<hya_proto::hook_matcher::HookMode>,
     pub handler: SourceHookHandler,
     #[serde(default)]
     pub failure_mode: Option<SourceHookFailureMode>,

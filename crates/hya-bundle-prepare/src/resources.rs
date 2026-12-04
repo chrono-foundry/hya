@@ -727,7 +727,7 @@ fn prepare_hook_resources(
                 ));
             }
             if tool_point && matches!(entry.handler, SourceHookHandler::Native { .. }) {
-                hya_tool::hook_matcher::HookMatcher::parse(
+                hya_proto::hook_matcher::HookMatcher::parse(
                     entry.matcher.as_deref().unwrap_or("*"),
                     entry.event == "tool.execute.after",
                 )

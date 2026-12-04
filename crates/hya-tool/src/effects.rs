@@ -6,40 +6,12 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+pub use hya_proto::effects::{EffectClass, EffectSelector, Exclusivity};
 use serde_json::Value;
 
 use crate::ToolPermission;
 use crate::path::{PatchHeader, absolutize, patch_targets, resolve_file};
 use crate::project_scope::resolve_path;
-
-/// Semantic class of a call's effects.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectClass {
-    /// Reads without mutating workspace or session state.
-    ReadOnly,
-    /// Writes files in the workspace.
-    WorkspaceWrite,
-    /// Runs a program with effects that may extend beyond the workspace.
-    ProcessExec,
-    /// Communicates with an external service.
-    NetworkExternal,
-    /// Changes session or turn state.
-    SessionControl,
-    /// Performs a change that cannot be undone by the host.
-    Irreversible,
-}
-
-/// Whether a call may overlap other calls with disjoint effects.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Exclusivity {
-    /// May overlap calls with compatible resource access.
-    Concurrent,
-    /// Requires exclusive execution.
-    Exclusive,
-}
 
 /// A canonical file, directory subtree, or missing path. Inode identity
 /// links hard aliases, while the path identifies ancestor/descendant conflicts.
@@ -195,6 +167,41 @@ impl ToolCallEffects {
                 .any(|write| self.read_set.iter().any(|read| write.overlaps(read)))
     }
 
+    /// Evaluate selectors against the effective input and workspace.
+    #[must_use]
+    pub fn from_selector(selector: &EffectSelector, input: &Value, workdir: &Path) -> Self {
+        let exclusivity = match selector.effect_class {
+            EffectClass::ReadOnly if selector.write_set.is_empty() => Exclusivity::Concurrent,
+            EffectClass::WorkspaceWrite if !selector.write_set.is_empty() => {
+                Exclusivity::Concurrent
+            }
+            _ => Exclusivity::Exclusive,
+        };
+        let exclusivity = if selector.exclusivity == Some(Exclusivity::Exclusive) {
+            Exclusivity::Exclusive
+        } else {
+            exclusivity
+        };
+        let mut effects = Self::new(selector.effect_class, exclusivity);
+        for pointer in &selector.read_set {
+            effects = effects.with_path(
+                workdir,
+                input.pointer(pointer).and_then(Value::as_str),
+                true,
+                false,
+            );
+        }
+        for pointer in &selector.write_set {
+            effects = effects.with_path(
+                workdir,
+                input.pointer(pointer).and_then(Value::as_str),
+                false,
+                true,
+            );
+        }
+        effects
+    }
+
     /// Add a bounded target. A missing or unresolvable selector requires
     /// exclusive execution.
     #[must_use]
@@ -216,59 +223,6 @@ impl ToolCallEffects {
             self.exclusivity = Exclusivity::Exclusive;
         }
         self
-    }
-}
-
-/// Declarative effects for a contributed tool. Selectors are JSON pointers
-/// into the call input, each selecting a single filesystem path string.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectSelector {
-    /// Semantic effect class.
-    pub effect_class: EffectClass,
-    /// An explicit ordering requirement, subject to the class's safety floor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclusivity: Option<Exclusivity>,
-    /// JSON pointers selecting paths the tool reads.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub read_set: Vec<String>,
-    /// JSON pointers selecting paths the tool writes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub write_set: Vec<String>,
-}
-
-impl EffectSelector {
-    /// Evaluate selectors against the effective input and workspace.
-    #[must_use]
-    pub fn resolve(&self, input: &Value, workdir: &Path) -> ToolCallEffects {
-        let exclusivity = match self.effect_class {
-            EffectClass::ReadOnly if self.write_set.is_empty() => Exclusivity::Concurrent,
-            EffectClass::WorkspaceWrite if !self.write_set.is_empty() => Exclusivity::Concurrent,
-            _ => Exclusivity::Exclusive,
-        };
-        let exclusivity = if self.exclusivity == Some(Exclusivity::Exclusive) {
-            Exclusivity::Exclusive
-        } else {
-            exclusivity
-        };
-        let mut effects = ToolCallEffects::new(self.effect_class, exclusivity);
-        for pointer in &self.read_set {
-            effects = effects.with_path(
-                workdir,
-                input.pointer(pointer).and_then(Value::as_str),
-                true,
-                false,
-            );
-        }
-        for pointer in &self.write_set {
-            effects = effects.with_path(
-                workdir,
-                input.pointer(pointer).and_then(Value::as_str),
-                false,
-                true,
-            );
-        }
-        effects
     }
 }
 

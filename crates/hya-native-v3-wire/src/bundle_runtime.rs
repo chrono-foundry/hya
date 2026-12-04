@@ -137,6 +137,20 @@ pub struct AttachmentData {
     pub bytes: Vec<u8>,
 }
 
+impl crate::conversion::CodecAttachment for AttachmentData {
+    fn owned(media: u32, bytes: Vec<u8>) -> Self {
+        Self { media, bytes }
+    }
+
+    fn media(&self) -> u32 {
+        self.media
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// One incoming call.
 pub struct Request<'call> {
     /// Interface being called.

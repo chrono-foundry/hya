@@ -9,7 +9,7 @@ use hya_native_v3_wire::{
     wire::{self as w, host as h},
 };
 use hya_tool::host_runtime as abi;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::{Attachment, HostRpc, Incoming, Reply, Slab};
@@ -28,6 +28,7 @@ mod tool;
 mod turn;
 
 use codec::*;
+pub(super) use codec::{attachment, body};
 pub(super) use session::bounded_envelope;
 
 /// Maximum encoded control message or counted frame, excluding attachments.
@@ -166,61 +167,6 @@ fn host_error(err: abi::HostError) -> CallError {
         Storage(_) | Internal(_) => STATUS_INTERNAL,
     };
     error(code, err.to_string())
-}
-
-fn invalid(message: impl Into<String>) -> CallError {
-    error(STATUS_INVALID_ARGUMENT, message)
-}
-
-fn required<T>(value: Option<T>, field: &str) -> Result<T> {
-    value.ok_or_else(|| invalid(format!("missing {field}")))
-}
-
-fn parse<T: std::str::FromStr>(value: &str) -> Result<T>
-where
-    T::Err: std::fmt::Display,
-{
-    value
-        .parse()
-        .map_err(|err: T::Err| invalid(err.to_string()))
-}
-
-pub(super) fn body<M>(packet: &Request<M>, value: &Option<w::AttachmentRef>) -> Result<Value> {
-    decode_body(packet, value).map(|body| body.unwrap_or(Value::Null))
-}
-
-fn decode_body<M, T: DeserializeOwned>(
-    packet: &Request<M>,
-    reference: &Option<w::AttachmentRef>,
-) -> Result<Option<T>> {
-    reference
-        .as_ref()
-        .map(|reference| {
-            let (media, bytes) = attachment(packet, reference)?;
-            if media != MEDIA_JSON {
-                return Err(invalid("expected a JSON attachment"));
-            }
-            serde_json::from_slice(bytes).map_err(|err| invalid(err.to_string()))
-        })
-        .transpose()
-}
-
-pub(super) fn attachment<'a, M>(
-    packet: &'a Request<M>,
-    reference: &w::AttachmentRef,
-) -> Result<(u32, &'a [u8])> {
-    Ok(match packet.attachment(reference)? {
-        Attachment::Bytes { media, data } => (*media, data),
-        Attachment::Slab(slab) => (slab.media(), slab.bytes()),
-    })
-}
-
-pub(super) fn json<M>(packet: &mut Request<M>, value: &impl Serialize) -> Result<w::AttachmentRef> {
-    let data = serde_json::to_vec(value).map_err(|err| error(STATUS_INTERNAL, err.to_string()))?;
-    packet.attach(Attachment::Slab(Slab::new(
-        MEDIA_JSON,
-        data.into_boxed_slice(),
-    )))
 }
 
 fn text<M>(packet: &mut Request<M>, value: &str) -> Result<(String, Option<w::AttachmentRef>)> {

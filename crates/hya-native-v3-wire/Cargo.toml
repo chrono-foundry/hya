@@ -13,15 +13,18 @@ version-reference = "abi"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 pbjson.workspace = true
 prost.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-hya-proto.workspace = true
 hya-provider = { workspace = true, default-features = false }
 hya-tool.workspace = true
 libc.workspace = true

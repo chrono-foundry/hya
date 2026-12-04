@@ -5,12 +5,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use hya_native_v3_wire::domain as v2;
 use hya_native_v3_wire::{
     dispatch::*,
     ffi::*,
     wire::{self, bundle, host, provider, stream},
 };
-use hya_proto as v2;
 use serde_json::{Value, json};
 
 use super::transport::*;

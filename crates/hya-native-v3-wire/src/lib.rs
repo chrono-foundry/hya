@@ -1,8 +1,19 @@
-//! Native ABI v3 wire types and C layouts for host and bundle implementations.
+//! Native ABI v3 wire types and C layouts, the domain model, and the codec
+//! between them, shared by the host and the bundle SDK.
+
+// Lets `codec.rs` name this crate the same way in every crate that compiles it.
+extern crate self as hya_native_v3_wire;
+#[cfg(feature = "bundle-runtime")]
+use bundle_runtime::AttachmentData as Attachment;
 
 /// Rust shim for bundle-owned workers and C entry points.
 #[cfg(feature = "bundle-runtime")]
 pub mod bundle_runtime;
+/// Typed conversions between domain values and v3 messages for bundles.
+#[cfg(feature = "bundle-runtime")]
+#[path = "codec.rs"]
+pub mod conversion;
+pub mod domain;
 pub mod ffi;
 pub mod handles;
 pub mod lifecycle;

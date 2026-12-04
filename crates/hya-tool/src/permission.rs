@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+pub use hya_proto::hook_matcher::glob_match;
 pub use hya_proto::tool_error::{Action, PermissionError, Resource};
 
 mod policy;
@@ -496,35 +497,6 @@ impl PermissionRules {
         rules.extend(extra);
         PermissionRules { rules }
     }
-}
-
-/// `*` wildcard match (two-pointer, greedy backtrack). Used for permission
-/// resource patterns like `git *`, `/tmp/*`, `*.rs`.
-#[must_use]
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Whether a remembered `ExternalDirectory` grant `pattern` covers the asked

@@ -23,3 +23,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }

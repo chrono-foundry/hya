@@ -609,7 +609,7 @@ pub(in crate::v3) fn bounded_envelope<M>(
     item: &p::Envelope,
 ) -> Result<w::Envelope> {
     let checkpoint = packet.attachments.len();
-    let mut result = envelope(packet, item)?;
+    let mut result = encode_envelope(packet, item)?;
     // A large event remains a single replay record, with its body out of band.
     if result.encoded_len() > INLINE_TEXT_BYTES
         || serde_json::to_vec(&result)

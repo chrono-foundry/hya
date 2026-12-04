@@ -169,10 +169,9 @@ impl Generator {
         let mut paths = vec![
             root.join("crates/hya-plugin/src/messages.rs"),
             root.join("crates/hya-tool/src/permission.rs"),
-            root.join("crates/hya-tool/src/hook_matcher.rs"),
         ];
         // Resolve the domain types nested in Envelope, Message and ToolSchema too.
-        for entry in std::fs::read_dir(root.join("crates/hya-proto/src"))? {
+        for entry in std::fs::read_dir(root.join("crates/hya-native-v3-wire/src/domain"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "rs") {
                 paths.push(path);
