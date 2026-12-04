@@ -33,10 +33,11 @@ make_release() {
     "$scratch/$package/lib/hya/tui-web/web" \
     "$scratch/$package/lib/hya/tui-web/node_modules" \
     "$scratch/$package/lib/hya/tui-sdk/src"
+  # Like the release, bin/hya-migration is a hard link to bin/hya that answers to its name.
   cat >"$scratch/$package/bin/hya" <<EOF
 #!/bin/sh
 case "\${1:-}" in
-  --version) printf 'hya %s\\n' '$reported' ;;
+  --version) printf '%s %s\\n' "\$(basename "\$0")" '$reported' ;;
   bundle)
     printf '%s\\n' "\$0" "\$@" >"\$profile_log"
     exit "\${PROFILE_STATUS:-0}"
@@ -46,14 +47,7 @@ case "\${1:-}" in
 esac
 EOF
   chmod 755 "$scratch/$package/bin/hya"
-  cat >"$scratch/$package/bin/hya-migration" <<EOF
-#!/bin/sh
-case "\${1:-}" in
-  --version) printf 'hya-migration %s\\n' '$reported' ;;
-  *) printf 'hya-migration\\n' ;;
-esac
-EOF
-  chmod 755 "$scratch/$package/bin/hya-migration"
+  ln "$scratch/$package/bin/hya" "$scratch/$package/bin/hya-migration"
   cat >"$scratch/$package/lib/hya/bin/bun" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = --version ]; then printf '1.4.2\\n'; else printf 'bun\\n'; fi
