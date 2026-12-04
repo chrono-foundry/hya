@@ -26,6 +26,7 @@ mod prompt;
 mod provider_cmd;
 mod proxy_cmd;
 mod relay_doctor;
+mod release_install;
 mod routed;
 mod serve;
 mod serve_relay;

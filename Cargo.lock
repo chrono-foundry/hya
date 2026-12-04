@@ -1626,7 +1626,6 @@ dependencies = [
  "hya-store",
  "hya-tool",
  "hya-tool-loader",
- "hya-updater",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -2231,14 +2230,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "hya-updater"
-version = "0.0.0"
-dependencies = [
- "clap",
- "hya-version",
 ]
 
 [[package]]

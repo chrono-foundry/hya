@@ -2,6 +2,7 @@
 
 mod bare_launch;
 mod bare_runtime;
+mod break_glass;
 mod bridge_cli;
 mod bundle_api;
 mod bundle_cli;
@@ -19,6 +20,7 @@ mod profiles;
 mod provider_cli;
 mod proxy_cli;
 mod relay_doctor;
+mod release_install;
 mod serve_daemon;
 mod serve_grpc;
 mod serve_lock;
