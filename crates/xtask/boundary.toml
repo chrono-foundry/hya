@@ -6,7 +6,7 @@
 
 [scan]
 roots = ["crates", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2", "proto/hya/native/v3", "crates/hya-native-v3-wire/include/hya_bundle.h"]
-# Tooling and clients of the offline v1 format are not core.
+# Tooling is not core; `hya-migration` names the v1 concepts it converts.
 exclude = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "packages/hya-tui/src/proto"]
 
 [identifiers]
@@ -47,8 +47,8 @@ exempt = [
 r0 = ["crates/hya-proto", "crates/hya-version", "crates/hya-paths", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-native-v3-wire"]
 r1 = ["crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-bundle-trust", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "crates/hya-code-mode"]
 r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "proto"]
-entry = ["crates/hya-backend"]
+entry = ["crates/hya-backend", "crates/hya-migration"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
 bundle_sdk = ["crates/hya-bundle-sdk"]
 bundle_tooling = ["crates/hya-bundle-prepare", "crates/hya-bundle-tooling"]
-repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "crates/hya-provider-test-support"]
+repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-provider-test-support"]

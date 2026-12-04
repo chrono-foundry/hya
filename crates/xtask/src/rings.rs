@@ -16,8 +16,9 @@ pub struct Rings {
     r0: Vec<String>,
     r1: Vec<String>,
     r2: Vec<String>,
-    /// The `hya` executable: composes R2 with bundle tooling and the client
-    /// library; counted in R2, and nothing may depend on it.
+    /// The `hya` executable and the `hya-migration` mode linked into it:
+    /// composes R2 with bundle tooling and the client library; only entry
+    /// crates may depend on entry crates.
     entry: Vec<String>,
     clients: Vec<String>,
     bundle_sdk: Vec<String>,
@@ -49,7 +50,7 @@ impl Place {
             (_, Place::NativeWire) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
-            (Place::Entry, _) => dep != Place::Entry,
+            (Place::Entry, _) => true,
             (Place::Client, Place::Ring(_) | Place::Client) => true,
             (Place::Client, _) => false,
             (Place::BundleTooling, Place::Ring(_) | Place::BundleTooling) => true,
@@ -292,6 +293,7 @@ mod tests {
         assert!(!Place::Ring(1).may_depend_on(Place::BundleTooling));
         assert!(Place::Entry.may_depend_on(Place::BundleTooling));
         assert!(!Place::Ring(2).may_depend_on(Place::Entry));
+        assert!(Place::Entry.may_depend_on(Place::Entry));
     }
 
     #[test]
