@@ -341,7 +341,7 @@ fn register_declared_with_queries(
                         return effects;
                     }
                     if let Some(selector) = &selector {
-                        let declared = selector.resolve(input, workdir);
+                        let declared = ToolCallEffects::from_selector(selector, input, workdir);
                         let mut effects = effects;
                         effects.read_set.extend(declared.read_set);
                         effects.write_set = declared.write_set;

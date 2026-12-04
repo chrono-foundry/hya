@@ -5,8 +5,8 @@ use std::{
     time::Instant,
 };
 
+use hya_native_v3_wire::domain as v2;
 use hya_native_v3_wire::wire::{bundle, host, provider, stream};
-use hya_proto as v2;
 use hya_provider::{CompletionRequest, Protocol};
 
 use super::{MEDIA_JSON, control, control_with, operations::*, transport::*, wire};

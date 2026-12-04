@@ -514,7 +514,7 @@ impl ChatParamsScope {
 /// Maximum NDJSON frame length for a declared full-history chat-params call.
 pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-pub use hya_tool::hook_matcher::HookMode;
+pub use hya_proto::hook_matcher::HookMode;
 
 /// One hook entry in the initialize declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,8 +546,8 @@ impl HookRegistration {
     /// Compile a tool hook matcher, or validate a legacy non-tool registration.
     pub fn tool_matcher(
         &self,
-    ) -> Result<Option<hya_tool::hook_matcher::HookMatcher>, &'static str> {
-        use hya_tool::hook_matcher::HookMatcher;
+    ) -> Result<Option<hya_proto::hook_matcher::HookMatcher>, &'static str> {
+        use hya_proto::hook_matcher::HookMatcher;
         let before = self.name == HookName::ToolExecuteBefore.into();
         let after = self.name == HookName::ToolExecuteAfter.into();
         if self

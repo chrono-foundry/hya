@@ -36,7 +36,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 
 | Crate | Role |
 | --- | --- |
-| **`hya-proto`** | Newtyped IDs (`SessionId`, `MessageId`, …), canonical kernel `Event` + `Event::Extension` / `Envelope`, message parts, DTOs, and the deterministic `Projection` reducer (with `Projection::extensions`). |
+| **`hya-proto`** | Host-facing path of the domain model. Its single source is `hya-native-v3-wire::domain`, which the ABI v3 bundle SDK also ships: newtyped IDs (`SessionId`, `MessageId`, …), canonical kernel `Event` + `Event::Extension` / `Envelope`, message parts, DTOs, and the deterministic `Projection` reducer (with `Projection::extensions`). |
 | **`hya-version`** | Host and ABI versions from `versions.toml` plus the build target and compiler. |
 | **`hya-api`** | Generated `proto/hya/v2` types (`prost` / `tonic` / `pbjson`), cursor helpers, and HTTP ↔ gRPC error-code table (`xtask -- gen-api`). |
 | **`hya-tool`** | `Tool` trait, `ToolRegistry` (enforcing permanently reserved `todo`/`rewrite`), `PermissionPlane`, symlink-safe multi-root `ProjectScope`, `HandleRouter` (`DynamicUriHandler`), slim single-agent `ToolCtx` + `ExtensionPlanes` (`ErasedPlane`), and host-side runtime capability traits. No bundle domain plane (`project_activity` is a `hya/coding-extras` tool over `HostSessionStore::project_changes`). |
@@ -99,7 +99,7 @@ flowchart BT
 
 | If you are changing... | Edit here |
 | --- | --- |
-| A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-proto` |
+| A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-native-v3-wire/src/domain` (and the v3 codec in `src/conversion.rs`) |
 | A `/v2` HTTP route, gRPC method, or error code | `proto/hya/v2/*.proto` → run `cargo run -p xtask -- gen-api` → `crates/hya-server` |
 | An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `provider-*` in the official bundle repository bundle |
 | One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |

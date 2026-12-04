@@ -107,7 +107,6 @@ serde = { version = "1", features = ["derive", "alloc", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)
 # so `serde_json` and `hya-proto` share a single build hash across `hya-backend`, `xtask`, and bundles.
-indexmap = { version = "2", features = ["serde"] }
 serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
 regex = "1"
 rand_core = { version = "0.9", features = ["os_rng"] }

@@ -1556,7 +1556,6 @@ dependencies = [
  "base64 0.22.1",
  "hya-bundle",
  "hya-proto",
- "hya-tool",
  "hya-version",
  "serde",
  "serde_json",
@@ -1567,13 +1566,8 @@ dependencies = [
 name = "hya-bundle-sdk"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "hya-native-v3-wire",
- "rand_core 0.9.5",
- "serde",
  "serde_json",
- "thiserror",
- "time",
  "tokio",
  "tokio-util",
  "uuid",
@@ -1840,19 +1834,22 @@ name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "hya-proto",
+ "base64 0.22.1",
  "hya-provider",
  "hya-tool",
  "libc",
  "pbjson",
  "prost",
  "prost-types",
+ "rand_core 0.9.5",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1890,14 +1887,7 @@ dependencies = [
 name = "hya-proto"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
- "indexmap 2.14.2",
- "rand_core 0.9.5",
- "serde",
- "serde_json",
- "thiserror",
- "time",
- "uuid",
+ "hya-native-v3-wire",
 ]
 
 [[package]]
@@ -2053,6 +2043,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "hashlink",
+ "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
  "libc",

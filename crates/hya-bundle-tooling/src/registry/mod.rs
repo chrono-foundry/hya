@@ -85,56 +85,6 @@ pub async fn stage_native_replacement(
     } else {
         None
     };
-    stage_native_replacement_inner(
-        clients,
-        installed,
-        installed_versions.as_ref(),
-        options,
-        from_source,
-        path,
-    )
-    .await
-}
-
-/// Like [`stage_native_replacement`], checking replacement prerequisites against an
-/// already-loaded map of installed user bundle versions.
-///
-/// # Errors
-/// No compatible native release exists, a required prerequisite is unsatisfied, or download,
-/// source compilation or verification fails.
-pub async fn stage_native_replacement_with_installed(
-    clients: &[RegistryClient],
-    installed: &hya_app::bundle_registry::BundleRegistryRecord,
-    installed_versions: &std::collections::BTreeMap<String, semver::Version>,
-    options: &source_build::BuildOptions<'_>,
-    from_source: bool,
-    path: &std::path::Path,
-) -> anyhow::Result<(
-    hya_app::bundle_registry::BundleInstallCandidate,
-    Option<hya_app::bundle_registry::BundleInstallProvenance>,
-)> {
-    stage_native_replacement_inner(
-        clients,
-        installed,
-        Some(installed_versions),
-        options,
-        from_source,
-        path,
-    )
-    .await
-}
-
-async fn stage_native_replacement_inner(
-    clients: &[RegistryClient],
-    installed: &hya_app::bundle_registry::BundleRegistryRecord,
-    installed_versions: Option<&std::collections::BTreeMap<String, semver::Version>>,
-    options: &source_build::BuildOptions<'_>,
-    from_source: bool,
-    path: &std::path::Path,
-) -> anyhow::Result<(
-    hya_app::bundle_registry::BundleInstallCandidate,
-    Option<hya_app::bundle_registry::BundleInstallProvenance>,
-)> {
     let (registry, manifest) = find_bundle(clients, &installed.bundle_id).await?;
     let (version, artifact) =
         resolve::select_for_install(&manifest, None, options.target, from_source)?;
@@ -150,7 +100,7 @@ async fn stage_native_replacement_inner(
         &manifest.id,
         &version.version,
         &version.requires,
-        installed_versions,
+        installed_versions.as_ref(),
         &installed.prepared_bytes,
     )?;
     let bundle = SelectedBundle {
@@ -191,7 +141,7 @@ async fn stage_native_replacement_inner(
         &replacement.identity().id,
         &replacement.identity().version,
         replacement.requires(),
-        installed_versions,
+        installed_versions.as_ref(),
         &installed.prepared_bytes,
     )?;
     Ok((crate::admin::install_candidate(&public), provenance))

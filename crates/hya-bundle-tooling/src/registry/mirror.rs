@@ -108,7 +108,6 @@ pub async fn mirror_profile(
     )?;
 
     let mut discovery = default_discovery("mirror".into(), protocol);
-    discovery.abi_url_template = None;
     let advisories_path = format!("{api}/advisories.json");
     if let Some(advisories) = client.advisories(false).await? {
         discovery.advisories_url = Some(advisories_path.clone());

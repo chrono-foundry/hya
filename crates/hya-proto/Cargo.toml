@@ -11,11 +11,4 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
-base64 = { workspace = true }
-indexmap = { workspace = true }
-rand_core = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-time = { workspace = true }
-uuid = { workspace = true }
-thiserror = { workspace = true }
+hya-native-v3-wire = { path = "../hya-native-v3-wire" }

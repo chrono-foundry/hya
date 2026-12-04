@@ -1,8 +1,6 @@
-//! Scope metadata stored in the existing prepared chat.params hook descriptor.
+//! History scope of a chat-params hook.
 
 use hya_proto::{Message, ToolSchema};
-
-use crate::{Bundle, BundleError};
 
 /// History exposed to a chat-params hook.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -43,36 +41,4 @@ impl ChatParamsScope {
             Self::FullHistory => *messages = replacement,
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-struct HookDescriptor {
-    #[serde(default)]
-    chat_params_scope: Option<ChatParamsScope>,
-}
-
-/// Read scope metadata from a prepared native bundle's `chat.params` descriptor.
-///
-/// # Errors
-/// Returns a manifest error if the declared scope or descriptor is malformed.
-pub fn native_chat_params_scope(bundle: &Bundle) -> Result<ChatParamsScope, BundleError> {
-    let Some(hook) = bundle
-        .hooks()
-        .iter()
-        .find(|hook| hook.local_id == "chat.params")
-    else {
-        return Ok(ChatParamsScope::default());
-    };
-    let descriptor: HookDescriptor = if hook.source_path.ends_with(".json") {
-        serde_json::from_str(&hook.content).map_err(|error| error.to_string())
-    } else if hook.source_path.ends_with(".yaml") || hook.source_path.ends_with(".yml") {
-        serde_norway::from_str(&hook.content).map_err(|error| error.to_string())
-    } else {
-        return Ok(ChatParamsScope::default());
-    }
-    .map_err(|error| BundleError::InvalidManifest {
-        source_name: bundle.identity().id.clone(),
-        detail: format!("hook descriptor `{}`: {error}", hook.source_path),
-    })?;
-    Ok(descriptor.chat_params_scope.unwrap_or_default())
 }

@@ -534,7 +534,6 @@ https://packages.example.org/hya/
   "index_url": "v2/index.json",
   "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
   "profile_url_template": "v2/profiles/{name}.json",
-  "abi_url_template": "v2/abi/{abi_digest}.json",
   "advisories_url": "v2/advisories.json"
 }
 ```

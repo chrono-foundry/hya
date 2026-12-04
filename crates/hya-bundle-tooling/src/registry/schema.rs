@@ -24,7 +24,7 @@ macro_rules! registry_schema {
             /// Profile URL with a {name} placeholder.
             pub profile_url_template: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            /// ABI snapshot URL with an {abi_digest} placeholder.
+            /// Retired ABI v2 snapshot URL template; accepted and ignored.
             pub abi_url_template: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             /// Advisories url.
@@ -183,35 +183,6 @@ macro_rules! registry_schema {
             pub description: String,
             /// Bundles included in this document.
             pub bundles: Vec<String>,
-        }
-
-        /// Published build identity for an ABI digest.
-        #[derive(Clone, Debug, Deserialize, Serialize)]
-        $($strict)*
-        pub struct RegistryAbiSnapshot {
-            /// Document schema version.
-            pub schema_version: u32,
-            /// Abi version.
-            pub abi_version: u32,
-            /// Abi digest.
-            pub abi_digest: String,
-            /// Abi id.
-            pub abi_id: String,
-            /// Rust target triple or `any` for a portable artifact.
-            pub target: String,
-            /// Rustc.
-            pub rustc: String,
-            /// Hya versions.
-            pub hya_versions: Vec<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            /// Abi sdk url.
-            pub abi_sdk_url: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            /// SHA-256 of the exact ABI SDK archive.
-            pub abi_sdk_sha256: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            /// Cargo lock sha256.
-            pub cargo_lock_sha256: Option<String>,
         }
 
     };

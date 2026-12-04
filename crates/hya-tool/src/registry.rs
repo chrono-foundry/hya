@@ -173,7 +173,7 @@ impl ResolvedTool {
     pub fn with_effect_selector(self, selector: Option<EffectSelector>) -> Self {
         match selector {
             Some(selector) => self.with_effects(Arc::new(move |input, workdir| {
-                selector.resolve(input, workdir)
+                ToolCallEffects::from_selector(&selector, input, workdir)
             })),
             None => self,
         }
