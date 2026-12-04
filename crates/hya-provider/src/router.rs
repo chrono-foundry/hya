@@ -11,7 +11,6 @@ use crate::{
     ProviderError, ProviderModel,
 };
 
-#[cfg(feature = "http-client")]
 use crate::HttpProvider;
 
 /// A candidate's routing metadata and an exclusive loan of the round's
@@ -21,7 +20,6 @@ pub struct CompletionRequestView<'a> {
     request: &'a mut CompletionRequest,
     model: &'a ModelRef,
     reasoning: Option<crate::ReasoningEffort>,
-    #[cfg(feature = "http-client")]
     body_cache: Option<&'a mut crate::http::RequestBodyCache>,
 }
 
@@ -36,13 +34,11 @@ impl<'a> CompletionRequestView<'a> {
             request,
             model,
             reasoning,
-            #[cfg(feature = "http-client")]
             body_cache: None,
         }
     }
 
     /// Reuse prepared HTTP bodies and incremental wire segments for this turn.
-    #[cfg(feature = "http-client")]
     #[must_use]
     pub fn with_body_cache(mut self, cache: &'a mut crate::http::RequestBodyCache) -> Self {
         self.body_cache = Some(cache);
@@ -59,7 +55,6 @@ impl<'a> CompletionRequestView<'a> {
         self.request
     }
 
-    #[cfg(feature = "http-client")]
     pub(crate) fn into_host_parts(
         self,
     ) -> (
@@ -71,7 +66,6 @@ impl<'a> CompletionRequestView<'a> {
         (self.request, self.model, self.reasoning, self.body_cache)
     }
 
-    #[cfg(feature = "http-client")]
     pub(crate) fn encode<T>(
         self,
         encode: impl FnOnce(&mut CompletionRequest, Option<&mut crate::http::RequestBodyCache>) -> T,
@@ -94,7 +88,6 @@ impl<'a> CompletionRequestView<'a> {
 /// Canonical events produced together by one upstream read.
 pub type BatchEventStream = BoxStream<'static, Result<Vec<Event>, ProviderError>>;
 
-#[cfg(feature = "http-client")]
 pub(crate) fn flatten_batches(stream: BatchEventStream) -> EventStream {
     use futures::{future::Either, stream::iter};
     Box::pin(stream.flat_map(|item| match item {
@@ -107,7 +100,6 @@ pub(crate) fn flatten_batches(stream: BatchEventStream) -> EventStream {
 #[derive(Default, Clone)]
 pub struct ProviderRouter {
     providers: Vec<Arc<dyn Provider>>,
-    #[cfg(feature = "http-client")]
     http: HashMap<usize, Arc<HttpProvider>>,
     catalog_snapshot: Option<Arc<ProviderCatalogSnapshot>>,
     routes: Arc<OnceLock<RouteIndex>>,
@@ -119,7 +111,6 @@ type RouteIndex = HashMap<String, Option<Arc<ResolvedRoute>>>;
 /// A model route resolved against one provider publication.
 pub struct ResolvedRoute {
     provider: Arc<dyn Provider>,
-    #[cfg(feature = "http-client")]
     http: Option<Arc<HttpProvider>>,
     caps: crate::Capabilities,
     tool_images: bool,
@@ -156,7 +147,6 @@ impl ProviderRouter {
     }
 
     /// Append an HTTP route with its host-side batch entry point.
-    #[cfg(feature = "http-client")]
     #[must_use]
     pub fn with_http(mut self, provider: Arc<HttpProvider>) -> Self {
         self.http
@@ -166,11 +156,9 @@ impl ProviderRouter {
 
     /// Remove routes that no longer belong to the catalog, keeping batch dispatch.
     pub fn retain(&mut self, mut keep: impl FnMut(&dyn Provider) -> bool) {
-        #[cfg(feature = "http-client")]
         let mut http = std::mem::take(&mut self.http);
         for (_index, provider) in std::mem::take(&mut self.providers).into_iter().enumerate() {
             if keep(provider.as_ref()) {
-                #[cfg(feature = "http-client")]
                 if let Some(route) = http.remove(&_index) {
                     self.http.insert(self.providers.len(), route);
                 }
@@ -212,7 +200,6 @@ impl ProviderRouter {
                     replay: provider.reasoning_replay_policy(),
                     reasoning_default: provider.reasoning_default(model),
                     provider: Arc::clone(provider),
-                    #[cfg(feature = "http-client")]
                     http: self.http.get(&_index).cloned(),
                     caps,
                 }))
@@ -417,7 +404,6 @@ impl ResolvedRoute {
         message: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
         let request = self.prepare(request)?;
-        #[cfg(feature = "http-client")]
         if let Some(http) = &self.http {
             return http.stream_batches(request, session, message).await;
         }
@@ -436,7 +422,6 @@ impl ResolvedRoute {
         if !self.caps.reasoning_request {
             view.reasoning = None;
         }
-        #[cfg(feature = "http-client")]
         if let Some(http) = &self.http {
             return http.stream_view(view, session, message).await;
         }

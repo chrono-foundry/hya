@@ -9,7 +9,6 @@ use hya_native_v3_wire::domain::{
 };
 use serde_json::Value;
 
-#[cfg(feature = "http-client")]
 use crate::Decoder;
 use crate::ProviderError;
 
@@ -20,7 +19,6 @@ pub(crate) trait ChunkDecoder: Send {
     fn finish_chunk(&mut self, out: &mut BatchCoalescer<'_>) -> Result<(), ProviderError>;
 }
 
-#[cfg(feature = "http-client")]
 impl ChunkDecoder for Box<dyn Decoder> {
     fn push_chunk(
         &mut self,
@@ -107,7 +105,6 @@ impl BatchCoalescer<'_> {
         (*id == part).then_some(delta)
     }
 
-    #[cfg(feature = "http-client")]
     pub(crate) fn extend(&mut self, events: Vec<Event>) {
         let merge = |previous: &mut Event, next: &Event| {
             let (kind, part, suffix) = match next {

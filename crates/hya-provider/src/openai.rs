@@ -9,13 +9,10 @@ use crate::{
 };
 
 mod decoder;
-#[cfg(feature = "http-client")]
 mod segmented;
-#[cfg(feature = "http-client")]
 pub(crate) use segmented::ChatWireCache;
 
 pub use decoder::OpenAiChatDecoder;
-#[cfg(feature = "http-client")]
 pub(crate) use decoder::may_have_error_field;
 
 /// OpenAI Chat Completions request encoder + SSE decoder factory (`kind: openai`).
