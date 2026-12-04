@@ -2318,14 +2318,100 @@ async fn bash_background_and_timeout_yield() {
 }
 
 #[tokio::test]
-async fn bash_waits_at_most_a_tenth_of_the_run_budget() {
+async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
+    let fx = fixture(
+        "bash-bg-daemon",
+        FakeProvider::scripted_turns(vec![
+            call(
+                "bash",
+                json!({
+                    "command": "nohup sh -c 'while [ ! -e stop ]; do sleep 0.02; done' >bg.log 2>&1 & echo $! > daemon.pid; echo launched"
+                }),
+            ),
+            call("write", json!({"path": "note.txt", "content": "hello\n"})),
+            call("read", json!({"path": "note.txt"})),
+            call("bash", json!({"command": "echo followup"})),
+            text("done"),
+        ]),
+    )
+    .await;
+    let daemon = PidFile(fx.dir.join("daemon.pid"));
+    let cancel = CancellationToken::new();
+    let deadline = deadline::install_scoped(Duration::from_secs(900));
+    let finish = tokio::time::timeout(Duration::from_secs(10), fx.turn("run", &cancel))
+        .await
+        .expect("follow-up tools must not deadlock on backgrounded daemon")
+        .unwrap();
+    assert_eq!(finish, FinishReason::Stop);
+
+    // Run shutdown must not kill a background `&`/`nohup` daemon started by a finished shell.
+    deadline.shutdown_background_jobs().await;
+    drop(deadline);
+
+    let pid: libc::pid_t = std::fs::read_to_string(&daemon.0)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 probes whether the background daemon is still alive.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "background daemon should survive follow-up tools and run shutdown"
+    );
+    std::fs::write(fx.dir.join("stop"), "").unwrap();
+
+    let log = fx.log().await;
+    assert_paired(&log);
+    assert!(tool_errors(&log).is_empty());
+    let results: Vec<_> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert_eq!(tool_result_text(results[0]), "launched\n[exit code: 0]");
+    assert!(tool_result_text(results[2]).contains("hello"));
+    assert_eq!(tool_result_text(results[3]), "followup\n[exit code: 0]");
+}
+
+#[tokio::test]
+async fn bash_wait_cap_respects_run_budget() {
     let bash = builtin_tool("bash");
-    for (budget, requested, waited) in [
-        (20u64, Some(3u64), "2s"),
-        (900, None, "90s"),
-        (1800, Some(600), "180s"),
-        (3600, None, "300s"),
-        (3600, Some(600), "360s"),
+    for (budget, requested, waited, reason) in [
+        (
+            20u64,
+            None,
+            "4s",
+            "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget",
+        ),
+        (
+            20,
+            Some(15u64),
+            "8s",
+            "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it",
+        ),
+        (
+            900,
+            None,
+            "180s",
+            "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget",
+        ),
+        (
+            900,
+            Some(600),
+            "360s",
+            "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it",
+        ),
+        (
+            1800,
+            None,
+            "300s",
+            "the default; pass `timeout` in seconds to request a longer wait",
+        ),
+        (1800, Some(600), "600s", "the `timeout` this call passed"),
     ] {
         let dir = super::support::TestDir::new("kernel-tool");
         let mut left = LeftRunning::new(dir.path());
@@ -2334,11 +2420,6 @@ async fn bash_waits_at_most_a_tenth_of_the_run_budget() {
         if let Some(seconds) = requested {
             input["timeout"] = json!(seconds);
         }
-        let reason = if waited == "300s" {
-            "the default; pass `timeout` in seconds to request a longer wait"
-        } else {
-            "the run's time budget lets one call wait at most a tenth of it"
-        };
         let _deadline = deadline::install_scoped(Duration::from_secs(budget));
         tokio::time::pause();
         let result = bash.execute(&ctx, input).await.unwrap();

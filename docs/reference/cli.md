@@ -202,8 +202,9 @@ hya -p "explain crates/hya-core/src/lib.rs"
 hya exec --time-budget 900 'Run `cd /tmp && nohup sleep 30 >job.log 2>&1 &` using bash, then report the result.'
 ```
 
-With `--time-budget`, each `bash` call waits at most one tenth of the run
-budget, subject to its own timeout and the time left in the run. The tool
+With `--time-budget`, each `bash` call waits at most one fifth of the run
+budget by default, or up to two fifths (40%) when `timeout` is passed explicitly,
+subject to its own timeout and the time left in the run. The tool
 returns the shell's `[exit code: N]` as soon as the shell exits. Jobs
 started with `&` can outlive the run. Redirect stdout and stderr to keep
 their output in a separate log, as in the example above. A foreground

@@ -78,8 +78,8 @@ impl ProcessGroup {
     }
 }
 
-/// A shell in its own process group. The foreground result follows the shell
-/// leader, while a reserved or yielded group stays supervised through exit.
+/// A shell in its own process group. Normal completion follows the shell
+/// leader, while a yielded group stays supervised through exit.
 pub struct BudgetGroup {
     child: Child,
     pgid: u32,
@@ -161,20 +161,22 @@ impl BudgetGroup {
                     // The tool's own guard still covers file capture and the
                     // receipt. The detached group must allow follow-up calls.
                     drop(reservation.take());
-                    Some((None, Some(exit)))
-                }
-                Ok(GroupOutcome::Finished(status)) if reservation.is_some() => {
-                    Some((Some(*status), None))
+                    Some(exit)
                 }
                 Ok(GroupOutcome::Finished(_)) => {
+                    // Normal completion follows the shell leader: release the
+                    // workspace reservation immediately so follow-up tools are
+                    // not blocked by `&`/`nohup` descendants, and let those
+                    // descendants outlive the call and run shutdown.
                     group.kill_on_drop = false;
+                    drop(reservation.take());
                     None
                 }
                 _ => None,
             };
             let _ = reply.send(foreground);
-            if let Some((status, exit)) = background
-                && let Err(error) = group.supervise(status, exit, cancel, shutdown, end).await
+            if let Some(exit) = background
+                && let Err(error) = group.supervise(exit, cancel, shutdown, end).await
             {
                 eprintln!("supervise Bash group {}: {error}", group.pgid);
             }
@@ -211,8 +213,7 @@ impl BudgetGroup {
 
     async fn supervise(
         &mut self,
-        status: Option<ExitStatus>,
-        path: Option<PathBuf>,
+        path: PathBuf,
         cancel: CancellationToken,
         shutdown: CancellationToken,
         end: Option<tokio::time::Instant>,
@@ -224,10 +225,7 @@ impl BudgetGroup {
             }
         };
         let exited = async {
-            let status = match status {
-                Some(status) => status,
-                None => self.wait_for_shell().await?,
-            };
+            let status = self.wait_for_shell().await?;
             wait_for_group_exit(self.pgid).await?;
             Ok::<_, io::Error>(status)
         };
@@ -245,11 +243,9 @@ impl BudgetGroup {
             self.stop().await?;
             Some(128 + libc::SIGKILL)
         };
-        if let Some(path) = path {
-            let tmp = path.with_extension("tmp");
-            tokio::fs::write(&tmp, format!("{}\n", serde_json::json!(code))).await?;
-            tokio::fs::rename(tmp, path).await?;
-        }
+        let tmp = path.with_extension("tmp");
+        tokio::fs::write(&tmp, format!("{}\n", serde_json::json!(code))).await?;
+        tokio::fs::rename(tmp, path).await?;
         Ok(())
     }
 }
@@ -493,16 +489,86 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
-    async fn reserved_groups_outlive_the_leader_and_cancel_surviving_descendants() {
+    async fn finished_group_releases_reservation_and_yielded_group_stays_supervised() {
         use std::sync::Arc;
 
-        for (yielded, cancel_child) in [(false, false), (false, true), (true, false), (true, true)]
+        // 1. Finished shell with a surviving `&` child releases its reservation
+        // immediately, finishes its tracked job, and lets the child survive
+        // cancellation/shutdown.
         {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            if !yielded {
-                fs::write(root.join("leader_done"), "").unwrap();
-            }
+            let mut command = Command::new("sh");
+            command.current_dir(root).args([
+                "-c",
+                r#"
+                (while [ ! -e child_done ]; do sleep 0.01; done; echo finished > output) &
+                echo $$ $! > pids
+            "#,
+            ]);
+            let cancel = CancellationToken::new();
+            let jobs = TaskTracker::new();
+            let reservation = Arc::new(());
+            let held = Arc::downgrade(&reservation);
+            let timer = tokio::time::sleep(Duration::from_secs(5));
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(6),
+                with_shell_job_context(
+                    jobs.clone(),
+                    Some(reservation),
+                    BudgetGroup::run(command, None, &cancel, timer, false, root.join("exit")),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(outcome, GroupOutcome::Finished(status) if status.success()));
+            // Tracked job and workspace reservation are released immediately,
+            // even while the backgrounded child is still alive.
+            jobs.close();
+            tokio::time::timeout(Duration::from_secs(5), jobs.wait())
+                .await
+                .unwrap();
+            assert!(
+                held.upgrade().is_none(),
+                "finished shell must release its workspace reservation immediately"
+            );
+            let pids = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = fs::read_to_string(root.join("pids"))
+                        && let [leader, child] =
+                            text.split_whitespace().collect::<Vec<_>>().as_slice()
+                    {
+                        break [
+                            leader.parse::<u32>().unwrap(),
+                            child.parse::<u32>().unwrap(),
+                        ];
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            let child = PathBuf::from(format!("/proc/{}", pids[1]));
+            // Cancelling the token does not kill an already-detached `&` child.
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!proc_stat(&child).unwrap().unwrap().dead);
+            fs::write(root.join("child_done"), "").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !root.join("output").exists() {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        // 2. Yielded shell releases its reservation so follow-up calls can run,
+        // while staying supervised through exit or cancellation.
+        for cancel_child in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
             let mut command = Command::new("sh");
             command.current_dir(root).args([
                 "-c",
@@ -517,11 +583,7 @@ mod tests {
             let jobs = TaskTracker::new();
             let reservation = Arc::new(());
             let held = Arc::downgrade(&reservation);
-            let timer = tokio::time::sleep(if yielded {
-                Duration::from_millis(150)
-            } else {
-                Duration::from_secs(5)
-            });
+            let timer = tokio::time::sleep(Duration::from_millis(150));
             let outcome = tokio::time::timeout(
                 Duration::from_secs(6),
                 with_shell_job_context(
@@ -533,12 +595,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            if yielded {
-                assert!(matches!(outcome, GroupOutcome::Yielded(_)));
-                fs::write(root.join("leader_done"), "").unwrap();
-            } else {
-                assert!(matches!(outcome, GroupOutcome::Finished(status) if status.success()));
-            }
+            assert!(matches!(outcome, GroupOutcome::Yielded(_)));
+            assert!(
+                held.upgrade().is_none(),
+                "yielded group must release its workspace reservation"
+            );
+            fs::write(root.join("leader_done"), "").unwrap();
             let pids = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if let Ok(text) = fs::read_to_string(root.join("pids"))
@@ -564,10 +626,6 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(
-                held.upgrade().is_some() == !yielded,
-                "only a foreground group keeps its reservation after the result"
-            );
             assert!(!proc_stat(&child).unwrap().unwrap().dead);
             if cancel_child {
                 cancel.cancel();
@@ -580,6 +638,7 @@ mod tests {
                 .unwrap();
             assert!(proc_stat(&child).unwrap().is_none_or(|status| status.dead));
             assert_eq!(root.join("output").exists(), !cancel_child);
+            assert!(root.join("exit").exists());
             assert!(held.upgrade().is_none());
             drop(cleanup);
         }
