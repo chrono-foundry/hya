@@ -158,7 +158,7 @@ impl Tool for Write {
         let mut final_text: Option<String> = None;
         let mut post_write_warnings = Vec::new();
         let mut post_write_normalized = false;
-        if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+        if let Some(plane) = &ctx.post_write
             && !plane.is_empty()
         {
             let outcome = hya_tool::tool_host::with_post_write_cancel(

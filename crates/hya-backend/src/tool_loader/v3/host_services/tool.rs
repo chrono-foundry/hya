@@ -1,8 +1,8 @@
 use super::*;
 use crate::tool_loader::v3::tool::{Reservation, ToolScope};
 use hya_tool::{
-    Action, NestedAgentRunRequest, PostWritePlane, ProjectScope, QuestionAnswer, QuestionInfo,
-    QuestionKind, QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
+    Action, NestedAgentRunRequest, ProjectScope, QuestionAnswer, QuestionInfo, QuestionKind,
+    QuestionOption, QuestionPrompt, Resource, SkillCatalogOrigin, ToolError,
 };
 
 impl ToolScope {
@@ -505,9 +505,7 @@ async fn apply(
             {
                 return Err(invalid("post-write requires a regular file"));
             }
-            let plane = ctx
-                .extension::<PostWritePlane>()
-                .ok_or(STATUS_UNAVAILABLE)?;
+            let plane = ctx.post_write.as_ref().ok_or(STATUS_UNAVAILABLE)?;
             let outcome = hya_tool::tool_host::with_post_write_cancel(
                 &ctx.cancel,
                 plane.normalize(&ctx.workdir, &canonical),

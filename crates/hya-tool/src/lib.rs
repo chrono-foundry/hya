@@ -10,8 +10,8 @@
 //!   allow/ask/deny rules, remembered grants, optional interceptors, and user-ask
 //!   channels ([`permission`]).
 //! - **Runtime planes** — single-agent core planes (`permission`, `interaction`,
-//!   `skills`, `artifacts`, `schemas`, `nested`) plus extensible domain planes
-//!   attached via [`ExtensionPlanes`] on [`ToolCtx`].
+//!   `skills`, `artifacts`, `schemas`, `nested`) plus optional parent-session,
+//!   agent-roster, and post-write fields on [`ToolCtx`].
 //! - **Native bundle ABI** — shared by the host loader and the first-party
 //!   tool families that ship lockstep dynamic libraries.
 //!
@@ -78,10 +78,9 @@ pub use skill::{
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
 };
 pub use tool::{
-    AliasVisibility, DuplicateName, ExtensionPlane, ExtensionPlaneId, ExtensionPlanes, NamedTool,
-    Notices, ParentSession, RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError,
-    ToolOperation, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
-    ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
+    AliasVisibility, DuplicateName, NamedTool, Notices, RESERVED_KERNEL_TOOLS, ResolvedTool, Tool,
+    ToolCtx, ToolError, ToolOperation, ToolPermission, ToolRegistry, ToolRegistrySnapshot,
+    ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };
 
 /// Serialized byte budget for coding tool attachments.
