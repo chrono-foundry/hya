@@ -649,11 +649,9 @@ pub struct BuiltSessionEngine {
     mcp_control: Arc<dyn hya_server::McpControl>,
     host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
     pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
-    _native_v3: Vec<Arc<hya_tool_loader::LoadedV3>>,
-    #[cfg(unix)]
-    native_v3_services: Vec<Arc<crate::native_v3::Service>>,
-    bundle_commands: Vec<hya_server::BundleCommandTemplate>,
     lifecycle: RuntimeTaskOwner,
+    #[cfg(all(unix, test))]
+    installed_refresh: Arc<InstalledBundleRefresh>,
     runtime_owner: Option<OwnerRunId>,
 }
 
@@ -746,38 +744,13 @@ impl BuiltSessionEngine {
         cause: FinishCause,
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
         let engine = self.engine.clone();
-        #[cfg(unix)]
-        let v3_services = self.native_v3_services.clone();
-        #[cfg(unix)]
-        let v3_generations = self._native_v3.clone();
         let shutdown = self.lifecycle.shutdown();
         let io_tasks = self.lifecycle.io_tasks.clone();
         async move {
             engine.begin_drain(cause);
             shutdown.await;
-            let stop_v3 = async {
-                #[cfg(unix)]
-                futures::future::join_all(v3_services.iter().map(|service| async {
-                    if let Err(error) = service.stop(cause).await {
-                        tracing::warn!(service = service.name(), %error, "v3 service stop failed");
-                    }
-                }))
-                .await;
-            };
-            let (report, ()) = tokio::join!(engine.drain_turns(cause, DRAIN_DEADLINE), stop_v3);
+            let report = engine.drain_turns(cause, DRAIN_DEADLINE).await;
             engine.runtime_registry().shutdown_sources().await;
-            #[cfg(unix)]
-            futures::future::join_all(v3_generations.iter().map(|loaded| async move {
-                let report = loaded.shutdown().await;
-                if !report.service_errors.is_empty() {
-                    tracing::warn!(
-                        bundle = loaded.description.bundle_id,
-                        ?report,
-                        "native v3 service stop failed"
-                    );
-                }
-            }))
-            .await;
             io_tasks.close();
             io_tasks.wait().await;
             report
@@ -957,16 +930,6 @@ fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, 
     fallbacks
 }
 
-/// Whether `bundle` runs a native library at engine time. Provider-only
-/// bundles are left out: their kinds register once at config time
-/// ([`crate::provider_kinds`]).
-fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
-    bundle.runtime().is_some_and(|runtime| {
-        runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-            && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
-    })
-}
-
 /// Releases a claimed runtime owner on early return, cancellation, or panic
 /// until disarmed when ownership transfers into [`BuiltSessionEngine`].
 struct RuntimeOwnerGuard {
@@ -1038,6 +1001,7 @@ async fn build_session_engine_with_mcp_defer(
         store.clone(),
         owner_run_id,
         settings.resolved_config_file(),
+        #[cfg(test)]
         Arc::clone(&router),
         agent.clone(),
         Arc::clone(&categories),
@@ -1047,80 +1011,8 @@ async fn build_session_engine_with_mcp_defer(
         app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime> = app_host_runtime.clone();
-    let active =
-        crate::installed_bundle_refresh::resolve_active_bundles(&builtins, options.pure).await?;
-    for (bundle_id, warning) in &active.unsatisfied {
-        tracing::warn!(bundle_id = %bundle_id, "{warning}");
-    }
-    let known_bundle_tools =
-        crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed);
     let registry = hya_core::kernel::tools::standard_registry();
-    let mut rewriters = Vec::new();
-    let mut post_write_normalizers = Vec::new();
-    let mut uri_schema_handlers = Vec::new();
-    let mut native_hooks = hya_engine::HookChain::default();
-    let mut native_v3 = Vec::new();
-    #[cfg(unix)]
-    let mut native_v3_apis = Vec::new();
-    #[cfg(unix)]
-    let mut native_v3_services = Vec::new();
-    #[cfg(unix)]
-    let mut governor_instances = Vec::new();
-    let mut startup_native_hooks = BTreeMap::new();
-    let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
-    for prepared in &active.installed {
-        for bundle in prepared.bundles() {
-            if let Some(runtime) = bundle
-                .runtime()
-                .filter(|rt| rt.kind == hya_bundle::PreparedRuntimeKind::Native)
-            {
-                hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
-            }
-            if !is_engine_native_bundle(bundle) {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                let (loaded, regs, services) = crate::native_v3::load_generation(
-                    bundle,
-                    &app_host_runtime,
-                    catalog.bundles().is_official(&bundle.identity().id),
-                )?;
-                hya_tool_loader::register_v3_tools(&registry, bundle, &loaded)
-                    .map_err(anyhow::Error::msg)?;
-                rewriters.extend(regs.rewriters);
-                post_write_normalizers.extend(regs.post_write_normalizers);
-                uri_schema_handlers.extend(regs.uri_schema_handlers);
-                app_host_runtime.register_drivers(&bundle.identity().id, regs.drivers);
-                native_v3_services.extend(services);
-                governor_instances.extend(regs.governor);
-                if let Some((apis, provider)) = crate::native_v3::apis(bundle, &loaded)? {
-                    native_v3_apis.push((
-                        bundle.identity().id.clone(),
-                        hya_engine::SourceApis::from_provider(apis, provider),
-                    ));
-                }
-                let entries = crate::native_v3::hooks::entries(
-                    bundle,
-                    &loaded,
-                    &app_host_runtime,
-                    !prepared
-                        .bundle_permission_modes(&bundle.identity().id)
-                        .is_empty(),
-                )?;
-                for entry in &entries {
-                    app_host_runtime.declare_native_v3_hook_points(entry.hook().declared_points());
-                    native_hooks.push(entry.clone());
-                }
-                startup_native_hooks.insert(bundle.digest().to_owned(), entries);
-                let loaded = Arc::new(loaded);
-                app_host_runtime.register_native_generation(bundle, &loaded);
-                native_v3.push(loaded);
-            }
-            #[cfg(not(unix))]
-            native_v3.push(Arc::new(hya_tool_loader::load_bundle_v3(bundle)?));
-        }
-    }
+    let catalog = catalog_from_prepared(&[])?;
 
     let project_plugins = if options.pure || !options.project_plugins {
         crate::project_plugins::ProjectPluginSettings::disabled()
@@ -1134,28 +1026,36 @@ async fn build_session_engine_with_mcp_defer(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    let command_bundles = active
-        .installed
-        .iter()
-        .flat_map(|catalog| catalog.bundles());
-    let bundle_commands = hya_server::commands_from_bundles(command_bundles)
-        .map_err(|error| anyhow::anyhow!("load bundle command templates: {error}"))?;
     let code_mode = settings.code_mode();
-    if !options.pure {
-        let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
-        if let Some(tool) = crate::code_mode::tool_for_mode(
+    let runtime_registry = RuntimeRegistry::new(registry, catalog)
+        .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
+    let runtime_registry = if !options.pure
+        && let Some(tool) = crate::code_mode::tool_for_mode(
             code_mode,
             &settings.resolved_config_file(),
             settings.code_judge().cloned(),
-            child_agents,
+            false,
         ) {
-            hya_code_mode::register(&registry, tool).context("register core code-mode tool")?;
-        }
-    }
-    let runtime_registry = RuntimeRegistry::new(registry, catalog)
-        .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
+        let agent_tool = crate::code_mode::tool_for_mode(
+            code_mode,
+            &settings.resolved_config_file(),
+            settings.code_judge().cloned(),
+            true,
+        )
+        .context("configured code mode must offer an agent tool")?;
+        runtime_registry.with_tool_configuration(move |registry| {
+            let tool = if registry.has_permission(hya_tool::ToolPermission::Task) {
+                Arc::clone(&agent_tool)
+            } else {
+                Arc::clone(&tool)
+            };
+            hya_code_mode::register(registry, tool)?;
+            Ok(())
+        })?
+    } else {
+        runtime_registry
+    };
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
-    runtime.set_known_bundle_tools(known_bundle_tools);
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
@@ -1202,10 +1102,9 @@ async fn build_session_engine_with_mcp_defer(
         .with_io_tasks(lifecycle.io_tasks.clone())
         .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
         .with_host_runtime(app_host_runtime.clone());
-    #[cfg(unix)]
-    let installed_refresh = installed_refresh.with_startup_native_hooks(startup_native_hooks);
+    let installed_refresh = Arc::new(installed_refresh);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
-        crate::ProjectScopeRefresh::new(Arc::new(installed_refresh))
+        crate::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
             .with_permissions(permissions),
         reconciler.clone(),
@@ -1221,15 +1120,11 @@ async fn build_session_engine_with_mcp_defer(
     let token_accounting = settings.token_accounting();
     let (agent_configuration, agent_efforts) =
         settings.agents(&categories, |model| router.resolve(model).is_some())?;
-    let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
-        .with_rewriters(rewriters)
-        .with_post_write_normalizers(post_write_normalizers);
+    let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
     #[cfg(not(unix))]
     engine.configure_stream_governor(settings.admission())?;
     let engine_builder = engine
         .with_pure_context(options.pure)
-        .with_hook_chain(native_hooks)
-        .with_uri_schema_handlers(uri_schema_handlers, Arc::clone(&host_runtime))
         // Stop/start records use this store's runtime-owner claim.
         .with_runtime_owner(owner_run_id)
         .with_global_reasoning(settings.reasoning())
@@ -1250,35 +1145,22 @@ async fn build_session_engine_with_mcp_defer(
         )
         .with_interaction(interaction);
 
-    #[cfg(unix)]
-    let engine_builder = engine_builder.with_push_services(
-        native_v3_services
-            .iter()
-            .cloned()
-            .map(|service| service as Arc<dyn hya_engine::PushService>)
-            .collect(),
-    );
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
+    app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
     #[cfg(unix)]
     app_host_runtime.governor().attach(&engine)?;
-    #[cfg(unix)]
+    match installed_refresh
+        .refresh_watched(&engine.runtime_registry())
+        .await
     {
-        let mut reducers = Vec::new();
-        for loaded in &native_v3 {
-            if let Some(reducer) = loaded.stateful_reducer()? {
-                reducers.push(reducer);
+        Ok(_) => {}
+        Err(CoreError::BundleRefresh(errors)) => {
+            for (bundle_id, error) in errors {
+                tracing::warn!(%bundle_id, %error, "initial bundle publication skipped a source");
             }
         }
-        if !reducers.is_empty() {
-            engine.store().set_stateful_reducers(reducers)?;
-        }
-    }
-    #[cfg(unix)]
-    for (bundle, apis) in native_v3_apis {
-        engine
-            .runtime_registry()
-            .register_native_api_source(&bundle, apis);
+        Err(error) => return Err(error.into()),
     }
     let agent_model_control = PersistentAgentModelControl::load(
         engine.store().clone(),
@@ -1346,26 +1228,6 @@ async fn build_session_engine_with_mcp_defer(
         }
     }
     crate::startup_trace::mark("engine_runtime", None);
-    app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
-    #[cfg(unix)]
-    for (index, service) in native_v3_services.iter().enumerate() {
-        if let Err(error) = service.start().await {
-            for running in native_v3_services[..index].iter().rev() {
-                let _ = running.stop(FinishCause::Shutdown).await;
-            }
-            anyhow::bail!("start native v3 service `{}`: {error}", service.name());
-        }
-        match service.health().await {
-            Ok(health) => tracing::debug!(service = service.name(), ?health, "v3 service health"),
-            Err(error) => {
-                tracing::warn!(service = service.name(), %error, "v3 service health check failed")
-            }
-        }
-    }
-    #[cfg(unix)]
-    for instance in governor_instances {
-        app_host_runtime.governor().publish(&instance)?;
-    }
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
     spawn_service(
@@ -1383,13 +1245,11 @@ async fn build_session_engine_with_mcp_defer(
         mcp_control,
         host_runtime,
         app_host_runtime,
-        _native_v3: native_v3,
-        #[cfg(unix)]
-        native_v3_services,
-        bundle_commands,
         lifecycle,
         agent_model_control,
         catalog_refresh,
+        #[cfg(all(unix, test))]
+        installed_refresh,
         runtime_owner: owner_guard.disarm(),
     })
 }
@@ -1494,7 +1354,6 @@ impl ServerEngine {
             .context("questions receiver missing")?;
         let engine = self.built.engine();
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
-        let bundle_commands = self.built.bundle_commands.clone();
         let permissions = crate::permissions_control::PermissionsManager::new(
             engine.clone(),
             self.built.catalog_refresh.clone(),
@@ -1507,7 +1366,6 @@ impl ServerEngine {
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
-            .with_bundle_commands(bundle_commands)
             .with_allowed_hosts(hosts)
             .with_permission_requests(asks);
         Ok(ServerRuntime {

@@ -232,7 +232,6 @@ async fn workspace_chat_params() -> (
     let bundle = &package.bundles()[0];
     let (loaded, _, _) = crate::native_v3::load(bundle, &host).unwrap();
     let loaded = Arc::new(loaded);
-    host.register_native_generation(bundle, &loaded);
     let mut chain = HookChain::default();
     for entry in crate::native_v3::hooks::entries(bundle, &loaded, &host, false).unwrap() {
         chain.push(entry);

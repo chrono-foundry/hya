@@ -728,10 +728,11 @@ async fn list_commands(
             let skills = crate::support::skill_catalog::session_listing(&st, session, &place)
                 .await
                 .skills;
+            let templates = st
+                .session_bundle_commands(session, place.workdir().unwrap_or(Path::new("")))
+                .await?;
             crate::support::command_catalog::listing_with_skills_and_templates(
-                &place,
-                skills,
-                &st.bundle_commands,
+                &place, skills, &templates,
             )
         }
         None => {

@@ -478,7 +478,7 @@ Hya 0.56.0 retires the ABI v2 loader. Legacy ABI v2 entries in
 packages, including same-version replacements where published. ABI v3 uses
 the C boundary and [batched conduits](native-v3-conduits.md).
 
-> **Activating native / provider changes:** Static, JS, and TUI changes refresh live via `hya bundle refresh` (or `/reload-bundles`). After installing, upgrading, or toggling a **native library** or **provider bundle**, run `hya server restart` so the daemon reloads the dynamic libraries and provider catalog.
+> **Activating bundle changes:** A running backend publishes bundle installs, upgrades, enables, and disables through the same path as startup. Run `hya bundle refresh` (or `/reload-bundles` in the TUI) to refresh explicitly. New sessions use the published native tools and hooks immediately. For updates to stateful native bundles, the next turn uses the new instance. Work already running keeps the instance it started with.
 
 ---
 

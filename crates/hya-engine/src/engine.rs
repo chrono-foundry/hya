@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hya_proto::{MessageId, ModelRef, SessionId, ToolCallId};
 use hya_provider::{ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
-use hya_tool::handle::{ArtifactPlane, UriSchemaPlane};
+use hya_tool::handle::ArtifactPlane;
 use hya_tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
 use serde_json::Value;
 
@@ -149,23 +149,13 @@ pub struct SessionEngine {
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
-    push_services: Vec<Arc<dyn crate::PushService>>,
     service_leases: Arc<crate::service_activity::ServiceActivity>,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
-    /// Dynamic URI scheme handlers carried to every tool call.
-    schemas: UriSchemaPlane,
-    /// Generic in-lock post-write normalizers carried to every tool call via
-    /// [`hya_tool::ToolCtx::extensions`].
-    post_write: hya_tool::PostWritePlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
-    /// Context-reduction extensions the kernel runs before its own Rewrite,
-    /// before each round and on `/summarize`.
-    rewriters: Arc<[Arc<dyn hya_tool::rewrite::Rewriter>]>,
-    /// Process-wide hook chain: entries from every enabled source, in
-    /// registration order. Per-binding bundle and plugin entries follow it.
+    /// Host hooks supplied by an embedder. Bound bundle and plugin hooks follow.
     hooks: Arc<crate::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
@@ -204,15 +194,11 @@ impl Clone for SessionEngine {
             permission: self.permission.clone(),
             session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
-            push_services: self.push_services.clone(),
             service_leases: self.service_leases.clone(),
             native_services: Arc::clone(&self.native_services),
             artifacts: self.artifacts,
-            schemas: self.schemas.clone(),
-            post_write: self.post_write.clone(),
             bus: self.bus.clone(),
             token_accounting: self.token_accounting.clone(),
-            rewriters: Arc::clone(&self.rewriters),
             hooks: Arc::clone(&self.hooks),
             session_bundle_hooks: Arc::clone(&self.session_bundle_hooks),
             transient_state: Arc::clone(&self.transient_state),
@@ -274,15 +260,11 @@ impl SessionEngine {
             permission,
             session_permissions,
             interaction,
-            push_services: Vec::new(),
             service_leases: Arc::default(),
             native_services: Arc::new(RwLock::new(Vec::new())),
             artifacts,
-            schemas: UriSchemaPlane::default(),
-            post_write: hya_tool::PostWritePlane::default(),
             bus,
             token_accounting: TokenAccounting::default(),
-            rewriters: Arc::from([]),
             hooks: Arc::new(crate::hooks::HookChain::default()),
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
@@ -297,23 +279,6 @@ impl SessionEngine {
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
             event_observers,
         }
-    }
-
-    /// Install native context rewriters in registration order.
-    #[must_use]
-    pub fn with_rewriters(mut self, rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>) -> Self {
-        self.rewriters = rewriters.into();
-        self
-    }
-
-    /// Install generic in-lock post-write file normalizers in registration order.
-    #[must_use]
-    pub fn with_post_write_normalizers(
-        mut self,
-        normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
-    ) -> Self {
-        self.post_write = hya_tool::PostWritePlane::new(normalizers);
-        self
     }
 
     /// Record the id claimed with `SessionStore::claim_runtime_owner`.
@@ -412,42 +377,6 @@ impl SessionEngine {
     #[must_use]
     pub fn process_hooks(&self) -> &Arc<crate::hooks::HookChain> {
         &self.hooks
-    }
-
-    /// Replace dynamic URI scheme handlers on this engine's [`UriSchemaPlane`]
-    /// with the given ABI v2 [`hya_tool::host_runtime::UriSchemaHandler`] list.
-    ///
-    /// Passing an empty list clears any default URI handlers.
-    #[must_use]
-    pub fn with_uri_schema_handlers(
-        mut self,
-        handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,
-        runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> Self {
-        let mut schemas = self.schemas.clear_uri_handlers();
-        let mut described = BTreeMap::new();
-        for handler in handlers {
-            let scheme = (
-                handler.scheme().to_owned(),
-                handler.description().to_owned(),
-            );
-            let adapted = hya_tool::host_runtime::adapt_uri_schema_handler(
-                handler,
-                Some(Arc::clone(&runtime)),
-            );
-            match schemas.clone().with_uri_handler(adapted) {
-                Ok(updated) => {
-                    schemas = updated;
-                    described.insert(scheme.0, scheme.1);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "skipping duplicate or protected ABI v2 URI handler");
-                }
-            }
-        }
-        self.schemas = schemas;
-        self.runtime.set_uri_schemes(described);
-        self
     }
 
     /// Read a process-local bundle value scoped to one session.
@@ -600,12 +529,6 @@ impl SessionEngine {
             .extend(services);
     }
 
-    /// Install async background service controls before the engine is published.
-    pub fn with_push_services(mut self, services: Vec<Arc<dyn crate::PushService>>) -> Self {
-        self.push_services = services;
-        self
-    }
-
     /// Hold a busy reference from acquisition until the service releases it.
     pub fn acquire_service_lease(&self, session: SessionId) -> crate::ServiceLease {
         self.service_leases.acquire(self.bus.clone(), session)
@@ -688,9 +611,10 @@ impl SessionEngine {
             cancelled |= service.cancel_session(session);
         }
         for result in futures::future::join_all(
-            self.push_services
-                .iter()
-                .map(|service| service.cancel_session(session)),
+            self.runtime
+                .push_services()
+                .into_iter()
+                .map(|service| async move { service.cancel_session(session).await }),
         )
         .await
         {
@@ -710,7 +634,7 @@ impl SessionEngine {
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
     pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
         self.wait_admitted_scope_work(session).await;
-        for service in &self.push_services {
+        for service in self.runtime.push_services() {
             service
                 .wait_session_idle(session)
                 .await

@@ -134,7 +134,11 @@ impl SessionEngine {
         if depth == 0 {
             return Ok(());
         }
-        let hooks = self.turn_admit_hooks(session);
+        let (binding, _) = self.admission_binding(session).await?;
+        let hooks = HookChain::concat([
+            &self.global_hooks(),
+            &HookChain::new(binding.native_hooks().cloned().collect()),
+        ]);
         if !hooks.handles(HookPoint::TurnAdmit) {
             return Ok(());
         }

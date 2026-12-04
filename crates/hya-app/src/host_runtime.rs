@@ -45,7 +45,6 @@ use crate::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
-    router: Arc<ProviderRouter>,
     default_agent: AgentSpec,
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
@@ -53,13 +52,10 @@ pub(crate) struct AppHostRuntime {
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     #[cfg(unix)]
     governor: crate::native_v3::governor::Control,
-    /// Runtime generations already started by the installed bundle tier.
-    #[cfg(unix)]
-    native_generations: std::sync::RwLock<
-        std::collections::BTreeMap<String, (String, Weak<hya_tool_loader::LoadedV3>)>,
-    >,
-    /// Drivers of the loaded bundles, by `<bundle-id>:<name>`.
+    #[cfg(test)]
+    /// Test drivers, by `<bundle-id>:<name>`.
     drivers: std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn NativeDriver>>>,
+    #[cfg(test)]
     /// Bundle-declared hook points (`<bundle-id>:<point>`) of the loaded bundles.
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     /// Sidecars kept across the fenced turns of each session.
@@ -72,24 +68,23 @@ impl AppHostRuntime {
         store: SessionStore,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
-        router: Arc<ProviderRouter>,
+        #[cfg(test)] _router: Arc<ProviderRouter>,
         default_agent: AgentSpec,
         categories: Arc<CategoryRegistry>,
     ) -> Self {
         Self {
             storage: StoreHostAdapter::new(store, owner_run_id),
             config_file,
-            router,
             default_agent,
             categories,
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
             #[cfg(unix)]
-            native_generations: Default::default(),
-            #[cfg(unix)]
             governor: crate::native_v3::governor::Control::new(Default::default(), false),
+            #[cfg(test)]
             drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
             declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
             fenced_sidecars: Arc::default(),
         }
@@ -118,7 +113,7 @@ impl AppHostRuntime {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) fn declare_native_v3_hook_points(&self, points: &[String]) {
         self.declared_hooks
             .write()
@@ -126,11 +121,17 @@ impl AppHostRuntime {
             .extend(points.iter().cloned());
     }
 
-    fn is_declared_hook(&self, point: &str) -> bool {
-        self.declared_hooks
+    fn is_declared_hook(&self, engine: &SessionEngine, point: &str) -> bool {
+        #[cfg(test)]
+        if self
+            .declared_hooks
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(point)
+        {
+            return true;
+        }
+        engine.runtime_registry().declares_native_hook(point)
     }
 
     /// The chain that answers the declared point `point` for `session`.
@@ -148,7 +149,7 @@ impl AppHostRuntime {
             }
             .map_err(map_core_error)?;
             let hooks = declared_hook_chain(&engine, &binding, &agent, point);
-            if !hooks.declares(point) && !self.is_declared_hook(point) {
+            if !hooks.declares(point) && !self.is_declared_hook(&engine, point) {
                 return Err(HostError::InvalidInput(format!(
                     "no loaded bundle declares hook point `{point}`"
                 )));
@@ -206,37 +207,7 @@ impl AppHostRuntime {
         let _ = self.sidecar_environment.set(sidecar);
     }
 
-    #[cfg(unix)]
-    pub(crate) fn register_native_generation(
-        &self,
-        bundle: &hya_bundle::Bundle,
-        generation: &Arc<hya_tool_loader::LoadedV3>,
-    ) {
-        self.native_generations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                bundle.identity().id.clone(),
-                (bundle.digest().to_owned(), Arc::downgrade(generation)),
-            );
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn native_generation(
-        &self,
-        bundle: &hya_bundle::Bundle,
-    ) -> Option<Arc<hya_tool_loader::LoadedV3>> {
-        let generations = self
-            .native_generations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (digest, generation) = generations.get(&bundle.identity().id)?;
-        if digest != bundle.digest() {
-            return None;
-        }
-        generation.upgrade()
-    }
-
+    #[cfg(test)]
     /// Register the drivers `bundle_id` exports as `<bundle-id>:<name>`.
     pub(crate) fn register_drivers(&self, bundle_id: &str, drivers: Vec<Arc<dyn NativeDriver>>) {
         let mut registered = self
@@ -250,11 +221,16 @@ impl AppHostRuntime {
 
     /// The driver registered as `name` (`<bundle-id>:<name>`).
     pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {
-        self.drivers
+        #[cfg(test)]
+        if let Some(driver) = self
+            .drivers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)
-            .cloned()
+        {
+            return Some(Arc::clone(driver));
+        }
+        self.engine().ok()?.runtime_registry().native_driver(name)
     }
 
     pub(crate) fn engine(&self) -> Result<Arc<SessionEngine>, HostError> {
@@ -708,8 +684,9 @@ fn declared_hook_chain(
         .collect::<Vec<_>>();
     let mut entries = engine.process_hooks().entries().to_vec();
     for entry in binding
-        .global_plugin_hooks()
-        .into_iter()
+        .native_hooks()
+        .cloned()
+        .chain(binding.global_plugin_hooks())
         .chain(agentless)
         .chain(selected)
         .chain(
@@ -763,22 +740,8 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
     }
 }
 
-async fn reserve_model_call(
-    engine: Option<&SessionEngine>,
-    cancel: &CancellationToken,
-) -> Result<Option<impl Drop + Send + use<>>, HostError> {
-    match engine {
-        Some(engine) => engine
-            .admit_unbound_stream(cancel)
-            .await
-            .map(Some)
-            .map_err(HostError::from),
-        None => Ok(None),
-    }
-}
-
 async fn complete_with_router(
-    engine: Option<&SessionEngine>,
+    engine: &SessionEngine,
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
@@ -787,7 +750,10 @@ async fn complete_with_router(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled);
     }
-    let _permit = reserve_model_call(engine, &cancel).await?;
+    let _permit = engine
+        .admit_unbound_stream(&cancel)
+        .await
+        .map_err(HostError::from)?;
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model: model.clone(),
@@ -854,7 +820,7 @@ async fn complete_with_router(
 }
 
 async fn stream_with_router(
-    engine: Option<&SessionEngine>,
+    engine: &SessionEngine,
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
@@ -863,7 +829,10 @@ async fn stream_with_router(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled);
     }
-    let permit = reserve_model_call(engine, &cancel).await?;
+    let permit = engine
+        .admit_unbound_stream(&cancel)
+        .await
+        .map_err(HostError::from)?;
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model,
@@ -1477,19 +1446,9 @@ impl HostModelCaller for AppHostRuntime {
         cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
         self.on_host(async move {
-            let engine = self.engine().ok();
-            let router = engine
-                .as_ref()
-                .map(|engine| engine.provider_snapshot().router().clone())
-                .unwrap_or_else(|| (*self.router).clone());
-            complete_with_router(
-                engine.as_deref(),
-                &router,
-                &self.default_agent.model,
-                request,
-                cancel,
-            )
-            .await
+            let engine = self.engine()?;
+            let router = engine.provider_router();
+            complete_with_router(&engine, &router, &self.default_agent.model, request, cancel).await
         })
         .await
     }
@@ -1500,19 +1459,9 @@ impl HostModelCaller for AppHostRuntime {
         cancel: CancellationToken,
     ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
         self.on_host(async move {
-            let engine = self.engine().ok();
-            let router = engine
-                .as_ref()
-                .map(|engine| engine.provider_snapshot().router().clone())
-                .unwrap_or_else(|| (*self.router).clone());
-            stream_with_router(
-                engine.as_deref(),
-                &router,
-                &self.default_agent.model,
-                request,
-                cancel,
-            )
-            .await
+            let engine = self.engine()?;
+            let router = engine.provider_router();
+            stream_with_router(&engine, &router, &self.default_agent.model, request, cancel).await
         })
         .await
     }
@@ -1538,10 +1487,7 @@ impl HostModelCaller for AppHostRuntime {
                 "explicit model route must declare at least one candidate".into(),
             ));
         }
-        let router = self
-            .engine()
-            .map(|engine| engine.provider_snapshot().router().clone())
-            .unwrap_or_else(|_| (*self.router).clone());
+        let router = self.engine()?.provider_router();
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut candidates = Vec::with_capacity(entries.len());
         let mut selected_index = None;
@@ -2034,16 +1980,11 @@ impl HostExtensionRegistry for AppHostRuntime {
     ) -> Result<Vec<ExtensionEntry>, HostError> {
         let mut entries = Vec::new();
         if kind.is_none() || kind == Some(ExtensionKind::Driver) {
-            let drivers = self
-                .drivers
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for name in drivers.keys() {
-                let (bundle_id, local) = name.split_once(':').unwrap_or((name.as_str(), ""));
+            for (bundle_id, name) in self.engine()?.runtime_registry().native_driver_names() {
                 entries.push(ExtensionEntry {
-                    bundle_id: bundle_id.to_string(),
+                    bundle_id,
                     kind: ExtensionKind::Driver,
-                    name: local.to_string(),
+                    name,
                     metadata: Value::Null,
                 });
             }

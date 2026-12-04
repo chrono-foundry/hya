@@ -29,12 +29,20 @@ struct State {
     engine: Weak<SessionEngine>,
     owner: Option<Arc<Instance>>,
     candidate: Weak<Instance>,
+    releasing_owner: bool,
 }
 
 pub(crate) struct Instance {
     id: String,
     policy: OnceLock<StreamGovernorPolicy>,
     retired: AtomicBool,
+    published: AtomicBool,
+}
+
+impl Instance {
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
 }
 
 impl Control {
@@ -46,6 +54,7 @@ impl Control {
                 engine: Weak::new(),
                 owner: None,
                 candidate: Weak::new(),
+                releasing_owner: false,
             })),
         }
     }
@@ -73,6 +82,7 @@ impl Control {
             id: bundle_id.to_owned(),
             policy: OnceLock::new(),
             retired: AtomicBool::new(false),
+            published: AtomicBool::new(false),
         });
         let caller = Arc::clone(&instance);
         let dispatch = rpc.dispatch.take();
@@ -114,16 +124,49 @@ impl Control {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(policy) = instance.policy.get() {
-            if let Some(engine) = state.engine.upgrade() {
-                engine.configure_host_stream_governor(*policy)?;
-            }
-            if let Some(old) = state.owner.replace(Arc::clone(instance)) {
-                old.retired.store(true, Ordering::Relaxed);
-            }
+        if instance.published.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(policy) = instance.policy.get()
+            && state
+                .candidate
+                .upgrade()
+                .is_some_and(|pending| Arc::ptr_eq(&pending, instance))
+        {
+            Self::apply(&mut state, instance, *policy)?;
             state.candidate = Weak::new();
         }
+        instance.published.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn apply(
+        state: &mut State,
+        instance: &Arc<Instance>,
+        policy: StreamGovernorPolicy,
+    ) -> Result<(), CoreError> {
+        if let Some(engine) = state.engine.upgrade() {
+            engine.configure_host_stream_governor(policy)?;
+        }
+        if let Some(old) = state.owner.replace(Arc::clone(instance)) {
+            old.retire();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_owner_transfer(
+        &self,
+        remains_installed: impl FnOnce(&str) -> bool,
+    ) -> OwnerTransfer {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.releasing_owner = state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !remains_installed(&owner.id));
+        OwnerTransfer(self.clone())
     }
 
     pub(crate) fn retain_owner(
@@ -140,7 +183,7 @@ impl Control {
             .is_some_and(|owner| !bundles.is_official(&owner.id))
             && let Some(owner) = state.owner.take()
         {
-            owner.retired.store(true, Ordering::Relaxed);
+            owner.retire();
             if let Some(engine) = state.engine.upgrade() {
                 engine.reset_stream_governor(self.default_policy, self.host_override)?;
             }
@@ -184,11 +227,14 @@ impl Control {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if instance.retired.load(Ordering::Relaxed) {
+        if instance.retired.load(Ordering::Acquire) {
             return Err(STATUS_FAILED_PRECONDITION.into());
         }
-        let pending = state.candidate.upgrade();
-        let owner = state.owner.as_ref();
+        let pending = state
+            .candidate
+            .upgrade()
+            .filter(|pending| !pending.retired.load(Ordering::Acquire));
+        let owner = state.owner.as_ref().filter(|_| !state.releasing_owner);
         if let Some(current) = pending
             .as_ref()
             .or(owner.filter(|owner| owner.id != instance.id))
@@ -209,8 +255,28 @@ impl Control {
             .policy
             .set(policy)
             .map_err(|_| CallError::from(STATUS_ALREADY_EXISTS))?;
-        state.candidate = Arc::downgrade(instance);
+        if instance.published.load(Ordering::Acquire) {
+            Self::apply(&mut state, instance, policy).map_err(|error| CallError {
+                code: STATUS_INVALID_ARGUMENT,
+                message: error.to_string(),
+                detail: vec![],
+            })?;
+        } else {
+            state.candidate = Arc::downgrade(instance);
+        }
         Ok(())
+    }
+}
+
+pub(crate) struct OwnerTransfer(Control);
+
+impl Drop for OwnerTransfer {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .releasing_owner = false;
     }
 }
 
@@ -225,8 +291,7 @@ impl stream_governor::Handler<hya_tool_loader::Incoming, Attachment> for Configu
         _: &hya_tool_loader::Incoming,
         packet: Packet<h::ConfigureRequest, Attachment>,
     ) -> Result<Packet<w::Empty, Attachment>, CallError> {
-        self.control
-            .configure(&self.instance, packet.message)?;
+        self.control.configure(&self.instance, packet.message)?;
         Ok(Packet::default())
     }
 }
@@ -306,6 +371,7 @@ mod tests {
                 id: id.into(),
                 policy: OnceLock::new(),
                 retired: AtomicBool::new(false),
+                published: AtomicBool::new(false),
             })
         };
         let owner = instance("test/owner");

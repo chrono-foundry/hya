@@ -40,24 +40,6 @@ pub(crate) fn load_read_only(
     Ok(loaded)
 }
 
-pub(crate) fn load_scoped(
-    bundle: &Bundle,
-    host: Option<&Arc<AppHostRuntime>>,
-    official: bool,
-) -> anyhow::Result<Arc<LoadedV3>> {
-    let Some(host) = host else {
-        let loaded = hya_tool_loader::load_bundle_v3(bundle)?;
-        loaded.manage_services_externally();
-        return Ok(Arc::new(loaded));
-    };
-    // Scoped API publication must reach the same instance as Service.Start.
-    if let Some(generation) = host.native_generation(bundle) {
-        return Ok(generation);
-    }
-    let (loaded, _, _) = load_generation(bundle, host, official)?;
-    Ok(Arc::new(loaded))
-}
-
 #[cfg(test)]
 pub(crate) fn load(
     bundle: &Bundle,
@@ -94,6 +76,33 @@ pub(crate) fn load_generation(
     let (mut registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
     registrations.governor = governor;
     Ok((loaded, registrations, services))
+}
+
+/// Whether a negotiated native instance uses a process-wide capability.
+pub(crate) fn is_stateful(bundle: &Bundle, loaded: &LoadedV3) -> bool {
+    use hya_native_v3_wire::dispatch::{bundle, host};
+    declares_providers(bundle)
+        || loaded.registrations.iter().any(|&(id, _)| {
+            matches!(
+                id,
+                bundle::service::ID | bundle::reducer::ID | bundle::driver::ID
+            )
+        })
+        || [
+            host::stream_governor::ID,
+            host::bundle_storage::ID,
+            host::event_bus::ID,
+        ]
+        .into_iter()
+        .any(|id| loaded.granted(id))
+}
+
+pub(crate) fn declares_providers(bundle: &Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime
+            .capabilities
+            .contains(&hya_bundle::PreparedNativeCapability::Providers)
+    })
 }
 
 fn require(

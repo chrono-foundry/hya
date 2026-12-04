@@ -9,21 +9,7 @@ pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
 /// Argument hint of every `/skill:<name>` row: the request is optional.
 const SKILL_ARGUMENT_HINT: &str = "[request]";
 
-/// One prompt-template command discovered from an active bundle's `commands`
-/// asset (`commands.yaml` + referenced template files).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BundleCommandTemplate {
-    /// Slash command name (without leading `/`).
-    pub name: String,
-    /// Human-readable description shown in command listings.
-    pub description: String,
-    /// Prompt template body (`${path}`, `$1`, `$ARGUMENTS` placeholders).
-    pub template: String,
-    /// Argument placeholder hints.
-    pub hints: Vec<String>,
-    /// Whether this command prefers subtask execution.
-    pub subtask: Option<bool>,
-}
+pub use hya_engine::BundleCommandTemplate;
 
 /// The `commands.yaml` asset of a bundle that declares prompt-template commands.
 #[derive(Deserialize)]
@@ -147,7 +133,7 @@ pub(crate) fn listing(st: &crate::ServerState, place: &CatalogPlace) -> CommandL
     listing_with_skills_and_templates(
         place,
         crate::support::skill_catalog::list(st, place),
-        &st.bundle_commands,
+        &st.bundle_commands(),
     )
 }
 
@@ -257,16 +243,6 @@ enum Expansion {
     },
 }
 
-/// Expand `command` against the catalog of `place`.
-fn expand_prompt(
-    st: &crate::ServerState,
-    place: &CatalogPlace,
-    command: &str,
-    arguments: &str,
-) -> Option<String> {
-    expand_in(list(st, place), command, arguments)
-}
-
 /// Expand `command` against the catalog `session`'s turns see
 /// ([`CatalogPlace::for_session`]): a `skill:<name>` also finds the bundle
 /// and plugin skills its agent can load.
@@ -277,14 +253,19 @@ pub(crate) async fn expand_session_prompt(
     command: &str,
     arguments: &str,
 ) -> Option<String> {
-    if !command.starts_with(SKILL_COMMAND_PREFIX) {
-        return expand_prompt(st, place, command, arguments);
-    }
-    let skills = crate::support::skill_catalog::session_listing(st, session, place)
+    let templates = st
+        .session_bundle_commands(session, place.workdir()?)
         .await
-        .skills;
+        .ok()?;
+    let skills = if command.starts_with(SKILL_COMMAND_PREFIX) {
+        crate::support::skill_catalog::session_listing(st, session, place)
+            .await
+            .skills
+    } else {
+        Vec::new()
+    };
     expand_in(
-        listing_with_skills_and_templates(place, skills, &st.bundle_commands).commands,
+        listing_with_skills_and_templates(place, skills, &templates).commands,
         command,
         arguments,
     )

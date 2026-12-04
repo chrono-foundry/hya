@@ -352,7 +352,7 @@ impl SessionEngine {
 }
 
 impl SessionEngine {
-    /// The process-wide chain followed by the user-global config plugins.
+    /// Host hooks and user-global plugins. Session hooks come from the bound source.
     pub(crate) fn global_hooks(&self) -> HookChain {
         HookChain::concat([
             self.hooks.as_ref(),
@@ -360,10 +360,23 @@ impl SessionEngine {
         ])
     }
 
+    pub(super) fn session_native_hook_chain(&self, session: SessionId) -> Option<Arc<HookChain>> {
+        match self.active_turn_binding(session) {
+            Some(binding) => binding.stateful_native_hook_chain(),
+            None => self.runtime.native_hook_chain(true),
+        }
+    }
+
+    pub(super) fn idle_hooks(&self, session: SessionId) -> HookChain {
+        let global = self.global_hooks();
+        let native = self.session_native_hook_chain(session);
+        HookChain::concat([Some(&global), native.as_deref()].into_iter().flatten())
+    }
+
     /// Notify session lifecycle hooks. Best-effort by contract: implementors
     /// log their own failures, and the engine never propagates them.
     pub(super) async fn notify_session_lifecycle(&self, session: SessionId, start: bool) {
-        let global = self.global_hooks();
+        let global = self.idle_hooks(session);
         if start {
             global.session_start(session).await;
         } else {
@@ -387,7 +400,7 @@ impl SessionEngine {
     /// mid-turn): fires the global and captured bundle hooks but keeps the
     /// captured hooks the turn still reads.
     pub(super) async fn notify_session_end_keeping_state(&self, session: SessionId) {
-        self.global_hooks().session_end(session).await;
+        self.idle_hooks(session).session_end(session).await;
         if let Some((hooks, _pin)) = self.captured_session_hooks(session) {
             hooks.session_end(session).await;
         }
@@ -413,7 +426,7 @@ impl SessionEngine {
             .captured_session_hooks(session)
             .map_or((None, None), |(chain, pin)| (Some(chain), pin));
         let chain = HookChain::concat(
-            [Some(&self.global_hooks()), captured.as_deref()]
+            [Some(&self.idle_hooks(session)), captured.as_deref()]
                 .into_iter()
                 .flatten(),
         );

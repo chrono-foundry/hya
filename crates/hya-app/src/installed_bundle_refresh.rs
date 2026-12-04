@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bundle_registry::BundleRegistry;
+use crate::bundle_runtime::CachedBundleSource;
 use async_trait::async_trait;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use hya_engine::{
@@ -18,15 +19,10 @@ use crate::bundle_config::BundleConfigResolver;
 pub(crate) struct ActiveBundles {
     /// Enabled, satisfied installed catalogs in registry order.
     pub(crate) installed: Vec<PreparedCatalog>,
-    /// Every readable installed catalog (enabled or disabled), for
-    /// `known_bundle_tools`.
-    pub(crate) all_installed: Vec<PreparedCatalog>,
     /// Registry-disabled bundle ids.
     pub(crate) disabled: BTreeSet<String>,
     /// Unreadable installed rows `(bundle_id, error)` not in `disabled`.
     pub(crate) unreadable: Vec<(String, String)>,
-    /// Installed bundles dropped for a missing prerequisite.
-    pub(crate) unsatisfied: Unsatisfied,
 }
 
 /// Resolve the active user-installed bundles from the default
@@ -137,14 +133,12 @@ pub(crate) fn resolve_active_bundles_from(
             selection.is_enabled(id) && !disabled.contains(id)
         })
         .collect();
-    let (kept, unsatisfied) = retain_satisfied(enabled);
+    let (kept, _) = retain_satisfied(enabled);
     let installed = kept.into_iter().cloned().collect();
     ActiveBundles {
         installed,
-        all_installed,
         disabled,
         unreadable: Vec::new(),
-        unsatisfied,
     }
 }
 
@@ -221,13 +215,12 @@ pub(crate) type SourceKey = (String, [u8; 32]);
 /// their processes once no binding retains them either.
 #[derive(Default)]
 pub(crate) struct SourceCache {
-    startup_native_hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
     state: std::sync::Mutex<SourceCacheState>,
 }
 
 #[derive(Default)]
 struct SourceCacheState {
-    entries: HashMap<SourceKey, (RuntimeSource, usize)>,
+    entries: HashMap<SourceKey, (CachedBundleSource, usize)>,
     base: BTreeSet<SourceKey>,
     scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
 }
@@ -240,7 +233,7 @@ impl SourceCache {
     }
 
     /// The cached source for `key`, if any.
-    pub(crate) fn get(&self, key: &SourceKey) -> Option<RuntimeSource> {
+    pub(crate) fn get(&self, key: &SourceKey) -> Option<CachedBundleSource> {
         self.lock()
             .entries
             .get(key)
@@ -250,7 +243,7 @@ impl SourceCache {
     /// Record the sources the base catalog now publishes, then collect.
     pub(crate) fn commit_base(
         &self,
-        sources: BTreeMap<SourceKey, RuntimeSource>,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
         live: &[ScopeKey],
     ) {
         let dropped = {
@@ -268,7 +261,7 @@ impl SourceCache {
     pub(crate) fn commit_scope(
         &self,
         scope: ScopeKey,
-        sources: BTreeMap<SourceKey, RuntimeSource>,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
         live: &[ScopeKey],
     ) {
         let dropped = {
@@ -282,7 +275,7 @@ impl SourceCache {
         drop(dropped);
     }
 
-    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<RuntimeSource> {
+    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<CachedBundleSource> {
         let mut state = self.lock();
         let old = state.scopes.remove(key).unwrap_or_default();
         state.release_sources(old)
@@ -300,7 +293,7 @@ impl SourceCache {
 
 impl SourceCacheState {
     // RuntimeRegistry::scope_keys supplies the sorted live keys.
-    fn collect(&mut self, live: &[ScopeKey]) -> Vec<RuntimeSource> {
+    fn collect(&mut self, live: &[ScopeKey]) -> Vec<CachedBundleSource> {
         let stale: Vec<_> = self
             .scopes
             .keys()
@@ -317,7 +310,7 @@ impl SourceCacheState {
 
     fn retain_sources(
         &mut self,
-        sources: BTreeMap<SourceKey, RuntimeSource>,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
     ) -> BTreeSet<SourceKey> {
         sources
             .into_iter()
@@ -328,7 +321,7 @@ impl SourceCacheState {
             .collect()
     }
 
-    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<RuntimeSource> {
+    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<CachedBundleSource> {
         sources
             .into_iter()
             .filter_map(|key| {
@@ -362,14 +355,17 @@ pub(crate) struct BaseCatalogs {
 /// spawning bundles with the digest each source started with.
 pub(crate) struct Composition {
     pub(crate) bundles: Arc<BundleCatalog>,
-    pub(crate) sources: BTreeMap<SourceKey, RuntimeSource>,
+    pub(crate) sources: BTreeMap<SourceKey, CachedBundleSource>,
     pub(crate) watched: Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>,
 }
 
 impl Composition {
     /// The runtime sources in bundle id order.
     pub(crate) fn runtime_sources(&self) -> Vec<RuntimeSource> {
-        self.sources.values().cloned().collect()
+        self.sources
+            .values()
+            .map(|cached| cached.source.clone())
+            .collect()
     }
 }
 
@@ -465,7 +461,9 @@ pub(crate) async fn compose(
         if config.watched() {
             watched.push((config.location().clone(), config.digest()));
         }
-        let fingerprint = crate::bundle_runtime::fingerprint(bundle, &config).map_err(attribute)?;
+        let official = bundles.is_official(id);
+        let fingerprint =
+            crate::bundle_runtime::fingerprint(bundle, &config, official).map_err(attribute)?;
         let key = (id.clone(), fingerprint);
         let source = match cache.get(&key) {
             Some(source) => source,
@@ -479,21 +477,14 @@ pub(crate) async fn compose(
                         permission_modes,
                         reads: reads.cloned(),
                         host_runtime,
-                        official: bundles.is_official(id),
-                        startup_native_hooks: cache
-                            .startup_native_hooks
-                            .get(bundle.digest())
-                            .map(Vec::as_slice),
-                        project_native_hooks: project_bundles
-                            .iter()
-                            .any(|bundle| bundle.identity().id == *id),
+                        official,
                     },
                     &config,
                 )
                 .await
                 .map_err(attribute)?;
                 debug_assert_eq!(prepared.fingerprint, fingerprint);
-                prepared.source
+                prepared
             }
         };
         sources.insert(key, source);
@@ -519,6 +510,8 @@ pub struct InstalledBundleRefresh {
     /// content digest each runtime source was started with.
     watched_configs: Mutex<Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>>,
     initialized: AtomicBool,
+    #[cfg(unix)]
+    starting_services: AtomicBool,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
@@ -540,6 +533,8 @@ impl InstalledBundleRefresh {
             config_file: crate::config::active_config_path(),
             watched_configs: Mutex::new(Vec::new()),
             initialized: AtomicBool::new(false),
+            #[cfg(unix)]
+            starting_services: AtomicBool::new(false),
             sources: Arc::new(SourceCache::default()),
             builtin_selection: hya_bundle::BuiltinBundleSelection::full(),
             base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
@@ -551,18 +546,6 @@ impl InstalledBundleRefresh {
             host_reads: None,
             host_runtime: None,
         }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn with_startup_native_hooks(
-        mut self,
-        hooks: BTreeMap<String, Vec<hya_engine::HookEntry>>,
-    ) -> Self {
-        self.sources = Arc::new(SourceCache {
-            startup_native_hooks: hooks,
-            ..SourceCache::default()
-        });
-        self
     }
 
     pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
@@ -616,6 +599,16 @@ impl InstalledBundleRefresh {
         &self.sources
     }
 
+    #[cfg(all(unix, test))]
+    pub(crate) fn native_generation(
+        &self,
+        id: &str,
+    ) -> Option<Arc<crate::bundle_runtime::NativeGeneration>> {
+        let cache = self.sources.lock();
+        let key = cache.base.iter().find(|key| key.0 == id)?;
+        cache.entries[key].0.native.clone()
+    }
+
     /// Read-only host services for bundle processes.
     pub(crate) fn with_host_runtime(
         mut self,
@@ -659,21 +652,28 @@ impl InstalledBundleRefresh {
     /// Returns `Ok(true)` if the runtime registry was updated, `Ok(false)` when
     /// nothing changed.
     pub async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.refresh(runtime, false).await
+        self.refresh(runtime, false, false).await
     }
 
     pub(crate) async fn refresh_watched(
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, CoreError> {
-        self.refresh(runtime, true).await
+        self.refresh(runtime, true, false).await
     }
 
     async fn refresh(
         &self,
         runtime: &RuntimeRegistry,
         inspect_configs: bool,
+        explicit: bool,
     ) -> Result<bool, CoreError> {
+        #[cfg(unix)]
+        if !explicit && self.starting_services.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        #[cfg(not(unix))]
+        let _ = explicit;
         hya_child_io::io_tasks::scope(
             self.io_tasks(),
             self.refresh_scoped(runtime, inspect_configs),
@@ -762,6 +762,34 @@ impl InstalledBundleRefresh {
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         let mut errors = unreadable_errors;
+        #[cfg(unix)]
+        let engine = self
+            .host_runtime()
+            .map(|host| host.engine())
+            .transpose()
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        #[cfg(unix)]
+        let _owner_transfer = self.host_runtime().map(|host| {
+            host.governor().stage_owner_transfer(|id| {
+                !disabled.contains(id)
+                    && self.builtin_selection.is_enabled(id)
+                    && installed
+                        .iter()
+                        .any(|catalog| catalog.bundles()[0].identity().id == id)
+            })
+        });
+        #[cfg(unix)]
+        let previous_native = {
+            let cache = self.sources.lock();
+            cache
+                .base
+                .iter()
+                .filter_map(|key| {
+                    let native = cache.entries[key].0.native.clone()?;
+                    Some((key.0.clone(), native))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
         let mut published = Vec::new();
         let mut sources = BTreeMap::new();
         let mut watched = Vec::new();
@@ -784,7 +812,7 @@ impl InstalledBundleRefresh {
             if config.watched() {
                 watched.push((config.location().clone(), config.digest()));
             }
-            match compose(
+            let composition = compose(
                 &[],
                 &[catalog.as_ref()],
                 &disabled,
@@ -793,8 +821,25 @@ impl InstalledBundleRefresh {
                 self.host_reads.as_ref(),
                 self.host_runtime(),
             )
-            .await
-            {
+            .await;
+            #[cfg(unix)]
+            let composition = async {
+                let composition = composition?;
+                for source in composition.sources.values() {
+                    if let Some(native) = &source.native
+                        && !previous_native
+                            .get(id)
+                            .is_some_and(|old| Arc::ptr_eq(old, native))
+                        && !native.services.is_empty()
+                    {
+                        let _starting = StartingServices::new(&self.starting_services);
+                        native.start_services().await?;
+                    }
+                }
+                Ok::<_, CoreError>(composition)
+            }
+            .await;
+            match composition {
                 Ok(composition) => {
                     sources.extend(composition.sources);
                     published.push(catalog);
@@ -841,21 +886,75 @@ impl InstalledBundleRefresh {
             watched,
         };
         let static_sources = composition.runtime_sources();
-        runtime.set_known_bundle_tools(known_tools);
         let agent_catalog = Arc::new(
             hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
         );
         runtime
-            .refresh(|candidate| {
-                candidate.replace_catalog(Arc::clone(&agent_catalog));
-                candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources.clone())
-            })
+            .refresh_prepared(
+                |candidate| {
+                    candidate.replace_catalog(Arc::clone(&agent_catalog));
+                    candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
+                },
+                || {
+                    #[cfg(unix)]
+                    if let (Some(engine), Some(host)) = (&engine, self.host_runtime()) {
+                        let generations = composition
+                            .sources
+                            .values()
+                            .filter_map(|source| source.native.as_ref())
+                            .collect::<Vec<_>>();
+                        let reducers = generations
+                            .iter()
+                            .filter_map(|native| native.reducer.clone())
+                            .collect::<Vec<_>>();
+                        let old_reducers = previous_native
+                            .values()
+                            .filter_map(|native| native.reducer.as_ref())
+                            .collect::<Vec<_>>();
+                        let publication_error = |error: &dyn std::fmt::Display| {
+                            hya_engine::RuntimeRefreshError::InvalidCandidate(error.to_string())
+                        };
+                        if reducers.len() != old_reducers.len()
+                            || reducers
+                                .iter()
+                                .zip(old_reducers)
+                                .any(|(new, old)| !Arc::ptr_eq(new, old))
+                        {
+                            engine
+                                .store()
+                                .set_stateful_reducers(reducers)
+                                .map_err(|error| publication_error(&error))?;
+                        }
+                        for (id, old) in &previous_native {
+                            if let Some(instance) = &old.governor
+                                && !composition.sources.iter().any(|(key, source)| {
+                                    &key.0 == id
+                                        && source
+                                            .native
+                                            .as_ref()
+                                            .is_some_and(|new| Arc::ptr_eq(old, new))
+                                })
+                            {
+                                instance.retire();
+                            }
+                        }
+                        host.governor()
+                            .retain_owner(&composition.bundles)
+                            .map_err(|error| publication_error(&error))?;
+                        for native in generations {
+                            if let Some(instance) = &native.governor {
+                                host.governor()
+                                    .publish(instance)
+                                    .map_err(|error| publication_error(&error))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
             .map_err(CoreError::runtime_refresh)?;
-        #[cfg(unix)]
-        if let Some(host) = self.host_runtime() {
-            host.governor().retain_owner(&composition.bundles)?;
-        }
+        runtime.set_known_bundle_tools(known_tools);
         self.sources
             .commit_base(composition.sources, &runtime.scope_keys());
         *watched_configs = composition.watched;
@@ -883,6 +982,24 @@ impl InstalledBundleRefresh {
     }
 }
 
+#[cfg(unix)]
+struct StartingServices<'a>(&'a AtomicBool);
+
+#[cfg(unix)]
+impl<'a> StartingServices<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StartingServices<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[async_trait]
 impl RuntimeCatalogRefresh for InstalledBundleRefresh {
     async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
@@ -894,7 +1011,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         if !self.base_catalogs().unreadable_errors.is_empty() {
             self.initialized.store(false, Ordering::Release);
         }
-        let changed = self.refresh_watched(runtime).await?;
+        let changed = self.refresh(runtime, true, true).await?;
         let base = self.base_catalogs();
         if base.unreadable_errors.is_empty() {
             Ok(changed)
@@ -980,6 +1097,63 @@ mod tests {
             ["test/one", "test/two"]
         );
         assert!(!std::ptr::eq(&first[0].bundles()[0], &next[0].bundles()[0]));
+    }
+
+    #[tokio::test]
+    async fn refresh_publishes_a_provider_only_bundle_requiring_oauth_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite3");
+        let refresh = InstalledBundleRefresh::new(path.clone())
+            .with_config_file(dir.path().join("config.toml"));
+        let runtime = crate::read_in_code_tests::runtime();
+        assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let id = "test/oauth-provider";
+        let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            id,
+            vec![
+                hya_bundle::SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity: { id: test/oauth-provider, version: 1.0.0, publisher: test }
+runtime:
+  kind: native
+  abi_version: 3
+  library: libprovider.so
+  capabilities: [providers]
+  required_interfaces:
+    - { interface_id: 203, min_revision: 2 }
+"#,
+                ),
+                // Provider activation belongs to the provider loader, and this test
+                // exercises only publication into the runtime source catalog.
+                hya_bundle::SourceFile::new("libprovider.so", b"provider-loader-fixture"),
+            ],
+        ))
+        .unwrap();
+        registry
+            .install(
+                &[],
+                crate::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::bundle_registry::BundleInstallCandidate {
+                    source_digest: [0; 32],
+                    prepared_digest: prepared.digest().to_owned(),
+                    prepared_bytes: prepared.bytes().to_vec(),
+                    installed_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+        let source = runtime
+            .published_bundle_sources()
+            .into_iter()
+            .find(|source| source.id().configured_id() == id)
+            .unwrap();
+        assert!(source.is_stateful());
     }
 
     fn catalog(id: &str, body: &str) -> PreparedCatalog {

@@ -1719,18 +1719,36 @@ async fn post_write_normalizers_overlap_disjoint_files_and_serialize_same_file()
     )
     .await;
     let probe = Arc::new(NormalizerProbe::default());
-    let engine = engine.with_post_write_normalizers(vec![
-        Arc::new(WaveNormalizer {
-            probe: probe.clone(),
-            stage: "one",
-            rendezvous: Some(Arc::new(tokio::sync::Barrier::new(2))),
-        }),
-        Arc::new(WaveNormalizer {
-            probe: probe.clone(),
-            stage: "two",
-            rendezvous: None,
-        }),
-    ]);
+    engine
+        .runtime_registry()
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![
+                crate::RuntimeSource::new(
+                    crate::RuntimeSourceId::bundle("test/normalizers"),
+                    [0; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_native_integrations(
+                    Vec::new(),
+                    Vec::new(),
+                    vec![
+                        Arc::new(WaveNormalizer {
+                            probe: probe.clone(),
+                            stage: "one",
+                            rendezvous: Some(Arc::new(tokio::sync::Barrier::new(2))),
+                        }),
+                        Arc::new(WaveNormalizer {
+                            probe: probe.clone(),
+                            stage: "two",
+                            rendezvous: None,
+                        }),
+                    ],
+                    Vec::new(),
+                ),
+            ])
+        })
+        .unwrap();
     cap(&engine, 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(10),

@@ -358,7 +358,7 @@ impl SessionEngine {
                 }
             }
         }
-        self.global_hooks().session_start(id).await;
+        self.idle_hooks(id).session_start(id).await;
         Ok(id)
     }
 

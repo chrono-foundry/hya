@@ -175,7 +175,18 @@ impl Fixture {
         let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
         engine
             .runtime_registry()
-            .register_native_api_source(ID, hya_engine::SourceApis::from_provider(apis, provider));
+            .refresh(|candidate| {
+                candidate.upsert_sources(vec![
+                    hya_engine::RuntimeSource::new(
+                        hya_engine::RuntimeSourceId::bundle(ID),
+                        [0; 32],
+                        Arc::new(()),
+                        Vec::new(),
+                    )
+                    .with_apis(apis, provider),
+                ])
+            })
+            .unwrap();
         hook.peer
             .set((Arc::downgrade(&engine), loaded.client()))
             .ok()
@@ -1753,17 +1764,39 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     let engine = Arc::new(
         SessionEngine::new(store, providers, runtime, permission, EventBus::default())
             .with_hooks(after.clone())
-            .with_interaction(interaction)
-            .with_uri_schema_handlers(registrations.uri_schema_handlers, host.clone())
-            .with_post_write_normalizers(vec![Arc::new(Normalize)]),
+            .with_interaction(interaction),
     );
     after.0.set(Arc::downgrade(&engine)).ok().unwrap();
     host.attach_engine(&engine);
     let (apis, provider) = super::apis(bundle, &loaded)?.unwrap();
-    engine.runtime_registry().register_native_api_source(
-        "acme/v3-demo",
-        hya_engine::SourceApis::from_provider(apis, provider),
-    );
+    let uri_handlers = registrations
+        .uri_schema_handlers
+        .into_iter()
+        .map(|handler| {
+            let description = handler.description().to_owned();
+            (
+                description,
+                hya_tool::host_runtime::adapt_uri_schema_handler(handler, Some(host.clone())),
+            )
+        })
+        .collect();
+    engine.runtime_registry().refresh(|candidate| {
+        candidate.upsert_sources(vec![
+            hya_engine::RuntimeSource::new(
+                hya_engine::RuntimeSourceId::bundle("acme/v3-demo"),
+                [0; 32],
+                Arc::new(()),
+                Vec::new(),
+            )
+            .with_native_integrations(
+                Vec::new(),
+                Vec::new(),
+                vec![Arc::new(Normalize)],
+                uri_handlers,
+            )
+            .with_apis(apis, provider),
+        ])
+    })?;
     for (id, parent) in [(parent, None), (session, Some(parent))] {
         engine
             .store()
@@ -2616,9 +2649,6 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
             .with_governor(policy, host_override),
         );
         host.governor().attach(&f.engine).unwrap();
-        let scoped = super::load_scoped(bundle, Some(&host), true).unwrap();
-        assert!(scoped.granted(stream_governor::ID));
-        scoped.shutdown().await;
         let (peer, registrations, _) = super::load_generation(bundle, &host, true).unwrap();
         assert!(peer.granted(stream_governor::ID));
         super::governor::start_governor_services(&peer)
@@ -3056,17 +3086,11 @@ async fn v3_stalled_conflatable_observer_keeps_only_the_latest_pending_record() 
 }
 
 #[tokio::test]
-async fn installed_permission_mode_reuses_the_startup_hook_dispatcher() {
+async fn installed_permission_mode_uses_the_bound_native_hook_dispatcher() {
     use crate::bundle_config::BundleConfigResolver;
     use crate::installed_bundle_refresh::{InstalledBundleRefresh, compose};
     let f = Fixture::new(vec![], None).await;
-    let bundle = &prepared().bundles()[0];
-    let startup = super::hooks::entries(bundle, &f.loaded, &f.host, true).unwrap();
-    let refresh = InstalledBundleRefresh::new(f._dir.path().join("registry.sqlite3"))
-        .with_startup_native_hooks(BTreeMap::from([(
-            bundle.digest().to_owned(),
-            startup.clone(),
-        )]));
+    let refresh = InstalledBundleRefresh::new(f._dir.path().join("registry.sqlite3"));
     let resolver = BundleConfigResolver::new(f._dir.path().join("config.toml"), BTreeMap::new());
     let composition = compose(
         &[],
@@ -3085,8 +3109,11 @@ async fn installed_permission_mode_reuses_the_startup_hook_dispatcher() {
         .unwrap();
     let binding = registry.bind_turn(f._dir.path()).unwrap();
     let approver = binding.permission_mode_hooks(ID, "careful").unwrap();
-    assert_eq!(approver.entries().len(), 1);
-    assert!(Arc::ptr_eq(approver.entries()[0].hook(), startup[0].hook()));
+    assert!(approver.entries().iter().any(|entry| {
+        binding
+            .native_hooks()
+            .any(|native| Arc::ptr_eq(entry.hook(), native.hook()))
+    }));
     assert!(approver.handles(HookPoint::PermissionApprove));
     assert!(!approver.handles(HookPoint::EventObserve));
     f.loaded.shutdown().await;

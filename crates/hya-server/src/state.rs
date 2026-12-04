@@ -441,7 +441,7 @@ pub(crate) struct ServerState {
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
-    pub(crate) bundle_commands: Arc<[crate::BundleCommandTemplate]>,
+    pub(crate) bundle_commands: Option<Arc<[crate::BundleCommandTemplate]>>,
     pub(crate) session_list: SessionListHub,
     pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
     pub(crate) relay: RelayHost,
@@ -450,6 +450,28 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    pub(crate) fn bundle_commands(&self) -> Vec<crate::BundleCommandTemplate> {
+        self.bundle_commands.as_ref().map_or_else(
+            || self.engine.runtime_registry().bundle_commands(),
+            |commands| commands.to_vec(),
+        )
+    }
+
+    pub(crate) async fn session_bundle_commands(
+        &self,
+        session: hya_proto::SessionId,
+        workdir: &std::path::Path,
+    ) -> Result<Vec<crate::BundleCommandTemplate>, hya_engine::CoreError> {
+        if let Some(commands) = &self.bundle_commands {
+            return Ok(commands.to_vec());
+        }
+        Ok(self
+            .engine
+            .bind_session_runtime(session, workdir)
+            .await?
+            .bundle_commands())
+    }
+
     /// Reserved for interactive handlers shared by HTTP and gRPC.
     pub(crate) async fn interactive<T>(
         &self,
@@ -492,7 +514,7 @@ impl ServerState {
             scratch_root: app.scratch_root,
             streams: app.streams,
             pure_guidance: app.pure_guidance,
-            bundle_commands: app.bundle_commands.unwrap_or_default(),
+            bundle_commands: app.bundle_commands,
             session_list: SessionListHub::default(),
             busy_updates,
             relay: app.relay,

@@ -361,18 +361,21 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
     let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
     let agent_catalog = Arc::new(hya_engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let source = hya_engine::RuntimeSource::new(
+        hya_engine::RuntimeSourceId::bundle("hya/workflow"),
+        [0; 32],
+        Arc::new(()),
+        Vec::new(),
+    )
+    .with_native_apis(vec![wf_api.clone()])
+    .unwrap();
     state
         .engine
         .runtime_registry()
         .refresh(|candidate| {
             candidate.replace_catalog(agent_catalog);
-            Ok(())
+            candidate.upsert_sources(vec![source])
         })
-        .unwrap();
-    state
-        .engine
-        .runtime_registry()
-        .register_native_bundle_apis("hya/workflow", vec![wf_api.clone()])
         .unwrap();
     let app = router(state);
 

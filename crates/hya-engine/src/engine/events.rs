@@ -24,13 +24,13 @@ const OBSERVER_QUEUE_CAP: usize = 256;
 const OBSERVER_BATCH_WAIT: Duration = Duration::from_millis(25);
 
 pub(super) struct ObserverChains {
-    chains: [Option<Arc<HookChain>>; 3],
+    chains: [Option<Arc<HookChain>>; 4],
     filtered_live: bool,
     scope_pin: Option<ScopePin>,
 }
 
 pub(super) struct CachedObserverChains {
-    chains: [Option<Weak<HookChain>>; 3],
+    chains: [Option<Weak<HookChain>>; 4],
     filtered_live: bool,
     scope_pin: Option<ScopePin>,
 }
@@ -580,17 +580,26 @@ impl SessionEngine {
     }
 
     pub(super) fn observer_chains(&self, session: Option<SessionId>, live: bool) -> ObserverChains {
-        let scoped = session.and_then(|session| {
-            if let Some(chain) = activation_hook_for(session) {
+        let activation = session.and_then(activation_hook_for);
+        let native = if activation.is_none() {
+            match session {
+                Some(session) => self.session_native_hook_chain(session),
+                None => self.runtime.native_hook_chain(false),
+            }
+        } else {
+            None
+        };
+        let scoped = match activation {
+            Some(chain) => {
                 let pin = chain.scope_pin();
                 Some((chain, pin))
-            } else {
-                self.captured_session_hooks(session)
             }
-        });
+            None => session.and_then(|session| self.captured_session_hooks(session)),
+        };
         let (scoped, pin) = scoped.map_or((None, None), |(chain, pin)| (Some(chain), pin));
         let candidates = [
             Some(Arc::clone(&self.hooks)),
+            native,
             self.runtime.global_plugin_chain(),
             scoped,
         ];
@@ -604,7 +613,7 @@ impl SessionEngine {
             })
         });
         ObserverChains {
-            scope_pin: chains[2].as_ref().and(pin),
+            scope_pin: chains[3].as_ref().and(pin),
             filtered_live: live && has_observers && chains.iter().all(Option::is_none),
             chains,
         }
