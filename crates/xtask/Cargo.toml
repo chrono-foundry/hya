@@ -46,6 +46,7 @@ perf = [
 anyhow = { workspace = true }
 flate2 = "1"
 hya-version = { workspace = true }
+indexmap = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
