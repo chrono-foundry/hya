@@ -9,16 +9,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
-use futures::FutureExt as _;
+
 use hya_api::v2 as pb;
-use hya_backend::engine::{
-    AgentModelConfiguration, AgentSpec, EventBus, SessionEngine, TurnBinding,
-};
+use hya_backend::app::PersistentAgentModelControl;
+use hya_backend::app::agent_model_config::AgentModelConfigFiles;
+use hya_backend::engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
 use hya_backend::server::{
-    AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_UNAVAILABLE,
-    AGENT_MODEL_UNKNOWN_AGENT, AgentModelControl, AgentModelControlError, AgentModelControlFuture,
-    AgentModelEffective, AgentModelIdentity, AgentModelSource, AgentModelState, AppState,
-    PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
+    AppState, PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
     ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
     ProviderProtocol, ProviderSettings, ProviderUpsert, router,
 };
@@ -626,141 +623,60 @@ async fn provider_rpcs_match_between_http_and_grpc() {
 
 // ---- AgentModels API ----
 
-type SavedConfigs = Arc<Mutex<Vec<(String, Option<AgentModelIdentity>)>>>;
-
-#[derive(Clone, Default)]
-struct FakeAgentModelControl(SavedConfigs);
-
-fn agent_model_row(preference: Option<AgentModelIdentity>) -> AgentModelState {
-    let available = preference.is_some();
-    let effective = preference
-        .clone()
-        .unwrap_or_else(|| AgentModelIdentity::new("hya", "offline"));
-    AgentModelState {
-        agent_id: "general".into(),
-        description: Some("General agent".into()),
-        mode: "subagent".into(),
-        hidden: false,
-        configured: false,
-        settable: true,
-        preference,
-        preference_available: available,
-        effective: AgentModelEffective {
-            model: effective,
-            source: if available {
-                AgentModelSource::Remembered
-            } else {
-                AgentModelSource::Default
-            },
-        },
-        configuration: None,
-        configuration_path: None,
-        session_override: None,
-    }
-}
-
-impl AgentModelControl for FakeAgentModelControl {
-    fn available(&self) -> bool {
-        true
-    }
-    fn configuration_available(&self) -> bool {
-        false
-    }
-    fn list(
-        &self,
-        _: TurnBinding,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, Vec<AgentModelState>> {
-        async move {
-            Ok(vec![agent_model_row(Some(AgentModelIdentity::new(
-                "hya", "offline",
-            )))])
-        }
-        .boxed()
-    }
-    fn set(
-        &self,
-        _: TurnBinding,
-        agent_id: String,
-        pref: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        async move {
-            match agent_id.as_str() {
-                "missing" => Err(AgentModelControlError::new(
-                    AGENT_MODEL_UNKNOWN_AGENT,
-                    "unknown",
-                )),
-                "configured" => Err(AgentModelControlError::new(
-                    AGENT_MODEL_CONFIGURED,
-                    "configured",
-                )),
-                "store-failure" => Err(AgentModelControlError::new(
-                    AGENT_MODEL_CONTROL_FAILURE,
-                    "failed",
-                )),
-                _ if pref.as_ref().is_some_and(|m| m.provider_id == "missing") => Err(
-                    AgentModelControlError::new(AGENT_MODEL_UNAVAILABLE, "unavailable"),
-                ),
-                _ => Ok(agent_model_row(pref)),
-            }
-        }
-        .boxed()
-    }
-    fn save_configuration(
-        &self,
-        _: TurnBinding,
-        agent_id: String,
-        model: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        async move {
-            self.0.lock().unwrap().push((agent_id, model.clone()));
-            let mut st = agent_model_row(model);
-            st.configuration_path = Some("/tmp/config.yaml".into());
-            st.configuration = st.preference.clone();
-            Ok(st)
-        }
-        .boxed()
-    }
-    fn list_model_effort_preferences(
-        &self,
-    ) -> AgentModelControlFuture<'_, Vec<hya_store::ModelEffortPreference>> {
-        async move { Err(AgentModelControlError::unavailable()) }.boxed()
-    }
-    fn set_model_effort_preference(
-        &self,
-        _: String,
-        _: String,
-        _: String,
-    ) -> AgentModelControlFuture<'_, ()> {
-        async move { Err(AgentModelControlError::unavailable()) }.boxed()
-    }
+/// A router over the real Agent model control, with `plan` pinned in the
+/// config file; an unclaimed owner makes every store mutation fail.
+async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Router {
+    std::fs::write(
+        config,
+        "schema_version = 3\n[agents.plan]\nmodel = 'hya/offline'\n",
+    )
+    .unwrap();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()));
+    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let engine = Arc::new(SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(Arc::new(hya_provider::DevProvider::new()))),
+        runtime.clone(),
+        perm,
+        EventBus::default(),
+    ));
+    let owner = if claimed { owner } else { OwnerRunId::new() };
+    let control = PersistentAgentModelControl::load(store, owner, runtime, engine.clone())
+        .await
+        .unwrap()
+        .with_configuration(AgentModelConfigFiles::new(config.to_path_buf()))
+        .await
+        .unwrap();
+    router(state_of(engine, std::env::temp_dir()).with_agent_model_control(control))
 }
 
 #[tokio::test]
 async fn agent_models_crud_config_body_scope_and_error_codes() {
-    let fake = FakeAgentModelControl::default();
-    let saved = Arc::clone(&fake.0);
-    let app = router(
-        state_with_provider(FakeProvider::scripted(vec![]))
-            .await
-            .with_agent_model_control(Arc::new(fake)),
-    );
+    let dir = support::tempdir("agent-models");
+    let config = dir.join("config.toml");
+    let app = agent_models_app(true, &config).await;
+    let offline = json!({"providerId": "hya", "modelId": "offline"});
 
     let list = ok_get(&app, "/v2/agent-models").await;
+    let general = list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agentId"] == "general")
+        .unwrap();
+    assert_eq!(general["source"], json!("AGENT_MODEL_SOURCE_DEFAULT"));
+    let set = ok_put(
+        &app,
+        "/v2/agent-models/general",
+        json!({ "preference": offline }),
+    )
+    .await;
     assert_eq!(
-        (&list["agents"][0]["agentId"], &list["agents"][0]["source"]),
-        (&json!("general"), &json!("AGENT_MODEL_SOURCE_REMEMBERED"))
-    );
-    assert_eq!(
-        ok_put(
-            &app,
-            "/v2/agent-models/general",
-            json!({"preference": {"providerId": "fake", "modelId": "model"}})
-        )
-        .await["preference"]["modelId"],
-        json!("model")
+        (&set["preference"]["modelId"], &set["source"]),
+        (&json!("offline"), &json!("AGENT_MODEL_SOURCE_REMEMBERED"))
     );
     let cleared = ok_put(
         &app,
@@ -774,12 +690,17 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     let cfg = ok_put(
         &app,
         "/v2/agent-models/general/configuration",
-        json!({"model": {"providerId": "fake", "modelId": "saved"}}),
+        json!({ "model": offline }),
     )
     .await;
     assert_eq!(
         (&cfg["configurationPath"], &cfg["configuration"]["modelId"]),
-        (&json!("/tmp/config.yaml"), &json!("saved"))
+        (&json!(config.to_string_lossy()), &json!("offline"))
+    );
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("hya/offline")
     );
     assert!(
         ok_put(&app, "/v2/agent-models/general/configuration", json!({}))
@@ -787,24 +708,13 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
             .get("configuration")
             .is_none()
     );
-    assert_eq!(
-        saved.lock().unwrap().as_slice(),
-        &[
-            (
-                "general".into(),
-                Some(AgentModelIdentity::new("fake", "saved"))
-            ),
-            ("general".into(), None)
-        ]
-    );
 
     // Scope read from PUT body, not query string.
-    let pref = json!({"providerId": "fake", "modelId": "model"});
     assert_err(
         put(
             &app,
             "/v2/agent-models/general",
-            json!({"directory": "relative/dir", "preference": pref}),
+            json!({"directory": "relative/dir", "preference": offline}),
         )
         .await,
         StatusCode::BAD_REQUEST,
@@ -814,7 +724,7 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
         put(
             &app,
             "/v2/agent-models/general",
-            json!({"session": "not-a-session", "preference": pref}),
+            json!({"session": "not-a-session", "preference": offline}),
         )
         .await,
         StatusCode::BAD_REQUEST,
@@ -823,11 +733,11 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     let _ = ok_put(
         &app,
         "/v2/agent-models/general?directory=relative",
-        json!({"preference": pref}),
+        json!({ "preference": offline }),
     )
     .await;
 
-    let dummy = json!({"preference": {"providerId": "hya", "modelId": "offline"}});
+    let dummy = json!({ "preference": offline });
     for (path, body, status, code) in [
         (
             "/v2/agent-models/missing",
@@ -836,16 +746,10 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
             "not_found",
         ),
         (
-            "/v2/agent-models/configured",
+            "/v2/agent-models/plan",
             dummy.clone(),
             StatusCode::CONFLICT,
             "conflict",
-        ),
-        (
-            "/v2/agent-models/store-failure",
-            dummy,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
         ),
         (
             "/v2/agent-models/general",
@@ -862,12 +766,19 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     ] {
         assert_err(put(&app, path, body).await, status, code);
     }
+    let stale = agent_models_app(false, &config).await;
+    assert_err(
+        put(&stale, "/v2/agent-models/general", dummy).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    );
     let bare = router(state_with_provider(FakeProvider::scripted(vec![])).await);
     assert_err(
         get_json(&bare, "/v2/agent-models").await,
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- Reasoning Effort Wire Contract ----

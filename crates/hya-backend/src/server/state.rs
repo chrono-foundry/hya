@@ -9,7 +9,6 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::server::agent_model_control::{AgentModelControl, EmptyAgentModelControl};
 use crate::server::bundle_control::{BundleControl, EmptyBundleControl};
 use crate::server::host::HostPolicy;
 use crate::server::mcp_control::{EmptyMcpControl, McpControl};
@@ -137,7 +136,7 @@ impl AppState {
             question_requests: pending::QuestionRequests::new(),
             global: support::global_state::GlobalState::new(),
             mcp_control: Arc::new(EmptyMcpControl),
-            agent_model_control: Arc::new(EmptyAgentModelControl),
+            agent_model_control: None,
             permissions_control: None,
             provider_control: Arc::new(EmptyProviderControl),
             bundle_control: Arc::new(EmptyBundleControl),
@@ -283,8 +282,11 @@ impl AppState {
 
     /// Install the app-owned Agent model preference control for TUI routes.
     #[must_use]
-    pub fn with_agent_model_control(mut self, control: Arc<dyn AgentModelControl>) -> Self {
-        self.state.agent_model_control = control;
+    pub fn with_agent_model_control(
+        mut self,
+        control: crate::app::PersistentAgentModelControl,
+    ) -> Self {
+        self.state.agent_model_control = Some(control);
         self
     }
 
@@ -356,7 +358,7 @@ pub struct ServerState {
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) global: support::global_state::GlobalState,
     pub(crate) mcp_control: Arc<dyn McpControl>,
-    pub(crate) agent_model_control: Arc<dyn AgentModelControl>,
+    pub(crate) agent_model_control: Option<crate::app::PersistentAgentModelControl>,
     pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
     pub(crate) provider_control: Arc<dyn ProviderControl>,
     pub(crate) bundle_control: Arc<dyn BundleControl>,

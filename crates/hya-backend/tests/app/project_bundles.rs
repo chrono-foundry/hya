@@ -15,7 +15,6 @@ use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
     TurnBinding,
 };
-use hya_backend::server::AgentModelControl as _;
 use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -883,19 +882,14 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 
     let row = control
         .save_configuration(
-            a,
-            "tools-agent".into(),
-            Some(hya_backend::server::AgentModelIdentity::new(
-                "hya", "offline",
-            )),
-            ModelRef::new("fallback"),
+            &a,
+            "tools-agent",
+            Some(hya_backend::app::AgentModelIdentity::new("hya", "offline")),
+            &ModelRef::new("fallback"),
         )
         .await
         .unwrap();
-    assert_eq!(
-        row.configuration_path.as_deref(),
-        Some(user_config.to_string_lossy().as_ref())
-    );
+    assert_eq!(row.configuration_path, user_config.to_string_lossy());
     assert!(
         std::fs::read_to_string(&user_config)
             .unwrap()

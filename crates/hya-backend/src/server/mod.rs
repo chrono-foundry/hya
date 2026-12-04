@@ -18,7 +18,6 @@
 use axum::Router;
 use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
-mod agent_model_control;
 mod bundle_control;
 mod ephemeral;
 mod host;
@@ -49,17 +48,6 @@ mod support;
 mod test_support;
 mod v2;
 
-pub use agent_model_control::AGENT_MODEL_CONFIGURED;
-pub use agent_model_control::AGENT_MODEL_CONTROL_FAILURE;
-pub(crate) use agent_model_control::AGENT_MODEL_INVALID_REQUEST;
-pub use agent_model_control::AGENT_MODEL_UNAVAILABLE;
-pub use agent_model_control::AgentModelControl;
-pub use agent_model_control::AgentModelControlError;
-pub use agent_model_control::AgentModelControlFuture;
-pub use agent_model_control::AgentModelEffective;
-pub use agent_model_control::AgentModelIdentity;
-pub use agent_model_control::AgentModelState;
-pub use agent_model_control::{AGENT_MODEL_UNKNOWN_AGENT, AgentModelSource};
 pub(crate) use bundle_control::BUNDLE_CONFLICT;
 pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
 pub(crate) use bundle_control::BUNDLE_CONTROL_UNAVAILABLE;
@@ -174,4 +162,4 @@ fn cors() -> CorsLayer {
 }
 
 /// Shared HTTP and gRPC error using the stable v2 code table.
-pub(crate) use v2::ApiError;
+pub use v2::ApiError;

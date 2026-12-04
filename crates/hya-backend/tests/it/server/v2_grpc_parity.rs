@@ -14,14 +14,12 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
-use hya_backend::engine::TurnBinding;
 use hya_backend::server::{
-    AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelIdentity,
-    AgentModelState, AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange,
-    ProviderControl, ProviderControlError, ProviderControlFuture, ProviderModelOverride,
-    ProviderProtocol, ProviderSettings, ProviderUpsert, V2Grpc, build, router,
+    AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange, ProviderControl,
+    ProviderControlError, ProviderControlFuture, ProviderModelOverride, ProviderProtocol,
+    ProviderSettings, ProviderUpsert, V2Grpc, build, router,
 };
-use hya_native_v3_wire::domain::{FinishReason, ModelRef};
+use hya_native_v3_wire::domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -458,9 +456,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::pty_client::PtyClient;
     use pb::session_client::SessionClient;
 
-    let state = parity_state()
-        .await
-        .with_agent_model_control(Arc::new(EmptyListControl))
+    let state = parity_state().await;
+    let engine = state.engine.clone();
+    let owner = hya_store::OwnerRunId::new();
+    engine.store().claim_runtime_owner(owner).unwrap();
+    let agent_models = hya_backend::app::PersistentAgentModelControl::load(
+        engine.store().clone(),
+        owner,
+        engine.runtime_registry(),
+        engine.clone(),
+    )
+    .await
+    .unwrap();
+    let state = state
+        .with_agent_model_control(agent_models)
         .with_provider_control(Arc::new(EmptyListControl))
         .with_bundle_control(Arc::new(EmptyListControl));
     let app = router(state.clone());
@@ -938,52 +947,6 @@ async fn one_state_runs_the_background_drivers_once() {
 }
 
 struct EmptyListControl;
-impl AgentModelControl for EmptyListControl {
-    fn available(&self) -> bool {
-        true
-    }
-    fn configuration_available(&self) -> bool {
-        false
-    }
-    fn list(
-        &self,
-        _: TurnBinding,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, Vec<AgentModelState>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn set(
-        &self,
-        _: TurnBinding,
-        _: String,
-        _: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-    fn save_configuration(
-        &self,
-        _: TurnBinding,
-        _: String,
-        _: Option<AgentModelIdentity>,
-        _: ModelRef,
-    ) -> AgentModelControlFuture<'_, AgentModelState> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-    fn list_model_effort_preferences(
-        &self,
-    ) -> AgentModelControlFuture<'_, Vec<hya_store::ModelEffortPreference>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn set_model_effort_preference(
-        &self,
-        _: String,
-        _: String,
-        _: String,
-    ) -> AgentModelControlFuture<'_, ()> {
-        Box::pin(async { Err(AgentModelControlError::unavailable()) })
-    }
-}
 impl ProviderControl for EmptyListControl {
     fn available(&self) -> bool {
         false

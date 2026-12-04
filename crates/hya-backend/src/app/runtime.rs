@@ -1338,7 +1338,7 @@ impl ServerEngine {
             .with_provider_control(provider_manager.clone())
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())
-            .with_agent_model_control(Arc::new(self.built.agent_model_control()))
+            .with_agent_model_control(self.built.agent_model_control())
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
             .with_allowed_hosts(hosts)
