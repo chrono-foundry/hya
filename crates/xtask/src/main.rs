@@ -18,6 +18,8 @@ mod perf_gate;
 mod profiles;
 mod release_rehearsal;
 mod release_staging;
+#[cfg(test)]
+mod repo_rules;
 mod rings;
 mod startup_bench;
 

@@ -1,6 +1,6 @@
 # Domain Glossary
 
-Shared terms used across Hya's codebase, APIs, and documentation (aligned with root [`CONTEXT.md`](../../CONTEXT.md)).
+Shared terms used across Hya's codebase, APIs, and documentation.
 
 ---
 
