@@ -2,6 +2,7 @@
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
 mod abi_v3;
+#[cfg(test)]
 mod boundary;
 mod gen_api;
 mod gen_native;
@@ -18,13 +19,12 @@ mod profiles;
 mod release_staging;
 #[cfg(test)]
 mod repo_rules;
+#[cfg(test)]
 mod rings;
 
 type Task = fn(Vec<String>) -> anyhow::Result<()>;
 
 const TASKS: &[(&str, Task)] = &[
-    ("boundary-check", boundary::run),
-    ("ring-report", boundary::ring_report),
     ("load-driver", load_driver::run),
     ("perf-gate", perf_gate::run),
     ("matrix-check", matrix_check::run),

@@ -558,7 +558,7 @@ core identifiers, including `proto/hya/v2` field and message names:
 `goal`, `loop_driver`, `lsp`, `formatter`, `task_agent`, `spawn_model`. Use
 `lineage`, `child` and `descendant` for session trees (for example
 `lineage_grants`, never `team_grants` or `subagent_scope`). Run
-`cargo run -p xtask -- boundary-check` before each commit.
+`cargo test -p xtask --bin xtask boundary` before each commit.
 
 ## 3. Interface definitions
 

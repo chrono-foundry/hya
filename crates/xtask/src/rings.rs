@@ -1,15 +1,11 @@
 //! Core rings (ADR-0040): R0 context kernel ← R1 injection host ← R2 serving
-//! surface. One crate-to-ring map in `crates/xtask/boundary.toml` drives both
-//! the dependency-direction rule (part of the boundary guard) and the
-//! per-ring size report (`cargo run -p xtask -- ring-report`).
+//! surface. The crate-to-ring map in `crates/xtask/boundary.toml` drives the
+//! dependency-direction rule of the boundary guard.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
-use std::str::FromStr as _;
 
 use anyhow::{Context as _, bail};
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::Deserialize;
 
 /// Where each core directory sits. Entries are directories relative to the
@@ -29,12 +25,6 @@ pub struct Rings {
     bundle_tooling: Vec<String>,
     /// Repository tooling and test harnesses (not core).
     repo_tooling: Vec<String>,
-    /// Files counted on their own size row instead of their ring's.
-    #[serde(default)]
-    rows: BTreeMap<String, Vec<String>>,
-    /// Paths left out of the size report (duplicated sources).
-    #[serde(default)]
-    exclude: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,18 +54,6 @@ impl Place {
             (Place::Client, _) => false,
             (Place::BundleTooling, Place::Ring(_) | Place::BundleTooling) => true,
             (Place::BundleTooling, _) => false,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Place::NativeWire | Place::Ring(0) => "R0",
-            Place::Ring(1) => "R1",
-            Place::Ring(_) | Place::Entry => "R2",
-            Place::Client => "clients",
-            Place::BundleSdk => "bundle SDK",
-            Place::BundleTooling => "bundle tooling",
-            Place::RepoTooling => "repo tooling",
         }
     }
 }
@@ -281,255 +259,11 @@ fn resolve_file_dep_place(
     places.get(rel_from_root.as_str()).copied()
 }
 
-/// `cargo run -p xtask -- ring-report`: production lines per ring.
-pub fn report(root: &Path, rings: &Rings) -> anyhow::Result<String> {
-    let places = rings.places();
-    let files = Command::new("git")
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "crates",
-            "packages",
-            "proto",
-        ])
-        .current_dir(root)
-        .output()
-        .context("git ls-files")?;
-    let mut rows: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for path in String::from_utf8(files.stdout)?.lines() {
-        let source = ["rs", "ts", "tsx", "proto"]
-            .iter()
-            .any(|ext| path.ends_with(&format!(".{ext}")));
-        if !source
-            || !root.join(path).is_file()
-            || rings.exclude.iter().any(|e| path.starts_with(e.as_str()))
-            || crate::boundary::is_test_or_generated(Path::new(path))
-        {
-            continue;
-        }
-        let dir = places
-            .keys()
-            .filter(|dir| path.starts_with(&format!("{dir}/")))
-            .max_by_key(|dir| dir.len());
-        let Some(dir) = dir else { continue };
-        let row = rings
-            .rows
-            .iter()
-            .find(|(_, files)| files.iter().any(|f| f == path))
-            .map_or_else(
-                // Each client (TUI, WebUI, SDKs) gets its own row.
-                || match places[dir] {
-                    Place::Client => format!("client {dir}"),
-                    place => place.label().to_owned(),
-                },
-                |(row, _)| row.clone(),
-            );
-        let text =
-            std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))?;
-        let entry = rows.entry(row).or_default();
-        entry.0 += 1;
-        entry.1 += production_lines(&text, path.ends_with(".rs"));
-    }
-    let order = ["R0", "R1", "R2"];
-    let mut out = String::from("| Row | Files | Production lines |\n| --- | ---: | ---: |\n");
-    let mut core = 0;
-    for name in order {
-        let (files, lines) = rows.remove(name).unwrap_or_default();
-        core += lines;
-        out.push_str(&format!("| {name} | {files} | {lines} |\n"));
-    }
-    out.push_str(&format!("| R0 + R1 + R2 | | {core} |\n"));
-    for (name, (files, lines)) in rows {
-        out.push_str(&format!("| {name} | {files} | {lines} |\n"));
-    }
-    Ok(out)
-}
-
-/// Non-blank, non-comment production lines.
-///
-/// For Rust files, tokenizes with `proc_macro2` (`span-locations`) so comments,
-/// braces inside string literals, and ALL `#[cfg(test)]` / `#[test]` /
-/// `#[tokio::test]` items (modules, functions, structs, impls, consts, uses)
-/// are excluded accurately.
-fn production_lines(text: &str, rust: bool) -> usize {
-    if rust && let Ok(stream) = TokenStream::from_str(text) {
-        let source_lines: Vec<&str> = text.lines().collect();
-        let mut lines = BTreeSet::new();
-        collect_rust_production_lines(stream, &source_lines, &mut lines);
-        return lines.len();
-    }
-    non_rust_production_lines(text)
-}
-
-fn collect_rust_production_lines(
-    stream: TokenStream,
-    source_lines: &[&str],
-    out: &mut BTreeSet<usize>,
-) {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut i = 0;
-    let mut skip_next_item = false;
-    while i < tokens.len() {
-        match &tokens[i] {
-            TokenTree::Punct(p) if p.as_char() == '#' => {
-                // Inner attribute `#![...]` vs outer attribute `#[...]`.
-                let (attr_idx, is_inner) = match tokens.get(i + 1) {
-                    Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => (i + 2, true),
-                    _ => (i + 1, false),
-                };
-                if let Some(TokenTree::Group(attr)) = tokens.get(attr_idx)
-                    && attr.delimiter() == Delimiter::Bracket
-                {
-                    let attr_str = attr.stream().to_string().replace(' ', "");
-                    let is_test_attr = !is_inner
-                        && (attr_str.starts_with("cfg(test")
-                            || attr_str == "test"
-                            || attr_str.starts_with("tokio::test"));
-                    let is_doc_comment = attr_str.starts_with("doc=")
-                        && source_lines
-                            .get(tokens[i].span().start().line.saturating_sub(1))
-                            .is_some_and(|line| {
-                                let trimmed = line.trim_start();
-                                trimmed.starts_with("///")
-                                    || trimmed.starts_with("//!")
-                                    || trimmed.starts_with("/**")
-                                    || trimmed.starts_with("/*!")
-                            });
-                    if is_test_attr {
-                        skip_next_item = true;
-                    } else if !skip_next_item && !is_doc_comment {
-                        record_span_lines(tokens[i].span(), source_lines, out);
-                        record_span_lines(attr.span(), source_lines, out);
-                    }
-                    i = attr_idx + 1;
-                    continue;
-                }
-                if !skip_next_item {
-                    record_span_lines(tokens[i].span(), source_lines, out);
-                }
-            }
-            TokenTree::Group(group) => {
-                if skip_next_item {
-                    if group.delimiter() == Delimiter::Brace {
-                        skip_next_item = false;
-                    }
-                } else {
-                    record_span_lines(group.span_open(), source_lines, out);
-                    collect_rust_production_lines(group.stream(), source_lines, out);
-                    record_span_lines(group.span_close(), source_lines, out);
-                }
-            }
-            TokenTree::Punct(p) if skip_next_item && p.as_char() == ';' => {
-                skip_next_item = false;
-            }
-            other => {
-                if !skip_next_item {
-                    record_span_lines(other.span(), source_lines, out);
-                }
-            }
-        }
-        i += 1;
-    }
-}
-
-fn record_span_lines(span: proc_macro2::Span, source_lines: &[&str], out: &mut BTreeSet<usize>) {
-    let start = span.start().line;
-    let end = span.end().line;
-    for line in start..=end {
-        if let Some(text) = source_lines.get(line.saturating_sub(1))
-            && !text.trim().is_empty()
-        {
-            out.insert(line);
-        }
-    }
-}
-
-fn non_rust_production_lines(text: &str) -> usize {
-    let mut count = 0;
-    let mut in_block_comment = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if in_block_comment {
-            in_block_comment = !line.contains("*/");
-            continue;
-        }
-        if line.starts_with("/*") {
-            in_block_comment = !line.contains("*/");
-            continue;
-        }
-        if line.starts_with("//") {
-            continue;
-        }
-        count += 1;
-    }
-    count
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-
-    #[test]
-    fn counts_code_but_not_comments_blanks_or_any_cfg_test_items() {
-        let src = r#"
-//! Module doc comment should not be counted.
-// comment with { brace
-/// Item doc comment should not be counted.
-/* block
-   comment */
-fn a() -> &'static str {
-    "string with { unmatched brace"
-}
-
-#[cfg(test)]
-use std::collections::HashMap;
-
-#[cfg(test)]
-struct TestHelper {
-    x: usize,
-}
-
-#[cfg(test)]
-fn test_only_helper() {
-    let s = "still skipped }";
-}
-
-#[cfg(test)]
-mod tests {
-    fn t() { let _ = "{"; }
-}
-
-struct Real;
-impl Real {
-    fn prod(&self) -> usize {
-        1
-    }
-
-    #[cfg(test)]
-    fn test_method(&self) -> usize {
-        2
-    }
-}
-"#;
-        // Production lines:
-        // 1: fn a() -> &'static str {
-        // 2: "string with { unmatched brace"
-        // 3: }
-        // 4: struct Real;
-        // 5: impl Real {
-        // 6: fn prod(&self) -> usize {
-        // 7: 1
-        // 8: }
-        // 9: }
-        assert_eq!(production_lines(src, true), 9);
-    }
 
     #[test]
     fn sdk_only_depends_on_the_zero_host_dependency_wire_crate() {
