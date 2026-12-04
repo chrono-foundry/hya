@@ -506,8 +506,6 @@ pub(crate) enum SyncAction {
     Rebuild,
     /// Drop the removed provider's route and models.
     Drop,
-    /// Rebuild the provider without its (deleted) saved key.
-    DropKey,
 }
 
 /// Bring the database's running backend (if any) up to date without a restart.
@@ -521,9 +519,9 @@ pub(crate) async fn sync_running_backend(db: &str, id: &str, action: SyncAction)
         SyncAction::Rebuild => client
             .post(format!("{url}/v2/providers/{id}/refresh"))
             .json(&serde_json::json!({})),
-        // Deleting the (already deleted) key rebuilds the provider without
-        // it; a provider no longer in models.toml loses its route and models.
-        SyncAction::Drop | SyncAction::DropKey => client.delete(format!("{url}/v2/auth/{id}")),
+        // Deleting the (already deleted) credentials drops the route and
+        // models of a provider no longer in models.toml.
+        SyncAction::Drop => client.delete(format!("{url}/v2/auth/{id}")),
     };
     match request
         .timeout(std::time::Duration::from_secs(30))

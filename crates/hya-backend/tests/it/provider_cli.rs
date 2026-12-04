@@ -186,16 +186,97 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         );
     }
 
-    assert_success(
-        "auth logout",
-        &hya(&s).args(["auth", "logout", "fake"]).output()?,
+    let auth_list = hya(&s).args(["auth", "list", "--json"]).output()?;
+    assert_success("auth list", &auth_list);
+    let rows: serde_json::Value = serde_json::from_slice(&auth_list.stdout)?;
+    let api_account = serde_json::json!({
+        "id": 1, "active": true, "credential": "api", "oauth_type": null,
+        "account_id": null, "email": null, "expires_at": null, "expired": false,
+    });
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"provider": "fake", "provider_kind": "openai", "config_api_key": false,
+             "accounts": [api_account]},
+            {"provider": "orphan", "provider_kind": null, "config_api_key": false,
+             "accounts": [api_account]},
+        ])
     );
+
+    let logout = hya(&s).args(["auth", "logout", "fake"]).output()?;
+    assert_success("auth logout", &logout);
+    assert!(combined_text(&logout).contains("Logged out `fake` account 1 (api key)."));
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert!(
         auth.get("fake").is_none()
             && auth["orphan"]["token"] == "sk-orphan"
             && config(root).contains("[providers.fake]")
             && combined_text(&provider(&s, &["list"], "")?).contains("no key")
+    );
+    let again = hya(&s).args(["auth", "logout", "fake"]).output()?;
+    assert!(
+        !again.status.success()
+            && combined_text(&again).contains("no saved credentials for `fake`; saved: orphan"),
+        "{}",
+        combined_text(&again)
+    );
+
+    // Two OAuth accounts under one provider id: logout needs an account id.
+    let oauth = |account: &str| {
+        serde_json::json!({
+            "type": "oauth", "oauth_type": "chatgpt-plan", "access_token": format!("at-{account}"),
+            "refresh_token": "rt", "expires_at": "2099-01-01T00:00:00Z", "account_id": account,
+        })
+    };
+    fs::write(
+        &key_file,
+        serde_json::json!({
+            "fake": {"active": 2, "accounts": {"1": oauth("alice"), "2": oauth("bob")}},
+        })
+        .to_string(),
+    )?;
+    let listed = String::from_utf8(hya(&s).args(["auth", "list", "fake"]).output()?.stdout)?;
+    assert!(
+        listed.contains("fake  openai\n    1  oauth chatgpt-plan, alice  expires=2099-01-01T00:00:00Z\n  * 2  oauth chatgpt-plan, bob"),
+        "{listed}"
+    );
+    let ambiguous = hya(&s).args(["auth", "logout", "fake"]).output()?;
+    assert!(
+        !ambiguous.status.success()
+            && combined_text(&ambiguous).contains(
+                "`fake` has 2 accounts; name one: 1 (oauth chatgpt-plan, alice), 2 (oauth chatgpt-plan, bob)"
+            ),
+        "{}",
+        combined_text(&ambiguous)
+    );
+    assert!(
+        !hya(&s)
+            .args(["auth", "use", "fake", "3"])
+            .output()?
+            .status
+            .success()
+    );
+    assert_success(
+        "auth use",
+        &hya(&s).args(["auth", "use", "fake", "1"]).output()?,
+    );
+    let logout = hya(&s).args(["auth", "logout", "fake", "1"]).output()?;
+    assert_success("auth logout fake 1", &logout);
+    assert!(
+        combined_text(&logout).contains("Logged out `fake` account 1 (oauth chatgpt-plan, alice).")
+            && combined_text(&logout)
+                .contains("`fake` now uses account 2 (oauth chatgpt-plan, bob)."),
+        "{}",
+        combined_text(&logout)
+    );
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
+    assert_eq!(
+        auth["fake"],
+        serde_json::json!({"active": 2, "accounts": {"2": oauth("bob")}})
+    );
+    assert_success(
+        "auth logout fake",
+        &hya(&s).args(["auth", "logout", "fake"]).output()?,
     );
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);

@@ -17,13 +17,34 @@ use crate::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
 use crate::config;
 
 pub use ensure::{
-    ensure_access_token, ensure_access_token_in, force_refresh_access_token,
+    OAuthStatus, ensure_access_token, ensure_access_token_in, force_refresh_access_token,
     force_refresh_access_token_in, oauth_status_in,
 };
 pub(crate) use ensure::{ensure_access_token_cached, force_refresh_access_token_cached};
 pub use models_catalog::fetch_oauth_models;
 
 pub use hya_provider::OAuthError;
+
+/// Unverified JWT payload claims, for reading non-secret facts out of a token.
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The `email` claim of an ID token, for showing which account is signed in.
+pub fn id_token_email(id_token: &str) -> Option<String> {
+    Some(
+        decode_jwt_payload(id_token)?
+            .get("email")?
+            .as_str()?
+            .to_owned(),
+    )
+}
 
 /// Options for `oauth login`.
 #[derive(Debug, Clone)]
@@ -32,6 +53,9 @@ pub struct OAuthLoginOptions {
     pub provider: String,
     /// OAuth type of the registered flow to run (`--type`).
     pub oauth_type: String,
+    /// Saved account to sign in again (`--account`); its issued client id is
+    /// reused. `None` signs in a new or existing account with a new client.
+    pub account: Option<u32>,
     /// Use a localhost callback instead of the flow's default (`--loopback`).
     pub loopback: bool,
     /// `--browser` (`Some(true)`) or `--no-browser` (`Some(false)`); `None`
@@ -60,6 +84,8 @@ pub struct OAuthLoginResult {
     pub kind: String,
     /// Path of the shared `auth.json` credential file.
     pub auth_path: PathBuf,
+    /// Saved account id within the provider; now the active account.
+    pub account: u32,
     /// Path of the updated `config.yaml`.
     pub config_path: PathBuf,
     /// Inference base URL registered for the provider.
@@ -116,12 +142,36 @@ pub async fn login(
         .or_else(crate::auth::auth_file_path)
         .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     let store = JsonFileCredentialStore::new(auth_path.clone());
-    let previous = store.load(provider)?;
-    let client_id = previous
+    // An issued client id belongs to one user and workspace, so only a named
+    // account reuses it; any other login is a new registration.
+    let selected = match options.account {
+        Some(id) => {
+            let account = store
+                .accounts(provider)?
+                .into_iter()
+                .find(|account| account.id == id)
+                .ok_or_else(|| {
+                    OAuthError::Config(format!(
+                        "`{provider}` has no account {id} (see `hya auth list`)"
+                    ))
+                })?;
+            let oauth = account
+                .credential
+                .oauth()
+                .filter(|oauth| oauth.oauth_type == flow.oauth_type())
+                .ok_or_else(|| {
+                    OAuthError::Config(format!(
+                        "account {id} of `{provider}` is not a {} account",
+                        flow.oauth_type()
+                    ))
+                })?;
+            Some((id, oauth.clone()))
+        }
+        None => None,
+    };
+    let client_id = selected
         .as_ref()
-        .and_then(AuthCredential::oauth)
-        .filter(|credential| credential.oauth_type == flow.oauth_type())
-        .and_then(|credential| credential.client_id.clone());
+        .and_then(|(_, oauth)| oauth.client_id.clone());
     let http = ensure::default_oauth_http()?;
     let credential = flow
         .login(
@@ -136,7 +186,28 @@ pub async fn login(
         .await?;
 
     let auth_cred = AuthCredential::OAuth(credential.clone());
-    store.save(provider, &auth_cred)?;
+    let account = match selected {
+        Some((id, previous)) => {
+            // Signing in again must return the selected account's identity;
+            // only an account saved without one cannot be checked.
+            if let Some(was) = crate::auth::account_identity(&previous) {
+                let now = crate::auth::account_identity(&credential);
+                if now.as_ref() != Some(&was) {
+                    let now = now.unwrap_or_else(|| "an unidentified account".to_owned());
+                    return Err(OAuthError::Protocol(format!(
+                        "signed in as `{now}`, but account {id} of `{provider}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account"
+                    )));
+                }
+            }
+            if !store.replace_account(provider, id, &auth_cred)? {
+                return Err(OAuthError::Protocol(format!(
+                    "account {id} of `{provider}` was removed during login; nothing was saved"
+                )));
+            }
+            id
+        }
+        None => store.save(provider, &auth_cred)?,
+    };
 
     let base_url = options
         .base_url
@@ -200,6 +271,7 @@ pub async fn login(
         oauth_type: flow.oauth_type().to_string(),
         kind,
         auth_path,
+        account,
         config_path,
         base_url,
         model,
@@ -273,6 +345,8 @@ mod tests {
     }
     struct CustomFlow {
         expected_client_id: Option<&'static str>,
+        /// Account id of the credential the login returns (`""`: none); `None` stops it.
+        signs_in: Option<&'static str>,
     }
     #[async_trait::async_trait]
     impl hya_provider::ProviderAuthFlow for CustomFlow {
@@ -291,7 +365,12 @@ mod tests {
             _http: Arc<dyn hya_provider::OAuthHttpClient>,
         ) -> Result<hya_provider::OAuthCredential, OAuthError> {
             assert_eq!(req.client_id.as_deref(), self.expected_client_id);
-            Err(OAuthError::Protocol("fixture login stopped".into()))
+            let account = self
+                .signs_in
+                .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
+            let mut credential = acme_credential(account, req.client_id);
+            credential.account_id = Some(account.to_owned()).filter(|id| !id.is_empty());
+            Ok(credential)
         }
         async fn refresh(
             &self,
@@ -302,14 +381,36 @@ mod tests {
         }
     }
 
+    fn acme_credential(account: &str, client_id: Option<String>) -> hya_provider::OAuthCredential {
+        hya_provider::OAuthCredential {
+            oauth_type: "acme-sso".into(),
+            client_id,
+            access_token: format!("access-{account}"),
+            refresh_token: "refresh".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: Some(account.into()),
+            id_token: None,
+        }
+    }
+
     fn kinds(expected_client_id: Option<&'static str>) -> ProviderKinds {
+        kinds_signing_in(expected_client_id, None)
+    }
+
+    fn kinds_signing_in(
+        expected_client_id: Option<&'static str>,
+        signs_in: Option<&'static str>,
+    ) -> ProviderKinds {
         let mut kinds = ProviderKinds::core();
         kinds
             .register(
                 "acme/provider",
                 hya_provider::ProviderKindEntry {
                     protocol: Arc::new(CustomProtocol),
-                    auth_flow: Some(Arc::new(CustomFlow { expected_client_id })),
+                    auth_flow: Some(Arc::new(CustomFlow {
+                        expected_client_id,
+                        signs_in,
+                    })),
                 },
             )
             .unwrap();
@@ -323,6 +424,7 @@ mod tests {
             OAuthLoginOptions {
                 provider: "acme".into(),
                 oauth_type: "wrong-type".into(),
+                account: None,
                 loopback: false,
                 browser: None,
                 model: None,
@@ -348,32 +450,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_login_reuses_only_the_matching_providers_client_id() {
+    async fn oauth_login_reuses_the_client_id_of_the_named_account_only() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
-        for (provider, oauth_type, expected_client_id) in [
-            ("acme", "acme-sso", Some("issued-client")),
-            ("acme", "other-sso", None),
-            ("another", "acme-sso", None),
-        ] {
+        for (oauth_type, account_id) in [("acme-sso", "alice"), ("other-sso", "bob")] {
             store
                 .save(
                     "acme",
                     &AuthCredential::OAuth(hya_provider::OAuthCredential {
                         oauth_type: oauth_type.into(),
-                        client_id: Some("issued-client".into()),
+                        client_id: Some(format!("client-{account_id}")),
                         access_token: "access".into(),
                         refresh_token: "refresh".into(),
                         expires_at: "2030-01-01T00:00:00Z".into(),
-                        account_id: None,
+                        account_id: Some(account_id.into()),
                         id_token: None,
                     }),
                 )
                 .unwrap();
+        }
+        for (provider, account, expected_client_id, error) in [
+            (
+                "acme",
+                Some(1),
+                Some("client-alice"),
+                "fixture login stopped",
+            ),
+            ("acme", None, None, "fixture login stopped"),
+            (
+                "acme",
+                Some(2),
+                None,
+                "account 2 of `acme` is not a acme-sso account",
+            ),
+            ("acme", Some(3), None, "`acme` has no account 3"),
+            ("another", Some(1), None, "`another` has no account 1"),
+        ] {
             let err = login(
                 OAuthLoginOptions {
                     provider: provider.into(),
                     oauth_type: "acme-sso".into(),
+                    account,
                     loopback: false,
                     browser: None,
                     model: None,
@@ -386,7 +503,65 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(err.to_string().contains("fixture login stopped"), "{err}");
+            assert!(err.to_string().contains(error), "{account:?}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn named_account_login_rejects_a_different_identity_and_keeps_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let alice = AuthCredential::OAuth(acme_credential("alice", Some("client-alice".into())));
+        store.save("acme", &alice).unwrap();
+        let err = login(
+            OAuthLoginOptions {
+                provider: "acme".into(),
+                oauth_type: "acme-sso".into(),
+                account: Some(1),
+                loopback: false,
+                browser: None,
+                model: None,
+                base_url: None,
+                auth_dir: Some(dir.path().to_owned()),
+                config_path: None,
+                timeout: Duration::from_secs(5),
+            },
+            &kinds_signing_in(Some("client-alice"), Some("bob")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "signed in as `bob`, but account 1 of `acme` is `alice`; nothing was saved"
+            ),
+            "{err}"
+        );
+        assert_eq!(store.accounts("acme").unwrap().len(), 1);
+        assert_eq!(store.load("acme").unwrap(), Some(alice.clone()));
+
+        // A sign-in that reports no identity cannot prove it is the same account.
+        let err = login(
+            OAuthLoginOptions {
+                provider: "acme".into(),
+                oauth_type: "acme-sso".into(),
+                account: Some(1),
+                loopback: false,
+                browser: None,
+                model: None,
+                base_url: None,
+                auth_dir: Some(dir.path().to_owned()),
+                config_path: None,
+                timeout: Duration::from_secs(5),
+            },
+            &kinds_signing_in(Some("client-alice"), Some("")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("signed in as `an unidentified account`, but account 1"),
+            "{err}"
+        );
+        assert_eq!(store.load("acme").unwrap(), Some(alice));
     }
 }
