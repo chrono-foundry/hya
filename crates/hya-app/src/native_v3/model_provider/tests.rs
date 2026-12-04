@@ -94,156 +94,203 @@ fn kinds() -> ProviderKinds {
     .unwrap()
 }
 
-#[tokio::test]
-async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
-    use crate::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-    use hya_engine::CatalogScope;
-    use hya_server::ProviderControl as _;
+/// An installed-bundle refresh wired to provider kinds, over a temporary registry.
+struct ProviderReload {
+    dir: tempfile::TempDir,
+    _env: crate::test_env::EnvGuard,
+    registry: crate::bundle_registry::BundleRegistry,
+    runtime: Arc<hya_engine::RuntimeRegistry>,
+    refresh: Arc<crate::runtime_extensions_refresh::RuntimeExtensionsRefresh>,
+    engine: Arc<hya_engine::SessionEngine>,
+    providers: Arc<crate::ProviderManager>,
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let mut env = crate::test_env::EnvGuard::with_home(dir.path(), dir.path());
-    env.set("XDG_CACHE_HOME", dir.path());
-    env.set("HYA_DISABLE_MODELS_FETCH", "1");
-    let config = dir.path().join("config.toml");
-    let models = dir.path().join("models.toml");
-    env.set("HYA_CONFIG", &config);
-    env.set("HYA_MODELS_CONFIG", &models);
-    std::fs::write(&config, "schema_version = 3\n").unwrap();
-    std::fs::write(
-        models,
-        r#"schema_version = 1
+impl ProviderReload {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = crate::test_env::EnvGuard::with_home(dir.path(), dir.path());
+        env.set("XDG_CACHE_HOME", dir.path());
+        env.set("HYA_DISABLE_MODELS_FETCH", "1");
+        let config = dir.path().join("config.toml");
+        let models = dir.path().join("models.toml");
+        env.set("HYA_CONFIG", &config);
+        env.set("HYA_MODELS_CONFIG", &models);
+        std::fs::write(&config, "schema_version = 3\n").unwrap();
+        std::fs::write(
+            models,
+            r#"schema_version = 1
 [providers.demo]
 kind = "fixture-alias"
 base_url = "https://example.invalid/v1"
 api_key = "test-token"
 models = ["fixture"]
 "#,
-    )
-    .unwrap();
-
-    let path = dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
-        .await
+        )
         .unwrap();
-    let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
-        hya_tool::ToolRegistry::default(),
-        crate::runtime::builtin_agent_catalog().unwrap(),
-    ));
-    let store = hya_store::SessionStore::connect_memory().await.unwrap();
-    let host = Arc::new(crate::host_runtime::AppHostRuntime::new(
-        store.clone(),
-        hya_proto::OwnerRunId::new(),
-        config.clone(),
-        Arc::new(hya_provider::ProviderRouter::new()),
-        hya_engine::AgentSpec {
-            name: "build".into(),
-            model: ModelRef::new("demo/fixture"),
-            workdir: dir.path().into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        },
-        Arc::new(hya_engine::CategoryRegistry::default()),
-    ));
-    let refresh = Arc::new(
-        crate::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
-            crate::ProjectScopeRefresh::new(Arc::new(
-                crate::InstalledBundleRefresh::new(path)
-                    .with_config_file(config)
-                    .with_host_runtime(host.clone()),
-            )),
-            Arc::new(crate::runtime_reconcile::RuntimeReconciler::new(
-                runtime.clone(),
-            )),
-            false,
-        )
-        .unwrap(),
-    );
-    let engine = Arc::new(
-        hya_engine::SessionEngine::new(
-            store,
-            Arc::new(hya_provider::ProviderRouter::new()),
-            runtime.clone(),
-            PermissionPlane::new(PermissionRules::default()).0,
-            hya_engine::EventBus::default(),
-        )
-        .with_catalog_refresh(refresh.clone()),
-    );
-    host.attach_engine(&engine);
-    let providers = Arc::new(crate::ProviderManager::new(
-        engine.clone(),
-        Arc::new(ProviderKinds::core()),
-    ));
-    refresh.catalogs.installed().attach_providers(&providers);
 
-    let model = ModelRef::new("demo/fixture");
-    let current = || engine.provider_router();
-    let oauth_available = || {
-        providers
+        let path = dir.path().join("registry.sqlite3");
+        let registry = crate::bundle_registry::BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
+            hya_tool::ToolRegistry::default(),
+            crate::runtime::builtin_agent_catalog().unwrap(),
+        ));
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let host = Arc::new(crate::host_runtime::AppHostRuntime::new(
+            store.clone(),
+            hya_proto::OwnerRunId::new(),
+            config.clone(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            hya_engine::AgentSpec {
+                name: "build".into(),
+                model: ModelRef::new("demo/fixture"),
+                workdir: dir.path().into(),
+                system_prompt: String::new(),
+                reasoning: None,
+            },
+            Arc::new(hya_engine::CategoryRegistry::default()),
+        ));
+        let refresh = Arc::new(
+            crate::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
+                crate::ProjectScopeRefresh::new(Arc::new(
+                    crate::InstalledBundleRefresh::new(path)
+                        .with_config_file(config)
+                        .with_host_runtime(host.clone()),
+                )),
+                Arc::new(crate::runtime_reconcile::RuntimeReconciler::new(
+                    runtime.clone(),
+                )),
+                false,
+            )
+            .unwrap(),
+        );
+        let engine = Arc::new(
+            hya_engine::SessionEngine::new(
+                store,
+                Arc::new(hya_provider::ProviderRouter::new()),
+                runtime.clone(),
+                PermissionPlane::new(PermissionRules::default()).0,
+                hya_engine::EventBus::default(),
+            )
+            .with_catalog_refresh(refresh.clone()),
+        );
+        host.attach_engine(&engine);
+        let providers = Arc::new(crate::ProviderManager::new(
+            engine.clone(),
+            Arc::new(ProviderKinds::core()),
+        ));
+        refresh.catalogs.installed().attach_providers(&providers);
+        let harness = Self {
+            dir,
+            _env: env,
+            registry,
+            runtime,
+            refresh,
+            engine,
+            providers,
+        };
+        harness.bind().await;
+        assert!(!harness.oauth_available());
+        assert!(!harness.resolves());
+        harness
+    }
+
+    async fn install(&self, prepared: &PreparedCatalog, revision: u8) {
+        use crate::bundle_registry::{BundleInstallCandidate, NamespaceInstallPolicy};
+        self.registry
+            .install(
+                &[],
+                NamespaceInstallPolicy::DenyConflicts,
+                BundleInstallCandidate {
+                    source_digest: [revision; 32],
+                    prepared_digest: prepared.digest().to_owned(),
+                    prepared_bytes: prepared.bytes().to_vec(),
+                    installed_at: i64::from(revision),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn bind(&self) {
+        self.engine
+            .bind_scope_runtime(&hya_engine::CatalogScope::Global, self.dir.path())
+            .await
+            .unwrap();
+    }
+
+    async fn refresh_now(&self) -> hya_engine::BundleRefresh {
+        self.engine
+            .refresh_bundles(&hya_engine::CatalogScope::Global, self.dir.path())
+            .await
+            .unwrap()
+    }
+
+    fn router(&self) -> Arc<hya_provider::ProviderRouter> {
+        self.engine.provider_router()
+    }
+
+    fn resolves(&self) -> bool {
+        self.router()
+            .resolve(&ModelRef::new("demo/fixture"))
+            .is_some()
+    }
+
+    fn oauth_available(&self) -> bool {
+        use hya_server::ProviderControl as _;
+        self.providers
             .list_protocols()
             .iter()
             .any(|protocol| protocol.kind == "fixture" && protocol.supports_oauth)
-    };
-    engine
-        .bind_scope_runtime(&CatalogScope::Global, dir.path())
-        .await
-        .unwrap();
-    assert!(!oauth_available());
-    assert!(current().resolve(&model).is_none());
+    }
 
-    let install = |prepared: &PreparedCatalog, revision| {
-        registry.install(
-            &[],
-            NamespaceInstallPolicy::DenyConflicts,
-            BundleInstallCandidate {
-                source_digest: [revision; 32],
-                prepared_digest: prepared.digest().to_owned(),
-                prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: i64::from(revision),
-            },
-        )
-    };
-    let published = || {
-        runtime
+    fn published(&self) -> Option<String> {
+        self.runtime
             .base_catalog()
             .bundles()
             .bundles()
             .iter()
             .find(|entry| entry.identity().id == bundle().identity().id)
             .map(|entry| entry.digest().to_owned())
-    };
-    let refresh_now = || engine.refresh_bundles(&CatalogScope::Global, dir.path());
-    let assert_handshake_failure = |result: &hya_engine::BundleRefresh| {
-        assert!(result.errors.iter().any(|error| matches!(
+    }
+}
+
+/// This peer describes itself as 1.0.0, so Describe fails identity validation.
+fn mismatched_peer() -> PreparedCatalog {
+    prepare_peer("test", "2.0.0")
+}
+
+fn assert_handshake_failure(result: &hya_engine::BundleRefresh) {
+    assert!(
+        result.errors.iter().any(|error| matches!(
             error,
             hya_engine::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
                 id == &bundle().identity().id && error.contains("1.0.0") && error.contains("2.0.0")
             })
-        )), "{:?}", result.errors);
-    };
+        )),
+        "{:?}",
+        result.errors
+    );
+}
 
-    // This peer describes itself as 1.0.0, so Describe fails identity validation.
-    let broken = prepare_peer("test", "2.0.0");
-    install(&broken, 1).await.unwrap();
-    assert_handshake_failure(&refresh_now().await.unwrap());
-    assert_eq!(published(), None);
-    assert!(!oauth_available());
-    assert!(current().resolve(&model).is_none());
+#[tokio::test]
+async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
+    use hya_server::ProviderControl as _;
 
-    registry.uninstall("test/provider-peer").await.unwrap();
-    install(catalog(), 2).await.unwrap();
-    engine
-        .bind_scope_runtime(&CatalogScope::Global, dir.path())
-        .await
-        .unwrap();
-    let first = current();
-    assert!(oauth_available());
+    let harness = ProviderReload::new().await;
+    harness.install(catalog(), 1).await;
+    harness.bind().await;
+    let first = harness.router();
+    assert!(harness.oauth_available());
     assert_eq!(
-        first.reasoning_replay_policy(&model),
+        first.reasoning_replay_policy(&ModelRef::new("demo/fixture")),
         ReasoningReplayPolicy::SignedCurrentTurn
     );
-    assert!(!providers.reload_catalog().await.unwrap());
+    assert!(!harness.providers.reload_catalog().await.unwrap());
 
-    let native = refresh
+    let native = harness
+        .refresh
         .catalogs
         .installed()
         .native_generation(&bundle().identity().id)
@@ -258,59 +305,76 @@ models = ["fixture"]
     assert_eq!(native.services.len(), 1);
 
     let replacement = prepare_peer("test-alternate", "1.0.0");
-    registry.uninstall("test/provider-peer").await.unwrap();
-    install(&replacement, 3).await.unwrap();
-    assert!(refresh_now().await.unwrap().errors.is_empty());
+    harness
+        .registry
+        .uninstall("test/provider-peer")
+        .await
+        .unwrap();
+    harness.install(&replacement, 2).await;
+    assert!(harness.refresh_now().await.errors.is_empty());
     assert_eq!(
-        published().as_deref(),
+        harness.published().as_deref(),
         Some(replacement.bundles()[0].digest())
     );
-    let latest = current();
-    assert!(!Arc::ptr_eq(&first, &latest));
-    assert!(latest.resolve(&model).is_some());
-    assert!(first.resolve(&model).is_some());
+    assert!(!Arc::ptr_eq(&first, &harness.router()));
+    assert!(harness.resolves());
+    assert!(first.resolve(&ModelRef::new("demo/fixture")).is_some());
 
-    registry
+    harness
+        .registry
         .set_bundle_enabled("test/provider-peer", false)
         .await
         .unwrap();
-    engine
-        .refresh_bundles(&CatalogScope::Global, dir.path())
-        .await
-        .unwrap();
-    assert!(!oauth_available());
-    assert!(current().resolve(&model).is_none());
-    assert!(first.resolve(&model).is_some());
+    harness.refresh_now().await;
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
+    assert!(first.resolve(&ModelRef::new("demo/fixture")).is_some());
 
-    registry
+    harness
+        .registry
         .set_bundle_enabled("test/provider-peer", true)
         .await
         .unwrap();
-    engine
-        .refresh_bundles(&CatalogScope::Global, dir.path())
+    harness.refresh_now().await;
+    assert!(harness.oauth_available());
+    assert!(harness.resolves());
+
+    harness
+        .registry
+        .uninstall("test/provider-peer")
         .await
         .unwrap();
-    assert!(oauth_available());
-    assert!(current().resolve(&model).is_some());
+    harness.bind().await;
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
+}
 
-    let latest = current();
-    install(&broken, 4).await.unwrap();
-    assert_handshake_failure(&refresh_now().await.unwrap());
-    assert_eq!(
-        published().as_deref(),
-        Some(replacement.bundles()[0].digest())
-    );
-    assert!(Arc::ptr_eq(&latest, &current()));
-    assert!(current().resolve(&model).is_some());
-    assert!(oauth_available());
+#[tokio::test]
+async fn provider_bundle_failed_handshake_keeps_the_previous_publication() {
+    let harness = ProviderReload::new().await;
+    let broken = mismatched_peer();
+    harness.install(&broken, 1).await;
+    assert_handshake_failure(&harness.refresh_now().await);
+    assert_eq!(harness.published(), None);
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
 
-    registry.uninstall("test/provider-peer").await.unwrap();
-    engine
-        .bind_scope_runtime(&CatalogScope::Global, dir.path())
+    harness
+        .registry
+        .uninstall("test/provider-peer")
         .await
         .unwrap();
-    assert!(!oauth_available());
-    assert!(current().resolve(&model).is_none());
+    harness.install(catalog(), 2).await;
+    harness.bind().await;
+    let latest = harness.router();
+    assert!(harness.resolves());
+
+    harness.install(&broken, 3).await;
+    assert_handshake_failure(&harness.refresh_now().await);
+    assert_eq!(harness.published().as_deref(), Some(bundle().digest()));
+    assert!(Arc::ptr_eq(&latest, &harness.router()));
+    assert!(harness.resolves());
+    assert!(harness.oauth_available());
 }
 
 fn user(text: &str) -> Message {
