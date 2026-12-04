@@ -58,6 +58,7 @@ tempfile = "3"
 uuid = { workspace = true }
 
 [dev-dependencies]
+eventsource-stream = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 hya-bundle-prepare = { workspace = true }
 hya-api = { workspace = true }

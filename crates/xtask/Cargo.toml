@@ -25,14 +25,7 @@ hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
-hya-engine = { workspace = true }
 hya-native-v3-wire = { path = "../hya-native-v3-wire" }
-hya-proto = { workspace = true }
-hya-provider = { workspace = true }
-hya-provider-test-support = { workspace = true }
-hya-server = { workspace = true }
-hya-store = { workspace = true }
-hya-tool = { workspace = true }
 hya-version = { workspace = true }
 libc = { workspace = true }
 pbjson-build = { workspace = true }
@@ -50,7 +43,6 @@ sqlx = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 toml = { workspace = true }
 tonic = { workspace = true }
 tonic-build = { workspace = true }

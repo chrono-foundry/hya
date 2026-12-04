@@ -184,9 +184,6 @@ jobs:
           cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
           cargo run --locked -p hya-tool-loader --bin hya-abi-v3-conformance -- "$HYA_V3_CONFORMANCE_LIBRARY"
           cargo test --locked -p hya-tool-loader --lib sdk_example_uses_real_tool_conduit -- --ignored
-      - name: deterministic performance gate
-        if: ${{ needs.changes.outputs.rust == 'true' }}
-        run: target/debug/xtask perf-gate --structural
       # Frontend-only changes still need the core binaries for the PTY gate.
       - name: build hya and xtask binaries
         id: build-only

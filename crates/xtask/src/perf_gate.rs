@@ -1,9 +1,6 @@
-//! Deterministic PR checks and whole-process release regression budgets.
-mod decoder;
-mod queue;
+//! Whole-process release regression budgets. The structural counters of
+//! `perf-gate-baseline.json` are checked by `crates/hya-app/tests/counters`.
 mod slo;
-mod structural;
-mod wire;
 
 use std::{
     collections::BTreeMap,
@@ -21,32 +18,30 @@ use tempfile::NamedTempFile;
 const BASELINE: &str = "crates/xtask/perf-gate-baseline.json";
 
 #[derive(Debug, Parser)]
-#[command(name = "perf-gate", group(clap::ArgGroup::new("mode").required(true).args(["structural", "release"])))]
+#[command(name = "perf-gate")]
 struct Args {
-    #[arg(long)]
-    structural: bool,
-    #[arg(long)]
+    #[arg(long, required = true)]
     release: bool,
     /// Number of consecutive samples per release profile.
-    #[arg(long, requires = "release", conflicts_with = "structural", default_value_t = 5, value_parser = clap::value_parser!(u32).range(5..))]
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(5..))]
     reps: u32,
     /// Baseline key (for example ht-0 or ht-19.1).
     #[arg(long, default_value = "ht-0")]
     milestone: String,
     /// Run only this benchmark profile.
-    #[arg(long, requires = "release", conflicts_with = "structural")]
+    #[arg(long)]
     profile: Option<String>,
     /// Save the measured release baseline for the selected milestone and profiles.
-    #[arg(long, requires = "release", conflicts_with_all = ["structural", "enforce_slos"])]
+    #[arg(long, conflicts_with = "enforce_slos")]
     record: bool,
     /// Fail if any target SLO is missed or lacks evidence.
-    #[arg(long, requires = "release", conflicts_with = "structural", visible_aliases = ["check-slo", "strict-slo"])]
+    #[arg(long, visible_aliases = ["check-slo", "strict-slo"])]
     enforce_slos: bool,
     /// JSON measurements from the target and 3x overload acceptance runs.
-    #[arg(long, requires = "enforce_slos", conflicts_with_all = ["structural", "record"])]
+    #[arg(long, requires = "enforce_slos", conflicts_with = "record")]
     slo_evidence: Option<PathBuf>,
     /// Use a prebuilt optimized backend instead of building one from this checkout.
-    #[arg(long, requires = "release", conflicts_with = "structural")]
+    #[arg(long)]
     hya_bin: Option<PathBuf>,
 }
 
@@ -54,7 +49,8 @@ struct Args {
 #[serde(deny_unknown_fields)]
 struct Baseline {
     schema_version: u32,
-    structural: BTreeMap<String, structural::Counters>,
+    /// Ceilings checked by `crates/hya-app/tests/counters`; kept as written.
+    structural: serde_json::Value,
     release: BTreeMap<String, BTreeMap<String, Recorded>>,
 }
 
@@ -221,15 +217,6 @@ pub fn run(raw: Vec<String>) -> anyhow::Result<()> {
         baseline.schema_version == 1,
         "unsupported perf-gate baseline schema"
     );
-    if args.structural {
-        return structural::check(
-            baseline
-                .structural
-                .get(&args.milestone)
-                .with_context(|| format!("no structural baseline for {}", args.milestone))?,
-        );
-    }
-
     let names = args
         .profile
         .as_deref()
@@ -457,7 +444,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_exclusive_modes_and_release_options() {
+    fn parses_release_options() {
         let args = Args::try_parse_from([
             "perf-gate",
             "--release",
@@ -472,10 +459,11 @@ mod tests {
         assert_eq!(args.reps, 5);
         assert_eq!(args.profile.as_deref(), Some("text-8"));
         assert_eq!(args.milestone, "ht-19.1");
-        assert!(Args::try_parse_from(["perf-gate", "--structural"]).is_ok());
         assert!(Args::try_parse_from(["perf-gate"]).is_err());
-        assert!(Args::try_parse_from(["perf-gate", "--structural", "--release"]).is_err());
-        assert!(Args::try_parse_from(["perf-gate", "--structural", "--record"]).is_err());
+        assert!(Args::try_parse_from(["perf-gate", "--structural"]).is_err());
+        assert!(
+            Args::try_parse_from(["perf-gate", "--release", "--record", "--strict-slo"]).is_err()
+        );
         assert!(Args::try_parse_from(["perf-gate", "--release", "--reps", "4"]).is_err());
     }
 

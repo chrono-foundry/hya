@@ -1,7 +1,3 @@
-//! Isolated process for the request preparation counters.
-
-#![allow(clippy::unwrap_used)]
-
 use std::sync::Arc;
 
 use hya_app::{plugin_adapter::PluginHostAdapter, runtime};
@@ -20,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn params_only_process_plugin_preserves_both_incremental_passes_across_rounds() {
+    let _serial = super::serial().await;
     let script = r#"
 import json, sys
 calls = 0
@@ -114,13 +111,16 @@ for line in sys.stdin:
         .await
         .unwrap();
 
+    let before = phase::counters();
     phase::set_enabled(true);
     let result = engine
         .run_turn(session, &agent, CancellationToken::new())
         .await;
     phase::set_enabled(false);
     assert_eq!(result.unwrap(), FinishReason::Stop);
-    let counters = phase::counters();
+    let after = phase::counters();
+    let counters: [u64; phase::COUNTER_NAMES.len()] =
+        std::array::from_fn(|index| after[index] - before[index]);
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(counters[phase::REQUEST_TOKEN_FULL_SCANS], 0);

@@ -111,7 +111,7 @@ fn integration_tests_are_consolidated() {
     // published-contract check); add here only with the same justification.
     let isolated: BTreeSet<&str> = [
         "crates/hya-app/tests/bundle_registry_fault_injection.rs",
-        "crates/hya-app/tests/params_only_cache.rs",
+        "crates/hya-app/tests/counters/main.rs",
         "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
         "crates/hya-bundle-trust/tests/verification.rs",
@@ -130,7 +130,11 @@ fn integration_tests_are_consolidated() {
         .into_iter()
         .filter(|f| {
             let parts: Vec<&str> = f.split('/').collect();
-            parts.len() == 4 && parts[0] == "crates" && parts[2] == "tests" && f.ends_with(".rs")
+            match parts.as_slice() {
+                ["crates", _, "tests", file] => file.ends_with(".rs"),
+                ["crates", _, "tests", dir, "main.rs"] => *dir != "it",
+                _ => false,
+            }
         })
         .collect();
     let extra: Vec<&String> = found
