@@ -476,23 +476,6 @@ fn configured_token(provider: &ParsedProvider) -> anyhow::Result<Option<String>>
     Ok(token)
 }
 
-#[cfg(test)]
-pub(super) fn resolve_provider_credential_with(
-    login_token: Option<&str>,
-    inline_api_key: Option<&str>,
-) -> Option<ProviderCredential> {
-    let token = login_token
-        .or(inline_api_key)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())?;
-    Some(ProviderCredential {
-        saved: login_token.is_some(),
-        token: Some(token.to_string()),
-        account_id: None,
-        oauth_type: None,
-    })
-}
-
 const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
 pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
@@ -1447,4 +1430,25 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::app::config) fn resolve_provider_credential_with(
+        login_token: Option<&str>,
+        inline_api_key: Option<&str>,
+    ) -> Option<ProviderCredential> {
+        let token = login_token
+            .or(inline_api_key)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?;
+        Some(ProviderCredential {
+            saved: login_token.is_some(),
+            token: Some(token.to_string()),
+            account_id: None,
+            oauth_type: None,
+        })
+    }
 }

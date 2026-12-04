@@ -380,23 +380,6 @@ fn required_field(value: String, name: &str) -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("empty {name}")))
 }
 
-/// Storage for API and OAuth credentials keyed by provider ID.
-pub trait CredentialStore: Send + Sync {
-    /// Load the active account's credential, returning `None` for an unknown provider.
-    fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>>;
-
-    /// Save a credential as the provider's active account: it replaces the
-    /// same account (the API key, or the same OAuth account) or adds a new
-    /// one. Returns the account id.
-    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32>;
-
-    /// Remove all of a provider's accounts and return whether it had any.
-    fn remove(&self, provider: &str) -> io::Result<bool>;
-
-    /// List provider IDs with stored credentials in sorted order.
-    fn list(&self) -> io::Result<Vec<String>>;
-}
-
 /// One JSON file containing credentials for all providers.
 ///
 /// Writes lock a sidecar across the entire read-modify-write and atomically
@@ -722,16 +705,6 @@ pub(crate) fn cached_auth(dir: &Path) -> Arc<CachedAuth> {
 }
 
 impl CachedAuth {
-    #[cfg(test)]
-    pub(crate) fn is_watched(&self) -> bool {
-        self.changes.native_generation().is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn slow_paths(&self) -> usize {
-        self.slow_paths.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     pub(crate) fn store(&self) -> &JsonFileCredentialStore {
         &self.store
     }
@@ -867,8 +840,9 @@ impl AuthSnapshot {
     }
 }
 
-impl CredentialStore for JsonFileCredentialStore {
-    fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>> {
+impl JsonFileCredentialStore {
+    /// Load the active account's credential, returning `None` for an unknown provider.
+    pub fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>> {
         validate_provider_id(provider)?;
         let credential = self
             .read()?
@@ -881,7 +855,10 @@ impl CredentialStore for JsonFileCredentialStore {
         Ok(credential)
     }
 
-    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32> {
+    /// Save a credential as the provider's active account: it replaces the
+    /// same account (the API key, or the same OAuth account) or adds a new
+    /// one. Returns the account id.
+    pub fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
         let mut entries = self.read_locked()?;
@@ -928,7 +905,8 @@ impl CredentialStore for JsonFileCredentialStore {
         Ok(id)
     }
 
-    fn remove(&self, provider: &str) -> io::Result<bool> {
+    /// Remove all of a provider's accounts and return whether it had any.
+    pub fn remove(&self, provider: &str) -> io::Result<bool> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
         let mut entries = self.read_locked()?;
@@ -939,12 +917,11 @@ impl CredentialStore for JsonFileCredentialStore {
         Ok(true)
     }
 
-    fn list(&self) -> io::Result<Vec<String>> {
+    /// List provider IDs with stored credentials in sorted order.
+    pub fn list(&self) -> io::Result<Vec<String>> {
         Ok(self.read()?.into_keys().collect())
     }
-}
 
-impl JsonFileCredentialStore {
     /// A provider's accounts in id order; empty for an unknown provider.
     pub(crate) fn accounts(&self, provider: &str) -> io::Result<Vec<SavedAccount>> {
         validate_provider_id(provider)?;
@@ -962,30 +939,6 @@ impl JsonFileCredentialStore {
                 })
             })
             .collect()
-    }
-
-    /// Remove one account. When it was active, the lowest signed-in id becomes
-    /// active. Returns the removed credential, or `None` for an unknown account.
-    #[cfg(test)]
-    pub(crate) fn remove_account(
-        &self,
-        provider: &str,
-        id: u32,
-    ) -> io::Result<Option<AuthCredential>> {
-        validate_provider_id(provider)?;
-        let _lock = self.lock()?;
-        let mut entries = self.read_locked()?;
-        let Some(saved) = entries.providers.get_mut(provider) else {
-            return Ok(None);
-        };
-        let Some(removed) = saved.accounts.remove(&id) else {
-            return Ok(None);
-        };
-        if saved.accounts.is_empty() {
-            entries.providers.remove(provider);
-        }
-        self.write(entries, WriteOrder::RegistrationsFirst)?;
-        removed.into_credential().map(Some)
     }
 
     /// Reserve an account for logout so new requests cannot use it during revocation.
@@ -1183,31 +1136,9 @@ pub(crate) fn default_store() -> io::Result<JsonFileCredentialStore> {
         .ok_or_else(|| io::Error::other(MISSING_DATA_DIR))
 }
 
-/// Save a plain API token for `provider` in the given data directory.
-#[cfg(test)]
-pub(crate) fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
-    save_credential_in(dir, provider, &api_credential(token))
-}
-
-/// Save a full credential for `provider` in the given data directory.
-#[cfg(test)]
-pub(crate) fn save_credential_in(
-    dir: &Path,
-    provider: &str,
-    credential: &AuthCredential,
-) -> io::Result<u32> {
-    JsonFileCredentialStore::new(auth_file_in(dir)).save(provider, credential)
-}
-
 /// List provider IDs with saved credentials in the given data directory.
 pub(crate) fn list_tokens_in(dir: &Path) -> io::Result<Vec<String>> {
     JsonFileCredentialStore::new(auth_file_in(dir)).list()
-}
-
-/// Remove the credential for `provider` from the given data directory.
-#[cfg(test)]
-pub(crate) fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
-    JsonFileCredentialStore::new(auth_file_in(dir)).remove(provider)
 }
 
 /// Load the bearer access token for `provider` from the given data directory.
@@ -1266,6 +1197,63 @@ pub fn load_token(provider: &str) -> io::Result<Option<String>> {
     Ok(load_credential(provider)?
         .filter(AuthCredential::signed_in)
         .map(|credential| credential.access_token().to_string()))
+}
+
+#[cfg(test)]
+pub(crate) use test_support::{remove_token_in, save_credential_in, save_token_in};
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
+        save_credential_in(dir, provider, &api_credential(token))
+    }
+
+    pub(crate) fn save_credential_in(
+        dir: &Path,
+        provider: &str,
+        credential: &AuthCredential,
+    ) -> io::Result<u32> {
+        JsonFileCredentialStore::new(auth_file_in(dir)).save(provider, credential)
+    }
+
+    pub(crate) fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
+        JsonFileCredentialStore::new(auth_file_in(dir)).remove(provider)
+    }
+
+    impl JsonFileCredentialStore {
+        pub(crate) fn remove_account(
+            &self,
+            provider: &str,
+            id: u32,
+        ) -> io::Result<Option<AuthCredential>> {
+            validate_provider_id(provider)?;
+            let _lock = self.lock()?;
+            let mut entries = self.read_locked()?;
+            let Some(saved) = entries.providers.get_mut(provider) else {
+                return Ok(None);
+            };
+            let Some(removed) = saved.accounts.remove(&id) else {
+                return Ok(None);
+            };
+            if saved.accounts.is_empty() {
+                entries.providers.remove(provider);
+            }
+            self.write(entries, WriteOrder::RegistrationsFirst)?;
+            removed.into_credential().map(Some)
+        }
+    }
+
+    impl CachedAuth {
+        pub(crate) fn is_watched(&self) -> bool {
+            self.changes.native_generation().is_some()
+        }
+
+        pub(crate) fn slow_paths(&self) -> usize {
+            self.slow_paths.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -374,23 +374,6 @@ pub(crate) async fn store_discovery(provider_id: &str, discovery: &DiscoveryResu
     apply_discovery(provider_id, Vec::new(), discovery).await;
 }
 
-/// Build one provider's route, catalog rows, and status from its cached rows
-/// merged with its config entries. A provider `kinds` cannot route gets an
-/// `Unsupported` status and no route.
-#[cfg(test)]
-pub(super) fn plan_for_provider(
-    provider: &ParsedProvider,
-    credential: &ProviderCredential,
-    cached: &[crate::app::model_cache::CachedModel],
-    discovery: Option<&DiscoveryResult>,
-    kinds: &ProviderKinds,
-) -> anyhow::Result<ProviderPlanResult> {
-    match provider_support(provider, credential, kinds) {
-        Ok(support) => plan_supported(provider, credential, &support, cached, discovery, kinds),
-        Err(reason) => Ok(unsupported_plan(provider, credential, &reason)),
-    }
-}
-
 /// The route-less plan of a provider whose kind or OAuth type no enabled
 /// bundle provides; `reason` goes to stderr.
 fn unsupported_plan(
@@ -1081,4 +1064,22 @@ pub(crate) async fn rebuild_providers(
         configured,
         discovery,
     })
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::app::config) fn plan_for_provider(
+        provider: &ParsedProvider,
+        credential: &ProviderCredential,
+        cached: &[crate::app::model_cache::CachedModel],
+        discovery: Option<&DiscoveryResult>,
+        kinds: &ProviderKinds,
+    ) -> anyhow::Result<ProviderPlanResult> {
+        match provider_support(provider, credential, kinds) {
+            Ok(support) => plan_supported(provider, credential, &support, cached, discovery, kinds),
+            Err(reason) => Ok(unsupported_plan(provider, credential, &reason)),
+        }
+    }
 }

@@ -588,15 +588,6 @@ pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {
         .map_err(RuntimeStoreOpenError::into_anyhow)
 }
 
-/// Open a runtime store with memory fallback, returning failures through
-/// `anyhow`. Use [`open_runtime_store_or_memory`] to handle contention directly.
-#[cfg(test)]
-pub(crate) async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
-    open_runtime_store_or_memory(db)
-        .await
-        .map_err(RuntimeStoreOpenError::into_anyhow)
-}
-
 use crate::server::RuntimeTaskOwner;
 
 /// Public aggregate returned by [`build_session_engine`].
@@ -1327,7 +1318,13 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod open_store_tests {
-    use super::{open_store, open_store_or_memory};
+    use super::*;
+
+    async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
+        open_runtime_store_or_memory(db)
+            .await
+            .map_err(RuntimeStoreOpenError::into_anyhow)
+    }
 
     #[tokio::test]
     async fn open_store_is_strict_while_open_store_or_memory_falls_back() {

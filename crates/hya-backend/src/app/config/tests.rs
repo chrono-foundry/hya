@@ -10,12 +10,14 @@ use hya_provider::{
     ReasoningEffort,
 };
 
-use super::catalog::{ProviderPlanResult, plan_for_provider};
+use super::catalog::ProviderPlanResult;
+use super::catalog::test_support::plan_for_provider;
 use super::file::parse_config;
 use super::models_file::parse_models;
+use super::provider::test_support::resolve_provider_credential_with;
 use super::provider::{
     ModelConfig, ParsedProvider, ProviderCredential, merge_provider_models,
-    resolve_provider_credential_with, resolve_providers_filtered,
+    resolve_providers_filtered,
 };
 use super::*;
 use crate::app::test_env::{EnvGuard, StableEnvGuard};

@@ -878,7 +878,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
 
 #[tokio::test]
 async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_on_failure() {
-    use crate::app::auth::{AuthCredential, CredentialStore as _, JsonFileCredentialStore};
+    use crate::app::auth::{AuthCredential, JsonFileCredentialStore};
 
     let dir = tempfile::tempdir().unwrap();
     let store = JsonFileCredentialStore::new(dir.path().join("auth.json"));
