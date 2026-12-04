@@ -9,17 +9,21 @@ the TUI against the real backend, use the `hya-tui-web` command in `AGENTS.md`.
 cd packages/hya-tui
 bun run dev                                  # open http://127.0.0.1:7680/
 bun run dev --bundle ../../../hya-bundles/bundles/builtin/workflow
+bun run dev --terminal                       # the TUI in this terminal instead
 ```
 
 The page shows the TUI on the left. On the right are the open session, every
 loaded bundle TUI with its digest or load error, and a live log of the TUI's
-requests to the mock backend. Ctrl+C in the terminal stops everything.
+requests to the mock backend. Ctrl+C in the terminal stops everything. With
+`--terminal` the TUI runs in the terminal you started it from, the page shows
+only the panel, and quitting the TUI stops everything.
 
 ## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--port N` | `7680` | Port of the page and the mock backend. |
+| `--terminal` | off | Run the TUI in this terminal instead of on the page. |
+| `--port N` | `7680` | Port of the page and the mock backend; with `--terminal`, `0` picks a free port. |
 | `--tui-port N` | `--port` + 1 | Port of the terminal page shown in the iframe. |
 | `--bundles DIR` | `hya-bundles/bundles` beside this checkout, if present | Load every bundle under `DIR` whose `bundle.yaml` has a `tui` section. |
 | `--bundle DIR` | none | Load the bundles under `DIR`. Repeatable; replaces the `--bundles` default. |

@@ -34,6 +34,7 @@
   async function refresh() {
     const state = await (await fetch("/__dev/state")).json()
     if (!$("tui").src && state.tui) $("tui").src = state.tui
+    if (!state.tui) $("tui").srcdoc = "<p style='font:13px sans-serif;color:#8b93a1;padding:14px'>The TUI runs in the terminal (--terminal).</p>"
     $("session").textContent = state.session ?? "none yet"
     $("bundles").replaceChildren(...(state.bundles.length
       ? state.bundles.map((b) => item(b.error ? `✗ ${b.id}: ${b.error}` : `✓ ${b.id} ${b.digest.slice(0, 8)}`, b.error ? "bad" : "ok"))
