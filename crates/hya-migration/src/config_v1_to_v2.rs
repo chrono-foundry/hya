@@ -564,7 +564,7 @@ const MOVED_PROVIDER_KINDS: [(&str, &str); 4] = [
 /// OAuth credential types whose login/refresh flows moved into a provider bundle.
 const MOVED_OAUTH_TYPES: [(&str, &str); 1] = [("grok-build", "hya/provider-grok")];
 
-/// Read stored OAuth credential `oauth_type` values from `<config-dir>/auth/*.yaml`.
+/// Read stored OAuth credential `oauth_type` values from legacy YAML files in `auth/`.
 fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {
     let Some(auth_dir) = config_path.parent().map(|dir| dir.join("auth")) else {
         return Vec::new();
@@ -575,7 +575,10 @@ fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yaml" | "yml")
+        ) {
             continue;
         }
         if path
@@ -697,6 +700,15 @@ fn missing_moved_provider_bundles(
     }
 
     let oauth_types = stored_auth_oauth_types(config_path);
+    if oauth_types
+        .iter()
+        .any(|oauth_type| oauth_type == "openai-codex")
+    {
+        record(
+            "hya/openai-oauth",
+            "replaces the retired `openai-codex` login. Sign in again with `hya auth login <provider> --oauth chatgpt-plan`".into(),
+        );
+    }
     for &(oauth_type, bundle) in &MOVED_OAUTH_TYPES {
         if oauth_types.iter().any(|found| found == oauth_type) {
             record(

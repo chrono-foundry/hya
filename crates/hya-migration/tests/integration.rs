@@ -1742,16 +1742,21 @@ providers:
     models:
       - claude-sonnet-4-6
   gw:
-    kind: openai-codex
-    base_url: https://chatgpt.com/backend-api/codex
+    kind: openai
+    base_url: https://gw.example/v1
     models:
       - gpt-5
 ";
     fs::write(&cfg_path, original_yaml).unwrap();
 
-    // Stored Grok credentials need their own OAuth bundle.
+    // The retired OAuth type also needs the replacement bundle when the
+    // provider uses a gateway kind.
     let auth_dir = ws.root.join("auth");
     fs::create_dir_all(&auth_dir).unwrap();
+    fs::write(
+        auth_dir.join("gw.yml"),
+        "type: oauth\noauth_type: openai-codex\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
+    ).unwrap();
     fs::write(
         auth_dir.join("grok.yaml"),
         "type: oauth\noauth_type: grok-build\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
@@ -1801,19 +1806,16 @@ providers:
     let upgraded: serde_norway::Value =
         serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(upgraded["schema_version"].as_u64(), Some(2));
-    assert_eq!(
-        upgraded["providers"]["gw"]["kind"].as_str(),
-        Some("openai-chatgpt")
-    );
+    assert_eq!(upgraded["providers"]["gw"]["kind"].as_str(), Some("openai"));
     assert_eq!(
         upgraded["providers"]["gw"]["base_url"].as_str(),
-        Some("https://api.openai.com/v1")
+        Some("https://gw.example/v1")
     );
     assert!(
         applied
             .notes
             .iter()
-            .any(|note| note.contains("hya auth login gw --oauth chatgpt-plan"))
+            .any(|note| note.contains("hya auth login <provider> --oauth chatgpt-plan"))
     );
     let enabled: Vec<&str> = upgraded["bundles"]["builtin"]["enable"]
         .as_sequence()
@@ -1825,8 +1827,8 @@ providers:
         enabled,
         [
             "hya/plan",
-            "hya/openai-oauth",
             "hya/provider-anthropic",
+            "hya/openai-oauth",
             "hya/provider-grok",
         ]
     );
