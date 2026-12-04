@@ -36,6 +36,7 @@ libc = { workspace = true }
 [dev-dependencies]
 hya-provider = { workspace = true, features = ["http-client"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hashlink = "0.10"

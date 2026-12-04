@@ -35,3 +35,4 @@ hya-tool = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
 async-trait = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
