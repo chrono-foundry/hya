@@ -253,40 +253,14 @@ pub(crate) trait ToolGate: Send {
         Ok(())
     }
 
-    /// Prepare the gate's calls from one model step before running any of them.
-    /// The kernel retains its inline calls and rejects malformed arguments.
-    async fn prepare_step(&mut self, _calls: &[&ToolCall]) -> Result<(), CoreError> {
-        Ok(())
-    }
-
-    /// Execute a prepared batch. Harnesses can park approvals while running
-    /// the ready partition; the default keeps the serial call contract.
+    /// Execute one batch of delegated calls after committing `before`.
+    /// Harnesses can park approvals while running the ready partition.
     async fn execute_step(
         &mut self,
         calls: Vec<ToolCall>,
-        cancel: &CancellationToken,
-        emit: &dyn Emit,
         before: Vec<Event>,
-        _last_batch: bool,
-    ) -> Result<(), CoreError> {
-        if let Some(session) = before.first().and_then(Event::session) {
-            emit.emit(session, before).await?;
-        }
-        self.prepare_step(&calls.iter().collect::<Vec<_>>()).await?;
-        for call in calls {
-            if cancel.is_cancelled() {
-                break;
-            }
-            self.call(call).await?;
-            if self.halt_step() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Run `call` and record its outcome; an `Err` ends the run.
-    async fn call(&mut self, call: ToolCall) -> Result<(), CoreError>;
+        last_batch: bool,
+    ) -> Result<(), CoreError>;
 }
 
 /// What a harness supplies around the kernel's rounds: the rewrite before
@@ -306,12 +280,9 @@ pub(crate) trait Harness: ToolGate {
         request: &mut CompletionRequest,
     ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
     /// Persist the digest of the composed request in the step's view.
-    fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError> {
-        request::request_sha256(request)
-    }
-
+    fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError>;
     /// Reclaim buffers after the last attempt and the kernel's request accounting.
-    fn reclaim_request(&mut self, _request: CompletionRequest) {}
+    fn reclaim_request(&mut self, request: CompletionRequest);
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError>;
     /// A round attempt completed.
@@ -325,13 +296,9 @@ pub(crate) trait Harness: ToolGate {
     /// Replay policy and image-attachment capability of the live route that
     /// served `model`, when the harness can refresh providers mid-turn;
     /// `None` uses [`Scope::provider`].
-    fn served_route(&self, _model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)> {
-        None
-    }
+    fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     /// The offered tool through which the agent delivers its result.
-    fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {
-        Ok(None)
-    }
+    fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
 }
 
 /// Waits before retrying a round that failed on a transient provider error
@@ -418,14 +385,8 @@ async fn execute_calls(
                 .chain(calls.by_ref().take(remaining))
                 .collect();
             delegated_remaining -= remaining + 1;
-            gate.execute_step(
-                batch,
-                cancel,
-                scope.emit,
-                std::mem::take(&mut before),
-                delegated_remaining == 0,
-            )
-            .await?;
+            gate.execute_step(batch, std::mem::take(&mut before), delegated_remaining == 0)
+                .await?;
             if gate.halt_step() {
                 break;
             }

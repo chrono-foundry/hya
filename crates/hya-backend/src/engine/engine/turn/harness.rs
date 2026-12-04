@@ -29,7 +29,7 @@ use super::tool_gate::{GateCtx, ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::core::error::CoreError;
 use crate::core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
-use crate::core::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
+use crate::core::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::TurnBinding;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
@@ -684,10 +684,6 @@ impl ToolGate for EngineHarness<'_> {
         self.tool_gate().end_step().await
     }
 
-    async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
-        self.tool_gate().prepare_step(calls).await
-    }
-
     fn halt_step(&self) -> bool {
         self.done()
     }
@@ -695,19 +691,12 @@ impl ToolGate for EngineHarness<'_> {
     async fn execute_step(
         &mut self,
         calls: Vec<ToolCall>,
-        _cancel: &CancellationToken,
-        _emit: &dyn Emit,
         before: Vec<Event>,
         last_batch: bool,
     ) -> Result<(), CoreError> {
         self.tool_gate()
             .execute_step(calls, before, last_batch)
             .await
-    }
-
-    async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
-        self.tool_gate().call(call).await?;
-        Ok(())
     }
 }
 

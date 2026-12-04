@@ -759,7 +759,12 @@ async fn cancellation_inside_request_commit_skips_inline_tools() {
     struct NoExternalTools;
     #[async_trait]
     impl ToolGate for NoExternalTools {
-        async fn call(&mut self, _: ToolCall) -> Result<(), CoreError> {
+        async fn execute_step(
+            &mut self,
+            _: Vec<ToolCall>,
+            _: Vec<Event>,
+            _: bool,
+        ) -> Result<(), CoreError> {
             panic!("unexpected external tool")
         }
     }
