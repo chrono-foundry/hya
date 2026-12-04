@@ -415,7 +415,8 @@ impl State {
                     .unwrap()
                     .message;
                 assert_eq!(start.handle, 2);
-                let mut form = vec![oauth_text("client_id", start.client_id.unwrap_or_default())];
+                let client_id = start.client_id.unwrap_or_default();
+                let mut form = vec![oauth_text("client_id", client_id.clone())];
                 if let Some(token) = start.credential_token {
                     assert_eq!(
                         start.operation,
@@ -469,7 +470,9 @@ impl State {
                     p::OAuthStepResponse {
                         flow: 7,
                         outcome: Some(p::o_auth_step_response::Outcome::Prompt(p::OAuthPrompt {
-                            url: "https://example.invalid/authorize".into(),
+                            url: format!(
+                                "https://example.invalid/authorize?response_type=code&client_id={client_id}"
+                            ),
                             loopback: true,
                             callback_state: Some("fixture-state".into()),
                             secret_query: hint_token

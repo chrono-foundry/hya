@@ -379,6 +379,10 @@ impl Flow {
         let mut data = OperationData::default();
         let credential_token =
             credential.map(|credential| data.insert(credential.refresh_token.clone()));
+        let client_id = match credential {
+            Some(credential) => credential.client_id.as_deref(),
+            None => login.as_ref().and_then(|login| login.client_id.as_deref()),
+        };
         let hints = login.as_ref().filter(|_| self.revision >= 3);
         let login_hint = hints.and_then(|login| login.login_hint.clone());
         // Its token is intentionally absent from the OAuthHost secret table.
@@ -406,10 +410,7 @@ impl Flow {
                         }
                         .to_owned()
                     }),
-                    client_id: match credential {
-                        Some(credential) => credential.client_id.clone(),
-                        None => login.as_ref().and_then(|login| login.client_id.clone()),
-                    },
+                    client_id: client_id.map(str::to_owned),
                     host_id,
                     login_hint,
                     id_token_hint: hint_token,
@@ -463,25 +464,19 @@ impl Flow {
                     {
                         return Err(protocol_error("unsafe OAuth browser URL"));
                     }
-                    if prompt
-                        .secret_query
-                        .values()
-                        .any(|&token| Some(token) != hint_token)
-                    {
-                        return Err(protocol_error("invalid OAuth browser query token"));
-                    }
+                    validate_hint_query(&url, &prompt.secret_query, hint_token, client_id)?;
                     eprintln!("Open {url}");
                     if let Some(code) = prompt.verification_code {
                         eprintln!("Enter code {code}");
                     }
                     if login.browser.unwrap_or(prompt.loopback) {
                         let mut browser_url = url;
-                        if let Some(hint) = id_token_hint {
-                            for name in prompt.secret_query.keys() {
-                                browser_url
-                                    .query_pairs_mut()
-                                    .append_pair(name, hint.expose_secret());
-                            }
+                        if let Some(hint) =
+                            id_token_hint.filter(|_| !prompt.secret_query.is_empty())
+                        {
+                            browser_url
+                                .query_pairs_mut()
+                                .append_pair("id_token_hint", hint.expose_secret());
                         }
                         open_browser(browser_url.as_str());
                     }
@@ -734,6 +729,38 @@ impl ProviderAuthFlow for Flow {
     }
 }
 
+fn validate_hint_query(
+    url: &reqwest::Url,
+    query: &BTreeMap<String, u64>,
+    hint_token: Option<u64>,
+    client_id: Option<&str>,
+) -> Result<(), OAuthError> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    if query.len() != 1
+        || !hint_token.is_some_and(|token| query.get("id_token_hint") == Some(&token))
+    {
+        return Err(protocol_error("invalid OAuth browser query token"));
+    }
+    let has_parameter = |name, expected| {
+        url.query_pairs()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .eq([expected])
+    };
+    if !client_id
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| has_parameter("client_id", id))
+        || !has_parameter("response_type", "code")
+    {
+        return Err(protocol_error(
+            "OAuth ID-token hint requires a code authorization request for the selected client",
+        ));
+    }
+    Ok(())
+}
+
 fn protocol_error(error: impl std::fmt::Display) -> OAuthError {
     OAuthError::Protocol(error.to_string())
 }
@@ -884,6 +911,36 @@ fn jwt_exp_millis(token: Option<&str>) -> Option<i64> {
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn id_token_hint_requires_one_parameter_and_the_selected_authorization_client() {
+        let url = |query: &str| {
+            reqwest::Url::parse(&format!("https://example.invalid/authorize?{query}")).unwrap()
+        };
+        let valid = url("response_type=code&client_id=client%2B1");
+        let hint = BTreeMap::from([("id_token_hint".into(), 42)]);
+        assert!(validate_hint_query(&valid, &hint, Some(42), Some("client+1")).is_ok());
+        for query in [
+            BTreeMap::from([("other".into(), 42)]),
+            BTreeMap::from([("id_token_hint".into(), 42), ("extra".into(), 42)]),
+            BTreeMap::from([("id_token_hint".into(), 43)]),
+        ] {
+            assert!(validate_hint_query(&valid, &query, Some(42), Some("client+1")).is_err());
+        }
+        for query in [
+            "response_type=code",
+            "response_type=code&client_id=other",
+            "response_type=code&client_id=client%2B1&client_id=other",
+            "client_id=client%2B1",
+            "response_type=token&client_id=client%2B1",
+        ] {
+            assert!(
+                validate_hint_query(&url(query), &hint, Some(42), Some("client+1")).is_err(),
+                "{query}"
+            );
+        }
+        assert!(validate_hint_query(&valid, &hint, Some(42), None).is_err());
+    }
 
     #[test]
     fn oauth_host_id_is_stable_private_and_validated() {

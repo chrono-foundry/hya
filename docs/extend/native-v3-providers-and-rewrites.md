@@ -159,8 +159,9 @@ On a revision 3 login with `--account <id>`, `StartRequest.login_hint`
 contains the saved email when available. `StartRequest.id_token_hint`
 is an opaque token supplied only if the account still has a retained
 ID token. In the prompt, put the query name and its opaque token in
-`OAuthPrompt.secret_query`. The host rejects values other than the
-current flow's ID-token hint token. It URL-encodes the resolved value in
+`OAuthPrompt.secret_query`. The host requires exactly one entry
+named `id_token_hint` with the current flow's hint token. The prompt URL must
+carry `response_type=code` and the same `client_id` that was sent to `Start`. It URL-encodes the resolved value in
 the browser URL, and prints the base URL without the secret parameters.
 The ID-token hint token is scoped to the browser prompt.
 

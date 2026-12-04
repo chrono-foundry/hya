@@ -718,7 +718,11 @@ printf '%s' "$1" > "$HYA_TEST_BROWSER_URL"
             assert_eq!(url.path(), "/authorize");
             assert_eq!(
                 url.query_pairs().collect::<Vec<_>>(),
-                [("id_token_hint".into(), hint.as_str().into())]
+                [
+                    ("response_type".into(), "code".into()),
+                    ("client_id".into(), "issued-client".into()),
+                    ("id_token_hint".into(), hint.as_str().into()),
+                ]
             );
             assert!(url.query().unwrap().ends_with("%2B+%2F%3F%26%3D"));
         }
