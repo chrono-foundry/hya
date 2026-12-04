@@ -2286,6 +2286,13 @@ async fn bash_background_and_timeout_yield() {
     .await
     .unwrap();
     assert_eq!(finish.unwrap(), FinishReason::Stop);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fx.dir.join("marker").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached `&` job should finish writing marker");
     assert_eq!(
         std::fs::read_to_string(fx.dir.join("marker")).unwrap(),
         "done\n"

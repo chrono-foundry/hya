@@ -114,8 +114,8 @@ impl BudgetGroup {
         }
         let mut group = Self::spawn(command)?;
         let end = deadline.map(|d| tokio::time::Instant::now() + d.remaining());
-        let cancel = cancel.child_token();
-        let abandoned = cancel.clone().drop_guard();
+        let group_cancel = cancel.child_token();
+        let abandoned = group_cancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
         let (ack_tx, ack_rx) = oneshot::channel::<()>();
         let host_job = SHELL_JOB_CONTEXT
@@ -132,20 +132,20 @@ impl BudgetGroup {
             let foreground = async {
                 let status = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => {
+                    () = group_cancel.cancelled() => {
                         group.stop().await?;
                         return Err(ToolError::Cancelled);
                     }
                     () = shutdown.cancelled() => {
-                        let status = group.try_wait()?;
+                        let status = peek_leader_exit(group.pgid)?;
                         if status.is_none() {
                             group.stop().await?;
                             return Err(ToolError::Cancelled);
                         }
                         status
                     }
-                    status = group.wait_for_shell() => Some(status?),
-                    () = timer => group.try_wait()?,
+                    status = group.wait_for_leader_exit() => Some(status?),
+                    () = timer => peek_leader_exit(group.pgid)?,
                 };
                 if let Some(status) = status {
                     Ok(GroupOutcome::Finished(status))
@@ -169,23 +169,31 @@ impl BudgetGroup {
             };
             let _ = reply.send(foreground);
             if is_finished {
-                // Keep the group stoppable and hold capture/reservation guards
-                // until the caller accepts `Finished`. If the caller dropped
-                // before acknowledging, stop surviving descendants before
-                // releasing `BashCapture`'s tracker.
+                // Keep the leader unreaped (pinning its PGID) and hold capture
+                // and reservation guards until the caller accepts `Finished`.
+                // Only after acknowledgment do we reap the leader and detach;
+                // if abandoned or cancelled before ack, stop surviving
+                // descendants while the PGID is still pinned.
                 if ack_rx.await.is_ok() {
+                    if let Err(error) = group.wait_for_shell().await {
+                        eprintln!("reap Bash leader {}: {error}", group.pgid);
+                    }
                     group.detach();
                 } else if let Err(error) = group.stop().await {
                     eprintln!("stop abandoned Bash group {}: {error}", group.pgid);
                 }
             } else if let Some(exit) = background
-                && let Err(error) = group.supervise(exit, cancel, shutdown, end).await
+                && let Err(error) = group.supervise(exit, group_cancel, shutdown, end).await
             {
                 eprintln!("supervise Bash group {}: {error}", group.pgid);
             }
             drop(reservation);
         });
         let outcome = result.await.map_err(io::Error::other)?;
+        if cancel.is_cancelled() {
+            drop(ack_tx);
+            return Err(ToolError::Cancelled);
+        }
         let _ = ack_tx.send(());
         abandoned.disarm();
         outcome
@@ -195,8 +203,10 @@ impl BudgetGroup {
         self.child.wait().await
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+    /// Wait for the shell leader to exit without reaping it, so its PID/PGID
+    /// remains pinned until the caller decides to detach or stop the group.
+    async fn wait_for_leader_exit(&self) -> io::Result<ExitStatus> {
+        wait_leader_unreaped(self.pgid).await
     }
 
     /// Release ownership so dropping the supervisor leaves surviving `&`
@@ -317,24 +327,87 @@ fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<bool> {
     }
 }
 
+/// Observe the leader's exit status without reaping it (keeps its PGID pinned).
+fn peek_leader_exit(pgid: u32) -> io::Result<Option<ExitStatus>> {
+    // SAFETY: waitid writes one siginfo_t. WNOWAIT leaves the child waitable;
+    // WNOHANG leaves si_signo zero when the leader has not yet exited.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    loop {
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pgid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } < 0
+        {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break;
+    }
+    if info.si_signo != libc::SIGCHLD {
+        return Ok(None);
+    }
+    // SAFETY: waitid populated si_code and si_status for SIGCHLD.
+    let si_status = unsafe { info.si_status() };
+    let raw = match info.si_code {
+        libc::CLD_EXITED => (si_status & 0xff) << 8,
+        libc::CLD_KILLED => si_status & 0x7f,
+        libc::CLD_DUMPED => (si_status & 0x7f) | 0x80,
+        _ => si_status,
+    };
+    Ok(Some(ExitStatus::from_raw(raw)))
+}
+
+async fn wait_leader_unreaped(pgid: u32) -> io::Result<ExitStatus> {
+    if let Some(status) = peek_leader_exit(pgid)? {
+        return Ok(status);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = open_pidfd(pgid)
+        && let Ok(async_fd) =
+            tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+    {
+        loop {
+            if let Some(status) = peek_leader_exit(pgid)? {
+                return Ok(status);
+            }
+            let mut guard = async_fd.readable().await?;
+            if let Some(status) = peek_leader_exit(pgid)? {
+                return Ok(status);
+            }
+            guard.clear_ready();
+        }
+    }
+    loop {
+        if let Some(status) = peek_leader_exit(pgid)? {
+            return Ok(status);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let pid = libc::pid_t::try_from(pid).ok().filter(|&id| id > 0)?;
+    // SAFETY: SYS_pidfd_open returns a new non-negative file descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    let fd = libc::c_int::try_from(fd).ok().filter(|&fd| fd >= 0)?;
+    // SAFETY: `fd` is a freshly opened pidfd owned solely by this wrapper.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 #[cfg(not(target_os = "linux"))]
 /// Observe the leader's exit without releasing its PID.
 fn leader_exited(pgid: u32) -> io::Result<bool> {
-    // SAFETY: waitid writes one siginfo_t. WNOWAIT leaves the child waitable;
-    // WNOHANG leaves the signal number zero when no exit is available.
-    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-    if unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pgid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.si_signo == libc::SIGCHLD)
+    Ok(peek_leader_exit(pgid)?.is_some())
 }
 
 /// Terminate a group on a blocking worker while its leader still reserves its PGID.
@@ -725,17 +798,28 @@ mod tests {
         let child = PathBuf::from(format!("/proc/{}", pids[1]));
 
         // Let the shell leader exit WITHOUT polling `run` again, so the supervisor
-        // reaches `Finished` and waits on caller acknowledgment.
+        // reaches `Finished` and waits on caller acknowledgment while keeping the
+        // leader zombie waitable (pinning its PGID).
         fs::write(root.join("leader_done"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while leader.exists() {
+            loop {
+                if proc_stat(&leader)
+                    .unwrap()
+                    .is_some_and(|status| status.dead)
+                {
+                    break;
+                }
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         })
         .await
         .unwrap();
-        // Give the supervisor task a moment to process `Finished` and reach `ack_rx`.
+        // Give the supervisor task a moment to send `Finished` and park on `ack_rx`.
         tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            leader.exists(),
+            "leader must stay unreaped (pinning PGID) until caller ack"
+        );
         assert!(
             held.upgrade().is_some(),
             "reservation held until caller ack"
@@ -749,13 +833,110 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), capture_jobs.wait())
             .await
             .unwrap();
+
+        // Surviving child must already be stopped before `capture_jobs` releases
+        // (checked BEFORE `jobs.wait()`).
+        assert!(proc_stat(&child).unwrap().is_none_or(|status| status.dead));
+        assert!(!leader.exists(), "abandoned leader must be reaped by stop");
+        assert!(!root.join("output").exists());
+
         tokio::time::timeout(Duration::from_secs(5), jobs.wait())
             .await
             .unwrap();
+        assert!(held.upgrade().is_none());
+    }
 
-        // Surviving child must have been stopped before capture_jobs released.
+    #[tokio::test]
+    async fn cancelled_before_ack_stops_surviving_descendants_while_caller_alive() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _kill_on_drop = PidGroupGuard(root.join("pids"));
+        let mut command = Command::new("sh");
+        command.current_dir(root).args([
+            "-c",
+            r#"
+            (i=0; while [ ! -e child_done ] && [ "$i" -lt 500 ]; do sleep 0.01; i=$((i+1)); done; echo leaked > output) &
+            echo $$ $! > pids
+            i=0; while [ ! -e leader_done ] && [ "$i" -lt 500 ]; do sleep 0.01; i=$((i+1)); done
+        "#,
+        ]);
+        let cancel = CancellationToken::new();
+        let jobs = TaskTracker::new();
+        let capture_jobs = TaskTracker::new();
+        let reservation = Arc::new(());
+        let held = Arc::downgrade(&reservation);
+        let timer = tokio::time::sleep(Duration::from_secs(5));
+
+        let mut run = Box::pin(track_capture_job(
+            capture_jobs.clone(),
+            with_shell_job_context(
+                jobs.clone(),
+                Some(reservation),
+                BudgetGroup::run(command, None, &cancel, timer, false, root.join("exit")),
+            ),
+        ));
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+
+        let pids = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = fs::read_to_string(root.join("pids"))
+                    && let [leader, child] = text.split_whitespace().collect::<Vec<_>>().as_slice()
+                {
+                    break [
+                        leader.parse::<u32>().unwrap(),
+                        child.parse::<u32>().unwrap(),
+                    ];
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+        let leader = PathBuf::from(format!("/proc/{}", pids[0]));
+        let child = PathBuf::from(format!("/proc/{}", pids[1]));
+
+        // Let the shell leader exit without polling `run` yet, so the supervisor
+        // sends `Finished` and waits for ack.
+        fs::write(root.join("leader_done"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if proc_stat(&leader)
+                    .unwrap()
+                    .is_some_and(|status| status.dead)
+                {
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(leader.exists(), "leader stays unreaped until ack");
+
+        // Cancel the token while `run` is still alive, then poll `run` to completion.
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Err(ToolError::Cancelled)));
+
+        capture_jobs.close();
+        jobs.close();
+        tokio::time::timeout(Duration::from_secs(5), capture_jobs.wait())
+            .await
+            .unwrap();
         assert!(proc_stat(&child).unwrap().is_none_or(|status| status.dead));
+        assert!(!leader.exists());
         assert!(!root.join("output").exists());
+
+        tokio::time::timeout(Duration::from_secs(5), jobs.wait())
+            .await
+            .unwrap();
         assert!(held.upgrade().is_none());
     }
 
