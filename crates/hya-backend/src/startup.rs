@@ -7,7 +7,6 @@ use hya_proto::SessionId;
 use hya_store::SessionStore;
 
 /// The model and runtime flags a headless command composes its engine with.
-#[derive(Default)]
 pub(crate) struct RunFlags {
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,
