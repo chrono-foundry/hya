@@ -344,8 +344,7 @@ mod tests {
 
     #[test]
     fn derived_planes_never_touch_the_process_plane() {
-        let policy = hya_tool::InvocationPolicy::compile(PermissionModel::Danger, Vec::new())
-            .unwrap_or_default();
+        let policy = hya_tool::InvocationPolicy::default().with_model(PermissionModel::Danger);
         let (process, _asks) =
             PermissionPlane::new_with_policy(hya_tool::PermissionRules::default(), policy);
         let manual = derive_plane(&process, &SessionPermissionMode::Manual, None);
@@ -354,8 +353,7 @@ mod tests {
 
         let (strict, _asks) = PermissionPlane::new_with_policy(
             hya_tool::PermissionRules::default(),
-            hya_tool::InvocationPolicy::compile(PermissionModel::Strict, Vec::new())
-                .unwrap_or_default(),
+            hya_tool::InvocationPolicy::default().with_model(PermissionModel::Strict),
         );
         let yolo = derive_plane(&strict, &SessionPermissionMode::Yolo, None);
         assert_eq!(yolo.invocation_model(), Some(PermissionModel::Danger));

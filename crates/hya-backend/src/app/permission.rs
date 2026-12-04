@@ -31,7 +31,7 @@ mod tests {
     async fn headless_responder_rejects_native_asks() {
         let (plane, asks) = PermissionPlane::new_with_policy(
             PermissionRules::default(),
-            InvocationPolicy::compile(PermissionModel::Default, Vec::new()).unwrap(),
+            InvocationPolicy::default().with_model(PermissionModel::Default),
         );
         let _responder = spawn_reject_responder(asks);
 

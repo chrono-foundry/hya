@@ -27,8 +27,7 @@ use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::host_runtime::{HostError, SHELL_COMMAND};
 use hya_tool::{
-    Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
-    PermissionRules, PermissionTarget, Rule,
+    Action, InvocationPolicy, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -430,7 +429,7 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     // 1. Default policy would ask; user's direct shell runs unprompted.
     let (engine, mut asks, session, agent, _dir) = policy_shell_engine(
         PermissionRules::default(),
-        InvocationPolicy::compile(PermissionModel::Default, Vec::new()).unwrap(),
+        InvocationPolicy::default().with_model(PermissionModel::Default),
     )
     .await;
     let (message, finish) = tokio::time::timeout(
@@ -453,25 +452,11 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
         ToolPartState::Completed { output, .. } if output["output"].as_str().unwrap().contains("direct-policy")
     ));
 
-    // 2. Both explicit InvocationRule Command Deny and PermissionRules Bash Deny block.
-    for (rules, policy) in [
-        (
-            PermissionRules::default(),
-            InvocationPolicy::compile(
-                PermissionModel::Default,
-                vec![InvocationRule::new(
-                    PermissionTarget::Command,
-                    "^printf ",
-                    Mode::Deny,
-                )],
-            )
-            .unwrap(),
-        ),
-        (
-            PermissionRules::new(vec![Rule::new(Action::Bash, "printf *", Mode::Deny)]),
-            InvocationPolicy::compile(PermissionModel::Default, Vec::new()).unwrap(),
-        ),
-    ] {
+    // 2. A PermissionRules Bash Deny blocks.
+    for (rules, policy) in [(
+        PermissionRules::new(vec![Rule::new(Action::Bash, "printf *", Mode::Deny)]),
+        InvocationPolicy::default().with_model(PermissionModel::Default),
+    )] {
         let (engine, mut asks, session, agent, _dir) = policy_shell_engine(rules, policy).await;
         let (message, finish) = tokio::time::timeout(
             Duration::from_secs(5),

@@ -38,9 +38,8 @@ use hya_provider::{
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{
-    Action, AskRequest, Decision, InteractionPlane, InvocationPolicy, InvocationRule, Mode,
-    PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, Rule, Tool, ToolCtx,
-    ToolError, ToolRegistry,
+    Action, AskRequest, Decision, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
+    PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -67,16 +66,10 @@ fn bash_turn(command: &str) -> [Vec<FakeStep>; 2] {
 }
 
 fn process_plane(model: PermissionModel) -> (PermissionPlane, UnboundedReceiver<AskRequest>) {
-    let policy = InvocationPolicy::compile(
-        model,
-        vec![InvocationRule::new(
-            PermissionTarget::Command,
-            "^printf ",
-            Mode::Ask,
-        )],
+    PermissionPlane::new_with_policy(
+        PermissionRules::default(),
+        InvocationPolicy::default().with_model(model),
     )
-    .unwrap();
-    PermissionPlane::new_with_policy(PermissionRules::default(), policy)
 }
 
 async fn mode_engine(

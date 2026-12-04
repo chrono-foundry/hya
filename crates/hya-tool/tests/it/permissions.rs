@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
-    Action, AskRequest, Decision, GrantScope, Invocation, InvocationPolicy, InvocationRule, Mode,
-    PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionRules,
-    PermissionTarget, ProjectScope, RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
+    Action, AskRequest, Decision, GrantScope, Invocation, InvocationPolicy, Mode, PermissionError,
+    PermissionInterceptor, PermissionModel, PermissionPlane, PermissionRules, ProjectScope,
+    RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -121,7 +121,7 @@ async fn rules_last_match_child_deny_and_ask_lifecycle() {
 
 #[tokio::test]
 async fn allow_model_skips_prompts_and_honors_snapshot_deny() {
-    let policy = InvocationPolicy::compile(PermissionModel::Allow, Vec::new()).unwrap();
+    let policy = InvocationPolicy::default().with_model(PermissionModel::Allow);
     let (plane, mut rx) = PermissionPlane::new_with_policy(
         PermissionRules::new(vec![
             allow(Action::Read, "*"),
@@ -195,39 +195,27 @@ impl PermissionInterceptor for StubInterceptor {
 
 #[test]
 fn permission_semantic_identity_tracks_policy_and_interceptors() {
-    let build = |model, read_pat, selector| {
+    let build = |model, read_pat| {
         let rules = PermissionRules::new(vec![
             allow(Action::Read, read_pat),
             Rule::new(Action::Bash, "git status", Mode::Ask),
         ]);
-        let policy = InvocationPolicy::compile(
-            model,
-            vec![
-                InvocationRule::new(PermissionTarget::Tool, selector, Mode::Ask),
-                InvocationRule::new(PermissionTarget::Command, "^git status$", Mode::Deny),
-            ],
-        )
-        .unwrap();
-        PermissionPlane::new_with_policy(rules, policy).0
+        PermissionPlane::new_with_policy(rules, InvocationPolicy::default().with_model(model)).0
     };
 
-    let base = build(PermissionModel::Default, "/workspace/**", "^write$");
+    let base = build(PermissionModel::Default, "/workspace/**");
     let id = base.semantic_identity_v1().expect("representable");
     assert_ne!(id, [0; 32]);
     assert_eq!(
-        build(PermissionModel::Default, "/workspace/**", "^write$").semantic_identity_v1(),
+        build(PermissionModel::Default, "/workspace/**").semantic_identity_v1(),
         Some(id)
     );
     assert_ne!(
-        build(PermissionModel::Default, "/other/**", "^write$").semantic_identity_v1(),
+        build(PermissionModel::Default, "/other/**").semantic_identity_v1(),
         Some(id)
     );
     assert_ne!(
-        build(PermissionModel::Allow, "/workspace/**", "^write$").semantic_identity_v1(),
-        Some(id)
-    );
-    assert_ne!(
-        build(PermissionModel::Default, "/workspace/**", "^edit$").semantic_identity_v1(),
+        build(PermissionModel::Allow, "/workspace/**").semantic_identity_v1(),
         Some(id)
     );
 
@@ -442,7 +430,7 @@ async fn external_directory_saved_rules_yolo_call_grant_and_approver() {
     );
 
     // A call grant for `read` does not satisfy ExternalDirectory.
-    let policy = InvocationPolicy::compile(PermissionModel::Default, Vec::new()).unwrap();
+    let policy = InvocationPolicy::default().with_model(PermissionModel::Default);
     let (p2, mut rx2) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
     let auth = p2
         .for_session(SessionId::new())

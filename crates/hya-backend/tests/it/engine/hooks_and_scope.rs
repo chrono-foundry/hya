@@ -34,9 +34,8 @@ use hya_provider::{DevProvider, ProviderRouter};
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{
-    Action, Decision, ExactSubject, GrantScope, InvocationPolicy, InvocationRule, Mode,
-    PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, RememberScope, Resource,
-    Rule, Tool, ToolCtx, ToolError,
+    Action, Decision, ExactSubject, GrantScope, InvocationPolicy, Mode, PermissionPlane,
+    PermissionRules, PermissionTarget, RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -382,16 +381,10 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
-    let policy = InvocationPolicy::compile(
-        PermissionModel::Default,
-        vec![
-            InvocationRule::new(PermissionTarget::Command, "^printf pre-hook$", Mode::Deny),
-            InvocationRule::new(PermissionTarget::Command, "^printf post-hook$", Mode::Ask),
-        ],
-    )
-    .unwrap();
-    let (permission, mut asks) =
-        PermissionPlane::new_with_policy(PermissionRules::default(), policy);
+    let (permission, mut asks) = PermissionPlane::new_with_policy(
+        PermissionRules::new(vec![Rule::new(Action::Bash, "printf pre-hook", Mode::Deny)]),
+        InvocationPolicy::default(),
+    );
     let engine = Arc::new(
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),

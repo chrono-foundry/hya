@@ -737,7 +737,7 @@ impl PermissionPlane {
         let Some(policy) = &self.invocation_policy else {
             return CallApproval(SmallVec::new());
         };
-        let (decision, selector) = policy.evaluate_with_rule(call.invocation);
+        let decision = policy.evaluate(call.invocation);
         let (action, resource) = decision.subject.permission();
         let remembered = decision.mode == Mode::Ask
             && self.native_grants.lock().await.contains(&decision.subject);
@@ -758,10 +758,7 @@ impl PermissionPlane {
             mode,
             resolved_path: None,
             grant: None,
-            rules: selector
-                .into_iter()
-                .map(|selector| ("legacy".into(), std::sync::Arc::from(selector)))
-                .collect(),
+            rules: SmallVec::new(),
             remember: Some(RememberScope::Exact(decision.subject)),
         }])
     }
