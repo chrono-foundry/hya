@@ -405,7 +405,7 @@ cover seams such as fenced sidecar readiness.
   `crates/hya-core/src/kernel/tools/bash.rs:184`,
   `crates/hya-core/src/kernel/tools/process_group.rs:83`,
   `crates/hya-tool/src/deadline.rs:227`,
-  `crates/hya-backend/src/main.rs:366`.)
+  `crates/hya-backend/src/lib.rs:366`.)
 - Session-title and workflow are the **two** production implementations of
   synchronous `NativeService::is_session_busy`. Both also implement
   session cancellation and waiting for idle.
