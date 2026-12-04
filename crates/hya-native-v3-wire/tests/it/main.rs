@@ -1,4 +1,4 @@
-//! Integration tests for `hya-proto`, built as one binary; each module covers one area.
+//! Integration tests for the `hya-native-v3-wire` domain model, built as one binary; each module covers one area.
 
 mod initial_context;
 mod projection;

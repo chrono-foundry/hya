@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "../../../hya-native-v3-wire/tests/domain/support/event_script.rs"]
+#[path = "../../../hya-native-v3-wire/tests/it/support/event_script.rs"]
 mod event_script;
 
 use std::sync::atomic::{AtomicU64, Ordering};
