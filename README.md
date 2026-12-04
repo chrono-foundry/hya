@@ -273,4 +273,4 @@ See **[Development & Coding Standards](docs/contributing/development.md)**, **[T
 
 ## Status
 
-`hya` is under active development (unified version `0.56.0`, minimum compatible backend `0.56.0` for remote/daemon connections).
+`hya` is under active development (unified version `0.57.0`, minimum compatible backend `0.56.0` for remote/daemon connections).
