@@ -108,15 +108,6 @@ impl QuestionRequests {
         self.inner.lock().await.get(id)?.session
     }
 
-    pub(crate) async fn count(&self) -> usize {
-        self.inner
-            .lock()
-            .await
-            .values()
-            .filter(|entry| entry.session.is_some())
-            .count()
-    }
-
     pub(crate) async fn reply(
         &self,
         session: SessionId,

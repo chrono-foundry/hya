@@ -41,8 +41,7 @@ pub fn build(app: AppState) -> Server {
     let hosts = app.allowed_hosts();
     Server {
         router: crate::router(app.clone()),
-        grpc: Some(GrpcHostLayer::new(hosts).layer(V2Grpc::new(app.clone()))),
-        app: Some(app),
+        grpc: GrpcHostLayer::new(hosts).layer(V2Grpc::new(app)),
     }
 }
 
@@ -51,20 +50,7 @@ pub fn build(app: AppState) -> Server {
 #[derive(Clone)]
 pub struct Server {
     router: Router,
-    grpc: Option<GrpcHostGuard<V2Grpc>>,
-    app: Option<AppState>,
-}
-
-/// An HTTP-only server (gRPC requests reach the router, which does not
-/// route them).
-impl From<Router> for Server {
-    fn from(router: Router) -> Self {
-        Self {
-            router,
-            grpc: None,
-            app: None,
-        }
-    }
+    grpc: GrpcHostGuard<V2Grpc>,
 }
 
 /// Whether a request is gRPC (`content-type: application/grpc*`).
@@ -81,21 +67,11 @@ impl Server {
     pub fn router(&self) -> Router {
         self.router.clone()
     }
-    /// Number of process-local interaction requests waiting for client input.
-    pub async fn pending_interactions(&self) -> usize {
-        if let Some(app) = &self.app {
-            app.pending_interactions().await
-        } else {
-            0
-        }
-    }
     /// Answer one request: gRPC to the tonic services, anything else to
     /// the router.
     pub(crate) async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
-        if is_grpc(&request)
-            && let Some(grpc) = &self.grpc
-        {
-            let Ok(response) = grpc.clone().oneshot(request).await;
+        if is_grpc(&request) {
+            let Ok(response) = self.grpc.clone().oneshot(request).await;
             return response.map(Body::new);
         }
         let Ok(response) = self.router.clone().oneshot(request).await;

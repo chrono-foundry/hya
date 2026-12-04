@@ -56,8 +56,6 @@ pub use bundle_control::{
 };
 pub use ephemeral::EphemeralGrace;
 pub use host::{GrpcHostGuard, GrpcHostLayer, HostPolicy, LOOPBACK_HOSTS};
-#[allow(deprecated, reason = "retain the public compatibility path")]
-pub use hya_proto::WorkspaceAdapterInfo;
 pub use mcp_control::McpControl;
 pub use origin::Origin;
 pub use provider_control::{
