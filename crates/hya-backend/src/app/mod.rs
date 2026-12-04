@@ -2,7 +2,7 @@
 //!
 //! Assembles the live runtime from config, auth, providers, MCP, plugins, agent
 //! base, and the session store: [`resolve_runtime`], [`build_session_engine`],
-//! and [`HyaRuntime::start`] are the main entry points. Headless CLI commands
+//! and [`ServerEngine`] are the main entry points. Headless CLI commands
 //! and the HTTP server both call into this crate so they share one composition
 //! path without duplicating bootstrap glue in each binary.
 
@@ -48,7 +48,7 @@ mod project_scope;
 pub(crate) mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
-/// Runtime assembly: store, engine, native bundles, and [`HyaRuntime`].
+/// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
 mod runtime_extensions_refresh;
 mod runtime_mcp_control;
@@ -74,21 +74,17 @@ pub(crate) use installed_bundle_refresh::bundle_registry_path;
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::BuiltSessionEngine;
-pub use runtime::HyaRuntime;
+pub use runtime::EngineBuild;
 pub use runtime::OfflineNotice;
 pub use runtime::RuntimeConfig;
 pub use runtime::RuntimeFlags;
-pub use runtime::RuntimeOptions;
 pub(crate) use runtime::RuntimeStoreOpenError;
 pub use runtime::ServerEngine;
 pub use runtime::ServerRuntime;
 pub use runtime::agent_base_with_model;
 pub(crate) use runtime::agent_for_runtime;
 pub use runtime::agent_with_model;
-pub use runtime::agent_with_model_pure;
 pub use runtime::build_session_engine;
-pub use runtime::build_session_engine_pure;
-pub use runtime::build_session_engine_without_project_plugins;
 pub(crate) use runtime::builtin_selection_for;
 pub(crate) use runtime::installed_agent_catalog;
 pub use runtime::offline_router;

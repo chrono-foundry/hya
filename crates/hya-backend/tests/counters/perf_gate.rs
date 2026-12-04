@@ -13,9 +13,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use eventsource_stream::Eventsource as _;
 use futures::TryStreamExt as _;
-use hya_backend::app::{
-    InvocationPolicy, build_session_engine_without_project_plugins, config::EngineSettings,
-};
+use hya_backend::app::{InvocationPolicy, build_session_engine, config::EngineSettings};
 use hya_backend::engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
 use hya_bundle::BuiltinBundleSelection;
 use hya_native_v3_wire::domain::{
@@ -111,7 +109,7 @@ async fn fixture_with_router(
     };
     let mut settings = EngineSettings::default();
     settings.set_builtin_bundles(BuiltinBundleSelection::bare());
-    let built = build_session_engine_without_project_plugins(
+    let built = build_session_engine(
         store,
         router,
         &agent,
@@ -121,6 +119,10 @@ async fn fixture_with_router(
             InvocationPolicy::default().with_model(PermissionModel::Danger),
             settings,
         ),
+        hya_backend::app::EngineBuild {
+            project_plugins: false,
+            ..Default::default()
+        },
     )
     .await?;
     let engine = built.engine();

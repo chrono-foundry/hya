@@ -134,7 +134,7 @@ mod tests {
     async fn prepare_driver_binds_host_runtime_to_driver_bundle_identity() {
         let mut agent = crate::app::agent_with_model("hya/offline", None);
         agent.workdir = std::env::temp_dir();
-        let mut built = crate::app::build_session_engine_pure(
+        let mut built = crate::app::build_session_engine(
             crate::app::open_store("").await.unwrap(),
             ProviderRouter::new().with(Arc::new(DevProvider::new())),
             &agent,
@@ -144,6 +144,10 @@ mod tests {
                 crate::app::InvocationPolicy::default(),
                 crate::app::config::EngineSettings::default(),
             ),
+            crate::app::EngineBuild {
+                pure: true,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
