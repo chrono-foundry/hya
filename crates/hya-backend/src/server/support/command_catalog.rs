@@ -137,10 +137,7 @@ pub(crate) async fn listing(
         }
         None => crate::server::support::skill_catalog::list(st, place),
     };
-    let templates = match &st.bundle_commands {
-        Some(templates) => templates.to_vec(),
-        None => place.bind(st).await?.bundle_commands(),
-    };
+    let templates = place.bind(st).await?.bundle_commands();
     Ok(listing_with_skills_and_templates(place, skills, &templates))
 }
 

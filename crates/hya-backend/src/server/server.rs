@@ -38,7 +38,7 @@ use crate::server::{AppState, V2Grpc};
 /// once, and one [`crate::server::StreamShutdown`] ends the live streams of both).
 #[must_use]
 pub fn build(app: AppState) -> Server {
-    let hosts = app.allowed_hosts();
+    let hosts = (*app.hosts).clone();
     Server {
         router: crate::server::router(app.clone()),
         grpc: GrpcHostLayer::new(hosts).layer(V2Grpc::new(app)),

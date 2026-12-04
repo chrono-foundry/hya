@@ -23,21 +23,6 @@ use tokio::sync::Barrier;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn server_state_is_built_once_per_configuration() {
-    let (_, _, engine, agent, _) = fixture().await;
-    let app = AppState::new(engine, agent);
-    let _router = router(app.clone());
-    let _grpc = crate::server::V2Grpc::new(app.clone());
-    let _server = crate::server::build(app.clone());
-    let _again = router(app.clone());
-    assert_eq!(app.server_builds(), 1);
-
-    let other = app.with_pure_guidance(true);
-    let _other = router(other.clone());
-    assert_eq!(other.server_builds(), 2);
-}
-
-#[tokio::test]
 async fn stop_while_a_run_is_reserved_waits_for_it_and_nothing_is_admitted() {
     let (store, provider, engine, agent, session) = fixture().await;
     let barrier = Arc::new(Barrier::new(2));

@@ -97,7 +97,6 @@ pub use state::AppState;
 pub(crate) use state::ServerState;
 pub use streams::ShutdownReason;
 pub use streams::StreamShutdown;
-pub(crate) use support::command_catalog::BundleCommandTemplate;
 pub use support::command_catalog::commands_from_bundles;
 pub use v2::V2Grpc;
 
@@ -122,7 +121,7 @@ pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
 /// one listener use [`build`].
 pub fn router(state: AppState) -> Router {
     let handlers = state.handlers.clone();
-    let hosts = std::sync::Arc::new(state.allowed_hosts());
+    let hosts = state.hosts.clone();
     let state = state.server_state();
     v2::router()
         .with_state(state)

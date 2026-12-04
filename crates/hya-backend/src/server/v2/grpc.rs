@@ -81,7 +81,7 @@ impl V2Grpc {
     #[must_use]
     pub fn new(app: AppState) -> Self {
         Self(Arc::new(Binding {
-            hosts: app.allowed_hosts(),
+            hosts: (*app.hosts).clone(),
             state: app.server_state(),
             router: crate::server::router(app),
         }))
