@@ -30,7 +30,7 @@ use hya_api::v2 as pb;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use transport::{HttpTransport, encode_component, page_query};
+use transport::{HttpTransport, NO_BODY, encode_component, page_query};
 
 /// One failed SDK call.
 #[derive(Debug, thiserror::Error)]
@@ -54,8 +54,8 @@ pub enum SdkError {
     Stream(String),
 }
 
-impl SdkError {
-    fn from_client(error: ClientError) -> Self {
+impl From<ClientError> for SdkError {
+    fn from(error: ClientError) -> Self {
         match error {
             ClientError::Http(error) => Self::Http(error),
             ClientError::Api { code, message } => Self::Api { code, message },
@@ -108,17 +108,17 @@ impl Sdk {
         &self.directory
     }
 
-    async fn call<Req: Serialize, Resp: DeserializeOwned>(
+    async fn call<Resp: DeserializeOwned>(
         &self,
         method: reqwest::Method,
         path: &str,
         query: Option<String>,
-        body: Option<&Req>,
+        body: Option<&impl Serialize>,
     ) -> Result<Resp, SdkError> {
-        self.transport
+        Ok(self
+            .transport
             .call(method, path, query.as_deref(), body)
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `GET /v2/bootstrap` — the one-round-trip startup snapshot of the
@@ -131,7 +131,7 @@ impl Sdk {
             reqwest::Method::GET,
             "/v2/bootstrap",
             self.directory_query(),
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -150,11 +150,9 @@ impl Sdk {
         &self,
         request: pb::CreateSessionRequest,
     ) -> Result<pb::SessionInfo, SdkError> {
-        let response = self
-            .transport
-            .create_session(&request)
-            .await
-            .map_err(SdkError::from_client)?;
+        let response: pb::CreateSessionResponse = self
+            .call(reqwest::Method::POST, "/v2/sessions", None, Some(&request))
+            .await?;
         Ok(response.session.unwrap_or_default())
     }
 
@@ -170,7 +168,7 @@ impl Sdk {
                 session = encode_component(session)
             ),
             None,
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -183,10 +181,7 @@ impl Sdk {
         &self,
         page: Option<pb::PageRequest>,
     ) -> Result<pb::ListSessionsResponse, SdkError> {
-        self.transport
-            .list_sessions(None, page.as_ref())
-            .await
-            .map_err(SdkError::from_client)
+        Ok(self.transport.list_sessions(None, page.as_ref()).await?)
     }
 
     /// `GET /v2/sessions?projectId=…` — list the sessions (root and
@@ -199,10 +194,10 @@ impl Sdk {
         project: &str,
         page: Option<pb::PageRequest>,
     ) -> Result<pb::ListSessionsResponse, SdkError> {
-        self.transport
+        Ok(self
+            .transport
             .list_sessions(Some(project), page.as_ref())
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `GET /v2/projects` — the Projects, most recently updated first.
@@ -210,11 +205,10 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure.
     pub async fn list_projects(&self) -> Result<Vec<pb::ProjectInfo>, SdkError> {
-        self.transport
-            .list_projects()
-            .await
-            .map(|response| response.projects)
-            .map_err(SdkError::from_client)
+        let response: pb::ListProjectsResponse = self
+            .call(reqwest::Method::GET, "/v2/projects", None, NO_BODY)
+            .await?;
+        Ok(response.projects)
     }
 
     /// `GET /v2/projects/{id}` — read one Project.
@@ -222,10 +216,8 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure (`not_found`).
     pub async fn get_project(&self, project: &str) -> Result<pb::ProjectInfo, SdkError> {
-        self.transport
-            .get_project(project)
-            .await
-            .map_err(SdkError::from_client)
+        let path = format!("/v2/projects/{}", encode_component(project));
+        self.call(reqwest::Method::GET, &path, None, NO_BODY).await
     }
 
     /// `POST /v2/projects` — create a Project with a name and roots.
@@ -237,13 +229,12 @@ impl Sdk {
         name: &str,
         roots: Vec<String>,
     ) -> Result<pb::ProjectInfo, SdkError> {
-        self.transport
-            .create_project(&pb::CreateProjectRequest {
-                name: name.to_owned(),
-                roots,
-            })
+        let request = pb::CreateProjectRequest {
+            name: name.to_owned(),
+            roots,
+        };
+        self.call(reqwest::Method::POST, "/v2/projects", None, Some(&request))
             .await
-            .map_err(SdkError::from_client)
     }
 
     /// `PATCH /v2/projects/{id}` — rename and/or replace the roots (empty
@@ -255,10 +246,9 @@ impl Sdk {
         &self,
         request: pb::UpdateProjectRequest,
     ) -> Result<pb::ProjectInfo, SdkError> {
-        self.transport
-            .update_project(&request)
+        let path = format!("/v2/projects/{}", encode_component(&request.project));
+        self.call(reqwest::Method::PATCH, &path, None, Some(&request))
             .await
-            .map_err(SdkError::from_client)
     }
 
     /// `DELETE /v2/projects/{id}` — delete a Project (`failed_precondition`
@@ -267,11 +257,10 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure.
     pub async fn delete_project(&self, project: &str) -> Result<(), SdkError> {
-        self.transport
-            .delete_project(project)
+        let path = format!("/v2/projects/{}", encode_component(project));
+        self.call::<pb::DeleteProjectResponse>(reqwest::Method::DELETE, &path, None, NO_BODY)
             .await
-            .map(|_| ())
-            .map_err(SdkError::from_client)
+            .map(drop)
     }
 
     /// `GET /v2/projects/resolve?path=…` — the Project containing `path`, if
@@ -280,11 +269,16 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure.
     pub async fn resolve_project(&self, path: &str) -> Result<Option<pb::ProjectInfo>, SdkError> {
-        self.transport
-            .resolve_project(path)
-            .await
-            .map(|response| response.project)
-            .map_err(SdkError::from_client)
+        let query = format!("path={}", encode_component(path));
+        let response: pb::ResolveProjectResponse = self
+            .call(
+                reqwest::Method::GET,
+                "/v2/projects/resolve",
+                Some(query),
+                NO_BODY,
+            )
+            .await?;
+        Ok(response.project)
     }
 
     /// `POST /v2/projects/ensure` — the Project containing `path`, or a new
@@ -296,10 +290,16 @@ impl Sdk {
         &self,
         path: &str,
     ) -> Result<pb::EnsureProjectForPathResponse, SdkError> {
-        self.transport
-            .ensure_project_for_path(path)
-            .await
-            .map_err(SdkError::from_client)
+        let request = pb::EnsureProjectForPathRequest {
+            path: path.to_owned(),
+        };
+        self.call(
+            reqwest::Method::POST,
+            "/v2/projects/ensure",
+            None,
+            Some(&request),
+        )
+        .await
     }
 
     /// `POST /v2/sessions/{id}/turns` — admit a prompt turn.
@@ -313,12 +313,11 @@ impl Sdk {
     ) -> Result<pb::TurnInfo, SdkError> {
         let response = self
             .transport
-            .create_turn_request(&pb::CreateTurnRequest {
+            .create_turn(&pb::CreateTurnRequest {
                 session: session.to_owned(),
                 kind: Some(kind),
             })
-            .await
-            .map_err(SdkError::from_client)?;
+            .await?;
         Ok(response.turn.unwrap_or_default())
     }
 
@@ -331,10 +330,7 @@ impl Sdk {
         session: &str,
         text: impl Into<String>,
     ) -> Result<pb::TurnInfo, SdkError> {
-        self.transport
-            .prompt_text(session, text)
-            .await
-            .map_err(SdkError::from_client)
+        Ok(self.transport.prompt_text(session, text).await?)
     }
 
     /// `POST /v2/sessions/{id}/turns/{turn}/wait`.
@@ -347,14 +343,14 @@ impl Sdk {
         turn: &str,
         timeout: Duration,
     ) -> Result<pb::TurnInfo, SdkError> {
-        self.transport
-            .wait_turn_request(&pb::WaitTurnRequest {
+        Ok(self
+            .transport
+            .wait_turn(&pb::WaitTurnRequest {
                 session: session.to_owned(),
                 turn: turn.to_owned(),
                 timeout_ms: timeout.as_millis().min(600_000) as u64,
             })
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `GET /v2/sessions/{id}/messages` — the projected transcript.
@@ -369,7 +365,7 @@ impl Sdk {
                 session = encode_component(session)
             ),
             None,
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -390,7 +386,7 @@ impl Sdk {
                 session = encode_component(session)
             ),
             Some(page_query(page)),
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -419,11 +415,11 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure.
     pub async fn delete_session(&self, session: &str) -> Result<(), SdkError> {
-        self.call::<Value, pb::DeleteSessionResponse>(
+        self.call::<pb::DeleteSessionResponse>(
             reqwest::Method::DELETE,
             &format!("/v2/sessions/{}", encode_component(session)),
             None,
-            None,
+            NO_BODY,
         )
         .await
         .map(drop)
@@ -441,7 +437,7 @@ impl Sdk {
             reqwest::Method::GET,
             "/v2/models",
             Some(page_query(page)),
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -464,7 +460,7 @@ impl Sdk {
                 encode_component(session),
                 page_query(page)
             )),
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -482,7 +478,7 @@ impl Sdk {
             reqwest::Method::GET,
             "/v2/permission-modes",
             Some(format!("session={}", encode_component(session))),
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -499,7 +495,7 @@ impl Sdk {
                 session = encode_component(session)
             ),
             None,
-            None::<&Value>,
+            NO_BODY,
         )
         .await
     }
@@ -513,10 +509,10 @@ impl Sdk {
         session: &str,
         since_seq: u64,
     ) -> Result<pb::ListEventsResponse, SdkError> {
-        self.transport
+        Ok(self
+            .transport
             .replay_events(session, Some(since_seq), 0, false)
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `GET /v2/sessions/{id}/events?includeRaw=true` — replay events after
@@ -530,10 +526,10 @@ impl Sdk {
         session: &str,
         since_seq: u64,
     ) -> Result<pb::ListEventsResponse, SdkError> {
-        self.transport
+        Ok(self
+            .transport
             .replay_events(session, Some(since_seq), 0, true)
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `PATCH /v2/sessions/{id}` — update title, model, agent, background,
@@ -603,11 +599,12 @@ impl Sdk {
         &self,
         session: Option<&str>,
     ) -> Result<pb::ListBundleApisResponse, SdkError> {
-        let directory = (!self.directory.is_empty()).then_some(self.directory.as_str());
-        self.transport
-            .list_bundle_apis(session, directory)
+        let query = transport::join_query([
+            session.map(|session| format!("session={}", encode_component(session))),
+            self.directory_query(),
+        ]);
+        self.call(reqwest::Method::GET, "/v2/bundle-apis", query, NO_BODY)
             .await
-            .map_err(SdkError::from_client)
     }
 
     /// `METHOD /v2/sessions/{session}/bundles/{bundle}/{path}` — invoke one
@@ -624,10 +621,10 @@ impl Sdk {
         query: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value, SdkError> {
-        self.transport
-            .invoke_session_bundle_api(session, bundle, method, path, query, body)
-            .await
-            .map_err(SdkError::from_client)
+        Ok(self
+            .transport
+            .bundle_api(Some(session), bundle, method, path, query, body)
+            .await?)
     }
 
     /// [`Self::invoke_session_bundle_api`] with no request timeout, for an
@@ -644,11 +641,11 @@ impl Sdk {
         query: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value, SdkError> {
-        self.transport
+        Ok(self
+            .transport
             .unbounded()
-            .invoke_session_bundle_api(session, bundle, method, path, query, body)
-            .await
-            .map_err(SdkError::from_client)
+            .bundle_api(Some(session), bundle, method, path, query, body)
+            .await?)
     }
 
     /// `METHOD /v2/bundles/{bundle}/api/{path}` — invoke one global bundle API
@@ -700,18 +697,17 @@ impl Sdk {
         query: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value, SdkError> {
-        let directory_query = (query.is_none() && !self.directory.is_empty())
-            .then(|| format!("directory={}", encode_component(&self.directory)));
-        transport
-            .invoke_global_bundle_api(
+        let directory_query = query.is_none().then(|| self.directory_query()).flatten();
+        Ok(transport
+            .bundle_api(
+                None,
                 bundle,
                 method,
                 path,
                 query.or(directory_query.as_deref()),
                 body,
             )
-            .await
-            .map_err(SdkError::from_client)
+            .await?)
     }
 
     /// `GET /v2/interactions` — pending permission/question requests.
@@ -719,10 +715,10 @@ impl Sdk {
     /// # Errors
     /// Returns [`SdkError`] on transport or API failure.
     pub async fn list_interactions(&self) -> Result<Vec<pb::Interaction>, SdkError> {
-        self.transport
-            .list_interactions(None)
-            .await
-            .map_err(SdkError::from_client)
+        let response: pb::ListInteractionsResponse = self
+            .call(reqwest::Method::GET, "/v2/interactions", None, NO_BODY)
+            .await?;
+        Ok(response.interactions)
     }
 
     /// `POST /v2/interactions/{id}/respond` — answer one pending request.
@@ -756,15 +752,8 @@ impl Sdk {
         page: &pb::PageRequest,
     ) -> Result<pb::ListInteractionMembersResponse, SdkError> {
         let path = format!("/v2/interactions/{}/members", encode_component(request_id));
-        self.transport
-            .call(
-                reqwest::Method::GET,
-                &path,
-                Some(&page_query(page)),
-                None::<&Value>,
-            )
+        self.call(reqwest::Method::GET, &path, Some(page_query(page)), NO_BODY)
             .await
-            .map_err(SdkError::from_client)
     }
 
     /// Answer a permission group advertised by the server.
@@ -799,15 +788,13 @@ impl Sdk {
         page: &pb::PageRequest,
     ) -> Result<pb::ListSessionGrantsResponse, SdkError> {
         let query = format!("session={}&{}", encode_component(session), page_query(page));
-        self.transport
-            .call(
-                reqwest::Method::GET,
-                "/v2/permissions/grants",
-                Some(&query),
-                None::<&Value>,
-            )
-            .await
-            .map_err(SdkError::from_client)
+        self.call(
+            reqwest::Method::GET,
+            "/v2/permissions/grants",
+            Some(query),
+            NO_BODY,
+        )
+        .await
     }
 
     /// Revoke a session grant. Returns false if it is already absent.
@@ -818,10 +805,8 @@ impl Sdk {
         let path = format!("/v2/permissions/grants/{}", encode_component(grant));
         let query = format!("session={}", encode_component(session));
         let response: pb::RevokeSessionGrantResponse = self
-            .transport
-            .call(reqwest::Method::DELETE, &path, Some(&query), None::<&Value>)
-            .await
-            .map_err(SdkError::from_client)?;
+            .call(reqwest::Method::DELETE, &path, Some(query), NO_BODY)
+            .await?;
         Ok(response.revoked)
     }
 
@@ -830,7 +815,8 @@ impl Sdk {
         request_id: &str,
         response: pb::respond_interaction_request::Response,
     ) -> Result<bool, SdkError> {
-        self.transport
+        let response = self
+            .transport
             .respond_interaction(
                 request_id,
                 &pb::RespondInteractionRequest {
@@ -838,9 +824,8 @@ impl Sdk {
                     response: Some(response),
                 },
             )
-            .await
-            .map(|response| response.applied)
-            .map_err(SdkError::from_client)
+            .await?;
+        Ok(response.applied)
     }
 
     /// `GET /v2/sessions/{session}/events/stream` — one live SSE attempt.

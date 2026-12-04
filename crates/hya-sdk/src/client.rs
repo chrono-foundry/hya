@@ -1,6 +1,6 @@
 //! Typed tooling and process-harness HTTP calls.
 
-use crate::transport::HttpTransport;
+use crate::transport::{HttpTransport, NO_BODY, encode_component, join_query};
 use hya_api::v2 as pb;
 use reqwest::Method;
 use serde_json::Value;
@@ -54,7 +54,9 @@ impl Client {
         &self,
         req: &pb::CreateSessionRequest,
     ) -> Result<pb::CreateSessionResponse, ClientError> {
-        self.transport.create_session(req).await
+        self.transport
+            .call(Method::POST, "/v2/sessions", None, Some(req))
+            .await
     }
 
     /// `GET /v2/projects` — list the Projects.
@@ -62,7 +64,9 @@ impl Client {
     /// # Errors
     /// Returns [`ClientError::Http`] or [`ClientError::Api`] on failure.
     pub async fn list_projects(&self) -> Result<pb::ListProjectsResponse, ClientError> {
-        self.transport.list_projects().await
+        self.transport
+            .call(Method::GET, "/v2/projects", None, NO_BODY)
+            .await
     }
 
     /// `GET /v2/projects/{id}` — read one Project.
@@ -70,7 +74,8 @@ impl Client {
     /// # Errors
     /// Returns [`ClientError::Http`] or [`ClientError::Api`] on failure.
     pub async fn get_project(&self, project: &str) -> Result<pb::ProjectInfo, ClientError> {
-        self.transport.get_project(project).await
+        let path = format!("/v2/projects/{}", encode_component(project));
+        self.transport.call(Method::GET, &path, None, NO_BODY).await
     }
 
     /// `POST /v2/projects` — create a Project.
@@ -81,7 +86,9 @@ impl Client {
         &self,
         req: &pb::CreateProjectRequest,
     ) -> Result<pb::ProjectInfo, ClientError> {
-        self.transport.create_project(req).await
+        self.transport
+            .call(Method::POST, "/v2/projects", None, Some(req))
+            .await
     }
 
     /// `PATCH /v2/projects/{id}` — rename and/or replace the roots.
@@ -92,7 +99,10 @@ impl Client {
         &self,
         req: &pb::UpdateProjectRequest,
     ) -> Result<pb::ProjectInfo, ClientError> {
-        self.transport.update_project(req).await
+        let path = format!("/v2/projects/{}", encode_component(&req.project));
+        self.transport
+            .call(Method::PATCH, &path, None, Some(req))
+            .await
     }
 
     /// `DELETE /v2/projects/{id}` — delete a Project.
@@ -103,7 +113,10 @@ impl Client {
         &self,
         project: &str,
     ) -> Result<pb::DeleteProjectResponse, ClientError> {
-        self.transport.delete_project(project).await
+        let path = format!("/v2/projects/{}", encode_component(project));
+        self.transport
+            .call(Method::DELETE, &path, None, NO_BODY)
+            .await
     }
 
     /// `GET /v2/projects/resolve?path=…` — the Project containing `path`.
@@ -114,7 +127,10 @@ impl Client {
         &self,
         path: &str,
     ) -> Result<pb::ResolveProjectResponse, ClientError> {
-        self.transport.resolve_project(path).await
+        let query = format!("path={}", encode_component(path));
+        self.transport
+            .call(Method::GET, "/v2/projects/resolve", Some(&query), NO_BODY)
+            .await
     }
 
     /// `POST /v2/projects/ensure` — the Project containing `path`, or a new
@@ -126,7 +142,12 @@ impl Client {
         &self,
         path: &str,
     ) -> Result<pb::EnsureProjectForPathResponse, ClientError> {
-        self.transport.ensure_project_for_path(path).await
+        let request = pb::EnsureProjectForPathRequest {
+            path: path.to_owned(),
+        };
+        self.transport
+            .call(Method::POST, "/v2/projects/ensure", None, Some(&request))
+            .await
     }
 
     /// List sessions using the server’s default filters and page size.
@@ -156,7 +177,7 @@ impl Client {
         &self,
         request: &pb::CreateTurnRequest,
     ) -> Result<pb::CreateTurnResponse, ClientError> {
-        self.transport.create_turn_request(request).await
+        self.transport.create_turn(request).await
     }
 
     /// `POST /v2/sessions/{id}/turns/{turn}/wait` — wait for the turn.
@@ -167,7 +188,7 @@ impl Client {
         &self,
         request: &pb::WaitTurnRequest,
     ) -> Result<pb::TurnInfo, ClientError> {
-        self.transport.wait_turn_request(request).await
+        self.transport.wait_turn(request).await
     }
 
     /// Admit a text prompt and wait up to 120 seconds for its terminal state.
@@ -191,7 +212,14 @@ impl Client {
         &self,
         request: &pb::ListEventsRequest,
     ) -> Result<pb::ListEventsResponse, ClientError> {
-        self.transport.list_events_request(request).await
+        self.transport
+            .replay_events(
+                &request.session,
+                (request.since_seq != 0).then_some(request.since_seq),
+                request.limit,
+                request.include_raw,
+            )
+            .await
     }
 
     /// `GET /v2/interactions` — list pending permission/question requests.
@@ -202,7 +230,16 @@ impl Client {
         &self,
         kind: Option<pb::InteractionType>,
     ) -> Result<Vec<pb::Interaction>, ClientError> {
-        self.transport.list_interactions(kind).await
+        let query = kind.map(|kind| match kind {
+            pb::InteractionType::Permission => "type=PERMISSION",
+            pb::InteractionType::Question => "type=QUESTION",
+            _ => "",
+        });
+        let response: pb::ListInteractionsResponse = self
+            .transport
+            .call(Method::GET, "/v2/interactions", query, NO_BODY)
+            .await?;
+        Ok(response.interactions)
     }
 
     /// `POST /v2/interactions/{id}/respond` — answer one pending request.
@@ -237,7 +274,13 @@ impl Client {
         session: Option<&str>,
         directory: Option<&str>,
     ) -> Result<pb::ListBundleApisResponse, ClientError> {
-        self.transport.list_bundle_apis(session, directory).await
+        let query = join_query([
+            session.map(|session| format!("session={}", encode_component(session))),
+            directory.map(|directory| format!("directory={}", encode_component(directory))),
+        ]);
+        self.transport
+            .call(Method::GET, "/v2/bundle-apis", query.as_deref(), NO_BODY)
+            .await
     }
 
     /// `METHOD /v2/sessions/{session}/bundles/{bundle}/{path}` — invoke a
@@ -255,7 +298,7 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
         self.transport
-            .invoke_session_bundle_api(session, bundle, method, path, query, body)
+            .bundle_api(Some(session), bundle, method, path, query, body)
             .await
     }
 
@@ -273,7 +316,7 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
         self.transport
-            .invoke_global_bundle_api(bundle, method, path, query, body)
+            .bundle_api(None, bundle, method, path, query, body)
             .await
     }
 }
