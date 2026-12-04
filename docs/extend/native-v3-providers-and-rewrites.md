@@ -115,8 +115,9 @@ result through the existing serialized `auth.json` store.
 OAuth and OAuthHost revision 2 carry issued client IDs and a stable host ID.
 Set `SaveCredentialRequest.client_id` (optional string) when the issuer
 returns a client ID. An empty value is treated as absent. The host saves it
-in `auth.json` and passes it in `StartRequest.client_id` on refresh and on
-later logins for the same provider ID and OAuth type. A refresh that omits the
+in `auth.json` and passes it in `StartRequest.client_id` on refresh and when
+`hya auth login --account <id>` signs in again to that saved account; other
+logins start without a client ID. A refresh that omits the
 client ID retains the previously stored one. Each login also receives
 `StartRequest.host_id`, a string in lowercase `urn:uuid:<uuidv4>` form; a
 refresh does not. The host creates `oauth-host-id` atomically on the first

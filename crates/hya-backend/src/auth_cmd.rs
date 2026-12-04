@@ -22,9 +22,10 @@ pub(crate) enum AuthCommand {
         /// Use subscription OAuth (e.g. `hya auth login chatgpt --oauth chatgpt-plan`).
         #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")]
         oauth_type: Option<String>,
-        /// Sign in again to this saved account (see `hya auth list`), reusing
-        /// its issued OAuth client. Without it, the login adds an account or
-        /// replaces the same signed-in one.
+        /// Sign in again to this saved account (see `hya auth list`): reuse its
+        /// issued OAuth client, require the same identity, and replace it.
+        /// Without it, the login is a new registration and adds an account
+        /// unless the flow returns a saved registration.
         #[arg(long, value_name = "ID", requires = "oauth_type")]
         account: Option<u32>,
         /// Use a localhost callback for flows that support it (always used by

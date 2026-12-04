@@ -217,23 +217,30 @@ pub struct SavedAccount {
     pub credential: AuthCredential,
 }
 
-/// Whether `new` signs in the same account as `old`, so a login replaces it.
-/// API keys are one account per provider; OAuth accounts match by type and
-/// by account id or ID-token email when both sides have one.
+/// The identity a flow reported for an OAuth account: its account id, else
+/// the ID-token email.
+pub(crate) fn account_identity(oauth: &OAuthCredential) -> Option<String> {
+    oauth
+        .account_id
+        .clone()
+        .or_else(|| crate::oauth::id_token_email(oauth.id_token.as_deref()?))
+}
+
+/// Whether a login without a named account signed in to the saved account
+/// `old`, so it replaces it. API keys are one account per provider. OAuth
+/// accounts match only on positive evidence: the same issued client id (one
+/// registration), or for flows without client ids the same identity.
 fn same_account(old: &AuthCredential, new: &AuthCredential) -> bool {
-    fn identity(oauth: &OAuthCredential) -> Option<String> {
-        oauth
-            .account_id
-            .clone()
-            .or_else(|| crate::oauth::id_token_email(oauth.id_token.as_deref()?))
-    }
     match (old, new) {
         (AuthCredential::Api { .. }, AuthCredential::Api { .. }) => true,
         (AuthCredential::OAuth(old), AuthCredential::OAuth(new)) => {
             old.oauth_type == new.oauth_type
-                && match (identity(old), identity(new)) {
+                && match (&old.client_id, &new.client_id) {
                     (Some(old), Some(new)) => old == new,
-                    _ => true,
+                    (None, None) => {
+                        account_identity(old).is_some_and(|id| Some(id) == account_identity(new))
+                    }
+                    _ => false,
                 }
         }
         _ => false,
@@ -711,6 +718,29 @@ impl JsonFileCredentialStore {
         removed.into_credential().map(Some)
     }
 
+    /// Replace account `id` with a new login of it and make it active.
+    /// Returns `false` for an unknown account.
+    pub fn replace_account(
+        &self,
+        provider: &str,
+        id: u32,
+        credential: &AuthCredential,
+    ) -> io::Result<bool> {
+        validate_provider_id(provider)?;
+        let _lock = self.lock()?;
+        let mut entries = self.read()?;
+        match entries.get_mut(provider) {
+            Some(saved) if saved.accounts.contains_key(&id) => {
+                saved.accounts.insert(id, credential.into());
+                saved.active = id;
+            }
+            _ => return Ok(false),
+        }
+        self.write(entries)?;
+        self.invalidate_cache();
+        Ok(true)
+    }
+
     /// Make an account the active one. Returns `false` for an unknown account.
     pub fn activate(&self, provider: &str, id: u32) -> io::Result<bool> {
         validate_provider_id(provider)?;
@@ -972,6 +1002,70 @@ mod tests {
             Some(oauth("carol", "c1"))
         );
         assert_eq!(list_tokens_in(&dir).unwrap(), Vec::<String>::new());
+
+        // Matching needs positive evidence: one subject with two issued
+        // clients is two registrations, and credentials without an identity
+        // never match.
+        let registration = |client: &str, account: Option<&str>| {
+            AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "chatgpt-plan".into(),
+                client_id: Some(client.into()),
+                access_token: format!("access-{client}"),
+                refresh_token: "refresh".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                account_id: account.map(str::to_owned),
+                id_token: None,
+            })
+        };
+        assert_eq!(
+            store
+                .save("multi", &registration("c1", Some("sub")))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .save("multi", &registration("c2", Some("sub")))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .save("multi", &registration("c1", Some("sub")))
+                .unwrap(),
+            1
+        );
+        let anonymous = AuthCredential::OAuth(OAuthCredential {
+            oauth_type: "grok-build".into(),
+            client_id: None,
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: None,
+            id_token: None,
+        });
+        assert_eq!(store.save("grok", &anonymous).unwrap(), 1);
+        assert_eq!(store.save("grok", &anonymous).unwrap(), 2);
+        // A named re-login replaces exactly that account.
+        assert!(
+            store
+                .replace_account("multi", 2, &registration("c2", Some("sub")))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .replace_account("multi", 7, &registration("c7", None))
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .accounts("multi")
+                .unwrap()
+                .into_iter()
+                .map(|account| (account.id, account.active))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, true)]
+        );
 
         // An API key replaces the provider's API-key account.
         assert_eq!(save_token_in(&dir, "openai", "sk-1").unwrap(), 1);

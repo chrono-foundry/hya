@@ -46,7 +46,7 @@ hya auth list
 
 Add `--browser` if you want Hya to open the login URL in your default browser automatically.
 
-A provider can hold several accounts. Each login adds an account with a number (`1`, `2`, ...) and makes it the one requests use; signing in again with the same account replaces it. An API key replaces the provider's earlier API key.
+A provider can hold several accounts. Each login adds an account with a number (`1`, `2`, ...) and makes it the one requests use. To sign in again to a saved account without adding one, pass `--account <ID>`: Hya reuses that account's registration and refuses a sign-in as anyone else. An API key replaces the provider's earlier API key.
 
 ```sh
 hya auth use grok 1       # send requests with account 1

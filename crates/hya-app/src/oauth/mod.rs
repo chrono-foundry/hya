@@ -142,8 +142,9 @@ pub async fn login(
         .or_else(crate::auth::auth_file_path)
         .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     let store = JsonFileCredentialStore::new(auth_path.clone());
-    // An issued client id belongs to one user, so only a named account reuses it.
-    let client_id = match options.account {
+    // An issued client id belongs to one user and workspace, so only a named
+    // account reuses it; any other login is a new registration.
+    let selected = match options.account {
         Some(id) => {
             let account = store
                 .accounts(provider)?
@@ -164,10 +165,13 @@ pub async fn login(
                         flow.oauth_type()
                     ))
                 })?;
-            oauth.client_id.clone()
+            Some((id, oauth.clone()))
         }
         None => None,
     };
+    let client_id = selected
+        .as_ref()
+        .and_then(|(_, oauth)| oauth.client_id.clone());
     let http = ensure::default_oauth_http()?;
     let credential = flow
         .login(
@@ -182,7 +186,27 @@ pub async fn login(
         .await?;
 
     let auth_cred = AuthCredential::OAuth(credential.clone());
-    let account = store.save(provider, &auth_cred)?;
+    let account = match selected {
+        Some((id, previous)) => {
+            // Signing in again must return the selected account's identity.
+            if let (Some(was), Some(now)) = (
+                crate::auth::account_identity(&previous),
+                crate::auth::account_identity(&credential),
+            ) && was != now
+            {
+                return Err(OAuthError::Protocol(format!(
+                    "signed in as `{now}`, but account {id} of `{provider}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account"
+                )));
+            }
+            if !store.replace_account(provider, id, &auth_cred)? {
+                return Err(OAuthError::Protocol(format!(
+                    "account {id} of `{provider}` was removed during login; nothing was saved"
+                )));
+            }
+            id
+        }
+        None => store.save(provider, &auth_cred)?,
+    };
 
     let base_url = options
         .base_url
@@ -320,6 +344,8 @@ mod tests {
     }
     struct CustomFlow {
         expected_client_id: Option<&'static str>,
+        /// Account id of the credential the login returns; `None` stops it.
+        signs_in: Option<&'static str>,
     }
     #[async_trait::async_trait]
     impl hya_provider::ProviderAuthFlow for CustomFlow {
@@ -338,7 +364,10 @@ mod tests {
             _http: Arc<dyn hya_provider::OAuthHttpClient>,
         ) -> Result<hya_provider::OAuthCredential, OAuthError> {
             assert_eq!(req.client_id.as_deref(), self.expected_client_id);
-            Err(OAuthError::Protocol("fixture login stopped".into()))
+            let account = self
+                .signs_in
+                .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
+            Ok(acme_credential(account, req.client_id))
         }
         async fn refresh(
             &self,
@@ -349,14 +378,36 @@ mod tests {
         }
     }
 
+    fn acme_credential(account: &str, client_id: Option<String>) -> hya_provider::OAuthCredential {
+        hya_provider::OAuthCredential {
+            oauth_type: "acme-sso".into(),
+            client_id,
+            access_token: format!("access-{account}"),
+            refresh_token: "refresh".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: Some(account.into()),
+            id_token: None,
+        }
+    }
+
     fn kinds(expected_client_id: Option<&'static str>) -> ProviderKinds {
+        kinds_signing_in(expected_client_id, None)
+    }
+
+    fn kinds_signing_in(
+        expected_client_id: Option<&'static str>,
+        signs_in: Option<&'static str>,
+    ) -> ProviderKinds {
         let mut kinds = ProviderKinds::core();
         kinds
             .register(
                 "acme/provider",
                 hya_provider::ProviderKindEntry {
                     protocol: Arc::new(CustomProtocol),
-                    auth_flow: Some(Arc::new(CustomFlow { expected_client_id })),
+                    auth_flow: Some(Arc::new(CustomFlow {
+                        expected_client_id,
+                        signs_in,
+                    })),
                 },
             )
             .unwrap();
@@ -451,5 +502,38 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains(error), "{account:?}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn named_account_login_rejects_a_different_identity_and_keeps_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let alice = AuthCredential::OAuth(acme_credential("alice", Some("client-alice".into())));
+        store.save("acme", &alice).unwrap();
+        let err = login(
+            OAuthLoginOptions {
+                provider: "acme".into(),
+                oauth_type: "acme-sso".into(),
+                account: Some(1),
+                loopback: false,
+                browser: None,
+                model: None,
+                base_url: None,
+                auth_dir: Some(dir.path().to_owned()),
+                config_path: None,
+                timeout: Duration::from_secs(5),
+            },
+            &kinds_signing_in(Some("client-alice"), Some("bob")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "signed in as `bob`, but account 1 of `acme` is `alice`; nothing was saved"
+            ),
+            "{err}"
+        );
+        assert_eq!(store.accounts("acme").unwrap().len(), 1);
+        assert_eq!(store.load("acme").unwrap(), Some(alice));
     }
 }
