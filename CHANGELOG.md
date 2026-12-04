@@ -1,25 +1,23 @@
-# 0.56.0
-
-## One-time upgrade from Hya 0.55.x
-
-Use the installer for this upgrade. Older `hya update` builds may expect
-the ABI v2 lockstep metadata. Set `--prefix` to your existing installation
-prefix. Then upgrade the bundles in place.
-
-```sh
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare --prefix "$HOME/.local"
-hya bundle upgrade --all -y
-```
-
-See the [Native ABI migration guide](docs/extend/native-abi-migration.md).
+# 0.57.0
 
 ## Changes
 
-- The SQLite v2 writer group-commits event batches, reserves capacity for interactive work, and checkpoints under WAL pressure at a 256 MiB ceiling. The byte-budgeted projection cache evicts idle sessions and supports degraded RAM acknowledgements and spill recovery.
-- Lock-free live text delta coalescing paces steady-state updates at up to 60 Hz per stream. The EventBus shares frames across subscribers and signals lag so clients can resync from durable events.
-- Compiled permission rules, typed permission-group replies and member paging in `hya.v2`, and grouped prompts in the TUI and WebUI support parallel tool scheduling by effect class.
-- Host-native depth-tiered stream admission, pinned catalog scopes with idle eviction, a 16-shard HTTP/2 pool with shared TLS configuration, and bounded sidecar and MCP pipelining support high-concurrency workloads.
-- Native ABI 3.0.0 ships a C-only boundary, batched conduits, the Rust bundle SDK, and a C conformance kit. ABI v2 libraries are retired. Run `hya bundle upgrade --all -y` to migrate legacy registry entries to compatible releases.
-- Registry v2 uses `/.well-known/hya-registry-v2.json` and `/v2/**`. Registry v1 is deprecated with byte-compatible endpoints during the transition.
-- The [HT-19 acceptance runs](docs/contributing/perf-baselines/ht19-acceptance.md) recorded a 51.4 MiB median bare `text-8` peak RSS, 1,000 simultaneous model streams at about 5.0 million logical tokens/s in steady state, and synchronous HTTP 429 / gRPC `RESOURCE_EXHAUSTED` at 3× offered load. The 300-second rotating half-target soak completed, the SIGKILL probe recovered all 440 committed rows, and matched interactive peak RSS was 79.3% lower.
-- The packaged frontend requires backend 0.56.0 or newer. See [Limits and tuning](docs/guide/limits-and-tuning.md) for configuration and benchmark recipes.
+- **Sign in with ChatGPT.** Native ABI v3 adds revision 2 of the `OAuth` and `OAuthHost` interfaces. A flow can now:
+  - keep the client id an issuer hands out at sign-in;
+  - receive a stable per-installation host id (`<data>/oauth-host-id`);
+  - require the localhost callback;
+  - read the callback's query parameters;
+  - check ID-token claims without ever holding the token.
+
+  With the `hya/openai-oauth` bundle, `hya auth login chatgpt --oauth chatgpt-plan` uses OpenAI's official Sign in with ChatGPT flow for open-source apps. Revision 1 bundles keep working. `abi_version` stays 3.0.0.
+- **Several accounts per provider.** Each login adds a numbered account (`1`, `2`, …) and makes it the one requests use.
+  - `hya auth use <provider> <id>` switches the active account.
+  - `hya auth logout <provider> [<id>]` removes one account.
+  - `hya auth login … --account <id>` signs in again to a saved account. It reuses that account's registration and refuses a sign-in as anyone else.
+  - A new API key replaces the provider's earlier API key.
+  - `auth.json` keeps its old format for a provider with a single account.
+- **`hya auth list [<provider>] [--json]`** replaces `hya auth status`, which stays as an alias. It shows each configured provider with its accounts: type, account email or id, expiry, and which one is active.
+  - **Breaking:** the `--json` output is now one object per provider with an `accounts` array.
+- **`hya/provider-openai` 0.3.0 drops the `openai-codex` provider kind and its login.** That login borrowed the Codex CLI's OAuth client, which OpenAI does not offer to third-party apps.
+  - To migrate, run `hya bundle upgrade --all -y`, install `hya/openai-oauth`, and sign in with `hya auth login chatgpt --oauth chatgpt-plan`.
+- Hya is released under the MIT license.
