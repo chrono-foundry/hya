@@ -77,13 +77,12 @@ pub async fn embedded_migrator(migrations: EmbeddedMigrations) -> Result<Migrato
                 .0
                 .iter()
                 .map(|&(version, description, sql)| {
-                    let no_tx = sql.starts_with("-- no-transaction");
                     Migration::new(
                         version,
                         description.into(),
                         MigrationType::Simple,
                         sql.into(),
-                        no_tx,
+                        false,
                     )
                 })
                 .collect();
