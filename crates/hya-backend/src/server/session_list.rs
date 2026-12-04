@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::{SessionActivity, SessionActivityObserver};
-use futures::future::{AbortHandle, Abortable, BoxFuture};
-use futures::stream::{FuturesUnordered, StreamExt};
 use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use hya_store::{SessionPlacementChange, SessionPlacementObserver};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -76,13 +74,12 @@ struct TrackedSession {
     // intentionally absent from the live index.
     run: bool,
     turn: bool,
-    service: bool,
     service_lease: bool,
 }
 
 impl TrackedSession {
     fn busy(&self) -> bool {
-        self.run || self.turn || self.service || self.service_lease
+        self.run || self.turn || self.service_lease
     }
 
     fn busy_project(&self) -> Option<ProjectId> {
@@ -164,35 +161,6 @@ impl BusyIndex {
     }
 }
 
-type IdleResult = Result<(), crate::core::CoreError>;
-type IdleWait<'a> = Abortable<BoxFuture<'a, (SessionId, IdleResult)>>;
-
-#[derive(Default)]
-struct ServiceWaits<'a> {
-    handles: HashMap<SessionId, AbortHandle>,
-    pending: FuturesUnordered<IdleWait<'a>>,
-}
-
-impl<'a> ServiceWaits<'a> {
-    fn enqueue(&mut self, session: SessionId, engine: &'a crate::engine::SessionEngine) {
-        self.handles.entry(session).or_insert_with(|| {
-            let (handle, registration) = AbortHandle::new_pair();
-            let future: BoxFuture<'a, _> =
-                Box::pin(
-                    async move { (session, engine.wait_legacy_service_work_idle(session).await) },
-                );
-            self.pending.push(Abortable::new(future, registration));
-            handle
-        });
-    }
-
-    fn clear(&mut self, session: SessionId) {
-        if let Some(handle) = self.handles.remove(&session) {
-            handle.abort();
-        }
-    }
-}
-
 pub(crate) fn spawn_busy_tracker(
     state: &ServerState,
     updates: mpsc::UnboundedReceiver<BusyUpdate>,
@@ -243,9 +211,6 @@ async fn run_tracker(
     placements: HashMap<SessionId, hya_store::SessionPlacement>,
 ) -> TrackerExit {
     let mut index = BusyIndex::default();
-    let mut waits = ServiceWaits::default();
-    // ABI v2 can report work that started before the router subscribed.
-    // Only startup enumerates placements; afterwards every probe names one.
     for (session, row) in placements {
         index.sessions.insert(
             session,
@@ -260,44 +225,18 @@ async fn run_tracker(
                 ..Default::default()
             },
         );
-        probe_service(state, &mut index, &mut waits, session);
     }
 
     loop {
-        let update = tokio::select! {
-            update = updates.recv() => update,
-            Some(result) = waits.pending.next() => {
-                if let Ok((session, result)) = result {
-                    waits.handles.remove(&session);
-                    match result {
-                        Ok(()) => probe_service(state, &mut index, &mut waits, session),
-                        Err(error) => {
-                            tracing::warn!(%session, %error, "native service idle wait failed");
-                            // A future session event can restart a failed wait.
-                            let busy = state.engine.has_legacy_service_work(session);
-                            index.transition(state, session, |entry| entry.service = busy);
-                        }
-                    }
-                }
-                continue;
-            }
-        };
-        match update {
+        match updates.recv().await {
             Some(BusyUpdate::Run(session, busy)) => {
-                update_activity(state, &mut index, &mut waits, session, |entry| {
-                    entry.run = busy
-                });
+                index.transition(state, session, |entry| entry.run = busy);
             }
             Some(BusyUpdate::Engine(SessionActivity::Turn(session, busy))) => {
-                update_activity(state, &mut index, &mut waits, session, |entry| {
-                    entry.turn = busy
-                });
+                index.transition(state, session, |entry| entry.turn = busy);
             }
             Some(BusyUpdate::Engine(SessionActivity::ServiceLease(session, busy))) => {
                 index.transition(state, session, |entry| entry.service_lease = busy);
-            }
-            Some(BusyUpdate::Engine(SessionActivity::ServiceProbe(session))) => {
-                probe_service(state, &mut index, &mut waits, session);
             }
             Some(BusyUpdate::Placement(SessionPlacementChange::Created(
                 session,
@@ -309,7 +248,6 @@ async fn run_tracker(
                     entry.meta.is_root = parent.is_none();
                     entry.meta.project = project;
                 });
-                probe_service(state, &mut index, &mut waits, session);
             }
             Some(BusyUpdate::Placement(SessionPlacementChange::Archived(
                 session,
@@ -324,7 +262,6 @@ async fn run_tracker(
                 });
             }
             Some(BusyUpdate::Placement(SessionPlacementChange::Deleted(session))) => {
-                waits.clear(session);
                 index.delete(state, session);
             }
             Some(BusyUpdate::ProjectBusy(project, reply)) => {
@@ -337,44 +274,6 @@ async fn run_tracker(
     }
     #[cfg(test)]
     return None;
-}
-
-fn update_activity<'a>(
-    state: &'a ServerState,
-    index: &mut BusyIndex,
-    waits: &mut ServiceWaits<'a>,
-    session: SessionId,
-    update: impl FnOnce(&mut TrackedSession),
-) {
-    let live = index
-        .sessions
-        .get(&session)
-        .is_some_and(|entry| entry.created);
-    let service = live && state.engine.has_legacy_service_work(session);
-    index.transition(state, session, |entry| {
-        update(entry);
-        entry.service = service;
-    });
-    if service {
-        waits.enqueue(session, &state.engine);
-    } else {
-        waits.clear(session);
-    }
-}
-
-fn probe_service<'a>(
-    state: &'a ServerState,
-    index: &mut BusyIndex,
-    waits: &mut ServiceWaits<'a>,
-    session: SessionId,
-) {
-    if index
-        .sessions
-        .get(&session)
-        .is_some_and(|entry| entry.created)
-    {
-        update_activity(state, index, waits, session, |_| {});
-    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,6 @@ use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activa
 use crate::engine::store_bridge::{
     SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
 };
-use crate::engine::{EventBus, SessionActivity};
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -93,7 +92,7 @@ pub(super) struct EventObserverDispatcher {
 }
 
 impl EventObserverDispatcher {
-    pub(super) fn new(bus: EventBus) -> Self {
+    pub(super) fn new() -> Self {
         let (sender, mut receiver) = mpsc::channel(OBSERVER_QUEUE_CAP);
         let runtime_id = Arc::new(OnceLock::new());
         let worker_id = Arc::clone(&runtime_id);
@@ -149,7 +148,6 @@ impl EventObserverDispatcher {
                                             });
                                         }
                                     }
-                                    bus.publish_activity(SessionActivity::ServiceProbe(session));
                                 }
                             }
                             ObserverTask::Flush(done) => {

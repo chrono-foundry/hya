@@ -254,7 +254,7 @@ impl SessionEngine {
             bus.clone(),
         ));
         let artifacts = ArtifactPlane;
-        let event_observers = Arc::new(events::EventObserverDispatcher::new(bus.clone()));
+        let event_observers = Arc::new(events::EventObserverDispatcher::new());
         Self {
             workspace_watches: Default::default(),
             store,

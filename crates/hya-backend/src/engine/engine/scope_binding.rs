@@ -97,7 +97,6 @@ pub(crate) struct SessionScopeWorkLease {
     binding: TurnBinding,
     session: SessionId,
     work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
-    bus: crate::engine::EventBus,
     cancel: CancellationToken,
     _bundle_work: super::bundle_sessions::BundleWork,
 }
@@ -130,8 +129,6 @@ impl Drop for SessionScopeWorkLease {
         drop(work);
         if let Some(finished) = finished {
             finished.cancel();
-            self.bus
-                .publish_activity(crate::engine::SessionActivity::ServiceProbe(self.session));
         }
     }
 }
@@ -263,7 +260,7 @@ impl SessionEngine {
             .bind_selected_scope(&scope, &workdir, session, root, BundleBind::Work)
             .await?;
         let work = &self.scope_invalidations.admitted_work;
-        let (first, cancel) = {
+        let cancel = {
             let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
             let entry = work.entry(session).or_insert_with(|| AdmittedScopeWork {
                 count: 0,
@@ -271,17 +268,12 @@ impl SessionEngine {
                 finished: CancellationToken::new(),
             });
             entry.count += 1;
-            (entry.count == 1, entry.cancel.clone())
+            entry.cancel.clone()
         };
-        if first {
-            self.bus
-                .publish_activity(crate::engine::SessionActivity::ServiceProbe(session));
-        }
         Ok(SessionScopeWorkLease {
             binding,
             session,
             work: Arc::clone(work),
-            bus: self.bus.clone(),
             cancel,
             _bundle_work: bundle_work,
         })
