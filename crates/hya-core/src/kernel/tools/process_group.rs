@@ -174,7 +174,12 @@ impl BudgetGroup {
                 // Only after acknowledgment do we reap the leader and detach;
                 // if abandoned or cancelled before ack, stop surviving
                 // descendants while the PGID is still pinned.
-                if ack_rx.await.is_ok() {
+                let accepted = tokio::select! {
+                    biased;
+                    () = group_cancel.cancelled() => false,
+                    ack = ack_rx => ack.is_ok() && !group_cancel.is_cancelled(),
+                };
+                if accepted {
                     if let Err(error) = group.wait_for_shell().await {
                         eprintln!("reap Bash leader {}: {error}", group.pgid);
                     }
@@ -918,13 +923,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(leader.exists(), "leader stays unreaped until ack");
 
-        // Cancel the token while `run` is still alive, then poll `run` to completion.
+        // Cancel the token while `run` is still alive and unpolled. The
+        // supervisor must stop surviving descendants and release capture/job
+        // trackers without waiting for `run` to be polled again.
         cancel.cancel();
-        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
-            .await
-            .unwrap();
-        assert!(matches!(outcome, Err(ToolError::Cancelled)));
-
         capture_jobs.close();
         jobs.close();
         tokio::time::timeout(Duration::from_secs(5), capture_jobs.wait())
@@ -937,6 +939,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), jobs.wait())
             .await
             .unwrap();
+        assert_eq!(
+            held.strong_count(),
+            1,
+            "supervisor must have released its reservation clone while only the caller scope holds one"
+        );
+
+        // Polling `run` afterwards still returns `Err(ToolError::Cancelled)` and drops the caller's scope.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Err(ToolError::Cancelled)));
         assert!(held.upgrade().is_none());
     }
 
