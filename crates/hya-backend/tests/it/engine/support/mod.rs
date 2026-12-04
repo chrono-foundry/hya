@@ -43,10 +43,7 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
     let mut dirs = Vec::new();
     dirs.extend(project_dirs.iter().map(|d| d.join(".hya/skills")));
     dirs.extend(project_dirs.iter().map(|d| d.join(".agents/skills")));
-    let mut discovery =
-        hya_backend::engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs);
-    discovery.skills = hya_backend::engine::skill_catalog::merge_skill_catalog(discovery.skills);
-    discovery
+    hya_backend::engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs)
 }
 
 /// Load a first-party bundle catalog with source preparation registered for

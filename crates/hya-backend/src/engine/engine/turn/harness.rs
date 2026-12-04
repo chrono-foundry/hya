@@ -25,16 +25,15 @@ use super::super::{
 use super::hooks::{self as turn_hooks, OpenRequest, TurnHook};
 use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
-use super::tool_gate::{ToolState, TurnToolGate};
+use super::tool_gate::{GateCtx, ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::core::error::CoreError;
 use crate::core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
-use crate::core::kernel::{self, Emit, Failure, Harness, Round, ToolCall, ToolGate, View};
+use crate::core::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::TurnBinding;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
-    ChatParamsContext, HookChain, HookPoint, NativeStreamPermit, NativeStreamPermitInput,
-    activation_hook_for, replace_activation_hooks,
+    ChatParamsContext, HookChain, HookPoint, activation_hook_for, replace_activation_hooks,
 };
 use crate::engine::prompt::{
     PromptEnv, discover_context_files, render_environment_and_context, today,
@@ -159,24 +158,26 @@ impl SessionEngine {
             let mut tool_state = ToolState::default();
             let mut nested_engine = None;
             let mut gate = TurnToolGate {
-                engine: self,
-                session,
-                message,
-                binding: &binding,
-                resources: &resources,
-                agents: &agents,
-                agent,
-                external_dirs,
-                workspace: &workspace,
-                actor_claim,
-                guidance: &guidance,
-                cancel,
+                ctx: GateCtx {
+                    engine: self,
+                    session,
+                    message,
+                    binding: &binding,
+                    resources: &resources,
+                    agents: &agents,
+                    agent,
+                    external_dirs,
+                    workspace: &workspace,
+                    actor_claim,
+                    guidance: &guidance,
+                    cancel,
+                    parent_session,
+                    offered: &[],
+                    depth,
+                    own_call: true,
+                },
                 state: &mut tool_state,
                 nested_engine: &mut nested_engine,
-                parent_session,
-                offered: &[],
-                depth,
-                own_call: true,
             };
             let result = gate
                 .call(ToolCall {
@@ -354,7 +355,6 @@ impl SessionEngine {
             reserved_step: step,
             step_permit: None,
             stream_permit: None,
-            legacy_permits: Vec::new(),
             recovering_overload: false,
             routes: TurnRoutes::new(router),
             stable_id: initial_stable_id,
@@ -436,7 +436,6 @@ struct EngineHarness<'a> {
     reserved_step: Option<StepReservation>,
     step_permit: Option<Permit>,
     stream_permit: Option<Permit>,
-    legacy_permits: Vec<NativeStreamPermit>,
     recovering_overload: bool,
     // Retained from round preparation through retries and served-route accounting.
     routes: TurnRoutes,
@@ -685,10 +684,6 @@ impl ToolGate for EngineHarness<'_> {
         self.tool_gate().end_step().await
     }
 
-    async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
-        self.tool_gate().prepare_step(calls).await
-    }
-
     fn halt_step(&self) -> bool {
         self.done()
     }
@@ -696,8 +691,6 @@ impl ToolGate for EngineHarness<'_> {
     async fn execute_step(
         &mut self,
         calls: Vec<ToolCall>,
-        _cancel: &CancellationToken,
-        _emit: &dyn Emit,
         before: Vec<Event>,
         last_batch: bool,
     ) -> Result<(), CoreError> {
@@ -705,34 +698,31 @@ impl ToolGate for EngineHarness<'_> {
             .execute_step(calls, before, last_batch)
             .await
     }
-
-    async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
-        self.tool_gate().call(call).await?;
-        Ok(())
-    }
 }
 
 impl EngineHarness<'_> {
     fn tool_gate(&mut self) -> TurnToolGate<'_> {
         TurnToolGate {
-            engine: self.engine,
-            session: self.session,
-            message: self.message,
-            binding: &self.binding,
-            resources: &self.resources,
-            agents: &self.agents,
-            agent: &self.live_agent,
-            external_dirs: self.external_dirs,
-            workspace: &self.workspace,
-            actor_claim: self.actor_claim,
-            guidance: &self.guidance,
-            cancel: self.cancel,
+            ctx: GateCtx {
+                engine: self.engine,
+                session: self.session,
+                message: self.message,
+                binding: &self.binding,
+                resources: &self.resources,
+                agents: &self.agents,
+                agent: &self.live_agent,
+                external_dirs: self.external_dirs,
+                workspace: &self.workspace,
+                actor_claim: self.actor_claim,
+                guidance: &self.guidance,
+                cancel: self.cancel,
+                parent_session: self.parent_session,
+                offered: &self.offered,
+                depth: self.depth,
+                own_call: false,
+            },
             state: &mut self.tool_state,
             nested_engine: &mut self.nested_engine,
-            parent_session: self.parent_session,
-            offered: &self.offered,
-            depth: self.depth,
-            own_call: false,
         }
     }
 }
@@ -977,39 +967,10 @@ impl Harness for EngineHarness<'_> {
             );
         }
         self.stream_permit = Some(
-            if engine.stream_governor.uses_legacy_permits()
-                && let Some(hooks) = engine
-                    .active_hook_dispatcher(session)
-                    .filter(|hooks| hooks.handles(HookPoint::ModelStreamPermit))
-            {
-                let depth = self.depth;
-                let (permit, legacy) = engine
-                    .stream_governor
-                    .admit_stream_with(depth, cancel, async {
-                        let (root, _) = engine.session_lineage(session).await?;
-                        hooks
-                            .model_stream_permit(NativeStreamPermitInput {
-                                session,
-                                root,
-                                depth,
-                            })
-                            .await
-                            .map_err(|error| match error {
-                                hya_tool::host_runtime::HostError::Cancelled => {
-                                    CoreError::Cancelled
-                                }
-                                other => hya_tool::ToolError::from(other).into(),
-                            })
-                    })
-                    .await?;
-                self.legacy_permits = legacy;
-                permit
-            } else {
-                engine
-                    .stream_governor
-                    .admit_turn_resource(Resource::Stream, self.depth, cancel)
-                    .await?
-            },
+            engine
+                .stream_governor
+                .admit_turn_resource(Resource::Stream, self.depth, cancel)
+                .await?,
         );
         for entry in &mut self.entries {
             tokio::select! {
@@ -1064,7 +1025,6 @@ impl Harness for EngineHarness<'_> {
     }
 
     async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError> {
-        self.legacy_permits.clear();
         self.stream_permit = None;
         self.step_permit = None;
         if self.cancel.is_cancelled() {
@@ -1141,7 +1101,6 @@ impl Harness for EngineHarness<'_> {
     }
 
     async fn collected(&mut self, round: &Round) -> Result<(), CoreError> {
-        self.legacy_permits.clear();
         self.stream_permit = None;
         if let Some(ran) = self.ran_known_tool.as_deref_mut()
             && !*ran

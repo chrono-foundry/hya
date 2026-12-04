@@ -28,9 +28,9 @@ pub use hya_tool::host_runtime::{
     NativeCompactionDecision, NativeCompactionTrigger, NativeHeadlessRunInput, NativeHook,
     NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
     NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
-    NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
-    NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
+    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
+    NativeToolBeforeOutcome, NativeToolResult, NativeTurnStopInput, ToolVisibilityInput,
+    ToolVisibilityOutcome,
 };
 
 /// Classification of a pre-stream provider failure, carried to

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
-    AliasVisibility, DuplicateName, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
-    namespace_of, namespaced_name,
+    AliasVisibility, DuplicateName, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
+    ToolRegistry, namespace_of, namespaced_name,
 };
 use serde_json::{Value, json};
 
@@ -130,11 +130,10 @@ fn dispatch_identity_and_permission_metadata_resolution() {
         )
         .unwrap();
     registry
-        .register_with_permission_and_aliases_and_dispatch_identity(
-            Arc::new(NamedTestTool("identified")),
-            ToolPermission::Mcp,
+        .register_resolved(
+            ResolvedTool::new(Arc::new(NamedTestTool("identified")), ToolPermission::Mcp),
             &["identified_alias".to_string()],
-            [0x42_u8; 32],
+            Some([0x42_u8; 32]),
         )
         .unwrap();
     let snap = registry.snapshot();

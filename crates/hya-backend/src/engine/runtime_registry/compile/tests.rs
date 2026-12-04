@@ -9,9 +9,8 @@ use hya_bundle::{
 };
 use hya_native_v3_wire::domain::{AgentName, ToolName};
 use hya_tool::{
-    Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
-    PermissionRules, PermissionTarget, Rule, Tool, ToolCtx, ToolError, ToolPermission,
-    ToolRegistry,
+    Action, InvocationPolicy, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx,
+    ToolError, ToolPermission, ToolRegistry,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -935,23 +934,10 @@ fn dispatch_identity_and_base_semantic_fingerprint_invariants() {
             custom.reverse();
         }
         for (t, d) in custom {
-            tr.register_with_permission_and_aliases_and_dispatch_identity(
-                t,
-                ToolPermission::Tool,
-                &[],
-                d,
-            )
-            .unwrap();
+            tr.register_resolved(ResolvedTool::new(t, ToolPermission::Tool), &[], Some(d))
+                .unwrap();
         }
-        let pol = InvocationPolicy::compile(
-            PermissionModel::Default,
-            vec![InvocationRule::new(
-                PermissionTarget::Tool,
-                "^custom_one$",
-                Mode::Allow,
-            )],
-        )
-        .unwrap();
+        let pol = InvocationPolicy::default();
         let (perm, _asks) = PermissionPlane::new_with_policy(
             PermissionRules::new(vec![Rule::new(Action::Tool, "custom_one", mode)]),
             pol,

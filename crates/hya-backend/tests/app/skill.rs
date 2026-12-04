@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::engine::skill_catalog::{
-    discover_skills, discover_skills_from_dirs, discover_skills_with_builtins,
-    skill_dirs_for_workdir,
+    discover, discover_skills_from_dirs_with_diagnostics, skill_dirs_for,
 };
 use hya_tool::{
     Action, Mode, PermissionPlane, PermissionRules, Rule, SkillPlane, ToolCtx, ToolError,
@@ -62,7 +61,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
     );
     std::fs::write(dir.join("scripts/run.sh"), "#!/bin/sh\n").unwrap();
     let tool = hya_backend::core::kernel::tools::skill_tool();
-    let snapshot = Arc::new(discover_skills_from_dirs(&[root]));
+    let snapshot = Arc::new(discover_skills_from_dirs_with_diagnostics(&[root]).skills);
 
     let out = tool
         .execute(
@@ -128,10 +127,13 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
         .execute(
             &ctx_with(
                 vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
-                SkillPlane::from_snapshot(Arc::new(discover_skills_from_dirs(&[
-                    first_root.clone(),
-                    second_root.clone(),
-                ]))),
+                SkillPlane::from_snapshot(Arc::new(
+                    discover_skills_from_dirs_with_diagnostics(&[
+                        first_root.clone(),
+                        second_root.clone(),
+                    ])
+                    .skills,
+                )),
                 PathBuf::from("."),
             ),
             json!({ "name": "writer" }),
@@ -157,10 +159,9 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
         .execute(
             &ctx_with(
                 vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
-                SkillPlane::from_snapshot(Arc::new(discover_skills_from_dirs(&[
-                    first_root,
-                    second_root,
-                ]))),
+                SkillPlane::from_snapshot(Arc::new(
+                    discover_skills_from_dirs_with_diagnostics(&[first_root, second_root]).skills,
+                )),
                 PathBuf::from("."),
             ),
             json!({ "name": "writer" }),
@@ -186,7 +187,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
         .execute(
             &ctx_with(
                 vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
-                SkillPlane::from_snapshot(Arc::new(discover_skills_with_builtins(&workdir))),
+                SkillPlane::from_snapshot(Arc::new(discover(Some(&workdir), &[]).skills)),
                 workdir,
             ),
             json!({ "name": "writer" }),
@@ -212,7 +213,7 @@ async fn skill_catalog_directory_order_uses_first_match() {
     env.remove("XDG_CONFIG_HOME");
     env.set("HOME", &home);
 
-    let dirs = skill_dirs_for_workdir(&workdir);
+    let dirs = skill_dirs_for(&workdir, &[]);
     assert_eq!(dirs[0], workdir.join(".hya/skills"));
     assert_eq!(dirs[1], home.join(".config/hya/skills"));
     assert_eq!(dirs[2], home.join(".claude/skills"));
@@ -249,7 +250,7 @@ async fn skill_catalog_directory_order_uses_first_match() {
         "Home only",
         "home only",
     );
-    let skills = discover_skills(&workdir);
+    let skills = discover(Some(&workdir), &[]).skills;
     let names = skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
     assert_eq!(names, vec!["local-only", "shared", "home-only"]);
     let shared = skills.iter().find(|s| s.name == "shared").unwrap();
@@ -263,7 +264,7 @@ async fn skill_catalog_directory_order_uses_first_match() {
         "Native authoring",
         "native authoring body",
     );
-    let merged = discover_skills_with_builtins(&workdir);
+    let merged = discover(Some(&workdir), &[]).skills;
     let authoring = merged
         .iter()
         .filter(|s| s.name == "agent-bundle-authoring")

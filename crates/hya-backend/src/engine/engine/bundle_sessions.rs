@@ -249,7 +249,7 @@ mod tests {
 
     async fn engine() -> SessionEngine {
         let registry = RuntimeRegistry::new(ToolRegistry::default(), catalog(1))
-            .with_skill_discovery(crate::engine::skill_catalog::discover_native, Vec::new);
+            .with_skill_discovery(crate::engine::skill_catalog::discover, Vec::new);
         publish(&registry, 1);
         SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),

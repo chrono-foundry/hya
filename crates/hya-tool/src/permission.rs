@@ -1,8 +1,8 @@
 //! Allow/ask/deny authorization for tool invocations and resource access.
 //!
 //! Two layers cooperate:
-//! 1. **Invocation policy** — regex rules over tool / MCP / Bash command subjects
-//!    evaluated once before execution ([`InvocationPolicy`]).
+//! 1. **Invocation policy** — the permission model over tool / MCP / Bash
+//!    command subjects, evaluated once before execution ([`InvocationPolicy`]).
 //! 2. **Resource rules** — action + wildcard pattern last-match-wins rules used
 //!    by tools mid-execution ([`PermissionRules`] / [`PermissionPlane::assert`]).
 //!
@@ -22,7 +22,6 @@ use std::sync::{Arc, RwLock};
 
 // allow: SIZE_OK - permission rules, async asks, and tests already share one module.
 use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -124,7 +123,7 @@ impl PermissionModel {
     }
 }
 
-/// Domain of an invocation subject matched by regex rules.
+/// Domain of an invocation subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionTarget {
@@ -134,29 +133,6 @@ pub enum PermissionTarget {
     Mcp,
     /// Full Bash command string after before-hooks.
     Command,
-}
-
-/// One ordered invocation regex rule before compilation into [`InvocationPolicy`].
-#[derive(Clone, Debug)]
-pub struct InvocationRule {
-    /// Which subject domain this selector applies to.
-    pub target: PermissionTarget,
-    /// Rust regular expression over the subject value.
-    pub selector: String,
-    /// Mode when this rule is the last match.
-    pub permission: Mode,
-}
-
-impl InvocationRule {
-    /// Construct an uncompiled rule.
-    #[must_use]
-    pub fn new(target: PermissionTarget, selector: impl Into<String>, permission: Mode) -> Self {
-        Self {
-            target,
-            selector: selector.into(),
-            permission,
-        }
-    }
 }
 
 /// Exact invocation subject used for native "allow always" grants.
@@ -279,107 +255,30 @@ pub struct InvocationDecision {
     pub subject: ExactSubject,
 }
 
-#[derive(Clone, Debug)]
-struct CompiledInvocationRule {
-    target: PermissionTarget,
-    selector: Regex,
-    permission: Mode,
-}
-
-/// Compiled invocation rules plus the active [`PermissionModel`].
-#[derive(Clone, Debug)]
+/// The active [`PermissionModel`] for invocations without a compiled policy.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct InvocationPolicy {
     model: PermissionModel,
-    rules: Vec<CompiledInvocationRule>,
-}
-
-impl Default for InvocationPolicy {
-    fn default() -> Self {
-        Self {
-            model: PermissionModel::Default,
-            rules: Vec::new(),
-        }
-    }
 }
 
 impl InvocationPolicy {
-    /// Compile selector strings into regexes for evaluation.
-    ///
-    /// # Errors
-    /// Returns an error when a configured selector is not a valid regular expression.
-    pub fn compile(
-        model: PermissionModel,
-        rules: Vec<InvocationRule>,
-    ) -> Result<Self, regex::Error> {
-        let rules = rules
-            .into_iter()
-            .map(|rule| {
-                Ok(CompiledInvocationRule {
-                    target: rule.target,
-                    selector: Regex::new(&rule.selector)?,
-                    permission: rule.permission,
-                })
-            })
-            .collect::<Result<Vec<_>, regex::Error>>()?;
-        Ok(Self { model, rules })
-    }
-
     /// Active global model for unmapped subjects.
     #[must_use]
     pub fn model(&self) -> PermissionModel {
         self.model
     }
 
-    /// Replace the global model without recompiling rules.
+    /// Replace the global model.
     #[must_use]
     pub fn with_model(mut self, model: PermissionModel) -> Self {
         self.model = model;
         self
     }
 
-    /// Evaluate ordered regex rules under the configured model.
+    /// Evaluate the invocation's classification under the configured model.
     #[must_use]
     pub fn evaluate(&self, invocation: &Invocation) -> InvocationDecision {
-        self.evaluate_with_rule(invocation).0
-    }
-
-    fn evaluate_with_rule(&self, invocation: &Invocation) -> (InvocationDecision, Option<&str>) {
-        let mut matches = self.rules.iter().filter_map(|rule| {
-            invocation
-                .subjects
-                .iter()
-                .find(|subject| {
-                    subject.target == rule.target && rule.selector.is_match(&subject.value)
-                })
-                .map(|subject| (rule, subject))
-        });
         let model = self.model;
-        let selected = match model {
-            PermissionModel::Allow | PermissionModel::Strict => {
-                matches.find(|(rule, _)| rule.permission == Mode::Deny)
-            }
-            PermissionModel::Default => matches.next_back(),
-            PermissionModel::Danger => None,
-            _ => matches.min_by_key(|(rule, _)| match rule.permission {
-                Mode::Deny => 0,
-                Mode::Ask => 1,
-                Mode::Allow => 2,
-            }),
-        };
-        if let Some((rule, subject)) = selected {
-            let mode = if rule.permission == Mode::Ask && model != PermissionModel::Default {
-                model.resolve_ask()
-            } else {
-                rule.permission
-            };
-            return (
-                InvocationDecision {
-                    mode,
-                    subject: subject.clone(),
-                },
-                Some(rule.selector.as_str()),
-            );
-        }
         let mode = match model {
             PermissionModel::Allow | PermissionModel::Danger => Mode::Allow,
             PermissionModel::Strict => Mode::Ask,
@@ -391,13 +290,10 @@ impl InvocationPolicy {
                     .is_some_and(|action| action == Action::Edit || action.as_str() == "write"),
             ),
         };
-        (
-            InvocationDecision {
-                mode,
-                subject: invocation.primary.clone(),
-            },
-            None,
-        )
+        InvocationDecision {
+            mode,
+            subject: invocation.primary.clone(),
+        }
     }
 }
 
@@ -823,12 +719,7 @@ impl PermissionPlane {
             Some(policy) => {
                 bytes.push(1);
                 append_permission_model(&mut bytes, policy.model);
-                append_count(&mut bytes, policy.rules.len())?;
-                for rule in &policy.rules {
-                    append_permission_target(&mut bytes, rule.target);
-                    append_bytes(&mut bytes, rule.selector.as_str().as_bytes())?;
-                    append_mode(&mut bytes, rule.permission);
-                }
+                append_count(&mut bytes, 0)?;
             }
         }
         if let Some(policy) = self.current_policy() {
@@ -1547,14 +1438,6 @@ fn append_permission_model(bytes: &mut Vec<u8>, model: PermissionModel) {
     });
 }
 
-fn append_permission_target(bytes: &mut Vec<u8>, target: PermissionTarget) {
-    bytes.push(match target {
-        PermissionTarget::Tool => 0,
-        PermissionTarget::Mcp => 1,
-        PermissionTarget::Command => 2,
-    });
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1612,16 +1495,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_allow_always_is_exact_and_deny_stays_authoritative() {
-        let policy = InvocationPolicy::compile(
-            PermissionModel::Default,
-            vec![
-                InvocationRule::new(PermissionTarget::Tool, "^write$", Mode::Ask),
-                InvocationRule::new(PermissionTarget::Command, "^git status$", Mode::Ask),
-                InvocationRule::new(PermissionTarget::Tool, "^blocked$", Mode::Deny),
-            ],
-        )
-        .expect("compile policy");
+    async fn native_allow_always_is_exact() {
+        let policy = InvocationPolicy::default();
         let (plane, mut rx) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
 
         let first = plane.clone();
@@ -1652,13 +1527,6 @@ mod tests {
         let req = rx.recv().await.expect("command asks");
         req.reply.send(Decision::AllowAlways).expect("send reply");
         task.await.expect("join").expect("command authorized");
-
-        assert!(matches!(
-            plane
-                .authorize(&Invocation::command("blocked", "git status"))
-                .await,
-            Err(PermissionError::Denied { .. })
-        ));
 
         let other = plane.clone();
         let task = tokio::spawn(async move {
@@ -1693,15 +1561,7 @@ mod tests {
 
     #[tokio::test]
     async fn saved_grants_restore_and_revoke_exact_and_action_wide() {
-        let policy = InvocationPolicy::compile(
-            PermissionModel::Default,
-            vec![InvocationRule::new(
-                PermissionTarget::Tool,
-                "^write$",
-                Mode::Ask,
-            )],
-        )
-        .expect("compile policy");
+        let policy = InvocationPolicy::default();
         let (plane, mut rx) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
         plane.grant_saved(Action::Tool, "write").await;
         plane.grant_saved(Action::Bash, "git status").await;
@@ -1777,32 +1637,18 @@ mod tests {
     }
 
     #[test]
-    fn invocation_policy_evaluates_models_rules_and_fallbacks() {
-        let rules = vec![
-            InvocationRule::new(PermissionTarget::Tool, "^bash$", Mode::Ask),
-            InvocationRule::new(PermissionTarget::Command, "^git ", Mode::Allow),
-            InvocationRule::new(PermissionTarget::Command, "^git push$", Mode::Deny),
-        ];
+    fn invocation_policy_evaluates_model_fallbacks() {
         let bash = Invocation::command("bash", "git status");
-        let push = Invocation::command("bash", "git push");
-
-        let default = InvocationPolicy::compile(PermissionModel::Default, rules.clone())
-            .expect("compile default policy");
-        assert_eq!(default.evaluate(&bash).mode, Mode::Allow);
+        let policy = |model| InvocationPolicy::default().with_model(model);
+        let default = policy(PermissionModel::Default);
+        assert_eq!(default.evaluate(&bash).mode, Mode::Ask);
         assert_eq!(
             default.evaluate(&bash).subject,
             ExactSubject::new(PermissionTarget::Command, "git status")
         );
-        assert_eq!(default.evaluate(&push).mode, Mode::Deny);
         assert_eq!(
             default
                 .evaluate(&Invocation::tool("read", Mode::Allow))
-                .mode,
-            Mode::Allow
-        );
-        assert_eq!(
-            default
-                .evaluate(&Invocation::tool("task", Mode::Allow))
                 .mode,
             Mode::Allow
         );
@@ -1812,35 +1658,25 @@ mod tests {
                 .mode,
             Mode::Ask
         );
-
-        let allow = InvocationPolicy::compile(PermissionModel::Allow, rules.clone())
-            .expect("compile allow policy");
-        assert_eq!(allow.evaluate(&bash).mode, Mode::Allow);
-        assert_eq!(allow.evaluate(&push).mode, Mode::Deny);
         assert_eq!(
-            allow.evaluate(&Invocation::mcp("mcp__github__issue")).mode,
+            policy(PermissionModel::Allow)
+                .evaluate(&Invocation::mcp("mcp__github__issue"))
+                .mode,
             Mode::Allow
         );
-
-        let strict = InvocationPolicy::compile(PermissionModel::Strict, rules.clone())
-            .expect("compile strict policy");
-        assert_eq!(strict.evaluate(&bash).mode, Mode::Ask);
-        assert_eq!(strict.evaluate(&push).mode, Mode::Deny);
-
-        let danger = InvocationPolicy::compile(PermissionModel::Danger, rules)
-            .expect("compile danger policy");
-        assert_eq!(danger.evaluate(&push).mode, Mode::Allow);
-
-        assert!(
-            InvocationPolicy::compile(
-                PermissionModel::Default,
-                vec![InvocationRule::new(
-                    PermissionTarget::Tool,
-                    "(",
-                    Mode::Allow,
-                )],
-            )
-            .is_err()
+        assert_eq!(
+            policy(PermissionModel::Strict)
+                .evaluate(&Invocation::tool("read", Mode::Allow))
+                .mode,
+            Mode::Ask
+        );
+        assert_eq!(
+            policy(PermissionModel::Danger).evaluate(&bash).mode,
+            Mode::Allow
+        );
+        assert_eq!(
+            policy(PermissionModel::DontAsk).evaluate(&bash).mode,
+            Mode::Deny
         );
     }
 
@@ -1956,8 +1792,7 @@ mod tests {
     #[tokio::test]
     async fn invocation_model_override_is_local_to_the_derived_plane() {
         let rules = PermissionRules::new(vec![Rule::new(Action::Bash, "*", Mode::Deny)]);
-        let policy = InvocationPolicy::compile(PermissionModel::Default, Vec::new())
-            .expect("compile default policy");
+        let policy = InvocationPolicy::default().with_model(PermissionModel::Default);
         let (plane, mut rx) = PermissionPlane::new_with_policy(rules, policy);
         assert_eq!(plane.invocation_model(), Some(PermissionModel::Default));
 
@@ -1986,7 +1821,7 @@ mod tests {
             plane.semantic_identity_v1(),
             PermissionPlane::new_with_policy(
                 PermissionRules::new(vec![Rule::new(Action::Bash, "*", Mode::Deny)]),
-                InvocationPolicy::compile(PermissionModel::Default, Vec::new()).expect("policy"),
+                InvocationPolicy::default().with_model(PermissionModel::Default),
             )
             .0
             .semantic_identity_v1()
@@ -2007,8 +1842,7 @@ mod tests {
 
     #[tokio::test]
     async fn derived_default_plane_asks_even_when_the_process_runs_danger() {
-        let policy = InvocationPolicy::compile(PermissionModel::Danger, Vec::new())
-            .expect("compile danger policy");
+        let policy = InvocationPolicy::default().with_model(PermissionModel::Danger);
         let (plane, mut rx) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
         let manual = plane.with_invocation_model(PermissionModel::Default);
         let task = tokio::spawn(async move {
@@ -2024,16 +1858,13 @@ mod tests {
 
     fn default_plane(
         rules: PermissionRules,
-        invocation: Vec<InvocationRule>,
     ) -> (PermissionPlane, mpsc::UnboundedReceiver<AskRequest>) {
-        let policy = InvocationPolicy::compile(PermissionModel::Default, invocation)
-            .expect("compile default policy");
-        PermissionPlane::new_with_policy(rules, policy)
+        PermissionPlane::new_with_policy(rules, InvocationPolicy::default())
     }
 
     #[tokio::test]
     async fn own_call_allows_bash_and_tool_asks_once_ahead_of_interceptors() {
-        let (plane, mut rx) = default_plane(PermissionRules::default(), Vec::new());
+        let (plane, mut rx) = default_plane(PermissionRules::default());
         let plane = plane
             .with_interceptor(Arc::new(AlwaysInterceptor(Some(Decision::Reject {
                 feedback: None,
@@ -2059,21 +1890,12 @@ mod tests {
 
     #[tokio::test]
     async fn own_call_keeps_explicit_deny() {
-        let (plane, _rx) = default_plane(
-            PermissionRules::new(vec![Rule::new(Action::Bash, "rm *", Mode::Deny)]),
-            vec![InvocationRule::new(
-                PermissionTarget::Command,
-                "^git push",
-                Mode::Deny,
-            )],
-        );
+        let (plane, _rx) = default_plane(PermissionRules::new(vec![Rule::new(
+            Action::Bash,
+            "rm *",
+            Mode::Deny,
+        )]));
         let plane = plane.approving_own_call();
-        assert!(matches!(
-            plane
-                .authorize(&Invocation::command("bash", "git push"))
-                .await,
-            Err(PermissionError::Denied { .. })
-        ));
         assert!(matches!(
             plane
                 .assert(Action::Bash, Resource::Command("rm file".to_string()))
@@ -2084,7 +1906,7 @@ mod tests {
 
     #[tokio::test]
     async fn own_call_still_asks_for_an_outside_directory() {
-        let (plane, mut rx) = default_plane(PermissionRules::default(), Vec::new());
+        let (plane, mut rx) = default_plane(PermissionRules::default());
         let plane = plane.approving_own_call();
         let task = tokio::spawn(async move {
             plane
@@ -2099,7 +1921,7 @@ mod tests {
 
     #[test]
     fn own_call_leaves_semantic_identity_unchanged() {
-        let (plane, _rx) = default_plane(PermissionRules::default(), Vec::new());
+        let (plane, _rx) = default_plane(PermissionRules::default());
         assert_eq!(
             plane.approving_own_call().semantic_identity_v1(),
             plane.semantic_identity_v1()

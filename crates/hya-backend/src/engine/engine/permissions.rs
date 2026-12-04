@@ -1382,7 +1382,7 @@ mod tests {
         let store = hya_store::SessionStore::connect_memory().await.unwrap();
         let (base, mut asks) = PermissionPlane::new_with_policy(
             PermissionRules::default(),
-            hya_tool::InvocationPolicy::compile(PermissionModel::Default, vec![]).unwrap(),
+            hya_tool::InvocationPolicy::default().with_model(PermissionModel::Default),
         );
         let runtime = crate::engine::test_support::runtime(ToolRegistry::default());
         let engine = SessionEngine::new(
@@ -1448,7 +1448,7 @@ mod tests {
     async fn running_standalone_tool_uses_live_mode_for_late_external_directory() {
         let (base, mut asks) = PermissionPlane::new_with_policy(
             PermissionRules::default(),
-            hya_tool::InvocationPolicy::compile(PermissionModel::Default, vec![]).unwrap(),
+            hya_tool::InvocationPolicy::default().with_model(PermissionModel::Default),
         );
         let (engine, binding, session, agent, workspace) = permission_fixture(base).await;
         engine.set_permission_mode(session, "yolo").await.unwrap();

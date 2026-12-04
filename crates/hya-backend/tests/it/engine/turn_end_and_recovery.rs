@@ -1284,15 +1284,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
-        let policy = hya_tool::InvocationPolicy::compile(
-            hya_tool::PermissionModel::Default,
-            vec![hya_tool::InvocationRule::new(
-                hya_tool::PermissionTarget::Tool,
-                "^write$",
-                hya_tool::Mode::Ask,
-            )],
-        )
-        .unwrap();
+        let policy = hya_tool::InvocationPolicy::default();
         let (permission, mut asks) =
             PermissionPlane::new_with_policy(PermissionRules::default(), policy);
         let (engine, mut agent) = scripted_engine_with_perm(

@@ -26,8 +26,7 @@ use hya_tool::interaction::{
     QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
 };
 use hya_tool::permission::{
-    Action, AskRequest, Decision, Invocation, InvocationPolicy, InvocationRule, Mode,
-    PermissionModel, PermissionTarget, RememberScope, Resource,
+    Action, AskRequest, Decision, Invocation, InvocationPolicy, Mode, RememberScope, Resource,
 };
 use hya_tool::{PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};
@@ -637,15 +636,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     ] {
         store.save_permission(&row).await.unwrap();
     }
-    let policy = InvocationPolicy::compile(
-        PermissionModel::Default,
-        vec![InvocationRule::new(
-            PermissionTarget::Tool,
-            "^write$",
-            Mode::Ask,
-        )],
-    )
-    .unwrap();
+    let policy = InvocationPolicy::default();
     let (plane, mut asks) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
     let engine = Arc::new(SessionEngine::new(
         store,

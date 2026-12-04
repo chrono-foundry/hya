@@ -536,14 +536,6 @@ impl CallApproval {
         Ok((asks, ParkedApproval(waiting), consent))
     }
 
-    /// Canonical file targets used to preserve same-path write order.
-    pub fn file_targets(&self) -> impl Iterator<Item = &Path> {
-        self.0
-            .iter()
-            .filter(|check| is_file_action(&check.action))
-            .filter_map(|check| check.resolved_path.as_deref())
-    }
-
     /// Lexical and canonical paths whose watch revisions can invalidate this decision.
     pub fn watched_paths(&self, workdir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         let workdir = workdir.to_path_buf();
@@ -737,7 +729,7 @@ impl PermissionPlane {
         let Some(policy) = &self.invocation_policy else {
             return CallApproval(SmallVec::new());
         };
-        let (decision, selector) = policy.evaluate_with_rule(call.invocation);
+        let decision = policy.evaluate(call.invocation);
         let (action, resource) = decision.subject.permission();
         let remembered = decision.mode == Mode::Ask
             && self.native_grants.lock().await.contains(&decision.subject);
@@ -758,10 +750,7 @@ impl PermissionPlane {
             mode,
             resolved_path: None,
             grant: None,
-            rules: selector
-                .into_iter()
-                .map(|selector| ("legacy".into(), std::sync::Arc::from(selector)))
-                .collect(),
+            rules: SmallVec::new(),
             remember: Some(RememberScope::Exact(decision.subject)),
         }])
     }

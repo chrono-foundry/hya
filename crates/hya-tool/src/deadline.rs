@@ -5,9 +5,11 @@
 //! [`current`] anywhere. The remaining time is split into stages that decide
 //! which harness notices the agents get and how long a tool call may block.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -78,26 +80,13 @@ impl Told {
 struct ProcessDeadline {
     deadline: OnceLock<RunDeadline>,
     unbudgeted: BackgroundJobs,
-    override_count: AtomicUsize,
-    thread_overrides: Mutex<HashMap<usize, &'static RunDeadline>>,
 }
 
 static DEADLINE: LazyLock<ProcessDeadline> = LazyLock::new(ProcessDeadline::default);
 
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-fn os_thread_id() -> usize {
-    // SAFETY: `pthread_self` has no preconditions and returns the calling OS
-    // thread's identifier.
-    unsafe { libc::pthread_self() as usize }
-}
-
-#[cfg(not(unix))]
-fn os_thread_id() -> usize {
-    thread_local! {
-        static MARKER: u8 = const { 0 };
-    }
-    MARKER.with(|marker| std::ptr::from_ref(marker) as usize)
+thread_local! {
+    /// The calling OS thread's [`ScopedDeadline`] override.
+    static OVERRIDE: Cell<Option<&'static RunDeadline>> = const { Cell::new(None) };
 }
 
 /// Start the run's clock with `budget`.
@@ -125,9 +114,10 @@ pub fn install(budget: Duration) {
 /// current-thread Tokio runtimes (`#[tokio::test]`).
 #[must_use]
 pub struct ScopedDeadline {
-    tid: usize,
     deadline: &'static RunDeadline,
     previous: Option<&'static RunDeadline>,
+    /// Dropped on the thread that installed it.
+    _thread: PhantomData<*const ()>,
 }
 
 impl ScopedDeadline {
@@ -148,21 +138,7 @@ impl Deref for ScopedDeadline {
 
 impl Drop for ScopedDeadline {
     fn drop(&mut self) {
-        let cell = host();
-        let mut overrides = cell
-            .thread_overrides
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match self.previous {
-            Some(previous) => {
-                overrides.insert(self.tid, previous);
-            }
-            None => {
-                if overrides.remove(&self.tid).is_some() {
-                    cell.override_count.fetch_sub(1, Ordering::Release);
-                }
-            }
-        }
+        OVERRIDE.set(self.previous);
     }
 }
 
@@ -178,42 +154,22 @@ pub fn install_scoped(budget: Duration) -> ScopedDeadline {
 /// Install a thread-scoped [`RunDeadline`] with `budget` and initial `elapsed`
 /// time already accounted for, without sleeping.
 pub fn install_scoped_with_elapsed(budget: Duration, elapsed: Duration) -> ScopedDeadline {
-    let cell = host();
-    let tid = os_thread_id();
     let deadline: &'static RunDeadline = Box::leak(Box::new(RunDeadline::with_elapsed(
         Instant::now(),
         budget,
         elapsed,
     )));
-    let previous = cell
-        .thread_overrides
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(tid, deadline);
-    if previous.is_none() {
-        cell.override_count.fetch_add(1, Ordering::Release);
-    }
     ScopedDeadline {
-        tid,
         deadline,
-        previous,
+        previous: OVERRIDE.replace(Some(deadline)),
+        _thread: PhantomData,
     }
 }
 
 /// The run's deadline, when it has a budget.
 #[must_use]
 pub fn current() -> Option<&'static RunDeadline> {
-    let cell = host();
-    if cell.override_count.load(Ordering::Acquire) > 0
-        && let Some(&deadline) = cell
-            .thread_overrides
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&os_thread_id())
-    {
-        return Some(deadline);
-    }
-    cell.deadline.get()
+    OVERRIDE.get().or_else(|| host().deadline.get())
 }
 
 /// Close Bash admission and wait for foreground and yielded jobs before leaving exec.

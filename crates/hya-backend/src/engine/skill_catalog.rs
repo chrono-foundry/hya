@@ -11,25 +11,16 @@ pub(crate) use hya_tool::{
 };
 
 /// Discover skills and diagnostics for a workdir and its Project roots.
-/// With no workdir, return the user and trusted builtin catalog.
+/// With no workdir, return the user catalog.
 #[must_use]
 pub fn discover(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    workdir.map_or_else(discover_user_skills_with_diagnostics, |workdir| {
-        discover_skills_for_roots_with_diagnostics(workdir, roots)
-    })
-}
-
-/// Discover filesystem skills and diagnostics for a workdir and its Project
-/// roots without merging the built-in `hya/core-skills` bundle (bare mode).
-#[cfg(test)]
-pub(crate) fn discover_native(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
     match workdir {
         Some(workdir) => {
             let project_dirs =
                 crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
-            discover_skill_dirs(&skill_dirs_for(workdir, roots), &project_dirs)
+            discover_skill_dirs(&skill_dirs(&project_dirs), &project_dirs)
         }
-        None => discover_skills_from_dirs_with_diagnostics(&user_skill_dirs()),
+        None => discover_skill_dirs(&skill_dirs(&[]), &[]),
     }
 }
 
@@ -159,145 +150,46 @@ fn parse_allowed_tools_str(raw: &str) -> Vec<String> {
     out
 }
 
-/// Default skill search roots for a project workdir (project + user paths).
-#[must_use]
-pub fn skill_dirs_for_workdir(workdir: &Path) -> Vec<PathBuf> {
-    skill_dirs(Some(workdir))
-}
-
-/// User (non-project) skill search roots, for listings with no workdir.
-#[must_use]
-pub(crate) fn user_skill_dirs() -> Vec<PathBuf> {
-    skill_dirs(None)
-}
-
-fn skill_dirs(workdir: Option<&Path>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
-    let mut dirs = Vec::new();
-    dirs.extend(workdir.map(|workdir| workdir.join(".hya/skills")));
-    dirs.extend(hya_version::paths::config_dir().map(|dir| dir.join("skills")));
-    if let Some(home) = &home {
-        dirs.push(home.join(".claude/skills"));
-    }
-    dirs.extend(workdir.map(|workdir| workdir.join(".agents/skills")));
-    if let Some(home) = &home {
-        dirs.push(home.join(".codex/skills"));
-        dirs.push(home.join(".agents/skills"));
-    }
-    dirs
-}
-
-/// Deduplicate a directory list, keeping the first occurrence of each path.
-fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    dirs.into_iter()
-        .filter(|dir| seen.insert(dir.clone()))
-        .collect()
-}
-
 /// Skill search roots for a `workdir` plus a Project's additional roots.
 ///
 /// Order: `workdir/.hya/skills` first, then each `root/.hya/skills` (in
 /// root order), then the user (non-project) directories, then
 /// `workdir/.agents/skills` and each `root/.agents/skills` (in root order),
-/// then the `.codex`/`.agents` user directories as today. Directories are
-/// deduped (e.g. when a root equals `workdir`).
+/// then the `.codex`/`.agents` user directories. Directories are deduped
+/// (e.g. when a root equals `workdir`).
 #[must_use]
-pub(crate) fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+    skill_dirs(&crate::engine::catalog_scope::inert_catalog_dirs(
+        Some(workdir),
+        roots,
+    ))
+}
+
+/// Skill search roots for `project_dirs` and the user; none are project
+/// roots when `project_dirs` is empty.
+pub(crate) fn skill_dirs(project_dirs: &[&Path]) -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
     let mut dirs = Vec::new();
-
-    let project_dirs = crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
     dirs.extend(project_dirs.iter().map(|dir| dir.join(".hya/skills")));
     dirs.extend(hya_version::paths::config_dir().map(|dir| dir.join("skills")));
-    if let Some(home) = &home {
-        dirs.push(home.join(".claude/skills"));
-    }
+    dirs.extend(home.as_ref().map(|home| home.join(".claude/skills")));
     dirs.extend(project_dirs.iter().map(|dir| dir.join(".agents/skills")));
     if let Some(home) = &home {
         dirs.push(home.join(".codex/skills"));
         dirs.push(home.join(".agents/skills"));
     }
-
-    dedupe_dirs(dirs)
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
 }
 
-/// Discover skills under the default roots for `workdir`.
-#[must_use]
-pub fn discover_skills(workdir: &Path) -> Vec<SkillCatalogEntry> {
-    discover_skill_dirs(&skill_dirs_for_workdir(workdir), &[workdir]).skills
-}
-/// Discover skills for `workdir` and its Project `roots`, merged with the
-/// built-in skills, with the diagnostics of the files it skipped or warns about.
-#[must_use]
-pub(crate) fn discover_skills_for_roots_with_diagnostics(
-    workdir: &Path,
-    roots: &[PathBuf],
-) -> SkillDiscovery {
-    let project_dirs = crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
-    let mut discovery = discover_skill_dirs(&skill_dirs_for(workdir, roots), &project_dirs);
-    discovery.skills = merge_skill_catalog(discovery.skills);
-    discovery
-}
-
-/// Discover user (non-project) skills merged with the built-in skills, with
-/// the diagnostics of the files it skipped or warns about.
-#[must_use]
-pub(crate) fn discover_user_skills_with_diagnostics() -> SkillDiscovery {
-    let mut discovery = discover_skills_from_dirs_with_diagnostics(&user_skill_dirs());
-    discovery.skills = merge_skill_catalog(discovery.skills);
-    discovery
-}
-
-/// Discover native skills, then append bundled builtins that were not
-/// overridden by a native entry of the same name.
-#[must_use]
-pub fn discover_skills_with_builtins(workdir: &Path) -> Vec<SkillCatalogEntry> {
-    merge_skill_catalog(discover_skills(workdir))
-}
-
-/// Merge additional bundle-provided skills after native entries (first name wins).
-#[must_use]
-pub(crate) fn merge_skills(
-    mut native: Vec<SkillCatalogEntry>,
-    extra: impl IntoIterator<Item = SkillCatalogEntry>,
-) -> Vec<SkillCatalogEntry> {
-    let mut names = native
-        .iter()
-        .map(|skill| skill.name.clone())
-        .collect::<HashSet<_>>();
-    for skill in extra {
-        if names.insert(skill.name.clone()) {
-            native.push(skill);
-        }
-    }
-    native
-}
-
-/// Merge the default first-party static skill catalog after native entries.
-///
-/// Native discovery owns precedence: a project/user skill with a builtin's
-/// name remains the effective entry and the builtin is not duplicated.
-#[must_use]
-pub fn merge_skill_catalog(native: Vec<SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
-    merge_skills(native, Vec::new())
-}
-
-/// Discover unique skills from explicit directory roots (first name wins).
-#[must_use]
-pub fn discover_skills_from_dirs(dirs: &[PathBuf]) -> Vec<SkillCatalogEntry> {
-    discover_skills_from_dirs_with_diagnostics(dirs).skills
-}
-
-/// [`discover_skills_from_dirs`] with the diagnostics of the files it
-/// skipped (invalid frontmatter, no name or description, a name found
-/// first elsewhere) or warns about (a name or description that breaks the
-/// Agent Skills rules). A directory without a readable `SKILL.md` is not a
-/// skill and has no diagnostic.
+/// Discover unique skills from explicit directory roots (first name wins),
+/// with the diagnostics of the files it skipped (invalid frontmatter, no name
+/// or description, a name found first elsewhere) or warns about (a name or
+/// description that breaks the Agent Skills rules). A directory without a
+/// readable `SKILL.md` is not a skill and has no diagnostic.
 #[must_use]
 pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDiscovery {
     discover_skill_dirs(dirs, &[])
@@ -1002,8 +894,11 @@ mod tests {
         write_skill(&root.join(".hya/skills"), "shared", "from root");
         write_skill(&root.join(".hya/skills"), "only-in-root", "root only");
 
-        let skills =
-            discover_skills_from_dirs(&skill_dirs_for(&workdir, std::slice::from_ref(&root)));
+        let skills = discover_skills_from_dirs_with_diagnostics(&skill_dirs_for(
+            &workdir,
+            std::slice::from_ref(&root),
+        ))
+        .skills;
         assert_eq!(
             skills
                 .iter()
@@ -1085,7 +980,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            discover_skills_from_dirs(&[first, second]).len(),
+            discover_skills_from_dirs_with_diagnostics(&[first, second])
+                .skills
+                .len(),
             discovery.skills.len()
         );
     }

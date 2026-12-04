@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -135,7 +134,6 @@ struct PoolKey {
 struct Pool {
     metrics: AdmissionMetrics,
     waiting: VecDeque<Arc<Notify>>,
-    pending: u32,
 }
 
 impl Pool {
@@ -170,7 +168,6 @@ impl State {
 
 pub(super) struct StreamGovernor {
     state: Mutex<State>,
-    host_owned: AtomicBool,
 }
 
 impl Default for StreamGovernor {
@@ -182,16 +179,11 @@ impl Default for StreamGovernor {
                 session_tools: HashMap::new(),
                 hashline_readers: HashMap::new(),
             }),
-            host_owned: AtomicBool::new(false),
         }
     }
 }
 
 impl StreamGovernor {
-    pub(super) fn uses_legacy_permits(&self) -> bool {
-        !self.host_owned.load(Ordering::Acquire)
-    }
-
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -219,13 +211,12 @@ impl StreamGovernor {
         cancel: &CancellationToken,
     ) -> Result<Permit, ToolError> {
         let deadline = self.deadline();
-        self.acquire_until(resource, depth, cancel, deadline, false)
-            .await
+        self.acquire_until(resource, depth, cancel, deadline).await
     }
 
     fn reserve_step(self: &Arc<Self>, depth: u32) -> Result<StepReservation, ToolError> {
         let deadline = self.deadline();
-        let entry = self.enter(pool_key(Resource::Step, depth)?, false)?;
+        let entry = self.enter(pool_key(Resource::Step, depth)?)?;
         Ok(StepReservation { entry, deadline })
     }
 
@@ -238,7 +229,7 @@ impl StreamGovernor {
         match entry {
             Entry::Granted(permit) => Ok(permit),
             Entry::Queued(waiter) => {
-                self.wait(waiter, cancel, deadline, false)
+                self.wait(waiter, cancel, deadline)
                     .await
                     .map_err(|error| match error {
                         ToolError::Cancelled => crate::core::CoreError::Cancelled,
@@ -252,75 +243,30 @@ impl StreamGovernor {
         tokio::time::Instant::now() + self.state().policy.wait_timeout
     }
 
-    pub(super) async fn admit_stream_with<T>(
-        self: &Arc<Self>,
-        depth: u32,
-        cancel: &CancellationToken,
-        legacy: impl Future<Output = Result<T, crate::core::CoreError>>,
-    ) -> Result<(Permit, T), crate::core::CoreError> {
-        let deadline = self.deadline();
-        let mut permit = self
-            .acquire_until(Resource::Stream, depth, cancel, deadline, true)
-            .await
-            .map_err(|error| match error {
-                ToolError::Cancelled => crate::core::CoreError::Cancelled,
-                other => other.into(),
-            })?;
-        let started = Instant::now();
-        let result = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(crate::core::CoreError::Cancelled),
-            result = tokio::time::timeout_at(deadline, legacy) => match result {
-                Ok(result) => result,
-                Err(_) => {
-                    let mut state = self.state();
-                    let pool = state.pool(permit.key);
-                    pool.metrics.timed_out += 1;
-                    Err(reject(pool, permit.key, "admission timed out waiting for the stream hook").into())
-                }
-            },
-        };
-        record_wait(self.state().pool(permit.key), started);
-        let legacy = result?;
-        {
-            let mut state = self.state();
-            let pool = state.pool(permit.key);
-            pool.pending -= 1;
-            pool.metrics.admitted += 1;
-            pool.metrics.active += 1;
-            permit.pending = false;
-        }
-        Ok((permit, legacy))
-    }
-
     async fn acquire_until(
         self: &Arc<Self>,
         resource: Resource,
         depth: u32,
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
-        pending: bool,
     ) -> Result<Permit, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        match self.enter(pool_key(resource, depth)?, pending)? {
+        match self.enter(pool_key(resource, depth)?)? {
             Entry::Granted(permit) => Ok(permit),
-            Entry::Queued(waiter) => self.wait(waiter, cancel, deadline, pending).await,
+            Entry::Queued(waiter) => self.wait(waiter, cancel, deadline).await,
         }
     }
 
     /// Take a free permit or a queue slot without waiting.
-    fn enter(self: &Arc<Self>, key: PoolKey, pending: bool) -> Result<Entry, ToolError> {
+    fn enter(self: &Arc<Self>, key: PoolKey) -> Result<Entry, ToolError> {
         let mut state = self.state();
         let capacity = state.capacity(key);
         let policy = state.policy;
         let pool = state.pool(key);
-        if pool.waiting.is_empty() && pool.metrics.active + pool.pending < capacity {
-            if pending {
-                pool.metrics.queued += 1;
-            }
-            return Ok(Entry::Granted(self.grant(pool, key, None, pending)));
+        if pool.waiting.is_empty() && pool.metrics.active < capacity {
+            return Ok(Entry::Granted(self.grant(pool, key, None)));
         }
         if pool.waiting.len() >= policy.queue_capacity as usize {
             return Err(reject(pool, key, "queue full"));
@@ -341,7 +287,6 @@ impl StreamGovernor {
         waiter: Waiter,
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
-        pending: bool,
     ) -> Result<Permit, ToolError> {
         let key = waiter.key;
         let wait = async {
@@ -350,14 +295,14 @@ impl StreamGovernor {
                 let mut state = self.state();
                 let capacity = state.capacity(key);
                 let pool = state.pool(key);
-                if pool.metrics.active + pool.pending < capacity
+                if pool.metrics.active < capacity
                     && pool
                         .waiting
                         .front()
                         .is_some_and(|head| Arc::ptr_eq(head, &waiter.signal))
                 {
                     // Drop removes this ticket and wakes the next one.
-                    return self.grant(pool, key, None, pending);
+                    return self.grant(pool, key, None);
                 }
             }
         };
@@ -467,7 +412,7 @@ impl StreamGovernor {
         let key = pool_key(Resource::Tool, depth)?;
         let mut state = self.state();
         let pool = self.available_tool_pool(&mut state, key, session, hashline_reader)?;
-        let mut permit = self.grant(pool, key, Some(session), false);
+        let mut permit = self.grant(pool, key, Some(session));
         *state.session_tools.entry(session).or_default() += 1;
         if hashline_reader {
             *state.hashline_readers.entry(session).or_default() += 1;
@@ -481,19 +426,13 @@ impl StreamGovernor {
         pool: &mut Pool,
         key: PoolKey,
         session: Option<SessionId>,
-        pending: bool,
     ) -> Permit {
-        if pending {
-            pool.pending += 1;
-        } else {
-            pool.metrics.admitted += 1;
-            pool.metrics.active += 1;
-        }
+        pool.metrics.admitted += 1;
+        pool.metrics.active += 1;
         Permit {
             governor: self.clone(),
             key,
             session,
-            pending,
             hashline_reader: false,
         }
     }
@@ -521,7 +460,6 @@ pub(super) struct Permit {
     governor: Arc<StreamGovernor>,
     key: PoolKey,
     session: Option<SessionId>,
-    pending: bool,
     hashline_reader: bool,
 }
 
@@ -529,11 +467,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.governor.state();
         let pool = state.pool(self.key);
-        if self.pending {
-            pool.pending -= 1;
-        } else {
-            pool.metrics.active -= 1;
-        }
+        pool.metrics.active -= 1;
         pool.wake_head();
         if let Some(session) = self.session {
             release_session_permit(&mut state.session_tools, session);
@@ -659,31 +593,6 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Select the host as the sole admission authority for model streams.
-    pub(crate) fn configure_host_stream_governor(
-        &self,
-        policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::core::CoreError> {
-        self.configure_stream_governor(policy)?;
-        self.stream_governor
-            .host_owned
-            .store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Restore the configured host policy and its stream authority.
-    pub(crate) fn reset_stream_governor(
-        &self,
-        policy: StreamGovernorPolicy,
-        host_owned: bool,
-    ) -> Result<(), crate::core::CoreError> {
-        self.configure_stream_governor(policy)?;
-        self.stream_governor
-            .host_owned
-            .store(host_owned, Ordering::Release);
-        Ok(())
-    }
-
     /// Snapshot admission counters and occupancy for each depth, starting at root.
     #[cfg(test)]
     pub(crate) fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
@@ -691,7 +600,7 @@ impl SessionEngine {
             let read = |resource: Resource| {
                 let pool = &pools[resource as usize];
                 AdmissionMetrics {
-                    queue_depth: pool.waiting.len() + pool.pending as usize,
+                    queue_depth: pool.waiting.len(),
                     ..pool.metrics
                 }
             };
@@ -1131,99 +1040,5 @@ mod tests {
                 .map(|tier| tier.streams.active),
             [1, 0, 1]
         );
-    }
-
-    struct PendingHook(tokio::sync::Notify);
-
-    #[async_trait::async_trait]
-    impl hya_tool::host_runtime::NativeHook for PendingHook {
-        fn id(&self) -> &str {
-            "pending-permit"
-        }
-
-        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-            &[hya_tool::host_runtime::HookPoint::ModelStreamPermit]
-        }
-
-        async fn model_stream_permit(
-            &self,
-            _: hya_tool::host_runtime::NativeStreamPermitInput,
-        ) -> Result<
-            Option<hya_tool::host_runtime::NativeStreamPermit>,
-            hya_tool::host_runtime::HostError,
-        > {
-            self.0.notify_one();
-            std::future::pending().await
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_host_governor_starts_stream_without_calling_legacy_hook() {
-        use hya_provider_test_support::{FakeProvider, FakeStep};
-        let provider = Arc::new(FakeProvider::scripted(vec![FakeStep::Text("ready".into())]));
-        let (engine, session, agent) = harness(provider.clone()).await;
-        let hook = Arc::new(PendingHook(tokio::sync::Notify::new()));
-        let engine = engine.with_hooks(hook.clone());
-        let policy = engine.stream_governor.state().policy;
-        engine.configure_host_stream_governor(policy).unwrap();
-
-        tokio::select! {
-            biased;
-            () = hook.0.notified() => panic!("legacy hook called during host-owned admission"),
-            result = engine.run_turn(session, &agent, CancellationToken::new()) => { result.unwrap(); }
-        }
-        assert_eq!(provider.requests().len(), 1);
-        assert_eq!(engine.stream_governor_metrics()[0].streams.admitted, 1);
-        assert_eq!(engine.stream_governor_metrics()[0].streams.active, 0);
-    }
-
-    #[tokio::test]
-    async fn legacy_hook_wait_consumes_deadline_without_counting_as_active() {
-        let provider = Arc::new(hya_provider_test_support::FakeProvider::scripted(vec![]));
-        let (engine, session, agent) = harness(provider.clone()).await;
-        let hook = Arc::new(PendingHook(tokio::sync::Notify::new()));
-        let engine = engine.with_hooks(hook.clone());
-        let mut policy = engine.stream_governor.state().policy;
-        policy.wait_timeout = Duration::from_millis(250);
-        engine.configure_stream_governor(policy).unwrap();
-        let result = tokio::spawn({
-            let engine = engine.clone();
-            async move {
-                engine
-                    .run_turn(session, &agent, CancellationToken::new())
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), hook.0.notified())
-            .await
-            .unwrap();
-        let streams = engine.stream_governor_metrics()[0].streams;
-        assert_eq!(
-            (
-                streams.active,
-                streams.admitted,
-                streams.queued,
-                streams.queue_depth
-            ),
-            (0, 0, 1, 1)
-        );
-        let result = tokio::time::timeout(Duration::from_secs(2), result)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(result, Err(crate::core::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(reason) if reason.contains("stream hook")))
-        );
-        let streams = engine.stream_governor_metrics()[0].streams;
-        assert_eq!(
-            (
-                streams.active,
-                streams.queue_depth,
-                streams.timed_out,
-                streams.rejected
-            ),
-            (0, 0, 1, 1)
-        );
-        assert!(provider.requests().is_empty());
     }
 }

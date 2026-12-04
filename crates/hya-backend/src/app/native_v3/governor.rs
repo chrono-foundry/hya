@@ -65,11 +65,7 @@ impl Control {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.host_override {
-            engine.configure_host_stream_governor(self.default_policy)?;
-        } else {
-            engine.configure_stream_governor(self.default_policy)?;
-        }
+        engine.configure_stream_governor(self.default_policy)?;
         state.engine = Arc::downgrade(engine);
         Ok(())
     }
@@ -147,7 +143,7 @@ impl Control {
         policy: StreamGovernorPolicy,
     ) -> Result<(), CoreError> {
         if let Some(engine) = state.engine.upgrade() {
-            engine.configure_host_stream_governor(policy)?;
+            engine.configure_stream_governor(policy)?;
         }
         if let Some(old) = state.owner.replace(Arc::clone(instance)) {
             old.retire();
@@ -186,7 +182,7 @@ impl Control {
         {
             owner.retire();
             if let Some(engine) = state.engine.upgrade() {
-                engine.reset_stream_governor(self.default_policy, self.host_override)?;
+                engine.configure_stream_governor(self.default_policy)?;
             }
         }
         Ok(())

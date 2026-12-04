@@ -24,7 +24,7 @@ use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::tests::{StagingHook, engine, root_session};
-use super::{ToolCall, ToolState, TurnToolGate};
+use super::{GateCtx, ToolCall, ToolState, TurnToolGate};
 use crate::core::CoreError;
 use crate::engine::EventBus;
 use crate::engine::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
@@ -265,24 +265,26 @@ async fn dispatch_probe(
         )
         .await?;
     TurnToolGate {
-        engine,
-        session,
-        message,
-        binding: &binding,
-        resources: &resources,
-        agents: &Arc::from([]),
-        agent,
-        external_dirs: &[],
-        workspace: &workspace,
-        actor_claim: None,
-        guidance: &None,
-        cancel,
+        ctx: GateCtx {
+            engine,
+            session,
+            message,
+            binding: &binding,
+            resources: &resources,
+            agents: &Arc::from([]),
+            agent,
+            external_dirs: &[],
+            workspace: &workspace,
+            actor_claim: None,
+            guidance: &None,
+            cancel,
+            parent_session: None,
+            offered: &offered,
+            depth: 0,
+            own_call: false,
+        },
         state: &mut ToolState::default(),
         nested_engine: &mut None,
-        parent_session: None,
-        offered: &offered,
-        depth: 0,
-        own_call: false,
     }
     .call(ToolCall {
         part,

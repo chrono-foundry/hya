@@ -729,20 +729,6 @@ impl HookChain {
         }
     }
 
-    /// `model.stream.permit`: every entry's guard, held together.
-    pub(crate) async fn model_stream_permit(
-        &self,
-        input: NativeStreamPermitInput,
-    ) -> Result<Vec<NativeStreamPermit>, HostError> {
-        let mut permits = Vec::new();
-        for hook in self.matching(HookPoint::ModelStreamPermit) {
-            if let Some(permit) = hook.model_stream_permit(input.clone()).await? {
-                permits.push(permit);
-            }
-        }
-        Ok(permits)
-    }
-
     /// `turn.stop` observers, awaited in order; `true` when one held back
     /// work of its own.
     pub(crate) async fn turn_stop(&self, input: NativeTurnStopInput) -> bool {
