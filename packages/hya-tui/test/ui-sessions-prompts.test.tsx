@@ -13,7 +13,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { themes } from "../src/theme"
-import { errorResponse, loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
+import { errorResponse } from "../dev/mock/backend"
+import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
 const temps: string[] = []
