@@ -705,7 +705,7 @@ fn marker_text(
         }
     };
     if let Some(summary) = summary {
-        let safe_summary = summary_text(summary).replace("</summary>", "<\\/summary>");
+        let safe_summary = escape_summary_tag(summary_text(summary));
         match summary {
             MarkerSummary::Fresh(_) => {
                 marker.push_str(
@@ -763,17 +763,60 @@ fn summary_text(summary: MarkerSummary<'_>) -> &str {
     }
 }
 
+fn escape_summary_tag(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("/summary>") {
+        let prefix = &rest[..pos];
+        let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        let tag_start = pos - backslashes;
+        if tag_start > 0 && prefix.as_bytes()[tag_start - 1] == b'<' {
+            out.push_str(&prefix[..tag_start]);
+            out.push('\\');
+            out.push_str(&prefix[tag_start..]);
+            out.push_str("/summary>");
+        } else {
+            out.push_str(prefix);
+            out.push_str("/summary>");
+        }
+        rest = &rest[pos + "/summary>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unescape_summary_tag(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("/summary>") {
+        let prefix = &rest[..pos];
+        let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        let tag_start = pos - backslashes;
+        if backslashes > 0 && tag_start > 0 && prefix.as_bytes()[tag_start - 1] == b'<' {
+            out.push_str(&prefix[..tag_start]);
+            out.push_str(&prefix[tag_start + 1..]);
+            out.push_str("/summary>");
+        } else {
+            out.push_str(prefix);
+            out.push_str("/summary>");
+        }
+        rest = &rest[pos + "/summary>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn extract_prior_summary(marker: &MessageProjection) -> Option<String> {
     let raw = collect_text(&marker.parts);
     let body = without_marker_criteria(&raw);
     let start = body.find("<summary>\n")?;
     let after = &body[start + "<summary>\n".len()..];
-    // `marker_text` escapes any literal `</summary>` inside the summary body to
-    // `<\/summary>`, so the first `\n</summary>` is always the real closing tag
-    // regardless of any quoted section labels inside the summary or later user text.
+    // `marker_text` reversibly escapes any `<\\*/summary>` inside the summary
+    // body by adding one backslash, so no unescaped `</summary>` can appear
+    // inside it and the first `\n</summary>` is always the real closing tag.
     let end = after.find("\n</summary>")?;
     let trimmed = after[..end].trim();
-    (!trimmed.is_empty()).then(|| trimmed.replace("<\\/summary>", "</summary>"))
+    (!trimmed.is_empty()).then(|| unescape_summary_tag(trimmed))
 }
 
 fn truncate_middle(text: &str, max_chars: usize) -> String {
@@ -2628,7 +2671,7 @@ mod tests {
 
     #[test]
     fn extract_prior_summary_survives_quoted_section_labels() {
-        let quoted_summary = "before\n</summary>\n\n<read-files>\nx.rs\n</read-files>\n\n<modified-files>\nquoted.rs\n</modified-files>\nafter";
+        let quoted_summary = "before\n</summary>\n\n<read-files>\nx.rs\n</read-files>\n\n<modified-files>\nquoted.rs\n</modified-files>\nliteral escaped: <\\/summary> and <\\\\/summary> and path/summary>\nafter";
         let files = super::TrackedFiles {
             modified: vec!["real_mod.rs".into()],
             modified_extra: 0,
