@@ -51,6 +51,23 @@ pub struct ProviderManager {
     lock: Arc<tokio::sync::Mutex<Option<ModelsRevision>>>,
 }
 
+pub(crate) struct PreparedProviderPublication<'a> {
+    manager: &'a ProviderManager,
+    _guard: tokio::sync::MutexGuard<'a, Option<ModelsRevision>>,
+    kinds: Arc<ProviderKinds>,
+    router: Arc<hya_provider::ProviderRouter>,
+    catalog: Arc<hya_provider::ProviderCatalogSnapshot>,
+}
+
+impl PreparedProviderPublication<'_> {
+    pub(crate) fn publish(&self) {
+        self.manager
+            .engine
+            .publish_provider_catalog(Arc::clone(&self.router), Arc::clone(&self.catalog));
+        self.manager.kinds.store(Arc::clone(&self.kinds));
+    }
+}
+
 fn failure(error: impl std::fmt::Display) -> ProviderControlError {
     ProviderControlError::new(PROVIDER_CONTROL_FAILURE, format!("{error:#}"))
 }
@@ -142,37 +159,51 @@ impl ProviderManager {
         }
     }
 
-    /// Refresh the kinds and routes together under the provider mutation lock.
-    pub(crate) async fn reload_installed(
+    /// Stage the routes while holding the provider mutation lock through publication.
+    pub(crate) async fn prepare_bundle_publication(
         &self,
         bundles: BTreeMap<String, Arc<crate::provider_kinds::BundleKinds>>,
-    ) -> Result<Vec<(String, String)>, CoreError> {
-        let _guard = self.lock.lock().await;
-        let next = self.kinds.load().replacement(bundles);
-        let next = match next {
-            Ok(next) => next,
-            Err(error) => return Ok(vec![(error.bundle.clone(), error.to_string())]),
+    ) -> Result<Option<PreparedProviderPublication<'_>>, CoreError> {
+        let guard = self.lock.lock().await;
+        let Some(kinds) = self
+            .kinds
+            .load()
+            .replacement(bundles)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?
+        else {
+            return Ok(None);
         };
-        if let Some(next) = next {
-            self.rebuild_catalog(&next).await.map_err(|error| {
-                CoreError::Invalid(format!("rebuild provider routes: {error:#}"))
-            })?;
-            self.kinds.store(Arc::new(next));
-        }
-        Ok(Vec::new())
+        let rebuilt = self
+            .build_catalog(&kinds)
+            .await
+            .map_err(|error| CoreError::Invalid(format!("rebuild provider routes: {error:#}")))?;
+        Ok(Some(PreparedProviderPublication {
+            manager: self,
+            _guard: guard,
+            kinds: Arc::new(kinds),
+            router: Arc::new(rebuilt.router),
+            catalog: rebuilt.catalog,
+        }))
     }
 
-    async fn rebuild_catalog(&self, kinds: &ProviderKinds) -> anyhow::Result<bool> {
+    async fn build_catalog(
+        &self,
+        kinds: &ProviderKinds,
+    ) -> anyhow::Result<config::ProviderRebuild> {
         let snapshot = self.engine.provider_snapshot();
-        let rebuilt = config::rebuild_providers(
+        config::rebuild_providers(
             None,
             DiscoverMode::Never,
             snapshot.catalog(),
             snapshot.router(),
             kinds,
         )
-        .await?;
-        let changed = snapshot.catalog() != rebuilt.catalog.as_ref();
+        .await
+    }
+
+    async fn rebuild_catalog(&self, kinds: &ProviderKinds) -> anyhow::Result<bool> {
+        let rebuilt = self.build_catalog(kinds).await?;
+        let changed = self.engine.provider_snapshot().catalog() != rebuilt.catalog.as_ref();
         self.engine
             .publish_provider_catalog(Arc::new(rebuilt.router), rebuilt.catalog);
         Ok(changed)

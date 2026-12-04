@@ -36,7 +36,8 @@ Installing, upgrading, enabling, or disabling a user-installed provider bundle
 updates the running backend's provider kinds and configured routes. All sessions
 use the current routes on their next model request. If a bundle's new provider
 registrations fail to load, the bundle command reports the error and the backend
-keeps its last working registrations.
+keeps the last working version of that bundle and its routes. A failed first
+install has no active bundle or routes.
 
 ```sh
 # Sign in with ChatGPT

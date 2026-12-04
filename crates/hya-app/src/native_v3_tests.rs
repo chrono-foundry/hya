@@ -2652,7 +2652,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
         let (peer, registrations, _) = super::load_generation(bundle, &host, true, None).unwrap();
         let peer = &peer.loaded;
         assert!(peer.granted(stream_governor::ID));
-        super::governor::start_governor_services(&peer)
+        super::governor::start_governor_services(peer)
             .await
             .unwrap();
         let err = unary(

@@ -50,11 +50,11 @@ fn peer_library() -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-fn prepare_peer(publisher: &str, library: Vec<u8>) -> PreparedCatalog {
+fn prepare_peer(publisher: &str, version: &str) -> PreparedCatalog {
     let manifest = format!(
         r#"kind: Bundle
 schema_version: 2
-identity: {{ id: test/provider-peer, version: 1.0.0, publisher: {publisher} }}
+identity: {{ id: test/provider-peer, version: {version}, publisher: {publisher} }}
 runtime:
   kind: native
   abi_version: 3
@@ -71,7 +71,7 @@ runtime:
         "test-provider-peer",
         vec![
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new("native/libprovider-peer.so", library),
+            SourceFile::new("native/libprovider-peer.so", peer_library()),
         ],
     ))
     .unwrap()
@@ -79,7 +79,7 @@ runtime:
 
 fn catalog() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| prepare_peer("test", peer_library()))
+    CATALOG.get_or_init(|| prepare_peer("test", "1.0.0"))
 }
 
 fn bundle() -> &'static Bundle {
@@ -173,7 +173,7 @@ models = ["fixture"]
         engine.clone(),
         Arc::new(ProviderKinds::core()),
     ));
-    refresh.attach_providers(&providers);
+    refresh.catalogs.installed().attach_providers(&providers);
 
     let model = ModelRef::new("demo/fixture");
     let current = || engine.provider_router();
@@ -190,19 +190,47 @@ models = ["fixture"]
     assert!(!oauth_available());
     assert!(current().resolve(&model).is_none());
 
-    registry
-        .install(
+    let install = |prepared: &PreparedCatalog, revision| {
+        registry.install(
             &[],
             NamespaceInstallPolicy::DenyConflicts,
             BundleInstallCandidate {
-                source_digest: [1; 32],
-                prepared_digest: catalog().digest().to_owned(),
-                prepared_bytes: catalog().bytes().to_vec(),
-                installed_at: 1,
+                source_digest: [revision; 32],
+                prepared_digest: prepared.digest().to_owned(),
+                prepared_bytes: prepared.bytes().to_vec(),
+                installed_at: i64::from(revision),
             },
         )
-        .await
-        .unwrap();
+    };
+    let published = || {
+        runtime
+            .base_catalog()
+            .bundles()
+            .bundles()
+            .iter()
+            .find(|entry| entry.identity().id == bundle().identity().id)
+            .map(|entry| entry.digest().to_owned())
+    };
+    let refresh_now = || engine.refresh_bundles(&CatalogScope::Global, dir.path());
+    let assert_handshake_failure = |result: &hya_engine::BundleRefresh| {
+        assert!(result.errors.iter().any(|error| matches!(
+            error,
+            hya_engine::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
+                id == &bundle().identity().id && error.contains("1.0.0") && error.contains("2.0.0")
+            })
+        )), "{:?}", result.errors);
+    };
+
+    // This peer describes itself as 1.0.0, so Describe fails identity validation.
+    let broken = prepare_peer("test", "2.0.0");
+    install(&broken, 1).await.unwrap();
+    assert_handshake_failure(&refresh_now().await.unwrap());
+    assert_eq!(published(), None);
+    assert!(!oauth_available());
+    assert!(current().resolve(&model).is_none());
+
+    registry.uninstall("test/provider-peer").await.unwrap();
+    install(catalog(), 2).await.unwrap();
     engine
         .bind_scope_runtime(&CatalogScope::Global, dir.path())
         .await
@@ -229,6 +257,19 @@ models = ["fixture"]
     );
     assert_eq!(native.services.len(), 1);
 
+    let replacement = prepare_peer("test-alternate", "1.0.0");
+    registry.uninstall("test/provider-peer").await.unwrap();
+    install(&replacement, 3).await.unwrap();
+    assert!(refresh_now().await.unwrap().errors.is_empty());
+    assert_eq!(
+        published().as_deref(),
+        Some(replacement.bundles()[0].digest())
+    );
+    let latest = current();
+    assert!(!Arc::ptr_eq(&first, &latest));
+    assert!(latest.resolve(&model).is_some());
+    assert!(first.resolve(&model).is_some());
+
     registry
         .set_bundle_enabled("test/provider-peer", false)
         .await
@@ -251,6 +292,17 @@ models = ["fixture"]
         .unwrap();
     assert!(oauth_available());
     assert!(current().resolve(&model).is_some());
+
+    let latest = current();
+    install(&broken, 4).await.unwrap();
+    assert_handshake_failure(&refresh_now().await.unwrap());
+    assert_eq!(
+        published().as_deref(),
+        Some(replacement.bundles()[0].digest())
+    );
+    assert!(Arc::ptr_eq(&latest, &current()));
+    assert!(current().resolve(&model).is_some());
+    assert!(oauth_available());
 
     registry.uninstall("test/provider-peer").await.unwrap();
     engine
@@ -1080,11 +1132,15 @@ async fn rewrite_through_peer(tools: usize) {
 #[tokio::test]
 async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     let scopes = Arc::new(super::super::rewrite::Scopes::default());
-    let loaded =
-        hya_tool_loader::load_bundle_v3_with_host(bundle(), scopes.offer(Default::default()))
-            .unwrap();
+    let generation = super::super::Negotiated::load(bundle(), false).unwrap();
+    assert!(
+        generation
+            .runtime
+            .set(scopes.offer(Default::default()))
+            .is_ok()
+    );
     let normalizer = Arc::new(super::super::rewrite::Normalizer {
-        peer: Peer::new(&loaded),
+        peer: Peer::new(&generation.loaded),
         handle: 4,
     });
     let dir = tempfile::tempdir().unwrap();

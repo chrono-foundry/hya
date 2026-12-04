@@ -645,6 +645,7 @@ pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
     catalog_refresh: Arc<RuntimeExtensionsRefresh>,
+    provider_manager: Arc<crate::ProviderManager>,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn hya_server::McpControl>,
@@ -1104,7 +1105,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_io_tasks(lifecycle.io_tasks.clone())
         .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
         .with_host_runtime(app_host_runtime.clone())
-        .with_startup_provider_kinds(startup_provider_kinds);
+        .with_startup_provider_kinds(startup_provider_kinds.clone());
     let installed_refresh = Arc::new(installed_refresh);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
         crate::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
@@ -1150,6 +1151,11 @@ async fn build_session_engine_with_mcp_defer(
         .with_interaction(interaction);
 
     let engine = Arc::new(engine_builder);
+    let provider_manager = Arc::new(crate::ProviderManager::new(
+        Arc::clone(&engine),
+        startup_provider_kinds.unwrap_or_else(|| Arc::new(ProviderKinds::core())),
+    ));
+    installed_refresh.attach_providers(&provider_manager);
     app_host_runtime.attach_engine(&engine);
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
     #[cfg(unix)]
@@ -1252,6 +1258,7 @@ async fn build_session_engine_with_mcp_defer(
         lifecycle,
         agent_model_control,
         catalog_refresh,
+        provider_manager,
         #[cfg(all(unix, test))]
         installed_refresh,
         runtime_owner: owner_guard.disarm(),
@@ -1311,7 +1318,6 @@ pub struct ServerEngine {
     default_agent: Option<String>,
     pure: bool,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
-    kinds: Arc<ProviderKinds>,
 }
 
 impl ServerEngine {
@@ -1345,7 +1351,6 @@ impl ServerEngine {
             default_agent: runtime.default_agent,
             pure: runtime.pure,
             pending_discovery: runtime.pending_discovery,
-            kinds: runtime.kinds,
         })
     }
 
@@ -1357,11 +1362,7 @@ impl ServerEngine {
             .take_questions()
             .context("questions receiver missing")?;
         let engine = self.built.engine();
-        let provider_manager =
-            Arc::new(crate::ProviderManager::new(Arc::clone(&engine), self.kinds));
-        self.built
-            .catalog_refresh
-            .attach_providers(&provider_manager);
+        let provider_manager = Arc::clone(&self.built.provider_manager);
         let permissions = crate::permissions_control::PermissionsManager::new(
             engine.clone(),
             self.built.catalog_refresh.clone(),

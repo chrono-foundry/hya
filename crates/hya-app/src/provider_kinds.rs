@@ -151,7 +151,7 @@ impl ProviderKinds {
             && bundles.iter().all(|(id, next)| {
                 self.bundles
                     .get(id)
-                    .is_some_and(|old| Arc::ptr_eq(old, next))
+                    .is_some_and(|old| BundleKinds::same_generation(old, next))
             })
         {
             return Ok(None);
@@ -172,6 +172,13 @@ impl ProviderKinds {
 }
 
 impl BundleKinds {
+    fn same_generation(old: &Arc<Self>, next: &Arc<Self>) -> bool {
+        #[cfg(unix)]
+        return Arc::ptr_eq(&old.generation, &next.generation);
+        #[cfg(not(unix))]
+        Arc::ptr_eq(old, next)
+    }
+
     pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
         #[cfg(unix)]
         return Ok(Self::negotiated(

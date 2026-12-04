@@ -42,8 +42,6 @@ impl RefreshHarness {
             reconciler: reconciler.clone(),
             config_file: root.join("config.toml"),
             applied: tokio::sync::Mutex::new(Some("schema_version = 3\nplugins = {}\n".into())),
-            providers: Default::default(),
-            provider_refresh: Default::default(),
             pure: false,
         });
         let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
@@ -618,6 +616,7 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
     const START: &str = "hya-rebind-measure-start";
     const STOP: &str = "hya-rebind-measure-stop";
     if std::env::var_os(CHILD).is_none() {
+        let _env = StableEnvGuard::new();
         let trace = tempfile::NamedTempFile::new()?;
         let home = tempfile::tempdir()?;
         let traced = cfg!(target_os = "linux")

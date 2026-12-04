@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::bundle_registry::BundleRegistry;
 use crate::bundle_runtime::CachedBundleSource;
@@ -12,7 +12,9 @@ use hya_engine::{
 };
 use tokio::sync::Mutex;
 
+use crate::ProviderManager;
 use crate::bundle_config::BundleConfigResolver;
+use crate::provider_kinds::BundleKinds;
 
 /// Active installed bundles after applying `selection`, registry `disabled`
 /// ids, and `requires` satisfaction.
@@ -526,6 +528,7 @@ pub struct InstalledBundleRefresh {
     /// Read-only host services behind bundle process capabilities.
     host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     host_runtime: Option<Arc<crate::host_runtime::AppHostRuntime>>,
+    providers: OnceLock<Weak<ProviderManager>>,
     /// Active built-in bundle selection from `config.toml`.
     builtin_selection: hya_bundle::BuiltinBundleSelection,
 }
@@ -554,6 +557,7 @@ impl InstalledBundleRefresh {
             })),
             host_reads: None,
             host_runtime: None,
+            providers: OnceLock::new(),
         }
     }
 
@@ -570,23 +574,8 @@ impl InstalledBundleRefresh {
         self
     }
 
-    pub(crate) fn provider_bundles(
-        &self,
-    ) -> BTreeMap<String, Arc<crate::provider_kinds::BundleKinds>> {
-        #[cfg(unix)]
-        {
-            let cache = self.sources.lock();
-            cache
-                .base
-                .iter()
-                .filter_map(|key| {
-                    let providers = cache.entries[key].0.native.as_ref()?.providers.clone()?;
-                    Some((key.0.clone(), providers))
-                })
-                .collect()
-        }
-        #[cfg(not(unix))]
-        BTreeMap::new()
+    pub(crate) fn attach_providers(&self, providers: &Arc<ProviderManager>) {
+        assert!(self.providers.set(Arc::downgrade(providers)).is_ok());
     }
 
     pub(crate) fn io_tasks(&self) -> Option<tokio_util::task::TaskTracker> {
@@ -826,6 +815,17 @@ impl InstalledBundleRefresh {
                 })
                 .collect::<BTreeMap<_, _>>()
         };
+        #[cfg(unix)]
+        let mut provider_candidates = installed
+            .iter()
+            .filter_map(|catalog| {
+                let id = &catalog.bundles()[0].identity().id;
+                if disabled.contains(id) || !self.builtin_selection.is_enabled(id) {
+                    return None;
+                }
+                Some((id.clone(), previous_native.get(id)?.providers.clone()?))
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut published = Vec::new();
         let mut sources = BTreeMap::new();
         let mut watched = Vec::new();
@@ -861,6 +861,23 @@ impl InstalledBundleRefresh {
             #[cfg(unix)]
             let composition = async {
                 let composition = composition?;
+                let providers = composition
+                    .sources
+                    .values()
+                    .find_map(|source| source.native.as_ref()?.providers.as_ref());
+                let updated = if let Some(next) = providers
+                    && !provider_candidates
+                        .get(id)
+                        .is_some_and(|old| Arc::ptr_eq(old, next))
+                {
+                    let mut updated = provider_candidates.clone();
+                    updated.insert(id.clone(), Arc::clone(next));
+                    crate::provider_kinds::ProviderKinds::from_bundles(updated.clone())
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    Some(updated)
+                } else {
+                    None
+                };
                 for source in composition.sources.values() {
                     if let Some(native) = &source.native
                         && !previous_native
@@ -871,6 +888,11 @@ impl InstalledBundleRefresh {
                         let _starting = StartingServices::new(&self.starting_services);
                         native.start_services().await?;
                     }
+                }
+                if let Some(updated) = updated {
+                    provider_candidates = updated;
+                } else if providers.is_none() {
+                    provider_candidates.remove(id);
                 }
                 Ok::<_, CoreError>(composition)
             }
@@ -926,6 +948,23 @@ impl InstalledBundleRefresh {
             hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
         );
+        let providers = self.providers.get().and_then(Weak::upgrade);
+        let provider_publication = if let Some(providers) = &providers {
+            #[cfg(unix)]
+            let bundles = composition
+                .sources
+                .iter()
+                .filter_map(|((id, _), source)| {
+                    Some((id.clone(), source.native.as_ref()?.providers.clone()?))
+                })
+                .collect::<BTreeMap<String, Arc<BundleKinds>>>();
+            #[cfg(not(unix))]
+            let bundles = BTreeMap::<String, Arc<BundleKinds>>::new();
+            providers.prepare_bundle_publication(bundles).await?
+        } else {
+            None
+        };
+        let mut routes_published = false;
         runtime
             .refresh_prepared(
                 |candidate| {
@@ -986,10 +1025,19 @@ impl InstalledBundleRefresh {
                             }
                         }
                     }
+                    if let Some(publication) = &provider_publication {
+                        publication.publish();
+                        routes_published = true;
+                    }
                     Ok(())
                 },
             )
             .map_err(CoreError::runtime_refresh)?;
+        // At startup, a rejected source can remove a preloaded provider even
+        // when the runtime catalog is unchanged.
+        if !routes_published && let Some(publication) = &provider_publication {
+            publication.publish();
+        }
         runtime.set_known_bundle_tools(known_tools);
         self.sources
             .commit_base(composition.sources, &runtime.scope_keys());

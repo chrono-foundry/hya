@@ -205,7 +205,6 @@ impl State {
                     bundle: ID.into(),
                     key: "ready".into(),
                     scope: "bundle".into(),
-                    ..Default::default()
                 })
                 .encode(encoding)
                 .unwrap();

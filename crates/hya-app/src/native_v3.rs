@@ -66,9 +66,11 @@ impl Negotiated {
             ));
         }
         let oauth = Arc::new(model_provider::Flows::default());
-        let mut oauth_rpc = declares_providers(bundle)
-            .then(|| oauth.offer())
-            .unwrap_or_default();
+        let mut oauth_rpc = if declares_providers(bundle) {
+            oauth.offer()
+        } else {
+            HostRpc::default()
+        };
         interfaces.append(&mut oauth_rpc.interfaces);
         let rpc = HostRpc {
             interfaces,

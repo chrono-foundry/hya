@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 
 use hya_engine::{CoreError, RuntimeCatalogRefresh, RuntimeRegistry};
 
-use crate::ProviderManager;
 use crate::runtime_reconcile::RuntimeReconciler;
 
 /// Refresh config plugins at the same bind/explicit-refresh boundary as bundles.
@@ -12,15 +11,7 @@ pub(crate) struct RuntimeExtensionsRefresh {
     reconciler: Arc<RuntimeReconciler>,
     config_file: PathBuf,
     applied: tokio::sync::Mutex<Option<String>>,
-    providers: OnceLock<Weak<ProviderManager>>,
-    provider_refresh: tokio::sync::Mutex<ProviderRefresh>,
     pure: bool,
-}
-
-#[derive(Default)]
-struct ProviderRefresh {
-    base_revision: u64,
-    errors: Vec<(String, String)>,
 }
 
 impl RuntimeExtensionsRefresh {
@@ -36,14 +27,8 @@ impl RuntimeExtensionsRefresh {
             reconciler,
             config_file,
             applied: tokio::sync::Mutex::new(applied),
-            providers: OnceLock::new(),
-            provider_refresh: tokio::sync::Mutex::default(),
             pure,
         })
-    }
-
-    pub(crate) fn attach_providers(&self, providers: &Arc<ProviderManager>) {
-        assert!(self.providers.set(Arc::downgrade(providers)).is_ok());
     }
 }
 
@@ -57,48 +42,16 @@ fn read_plugin_config(path: &Path) -> Result<Option<String>, hya_engine::CoreErr
 }
 
 impl RuntimeExtensionsRefresh {
-    async fn refresh_catalogs(
-        &self,
-        runtime: &RuntimeRegistry,
-        explicit: bool,
-    ) -> Result<bool, CoreError> {
-        // Serialize base and provider publication so a concurrent bind cannot
-        // return while the provider routes still belong to the previous base.
-        let mut applied = self.provider_refresh.lock().await;
-        let catalogs = if explicit {
-            self.catalogs.refresh_explicit(runtime).await
-        } else {
-            self.catalogs.refresh_if_changed(runtime).await
-        };
-        let revision = self.catalogs.installed().base_catalogs().revision;
-        if let Some(providers) = self.providers.get().and_then(Weak::upgrade)
-            && (revision != applied.base_revision || explicit && !applied.errors.is_empty())
-        {
-            applied.errors = providers
-                .reload_installed(self.catalogs.installed().provider_bundles())
-                .await?;
-            applied.base_revision = revision;
-        } else if !explicit {
-            return catalogs;
-        }
-        if applied.errors.is_empty() {
-            return catalogs;
-        }
-        let mut errors = match catalogs {
-            Ok(_) => Vec::new(),
-            Err(CoreError::BundleRefresh(errors)) => errors,
-            Err(error) => return Err(error),
-        };
-        errors.extend(applied.errors.iter().cloned());
-        Err(CoreError::BundleRefresh(errors))
-    }
-
     async fn refresh(&self, runtime: &RuntimeRegistry, explicit: bool) -> Result<bool, CoreError> {
         if self.pure {
             return Ok(false);
         }
         let before = runtime.effective_manifest().generation;
-        let catalogs = self.refresh_catalogs(runtime, explicit).await;
+        let catalogs = if explicit {
+            self.catalogs.refresh_explicit(runtime).await
+        } else {
+            self.catalogs.refresh_if_changed(runtime).await
+        };
         let plugins = self.refresh_plugins(explicit).await;
         catalogs?;
         plugins?;
@@ -210,16 +163,7 @@ impl RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     }
 
     async fn diagnostics(&self, scope: &hya_engine::CatalogScope) -> Vec<String> {
-        let mut diagnostics = self.catalogs.diagnostics(scope).await;
-        diagnostics.extend(
-            self.provider_refresh
-                .lock()
-                .await
-                .errors
-                .iter()
-                .map(|(id, error)| format!("installed bundle {id}: {error}")),
-        );
-        diagnostics
+        self.catalogs.diagnostics(scope).await
     }
 }
 
