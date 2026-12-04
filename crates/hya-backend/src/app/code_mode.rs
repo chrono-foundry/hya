@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use hya_code_mode::{
-    CodeModeConfig, CodeModeTool, JudgeConfig, JudgeConfigResolver, JudgeSource,
-    load_legacy_judge_yaml,
-};
+use hya_code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, load_legacy_judge_yaml};
 use hya_tool::Tool;
 use secrecy::SecretString;
 
@@ -26,12 +23,10 @@ pub(crate) fn build_tool(
     judge: Option<CodeJudgeConfig>,
     agent_run: bool,
 ) -> Arc<CodeModeTool> {
-    let directory = config_dir(config_file);
-    let resolver = ConfigJudgeResolver::new(config_file, judge);
     Arc::new(CodeModeTool::new(CodeModeConfig {
-        config_dir: directory,
+        config_dir: config_dir(config_file),
         agent_run,
-        judge: JudgeSource::Resolver(Arc::new(resolver)),
+        judge: Some(Arc::new(judge_source(config_file, judge))),
         ..CodeModeConfig::default()
     }))
 }
@@ -50,34 +45,22 @@ pub(crate) fn tool_for_mode(
     }
 }
 
-struct ConfigJudgeResolver {
+/// Resolve on each classify call so secret files and legacy YAML stay current.
+fn judge_source(
+    config_file: &Path,
     judge: Option<CodeJudgeConfig>,
-    legacy_paths: [PathBuf; 2],
-}
-
-impl ConfigJudgeResolver {
-    fn new(config_file: &Path, judge: Option<CodeJudgeConfig>) -> Self {
-        Self {
-            judge,
-            legacy_paths: [
-                config_dir(config_file).join("config.yml"),
-                config_file
-                    .with_file_name("bundles")
-                    .join("hya%2Fcode-mode/config.yml"),
-            ],
-        }
-    }
-}
-
-impl JudgeConfigResolver for ConfigJudgeResolver {
-    fn resolve(&self) -> Result<Option<JudgeConfig>, String> {
-        if let Some(judge) = &self.judge {
-            resolve_toml_judge(judge)
-                .map(Some)
-                .map_err(|error| format!("{error:#}"))
-        } else {
-            load_legacy_judge_yaml(&self.legacy_paths).map(|loaded| loaded.map(|(_, judge)| judge))
-        }
+) -> impl Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync + 'static {
+    let legacy_paths = [
+        config_dir(config_file).join("config.yml"),
+        config_file
+            .with_file_name("bundles")
+            .join("hya%2Fcode-mode/config.yml"),
+    ];
+    move || match &judge {
+        Some(judge) => resolve_toml_judge(judge)
+            .map(Some)
+            .map_err(|error| format!("{error:#}")),
+        None => load_legacy_judge_yaml(&legacy_paths).map(|loaded| loaded.map(|(_, judge)| judge)),
     }
 }
 
@@ -240,19 +223,16 @@ mod tests {
             format!("schema_version = 3\n[tools.code.judge]\napi_key = '{{env:{KEY}}}'\n"),
         )?;
         let settings = EngineSettings::load_at(&config)?;
-        let resolver = ConfigJudgeResolver::new(
+        let resolver = judge_source(
             &settings.resolved_config_file(),
             settings.code_judge().cloned(),
         );
-        let Err(error) = resolver.resolve() else {
+        let Err(error) = resolver() else {
             anyhow::bail!("missing key should fail without using legacy YAML");
         };
         assert!(error.contains(KEY), "{error}");
         env.set(KEY, "toml-key");
-        let judge = resolver
-            .resolve()
-            .map_err(anyhow::Error::msg)?
-            .context("judge")?;
+        let judge = resolver().map_err(anyhow::Error::msg)?.context("judge")?;
         assert_eq!(judge.api_key.expose_secret(), "toml-key");
         assert_eq!(judge.endpoint, "https://api.typesafe.ai/v1/systemone");
         assert_eq!(judge.model, "jev-1.14.0");
@@ -278,20 +258,17 @@ mod tests {
                 ),
             )?;
             let settings = EngineSettings::load_at(&config)?;
-            let resolver = ConfigJudgeResolver::new(&config, settings.code_judge().cloned());
+            let resolver = judge_source(&config, settings.code_judge().cloned());
             for expected in ["initial", "rotated"] {
                 std::fs::write(&key, format!(" {expected}\n"))?;
-                let judge = resolver
-                    .resolve()
-                    .map_err(anyhow::Error::msg)?
-                    .context("judge")?;
+                let judge = resolver().map_err(anyhow::Error::msg)?.context("judge")?;
                 assert_eq!(judge.api_key.expose_secret(), expected);
                 assert_eq!(judge.endpoint, "https://judge.example.test");
                 assert_eq!(judge.model, "custom");
                 assert_eq!(judge.timeout_ms, 25);
             }
             std::fs::write(&key, " \n")?;
-            let Err(error) = resolver.resolve() else {
+            let Err(error) = resolver() else {
                 anyhow::bail!("blank credential file should fail");
             };
             assert!(error.contains("blank API key"), "{error}");
@@ -319,8 +296,8 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let config = directory.path().join("config.toml");
-        let resolver = ConfigJudgeResolver::new(&config, None);
-        assert!(resolver.resolve().map_err(anyhow::Error::msg)?.is_none());
+        let resolver = judge_source(&config, None);
+        assert!(resolver().map_err(anyhow::Error::msg)?.is_none());
         let primary = config_dir(&config).join("config.yml");
         let alternate_dir = directory.path().join("bundles/hya%2Fcode-mode");
         let alternate = alternate_dir.join("config.yml");
@@ -337,14 +314,12 @@ mod tests {
             .with_writer(move || Log(Arc::clone(&writer)))
             .finish();
         tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
-            let judge = resolver
-                .resolve()
+            let judge = resolver()
                 .map_err(anyhow::Error::msg)?
                 .context("legacy judge")?;
             assert_eq!(judge.api_key.expose_secret(), "bundle-key");
             std::fs::write(&primary, primary_yaml)?;
-            let judge = resolver
-                .resolve()
+            let judge = resolver()
                 .map_err(anyhow::Error::msg)?
                 .context("legacy judge")?;
             assert_eq!(judge.api_key.expose_secret(), "primary-key");

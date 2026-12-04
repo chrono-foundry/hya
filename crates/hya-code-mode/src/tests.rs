@@ -165,7 +165,7 @@ impl Fixture {
     }
 
     fn judge(mut self, transport: impl JudgeTransport + 'static) -> Self {
-        self.tool.config.judge = JudgeSource::Static(judge_config());
+        self.tool.config.judge = Some(Arc::new(|| Ok(Some(judge_config()))));
         self.tool = self.tool.with_judge_transport(Arc::new(transport));
         self
     }
@@ -956,7 +956,7 @@ async fn builds_jev_request_and_parses_bool_choice_and_score_answers() {
         assert_eq!(body["state"], json!(["source", {"n":3}]));
         Ok((200, json!({"answers":jev_answers()}).to_string()))
     });
-    let config = JudgeSource::Static(judge_config());
+    let config: JudgeSource = Some(Arc::new(|| Ok(Some(judge_config()))));
     let result = judge::classify(
         &config,
         &transport,
@@ -988,9 +988,9 @@ async fn builds_jev_request_and_parses_bool_choice_and_score_answers() {
 async fn missing_judge_http_errors_malformed_answers_and_transport_errors_are_clear() {
     let input = json!({"state":{}, "questions":questions()});
     let cancel = CancellationToken::new();
-    let config = JudgeSource::Static(judge_config());
+    let config: JudgeSource = Some(Arc::new(|| Ok(Some(judge_config()))));
     contains(
-        &judge::classify(&JudgeSource::None, &fake_judge(), &input, &cancel)
+        &judge::classify(&None, &fake_judge(), &input, &cancel)
             .await
             .unwrap_err(),
         "No judge configured; set api_key or api_key_file under [tools.code.judge] in config.toml",
@@ -1551,23 +1551,20 @@ async fn default_judge_transport_posts_authenticated_json_and_resolves_lazily() 
         calls: AtomicUsize,
     }
 
-    impl JudgeConfigResolver for Resolver {
-        fn resolve(&self) -> Result<Option<JudgeConfig>, String> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(JudgeConfig {
-                endpoint: format!("http://{}/judge", self.address),
-                ..judge_config()
-            }))
-        }
-    }
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let resolver = Arc::new(Resolver {
         address: listener.local_addr().unwrap(),
         calls: AtomicUsize::new(0),
     });
     let mut fixture = Fixture::new(false);
-    fixture.tool.config.judge = JudgeSource::Resolver(resolver.clone());
+    let resolve = resolver.clone();
+    fixture.tool.config.judge = Some(Arc::new(move || {
+        resolve.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(JudgeConfig {
+            endpoint: format!("http://{}/judge", resolve.address),
+            ..judge_config()
+        }))
+    }));
     assert_eq!(resolver.calls.load(Ordering::Relaxed), 0);
     output(fixture.script("return true;").await);
     assert_eq!(resolver.calls.load(Ordering::Relaxed), 0);
