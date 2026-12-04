@@ -132,6 +132,36 @@ async fn session_crud_defaults_and_error_model() {
         StatusCode::BAD_REQUEST,
         "invalid_argument",
     );
+    // A valid JSON body followed by more data is rejected, not truncated.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!("{} {{}}", json!({"workdir": workdir}))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_err(
+        (status, body.clone()),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("trailing characters")),
+        "{body}"
+    );
     let _ = ok_get(&app, "/v2/interactions").await;
 }
 

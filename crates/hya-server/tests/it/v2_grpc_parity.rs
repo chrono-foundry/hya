@@ -136,6 +136,26 @@ async fn wait_tcp_notice_and_quiet(
 }
 
 #[tokio::test]
+async fn unknown_grpc_paths_answer_unimplemented() {
+    let mut grpc = tonic::client::Grpc::new(grpc_channel(parity_state().await).await);
+    for path in [
+        "/hya.v2.Process/NoSuchRpc",
+        "/hya.v2.NoSuchService/GetHealth",
+    ] {
+        grpc.ready().await.unwrap();
+        let status = grpc
+            .unary::<_, pb::GetHealthResponse, _>(
+                tonic::Request::new(pb::GetHealthRequest {}),
+                tonic::codegen::http::uri::PathAndQuery::from_static(path),
+                tonic::codec::ProstCodec::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
     use pb::agent_models_client::AgentModelsClient;
     use pb::catalog_client::CatalogClient;
