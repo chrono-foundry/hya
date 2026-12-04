@@ -113,9 +113,7 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
 
     let raw = fs::read_to_string(config_path).io_context(config_path, "read config.yaml")?;
     let mut root = parse_yaml_mapping(config_path, &raw)?;
-    let schema_version = root
-        .get(Value::String("schema_version".to_owned()))
-        .and_then(Value::as_u64);
+    let schema_version = root.get("schema_version").and_then(Value::as_u64);
 
     if schema_version.is_some_and(|v| v > CONFIG_SCHEMA_VERSION_V2) {
         return Err(MigrationError::InvalidArtifact {
@@ -152,10 +150,7 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
         }
     }
 
-    if let Some(tools) = root
-        .get(Value::String("tools".to_owned()))
-        .and_then(Value::as_mapping)
-    {
+    if let Some(tools) = root.get("tools").and_then(Value::as_mapping) {
         for key in ["websearch", "webfetch"] {
             if tools.contains_key(Value::String(key.to_owned())) {
                 extracted_sections.push(format!("tools.{key}"));
@@ -170,9 +165,9 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
 
     let mut remapped_bundle_ids = Vec::new();
     if let Some(builtin) = root
-        .get(Value::String("bundles".to_owned()))
+        .get("bundles")
         .and_then(Value::as_mapping)
-        .and_then(|b| b.get(Value::String("builtin".to_owned())))
+        .and_then(|b| b.get("builtin"))
         .and_then(Value::as_mapping)
     {
         for field in ["enable", "disable"] {
@@ -250,13 +245,13 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
 
     // `compaction.token_accounting` is a core setting: config.yaml `context.token_accounting`.
     if let Some(accounting) = root
-        .get_mut(Value::String("compaction".to_owned()))
+        .get_mut("compaction")
         .and_then(Value::as_mapping_mut)
-        .and_then(|compaction| compaction.remove(Value::String("token_accounting".to_owned())))
+        .and_then(|compaction| compaction.remove("token_accounting"))
     {
         let mut context = Mapping::new();
-        context.insert(Value::String("token_accounting".to_owned()), accounting);
-        root.insert(Value::String("context".to_owned()), Value::Mapping(context));
+        context.insert("token_accounting".into(), accounting);
+        root.insert("context".into(), Value::Mapping(context));
         notes.push("moved `compaction.token_accounting` -> `context.token_accounting`".to_owned());
     }
 
@@ -274,7 +269,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
 
     // Extract `tools.websearch` and `tools.webfetch`; drop `tools` if it becomes empty.
     let mut remove_tools_key = false;
-    if let Some(tools_val) = root.get_mut(Value::String("tools".to_owned()))
+    if let Some(tools_val) = root.get_mut("tools")
         && let Some(tools_map) = tools_val.as_mapping_mut()
     {
         for key in ["websearch", "webfetch"] {
@@ -293,7 +288,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
         }
     }
     if remove_tools_key {
-        root.remove(Value::String("tools".to_owned()));
+        root.remove("tools");
     }
 
     // Remap legacy bundle IDs in `bundles.builtin.{enable,disable}`, or ensure a
@@ -303,10 +298,10 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
     enable_moved_provider_bundles(&mut root, config_path, &mut notes);
 
     // Emit `schema_version: 2` first, preserving remaining top-level key order.
-    root.remove(Value::String("schema_version".to_owned()));
+    root.remove("schema_version");
     let mut ordered = Mapping::with_capacity(root.len() + 1);
     ordered.insert(
-        Value::String("schema_version".to_owned()),
+        "schema_version".into(),
         Value::Number(CONFIG_SCHEMA_VERSION_V2.into()),
     );
     for (k, v) in root {
@@ -349,23 +344,14 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
 }
 
 fn remap_bundles_section(root: &mut Mapping, notes: &mut Vec<String>) {
-    let bundles_key = Value::String("bundles".to_owned());
-    let builtin_key = Value::String("builtin".to_owned());
+    let bundles_key = "bundles".into();
+    let builtin_key = "builtin".into();
 
     if !root.contains_key(&bundles_key) {
         let mut builtin = Mapping::new();
-        builtin.insert(
-            Value::String("profile".to_owned()),
-            Value::String("full".to_owned()),
-        );
-        builtin.insert(
-            Value::String("enable".to_owned()),
-            Value::Sequence(Vec::new()),
-        );
-        builtin.insert(
-            Value::String("disable".to_owned()),
-            Value::Sequence(Vec::new()),
-        );
+        builtin.insert("profile".into(), "full".into());
+        builtin.insert("enable".into(), Value::Sequence(Vec::new()));
+        builtin.insert("disable".into(), Value::Sequence(Vec::new()));
         let mut bundles = Mapping::new();
         bundles.insert(builtin_key, Value::Mapping(builtin));
         root.insert(bundles_key, Value::Mapping(bundles));
@@ -545,7 +531,7 @@ fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {
             continue;
         };
         let kind = map
-            .get(Value::String("type".to_owned()))
+            .get("type")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
@@ -553,7 +539,7 @@ fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {
             continue;
         }
         if let Some(oauth_type) = map
-            .get(Value::String("oauth_type".to_owned()))
+            .get("oauth_type")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
