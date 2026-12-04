@@ -20,4 +20,11 @@
   - **Breaking:** the `--json` output is now one object per provider with an `accounts` array.
 - **`hya/provider-openai` 0.3.0 drops the `openai-codex` provider kind and its login.** That login borrowed the Codex CLI's OAuth client, which OpenAI does not offer to third-party apps.
   - To migrate, run `hya bundle upgrade --all -y`, install `hya/openai-oauth`, and sign in with `hya auth login chatgpt --oauth chatgpt-plan`.
+- **Code Mode scripts are TypeScript.** Type-only syntax is erased in place, so line and column positions stay exact. `enum`, `namespace`, decorators and class modifiers are refused with a located error.
+  - Tools are declared to scripts as TypeScript methods of `tools`. In `only` mode, the `code-mode__run` description declares the hidden tools, up to about 3000 tokens.
+  - `describeTool(name)` now returns `{name, description, declaration}` instead of `input_schema`.
+  - New script global `searchTools(query, {limit, namespace})` searches the tools a script may call.
+- **MCP exposure tiers.** `[mcp.<server>]` takes `exposure` (`code`, `direct` or `hidden`), a per-tool `tool_exposure` table with `*` patterns, and a `description`.
+  - **Breaking:** the default is `code`. When Code Mode is offered to the agent, a server's tools are no longer offered directly: scripts call them, and the Code Mode description lists the server as a namespace. Set `exposure = "direct"` to keep the old behavior. Without Code Mode, tools are offered as before.
+  - New script global `describeNamespace(name)` returns a server's description, its `initialize` instructions and its tools.
 - Hya is released under the MIT license.
