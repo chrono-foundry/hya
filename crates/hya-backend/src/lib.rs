@@ -660,82 +660,62 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
         })
     };
 
-    if json {
-        let table: Vec<_> = ledger
-            .interfaces
-            .iter()
-            .map(|interface| {
-                let mut entry = row(
-                    &interface.name,
-                    interface.id,
-                    interface.revision,
-                    interface.lifecycle(),
-                    false,
-                );
-                entry["methods"] = serde_json::Value::Array(
-                    interface
-                        .methods
-                        .iter()
-                        .map(|method| {
-                            row(
-                                &method.name,
-                                method.id,
-                                method.revision,
-                                method.lifecycle(),
-                                interface.retired,
-                            )
-                        })
-                        .collect(),
-                );
-                entry
-            })
-            .collect();
-        let mut info = info;
-        info["interface_table"] = serde_json::Value::Array(table);
-        println!("{}", serde_json::to_string_pretty(&info)?);
-    } else {
-        if let Some(fields) = info.as_object() {
-            for (key, value) in fields {
-                println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
-            }
-        }
-        println!(
-            "\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD"
-        );
-        let print_row = |name: &str,
-                         id,
-                         revision,
-                         lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
-                         inherited_retirement| {
-            let status = if inherited_retirement {
-                "retired"
-            } else {
-                lifecycle.status(host_minor)
-            };
-            println!(
-                "{id:<4} {revision:<4} {:<11} {:<11} {:<13} {status:<11} {name}",
-                lifecycle.introduced_in,
-                lifecycle.deprecated_in.unwrap_or("-"),
-                lifecycle.remove_after.unwrap_or("-"),
-            );
-        };
-        for interface in &ledger.interfaces {
-            print_row(
+    let table: Vec<_> = ledger
+        .interfaces
+        .iter()
+        .map(|interface| {
+            let mut entry = row(
                 &interface.name,
                 interface.id,
                 interface.revision,
                 interface.lifecycle(),
                 false,
             );
-            for method in &interface.methods {
-                print_row(
-                    &format!("  {}", method.name),
-                    method.id,
-                    method.revision,
-                    method.lifecycle(),
-                    interface.retired,
-                );
-            }
+            entry["methods"] = interface
+                .methods
+                .iter()
+                .map(|method| {
+                    row(
+                        &method.name,
+                        method.id,
+                        method.revision,
+                        method.lifecycle(),
+                        interface.retired,
+                    )
+                })
+                .collect();
+            entry
+        })
+        .collect();
+    if json {
+        let mut info = info;
+        info["interface_table"] = serde_json::Value::Array(table);
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    if let Some(fields) = info.as_object() {
+        for (key, value) in fields {
+            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+        }
+    }
+    println!("\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD");
+    let print_row = |row: &serde_json::Value, indent: &str| {
+        let text = |key: &str| row[key].as_str().unwrap_or("-").to_owned();
+        println!(
+            "{:<4} {:<4} {:<11} {:<11} {:<13} {:<11} {indent}{}",
+            row["id"].to_string(),
+            row["revision"].to_string(),
+            text("introduced_in"),
+            text("deprecated_in"),
+            text("remove_after"),
+            text("status"),
+            text("name"),
+        );
+    };
+    for interface in &table {
+        print_row(interface, "");
+        for method in interface["methods"].as_array().into_iter().flatten() {
+            print_row(method, "  ");
         }
     }
     Ok(())
