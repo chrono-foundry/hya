@@ -30,11 +30,12 @@ Changes you make in `/key` take effect **immediately**—no restart needed.
 
 ## Option 2: Sign in with a subscription (OAuth)
 
-If you use a ChatGPT / Codex subscription or xAI Grok Build, you can sign in through your browser instead of managing raw API keys:
+Use browser sign-in for a ChatGPT subscription or xAI Grok Build. Enable the `hya/openai-oauth` bundle for ChatGPT sign-in. It uses a localhost callback and opens your browser by default.
 
 ```sh
-# ChatGPT / OpenAI Codex (prints a URL and one-time code—works great over SSH or WSL!)
-hya auth login codex --oauth openai-codex
+# Sign in with ChatGPT
+hya bundle install hya/openai-oauth
+hya auth login chatgpt --oauth chatgpt-plan
 
 # xAI SuperGrok / Grok Build
 hya auth login grok --oauth grok-build
@@ -139,7 +140,8 @@ Hya registers provider kinds at startup. The core always registers `openai` (ali
 | --- | --- | --- |
 | `hya/provider-anthropic` | `anthropic` | |
 | `hya/provider-google` | `google` | |
-| `hya/provider-openai` | `openai-response`, `openai-codex` | `openai-codex` |
+| `hya/provider-openai` | `openai-response` | — |
+| `hya/openai-oauth` | `openai-chatgpt` | `chatgpt-plan` |
 | `hya/provider-grok` | `grok-build` | `grok-build` |
 
 `profile = "full"` (the default) enables every installed provider bundle. `hya --bare` and `profile = "bare"` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:

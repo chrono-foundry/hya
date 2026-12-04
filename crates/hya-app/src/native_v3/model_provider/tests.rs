@@ -62,7 +62,7 @@ runtime:
   abi_version: 3
   optional_interfaces:
     - { interface_id: 12, min_revision: 2 }
-    - { interface_id: 203, min_revision: 1 }
+    - { interface_id: 203, min_revision: 2 }
   library: native/libprovider-peer.so
   capabilities: [providers, rewriters, tools]
 "#,
@@ -466,7 +466,9 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
     let _ = server.await;
 }
 
-struct OAuthHttp;
+struct OAuthHttp(std::path::PathBuf);
+
+const ACCESS_JWT: &str = "e30.eyJzdWIiOiJhY2Nlc3MifQ.sig";
 
 #[async_trait]
 impl OAuthHttpClient for OAuthHttp {
@@ -475,13 +477,46 @@ impl OAuthHttpClient for OAuthHttp {
         url: &str,
         form: &[(String, String)],
     ) -> Result<OAuthHttpResponse, OAuthError> {
-        assert_eq!(url, "https://example.invalid/token");
-        if !form.is_empty() {
-            assert_eq!(form, &[("refresh_token".into(), "refresh".into())]);
-        }
+        use tokio::io::AsyncWriteExt as _;
+        let body = match url {
+            "https://example.invalid/probe" => {
+                let host_id = std::fs::read_to_string(&self.0).unwrap();
+                assert_eq!(
+                    form,
+                    &[
+                        ("client_id".into(), "previous-client".into()),
+                        ("host_id".into(), host_id)
+                    ]
+                );
+                let mut callback =
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 1455))
+                        .await
+                        .unwrap();
+                callback.write_all(b"GET /auth/callback?state=fixture-state&code=fixture-code&client_id=issued-client&scope=openid+email HTTP/1.1\r\n\r\n").await.unwrap();
+                json!({})
+            }
+            "https://example.invalid/token" if form == [("code".into(), "fixture-code".into())] => {
+                json!({
+                    "access_token": ACCESS_JWT,
+                    "refresh_token": "refresh",
+                    "id_token": "e30.eyJzdWIiOiJmaXh0dXJlIn0.sig"
+                })
+            }
+            "https://example.invalid/token" => {
+                assert_eq!(
+                    form,
+                    &[
+                        ("client_id".into(), "issued-client".into()),
+                        ("refresh_token".into(), "refresh".into()),
+                    ]
+                );
+                json!({"access_token": ACCESS_JWT})
+            }
+            _ => panic!("unexpected OAuth request to {url}"),
+        };
         Ok(OAuthHttpResponse {
             status: 200,
-            body: r#"{"access_token":"access","refresh_token":"refresh","public":true}"#.into(),
+            body: body.to_string(),
         })
     }
     async fn post_json(&self, _: &str, _: &Value) -> Result<OAuthHttpResponse, OAuthError> {
@@ -491,21 +526,29 @@ impl OAuthHttpClient for OAuthHttp {
 
 #[tokio::test]
 async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = crate::test_env::EnvGuard::new();
+    env.set("HYA_HOME", root.path());
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
+    assert!(flow.supports_loopback());
+    let host_id_path = root.path().join("data/oauth-host-id");
+    let http = Arc::new(OAuthHttp(host_id_path.clone()));
     let request = OAuthLoginRequest {
+        client_id: Some("previous-client".into()),
         loopback: false,
         browser: Some(false),
         timeout: Duration::from_secs(5),
     };
-    let credential: OAuthCredential = flow.login(request, Arc::new(OAuthHttp)).await.unwrap();
-    assert_eq!(credential.access_token, "access");
+    let credential: OAuthCredential = flow.login(request, http.clone()).await.unwrap();
+    assert_eq!(credential.access_token, ACCESS_JWT);
     assert_eq!(credential.refresh_token, "refresh");
-    assert_eq!(
-        flow.refresh(&credential, Arc::new(OAuthHttp))
-            .await
-            .unwrap(),
-        credential
+    assert_eq!(credential.client_id.as_deref(), Some("issued-client"));
+    std::fs::remove_file(&host_id_path).unwrap();
+    assert_eq!(flow.refresh(&credential, http).await.unwrap(), credential);
+    assert!(
+        !host_id_path.exists(),
+        "refresh must not create the host id"
     );
 }
 

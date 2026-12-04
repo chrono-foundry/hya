@@ -326,7 +326,7 @@
     {
       "name": "hya.native.v3.provider.OAuth",
       "id": 202,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Start", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
@@ -337,7 +337,7 @@
     {
       "name": "hya.native.v3.provider.OAuthHost",
       "id": 203,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Post", "id": 1, "revision": 1, "introduced_in": "0.55.0"},

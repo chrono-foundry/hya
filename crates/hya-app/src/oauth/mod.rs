@@ -109,10 +109,24 @@ pub async fn login(
         )));
     }
 
+    let auth_path = options
+        .auth_dir
+        .as_deref()
+        .map(crate::auth::auth_file_in)
+        .or_else(crate::auth::auth_file_path)
+        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
+    let store = JsonFileCredentialStore::new(auth_path.clone());
+    let previous = store.load(provider)?;
+    let client_id = previous
+        .as_ref()
+        .and_then(AuthCredential::oauth)
+        .filter(|credential| credential.oauth_type == flow.oauth_type())
+        .and_then(|credential| credential.client_id.clone());
     let http = ensure::default_oauth_http()?;
     let credential = flow
         .login(
             OAuthLoginRequest {
+                client_id,
                 loopback: options.loopback,
                 browser: options.browser,
                 timeout: options.timeout,
@@ -121,14 +135,8 @@ pub async fn login(
         )
         .await?;
 
-    let auth_path = options
-        .auth_dir
-        .as_deref()
-        .map(crate::auth::auth_file_in)
-        .or_else(crate::auth::auth_file_path)
-        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     let auth_cred = AuthCredential::OAuth(credential.clone());
-    JsonFileCredentialStore::new(auth_path.clone()).save(provider, &auth_cred)?;
+    store.save(provider, &auth_cred)?;
 
     let base_url = options
         .base_url
@@ -237,71 +245,80 @@ mod tests {
         assert!(is_expired("not a time", skew).is_err());
     }
 
-    #[tokio::test]
-    async fn unknown_oauth_type_error_lists_registered_oauth_types_not_protocol_labels() {
-        struct CustomProtocol;
-        impl hya_provider::Protocol for CustomProtocol {
-            fn kind(&self) -> &str {
-                "acme-wire"
-            }
-            fn aliases(&self) -> &[&str] {
-                &["acme-wire-alias"]
-            }
-            fn description(&self) -> &str {
-                "test"
-            }
-            fn encode(
-                &self,
-                req: &hya_provider::CompletionRequest,
-            ) -> Result<serde_json::Value, hya_provider::ProviderError> {
-                hya_provider::OpenAiChatProtocol.encode(req)
-            }
-            fn decoder(
-                &self,
-                s: hya_proto::SessionId,
-                m: hya_proto::MessageId,
-                r: Option<hya_provider::ReasoningEffort>,
-            ) -> Box<dyn hya_provider::Decoder> {
-                hya_provider::OpenAiChatProtocol.decoder(s, m, r)
-            }
+    struct CustomProtocol;
+    impl hya_provider::Protocol for CustomProtocol {
+        fn kind(&self) -> &str {
+            "acme-wire"
         }
-        struct CustomFlow;
-        #[async_trait::async_trait]
-        impl hya_provider::ProviderAuthFlow for CustomFlow {
-            fn oauth_type(&self) -> &str {
-                "acme-sso"
-            }
-            fn default_base_url(&self) -> &str {
-                "https://acme.example/v1"
-            }
-            fn default_model(&self) -> &str {
-                "m"
-            }
-            async fn login(
-                &self,
-                _req: OAuthLoginRequest,
-                _http: Arc<dyn hya_provider::OAuthHttpClient>,
-            ) -> Result<hya_provider::OAuthCredential, OAuthError> {
-                Err(OAuthError::Protocol("unused".into()))
-            }
-            async fn refresh(
-                &self,
-                c: &hya_provider::OAuthCredential,
-                _http: Arc<dyn hya_provider::OAuthHttpClient>,
-            ) -> Result<hya_provider::OAuthCredential, OAuthError> {
-                Ok(c.clone())
-            }
+        fn aliases(&self) -> &[&str] {
+            &["acme-wire-alias"]
         }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn encode(
+            &self,
+            req: &hya_provider::CompletionRequest,
+        ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+            hya_provider::OpenAiChatProtocol.encode(req)
+        }
+        fn decoder(
+            &self,
+            s: hya_proto::SessionId,
+            m: hya_proto::MessageId,
+            r: Option<hya_provider::ReasoningEffort>,
+        ) -> Box<dyn hya_provider::Decoder> {
+            hya_provider::OpenAiChatProtocol.decoder(s, m, r)
+        }
+    }
+    struct CustomFlow {
+        expected_client_id: Option<&'static str>,
+    }
+    #[async_trait::async_trait]
+    impl hya_provider::ProviderAuthFlow for CustomFlow {
+        fn oauth_type(&self) -> &str {
+            "acme-sso"
+        }
+        fn default_base_url(&self) -> &str {
+            "https://acme.example/v1"
+        }
+        fn default_model(&self) -> &str {
+            "m"
+        }
+        async fn login(
+            &self,
+            req: OAuthLoginRequest,
+            _http: Arc<dyn hya_provider::OAuthHttpClient>,
+        ) -> Result<hya_provider::OAuthCredential, OAuthError> {
+            assert_eq!(req.client_id.as_deref(), self.expected_client_id);
+            Err(OAuthError::Protocol("fixture login stopped".into()))
+        }
+        async fn refresh(
+            &self,
+            c: &hya_provider::OAuthCredential,
+            _http: Arc<dyn hya_provider::OAuthHttpClient>,
+        ) -> Result<hya_provider::OAuthCredential, OAuthError> {
+            Ok(c.clone())
+        }
+    }
+
+    fn kinds(expected_client_id: Option<&'static str>) -> ProviderKinds {
         let mut kinds = ProviderKinds::core();
         kinds
             .register(
                 "acme/provider",
                 hya_provider::ProviderKindEntry {
                     protocol: Arc::new(CustomProtocol),
-                    auth_flow: Some(Arc::new(CustomFlow)),
+                    auth_flow: Some(Arc::new(CustomFlow { expected_client_id })),
                 },
             )
             .unwrap();
+        kinds
+    }
+
+    #[tokio::test]
+    async fn unknown_oauth_type_error_lists_registered_oauth_types_not_protocol_labels() {
+        let kinds = kinds(None);
         let err = login(
             OAuthLoginOptions {
                 provider: "acme".into(),
@@ -328,5 +345,48 @@ mod tests {
             !msg.contains("acme-wire-alias"),
             "must not list protocol alias: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_login_reuses_only_the_matching_providers_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        for (provider, oauth_type, expected_client_id) in [
+            ("acme", "acme-sso", Some("issued-client")),
+            ("acme", "other-sso", None),
+            ("another", "acme-sso", None),
+        ] {
+            store
+                .save(
+                    "acme",
+                    &AuthCredential::OAuth(hya_provider::OAuthCredential {
+                        oauth_type: oauth_type.into(),
+                        client_id: Some("issued-client".into()),
+                        access_token: "access".into(),
+                        refresh_token: "refresh".into(),
+                        expires_at: "2030-01-01T00:00:00Z".into(),
+                        account_id: None,
+                        id_token: None,
+                    }),
+                )
+                .unwrap();
+            let err = login(
+                OAuthLoginOptions {
+                    provider: provider.into(),
+                    oauth_type: "acme-sso".into(),
+                    loopback: false,
+                    browser: None,
+                    model: None,
+                    base_url: None,
+                    auth_dir: Some(dir.path().to_owned()),
+                    config_path: None,
+                    timeout: Duration::from_secs(5),
+                },
+                &kinds(expected_client_id),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("fixture login stopped"), "{err}");
+        }
     }
 }

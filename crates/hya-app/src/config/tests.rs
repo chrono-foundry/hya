@@ -838,6 +838,7 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
         "codex",
         &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
             oauth_type: "other-oauth".into(),
+            client_id: None,
             access_token: "a".into(),
             refresh_token: "r".into(),
             expires_at: "2099-01-01T00:00:00Z".into(),
@@ -1435,6 +1436,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             "oauth-test",
             &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
                 oauth_type: issuer.into(),
+                client_id: None,
                 access_token: access.into(),
                 refresh_token: "refresh".into(),
                 expires_at: "2099-01-01T00:00:00Z".into(),

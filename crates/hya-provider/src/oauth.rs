@@ -17,7 +17,7 @@ use thiserror::Error;
 #[cfg(feature = "http-client")]
 const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// OAuth credential bundle stored under `auth/<provider>.yaml`.
+/// OAuth credential bundle stored in the host's `auth.json`.
 ///
 /// Implements a manual [`fmt::Debug`] that redacts secret token fields so
 /// credentials cannot leak into logs, panics, or error diagnostics.
@@ -25,6 +25,8 @@ const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct OAuthCredential {
     /// OAuth type of the flow that produced this bundle (`openai-codex`, …).
     pub oauth_type: String,
+    /// Issued OAuth client id to reuse for this credential.
+    pub client_id: Option<String>,
     /// Short-lived bearer access token for API calls.
     pub access_token: String,
     /// Long-lived refresh token used to mint new access tokens.
@@ -41,6 +43,7 @@ impl fmt::Debug for OAuthCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthCredential")
             .field("oauth_type", &self.oauth_type)
+            .field("client_id", &self.client_id)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
@@ -229,8 +232,10 @@ impl OAuthHttpClient for ReqwestOAuthHttpClient {
 }
 
 /// Options of one interactive login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthLoginRequest {
+    /// Issued client id from the provider's previous credential of this type.
+    pub client_id: Option<String>,
     /// Use a localhost callback instead of the flow's default (`--loopback`).
     pub loopback: bool,
     /// `--browser` (`Some(true)`) or `--no-browser` (`Some(false)`); `None`
@@ -275,6 +280,7 @@ mod tests {
     fn oauth_credential_debug_redacts_all_secret_tokens() {
         let cred = OAuthCredential {
             oauth_type: "openai-codex".into(),
+            client_id: Some("client-123".into()),
             access_token: "secret-access-token-xyz".into(),
             refresh_token: "secret-refresh-token-abc".into(),
             expires_at: "2030-01-01T00:00:00Z".into(),
@@ -284,6 +290,7 @@ mod tests {
         let rendered = format!("{cred:?}");
         assert!(rendered.contains("openai-codex"), "{rendered}");
         assert!(rendered.contains("acct-123"), "{rendered}");
+        assert!(rendered.contains("client-123"), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         assert!(!rendered.contains("secret-access-token-xyz"), "{rendered}");
         assert!(!rendered.contains("secret-refresh-token-abc"), "{rendered}");

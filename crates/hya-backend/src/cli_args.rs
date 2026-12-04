@@ -860,13 +860,13 @@ mod tests {
 
         // Auth / Provider / Model / Session / Doctor / Completions / Update
         assert!(matches!(
-            p("hya auth login codex --oauth openai-codex --loopback --browser --register-model gpt-5").command,
+            p("hya auth login chatgpt --oauth chatgpt-plan --loopback --browser --register-model gpt-5").command,
             Some(Command::Auth { .. })
         ));
         reject(&[
-            "hya auth login codex --oauth openai-codex --browser --no-browser",
-            "hya auth login codex --api-key-stdin --oauth openai-codex",
-            "hya auth login codex --loopback",
+            "hya auth login chatgpt --oauth chatgpt-plan --browser --no-browser",
+            "hya auth login chatgpt --api-key-stdin --oauth chatgpt-plan",
+            "hya auth login chatgpt --loopback",
         ]);
         assert!(matches!(
             p("hya model list openai --refresh --json").command,
