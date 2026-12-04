@@ -2968,7 +2968,7 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
             _ => None,
         })
         .expect("marker message");
-    assert!(marker.contains("first task: greet") && marker.contains("removed by the model"));
+    assert!(marker.contains("first task: greet") && marker.contains("folded by the model"));
     let log = fx.log().await;
     assert_paired(&log);
     assert!(log.iter().any(|e| matches!(
@@ -3063,14 +3063,17 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
     );
     assert!(compactions(&fx.log().await).is_empty());
 
-    // After rewrite crosses 80%, checkpoint still stays out.
+    // After rewrite crosses 80%, the old checkpoint does not leak, and a fresh
+    // epoch-2 checkpoint fires once when context grows back past 60%.
     let fx2 = fixture(
         "goal-checkpoint-rewrite",
         FakeProvider::scripted_turns(vec![
             round_at(2_000),
             round_at(13_000),
             round_at(17_000),
+            text("## Changes made\n(none)"),
             round_at(14_000),
+            round_at(14_500),
             text("done"),
             text("checked"),
         ])
@@ -3082,14 +3085,146 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         FinishReason::Stop
     );
     let reqs = fx2.provider.requests();
+    let turn_reqs: Vec<_> = reqs.iter().filter(|r| !r.tools.is_empty()).collect();
     assert_eq!(
-        reqs.iter().map(goal_checkpoints).collect::<Vec<_>>(),
-        [0, 0, 1, 0, 0]
+        turn_reqs
+            .iter()
+            .map(|r| goal_checkpoints(r))
+            .collect::<Vec<_>>(),
+        [0, 0, 1, 0, 1, 0]
     );
-    assert!(reqs[3].messages.iter().any(|m| matches!(
+    assert!(turn_reqs[3].messages.iter().any(|m| matches!(
         m,
         Message::System { content, .. } if content.starts_with("HYA_COMPACTED_CONTEXT")
+            && content.contains("## Changes made\n(none)")
     )));
+}
+
+#[tokio::test]
+async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
+    // 1. 1M model with default 400K compaction cap gets Goal checkpoint at 250K
+    // (> 60% of 400K) and auto-compacts at 330K (> 80% of 400K, threshold 320K).
+    let fx = fixture(
+        "compact-cap-1m",
+        FakeProvider::scripted_turns(vec![
+            round_at(250_000),
+            round_at(330_000),
+            text("## Changes made\nCompacted at 320K"),
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(1_048_576),
+    )
+    .await;
+    assert_eq!(
+        fx.turn("work", &CancellationToken::new()).await.unwrap(),
+        FinishReason::Stop
+    );
+    let log = fx.log().await;
+    let compacted: Vec<_> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ContextCompacted {
+                strategy,
+                threshold,
+                ..
+            } => Some((*strategy, *threshold)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
+    let turn_reqs: Vec<_> = fx
+        .provider
+        .requests()
+        .into_iter()
+        .filter(|r| !r.tools.is_empty())
+        .collect();
+    assert_eq!(goal_checkpoints(&turn_reqs[1]), 1);
+    assert!(turn_reqs[2].messages.iter().any(|m| matches!(
+        m,
+        Message::System { content, .. }
+            if content.starts_with("HYA_COMPACTED_CONTEXT")
+                && content.contains("Compacted at 320K")
+    )));
+
+    // 2. Setting compact_max_context = 0 disables the cap (1M model does not
+    // compact or checkpoint at 330K).
+    let fx_uncapped = fixture(
+        "compact-uncapped-1m",
+        FakeProvider::scripted_turns(vec![
+            round_at(250_000),
+            round_at(330_000),
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(1_048_576),
+    )
+    .await;
+    let engine = fx_uncapped
+        .engine()
+        .await
+        .clone()
+        .with_compact_max_context(0);
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model: fx_uncapped.model.clone(),
+        system_prompt: String::new(),
+        workdir: fx_uncapped.dir.clone(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(fx_uncapped.session, "work".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .run_turn(fx_uncapped.session, &agent, CancellationToken::new())
+            .await
+            .unwrap(),
+        FinishReason::Stop
+    );
+    assert!(compactions(&fx_uncapped.log().await).is_empty());
+    assert!(
+        fx_uncapped
+            .provider
+            .requests()
+            .iter()
+            .all(|r| goal_checkpoints(r) == 0)
+    );
+
+    // 3. Unknown local model (max_context = 0) falls back to 400K default cap.
+    let fx_zero = fixture(
+        "compact-zero-window",
+        FakeProvider::scripted_turns(vec![
+            round_at(330_000),
+            text("## Changes made\nRescued zero window"),
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(0),
+    )
+    .await;
+    assert_eq!(
+        fx_zero
+            .turn("work", &CancellationToken::new())
+            .await
+            .unwrap(),
+        FinishReason::Stop
+    );
+    let zero_compacted: Vec<_> = fx_zero
+        .log()
+        .await
+        .iter()
+        .filter_map(|e| match e {
+            Event::ContextCompacted {
+                strategy,
+                threshold,
+                ..
+            } => Some((*strategy, *threshold)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zero_compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
 }
 
 struct Probe {
@@ -3233,6 +3368,7 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
                 transcript: &transcript,
                 models: None,
                 hooks: None,
+                todo_offered: true,
             },
             std::slice::from_ref(&rewriter),
         )
@@ -3279,6 +3415,7 @@ async fn a6_harness_rewrite_and_restart() {
                 }),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
+            text("## Changes made\nCompacted summary"),
             text("done"),
             text("checked"),
         ])
@@ -3335,8 +3472,14 @@ async fn a6_harness_rewrite_and_restart() {
         })
         .unwrap();
     let requests = fx.provider.requests();
-    assert_eq!(requests.len(), 2);
-    let sent = part_ids(&requests[1]);
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1].tools.is_empty(),
+        "summarizer runs without tools"
+    );
+    let turn_requests: Vec<_> = requests.iter().filter(|r| !r.tools.is_empty()).collect();
+    assert_eq!(turn_requests.len(), 2);
+    let sent = part_ids(turn_requests[1]);
     assert_eq!(sent.contains(&reasoning), sent.contains(&call_part));
 
     let mut attempts = 0;
@@ -3352,8 +3495,8 @@ async fn a6_harness_rewrite_and_restart() {
             &View {
                 projection: &projection,
             },
-            requests[attempts].system.as_deref().unwrap(),
-            requests[attempts].tools.clone(),
+            turn_requests[attempts].system.as_deref().unwrap(),
+            turn_requests[attempts].tools.clone(),
             &fx.model,
             &AgentName::new(hya_engine::BARE_AGENT_ID),
             &AttachmentData::new(),
@@ -3363,10 +3506,13 @@ async fn a6_harness_rewrite_and_restart() {
             kernel::request::request_sha256(&rebuilt).unwrap(),
             recorded.request_sha256
         );
-        assert_eq!(format!("{rebuilt:?}"), format!("{:?}", requests[attempts]));
+        assert_eq!(
+            format!("{rebuilt:?}"),
+            format!("{:?}", turn_requests[attempts])
+        );
         attempts += 1;
     }
-    assert_eq!(attempts, requests.len());
+    assert_eq!(attempts, turn_requests.len());
 }
 
 #[tokio::test]
@@ -4348,6 +4494,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         FakeProvider::scripted_turns(vec![
             todo_round(1000, 2000),
             todo_round(1200, 20_000),
+            text("## Changes made\nCompacted"),
             todo_round(1000, 2000),
             todo_round(1200, 2000),
             text("done"),
@@ -4357,7 +4504,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
     )
     .await;
     fx.turn("work", &CancellationToken::new()).await.unwrap();
-    assert_eq!(reasoning_notice_requests(&fx), vec![4]);
+    assert_eq!(reasoning_notice_requests(&fx), vec![5]);
     let logged = fx
         .log()
         .await

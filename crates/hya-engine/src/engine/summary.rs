@@ -42,6 +42,7 @@ impl SessionEngine {
         let models = TurnModels {
             router: &router,
             resolved: None,
+            cancel: None,
             errors: &errors,
         };
         // The kernel's Rewrite keeps the newest turn's user message; anchored
@@ -60,7 +61,7 @@ impl SessionEngine {
             message,
             model: &model,
             projection: &projection,
-            window: model_window(&router, &model),
+            window: model_window(&router, &model, self.compact_max_context),
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,
@@ -69,6 +70,7 @@ impl SessionEngine {
             transcript: &WindowTranscript,
             models: Some(&models),
             hooks: Some(self),
+            todo_offered: false,
         };
         let agent = projection.session.agent.as_ref().map_or(
             binding.agent_catalog().default_agent_id(),

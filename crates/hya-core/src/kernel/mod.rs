@@ -324,6 +324,10 @@ pub trait Harness: ToolGate {
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {
         Ok(None)
     }
+    /// Effective compaction window cap (`0` disables the cap).
+    fn compact_max_context(&self) -> u32 {
+        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+    }
 }
 
 /// Waits before retrying a round that failed on a transient provider error
@@ -381,6 +385,7 @@ impl SessionLog for Scope<'_> {
 async fn execute_calls(
     scope: &Scope<'_>,
     model: &ModelRef,
+    compact_max_context: u32,
     gate: &mut dyn ToolGate,
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
@@ -443,7 +448,7 @@ async fn execute_calls(
                 .await?;
         } else if call.name == tools::REWRITE {
             let started = Instant::now();
-            let outcome = model_rewrite(scope, model, &call).await?;
+            let outcome = model_rewrite(scope, model, compact_max_context, &call).await?;
             let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             scope
                 .emit
@@ -681,9 +686,11 @@ pub async fn drive(
             return Ok(round.finish);
         }
         if had_calls {
+            let compact_max_context = harness.compact_max_context();
             let execution = execute_calls(
                 scope,
                 &model,
+                compact_max_context,
                 harness,
                 round.tool_calls,
                 cancel,
@@ -722,6 +729,7 @@ pub async fn drive(
 async fn model_rewrite(
     scope: &Scope<'_>,
     model: &ModelRef,
+    compact_max_context: u32,
     call: &ToolCall,
 ) -> Result<Result<serde_json::Value, String>, CoreError> {
     if let Err(error) = tools::rewrite::check(&call.input) {
@@ -730,10 +738,9 @@ async fn model_rewrite(
     let projection = scope.store.read_projection_shared(scope.session).await?;
     let pressure = rewrite::recorded_pressure(
         &projection,
-        scope
-            .provider
-            .capabilities(model)
-            .map(|caps| caps.max_context),
+        scope.provider.capabilities(model).map(|caps| {
+            hya_tool::rewrite::effective_compact_window(caps.max_context, compact_max_context)
+        }),
     );
     let rewrite = rewrite::rewrite_events(
         &projection,

@@ -1166,6 +1166,7 @@ async fn rewrite_through_peer(tools: usize) {
                 transcript: &log,
                 models: Some(&log),
                 hooks: None,
+                todo_offered: false,
             })
             .await
             .unwrap()

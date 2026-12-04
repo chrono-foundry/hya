@@ -8,13 +8,20 @@
 //! flattened one.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_proto::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
-use hya_provider::{ProviderError, ProviderRouter, router::ResolvedRoute};
+use futures::StreamExt as _;
+use hya_proto::{
+    ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
+    SessionId,
+};
+use hya_provider::{CompletionRequest, ProviderError, ProviderRouter, router::ResolvedRoute};
 use hya_tool::rewrite::{
     CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,
+    effective_compact_window,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::super::summary::summary_messages;
 use super::super::{AgentSpec, SessionEngine};
@@ -25,18 +32,23 @@ use crate::hooks::{
 };
 use crate::kernel::request::projection_to_messages;
 
-/// The window of `model`'s route, when it advertises one.
+/// The window of `model`'s route, when it advertises one, capped by
+/// `compact_max_context` for compaction thresholds.
 pub(in crate::engine) fn model_window(
     router: &ProviderRouter,
     model: &ModelRef,
+    compact_max_context: u32,
 ) -> Option<ModelWindow> {
-    router.route(model).as_deref().map(resolved_window)
+    router
+        .route(model)
+        .as_deref()
+        .map(|route| resolved_window(route, compact_max_context))
 }
 
-pub(super) fn resolved_window(route: &ResolvedRoute) -> ModelWindow {
+pub(super) fn resolved_window(route: &ResolvedRoute, compact_max_context: u32) -> ModelWindow {
     let caps = route.capabilities();
     ModelWindow {
-        max_context: caps.max_context,
+        max_context: effective_compact_window(caps.max_context, compact_max_context),
         usage_reporting: caps.usage_reporting,
         reasoning_replay: route.reasoning_replay_policy(),
         sends_tool_images: route.sends_tool_images(),
@@ -119,10 +131,15 @@ impl CompactionHooks for SessionEngine {
     }
 }
 
-/// A rewrite's side model call, the route's native compaction.
+/// Maximum wall-clock time allowed for one fail-open auto-rewrite summary call.
+const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A rewrite's side model calls: route-native compaction and fail-open
+/// structured summarization.
 pub(in crate::engine) struct TurnModels<'a> {
     pub(in crate::engine) router: &'a ProviderRouter,
     pub(in crate::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
+    pub(in crate::engine) cancel: Option<&'a CancellationToken>,
     pub(in crate::engine) errors: &'a HostErrors,
 }
 
@@ -148,6 +165,87 @@ impl ModelHost for TurnModels<'_> {
         }
         .map_err(|error| self.errors.record(error.into()))?;
         Ok(window.map(|window| hya_provider::format_responses_compact_system(&window.items)))
+    }
+
+    async fn summarize_window(
+        &self,
+        model: &ModelRef,
+        system: &str,
+        user: &str,
+    ) -> Result<Option<String>, ToolError> {
+        if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(None);
+        }
+        let budget = match hya_tool::deadline::current() {
+            Some(deadline) => {
+                let share = deadline.remaining() / 4;
+                if share < Duration::from_secs(5) {
+                    return Ok(None);
+                }
+                SUMMARIZE_TIMEOUT.min(share)
+            }
+            None => SUMMARIZE_TIMEOUT,
+        };
+        let request = CompletionRequest {
+            model: model.clone(),
+            system: Some(system.to_string()),
+            messages: vec![Message::User {
+                id: MessageId::new(),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text: user.to_string(),
+                }],
+            }],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+            reasoning: None,
+            headers: Default::default(),
+        };
+        let run = async {
+            let sid = SessionId::new();
+            let mid = MessageId::new();
+            let mut stream = match self.resolved {
+                Some((current, Some(route))) if current == model => {
+                    route.stream(request, sid, mid).await.ok()?
+                }
+                Some((current, None)) if current == model => return None,
+                _ => self.router.stream(request, sid, mid).await.ok()?,
+            };
+            let mut text = String::new();
+            let mut finish: Option<FinishReason> = None;
+            while let Some(item) = stream.next().await {
+                let Ok(event) = item else {
+                    return None;
+                };
+                match event {
+                    Event::TextDelta { delta, .. } => text.push_str(&delta),
+                    Event::TextReplace {
+                        text: replacement, ..
+                    } => text = replacement,
+                    Event::ToolInputStart { .. } | Event::ToolCallRequested { .. } => {
+                        // Reject summaries that try to invoke tools.
+                        return None;
+                    }
+                    Event::MessageFinished { finish: reason, .. } => finish = Some(reason),
+                    _ => {}
+                }
+            }
+            if !matches!(finish, None | Some(FinishReason::Stop)) {
+                return None;
+            }
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let result = match self.cancel {
+            Some(cancel) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                summary = tokio::time::timeout(budget, run) => summary.ok().flatten(),
+            },
+            None => tokio::time::timeout(budget, run).await.ok().flatten(),
+        };
+        Ok(result)
     }
 }
 

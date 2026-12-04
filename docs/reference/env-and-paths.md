@@ -89,6 +89,7 @@ Project-local resources include the following.
 | `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `summary_max_tokens` at the top level or under `[compaction]` in `hya/multi-agent`'s TOML settings (the terminal handoff cap, read by `hya/multi-agent` at start) |
 | `HYA_PROVIDER_RETRY_MAX_ATTEMPTS`, `HYA_PROVIDER_RETRY_BACKOFF_BASE_MS`, `HYA_PROVIDER_RETRY_BACKOFF_MAX_MS` | Route retry settings | Override the effective retry fields. The backoff values are in milliseconds. |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | `config.toml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
+| `HYA_COMPACT_MAX_CONTEXT` | `400000` | `config.toml` `context.compact_max_context` (`u32`; `0` disables the compaction window cap and uses raw `max_context`); an invalid value is ignored |
 | `HYA_SUBAGENT_BUDGET` | `1024` | `subagents.per_run_budget` |
 | `HYA_SUBAGENT_TURN_BUDGET` | `1024` | `subagents.per_team_turn_budget` |
 | `HYA_SUBAGENT_MESSAGE_BUDGET` | `1024` | `subagents.per_team_message_budget` |

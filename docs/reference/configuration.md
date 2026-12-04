@@ -52,7 +52,7 @@ For worked capacity settings, overload behavior, and diagnostics, see
 | `catalog_scopes` | Table | See [catalog scope caching](#catalog_scopes) | Directory and Project overlay capacities and idle timeout. |
 | `projection_cache_budget_bytes` | `Option<NonZeroUsize>` | `1610612736` | Estimated heap budget for cached session projections. |
 | `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
-| `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
+| `context` | `{token_accounting?: auto \| provider \| estimate, compact_max_context?: u32}` | `{token_accounting: auto, compact_max_context: 400000}` | `token_accounting` controls how window occupancy is measured (`HYA_TOKEN_ACCOUNTING` wins). `compact_max_context` caps the effective window used for 60% Goal checkpoint and 80% auto-compaction thresholds (and acts as a fallback when a route reports `max_context = 0`), while hard prompt admission always uses raw `max_context`; set `0` to disable the cap (`HYA_COMPACT_MAX_CONTEXT` wins). Applies whatever bundles are enabled; an unknown value or key fails startup. |
 
 ---
 

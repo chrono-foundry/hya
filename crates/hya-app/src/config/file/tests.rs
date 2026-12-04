@@ -114,11 +114,36 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
 
     assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
     assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
+    assert_eq!(
+        settings.compact_max_context(),
+        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+    );
+    assert_eq!(
+        resolve_compact_max_context(None),
+        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+    );
 
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
     assert_eq!(settings.token_accounting(), TokenAccountingMode::Provider);
     env.set("HYA_TOKEN_ACCOUNTING", "banana");
     assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
+
+    env.set("HYA_COMPACT_MAX_CONTEXT", "0");
+    assert_eq!(settings.compact_max_context(), 0);
+    env.set("HYA_COMPACT_MAX_CONTEXT", "250000");
+    assert_eq!(settings.compact_max_context(), 250_000);
+    env.set("HYA_COMPACT_MAX_CONTEXT", "not-a-number");
+    assert_eq!(
+        settings.compact_max_context(),
+        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+    );
+
+    let custom_compact =
+        parse_config("schema_version = 3\n\n[context]\ncompact_max_context = 300000\n").unwrap();
+    assert_eq!(
+        resolve_compact_max_context(custom_compact.context.as_ref()),
+        300_000
+    );
 
     assert!(
         parse_config("schema_version = 3\n\n[context]\ntoken_accounting = \"banana\"\n").is_err()

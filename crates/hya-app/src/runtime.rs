@@ -1192,6 +1192,7 @@ async fn build_session_engine_inner(
         lifecycle.io_tasks.clone(),
     ));
     let token_accounting = settings.token_accounting();
+    let compact_max_context = settings.compact_max_context();
     let (agent_configuration, agent_efforts) =
         settings.agents(&categories, |model| router.resolve(model).is_some())?;
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus);
@@ -1213,6 +1214,7 @@ async fn build_session_engine_inner(
         // candidates instead of failing the whole turn.
         .with_model_fallbacks(category_model_fallbacks(&categories))
         .with_token_accounting(TokenAccounting::new(token_accounting))
+        .with_compact_max_context(compact_max_context)
         .with_code_tool(
             (!options.pure && code_mode != config::CodeMode::Normal)
                 .then(|| config::CodeMode::TOOL.to_string()),

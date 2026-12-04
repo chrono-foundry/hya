@@ -74,9 +74,10 @@ Most people never need to touch these settings. How many recent messages/steps `
 keep_recent = 6
 ```
 
-How Hya measures how full the window is belongs to the core, in `~/.config/hya/config.toml` (env `HYA_TOKEN_ACCOUNTING` wins):
+How Hya measures how full the window is and caps the auto-compaction window belongs to the core, in `~/.config/hya/config.toml` (envs `HYA_TOKEN_ACCOUNTING` and `HYA_COMPACT_MAX_CONTEXT` win):
 
 ```toml
 [context]
-token_accounting = "auto"   # auto | provider | estimate
+token_accounting = "auto"     # auto | provider | estimate
+compact_max_context = 400000  # 0 disables the cap and uses each model's raw max_context
 ```
