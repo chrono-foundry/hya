@@ -138,7 +138,7 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
 
     let raw = fs::read_to_string(config_path)
         .map_err(|err| MigrationError::io(config_path, "read config.yaml", err))?;
-    let root = parse_yaml_mapping(config_path, &raw)?;
+    let mut root = parse_yaml_mapping(config_path, &raw)?;
     let schema_version = root
         .get(Value::String("schema_version".to_owned()))
         .and_then(Value::as_u64);
@@ -227,6 +227,8 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
             "bundles.builtin.enable: bare config needs `{bundle}` ({reason})"
         ));
     }
+
+    rewrite_codex_providers(&mut root, &mut reasons);
 
     let status = if reasons.is_empty() {
         ConfigCheckStatus::AlreadyV2
@@ -324,6 +326,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
     // Remap legacy bundle IDs in `bundles.builtin.{enable,disable}`, or ensure a
     // default `bundles.builtin` block exists so v2 config is self-documenting.
     remap_bundles_section(&mut root, &mut notes);
+    rewrite_codex_providers(&mut root, &mut notes);
     enable_moved_provider_bundles(&mut root, config_path, &mut notes);
 
     // Emit `schema_version: 2` first, preserving remaining top-level key order.
@@ -478,20 +481,88 @@ fn remap_bundles_section(root: &mut Mapping, notes: &mut Vec<String>) {
     }
 }
 
+/// Convert the retired Codex kind and enable the replacement in either profile.
+fn rewrite_codex_providers(root: &mut Mapping, notes: &mut Vec<String>) {
+    let key = |name: &str| Value::String(name.to_owned());
+    let mut converted = false;
+    if let Some(providers) = root
+        .get_mut(key("providers"))
+        .and_then(Value::as_mapping_mut)
+    {
+        for (id, provider) in providers {
+            let (Some(id), Some(provider)) = (id.as_str(), provider.as_mapping_mut()) else {
+                continue;
+            };
+            if provider.get(key("kind")).and_then(Value::as_str) == Some("openai-codex") {
+                provider.insert(key("kind"), key("openai-chatgpt"));
+                provider.insert(key("base_url"), key("https://api.openai.com/v1"));
+                notes.push(format!(
+                    "provider `{id}` moves from `openai-codex` to `openai-chatgpt`; sign in again with `hya auth login {id} --oauth chatgpt-plan`"
+                ));
+                converted = true;
+            }
+            if let Some(models) = provider
+                .get_mut(key("models"))
+                .and_then(Value::as_sequence_mut)
+            {
+                for model in models.iter_mut().filter_map(Value::as_mapping_mut) {
+                    if model.get(key("kind")).and_then(Value::as_str) == Some("openai-codex") {
+                        model.insert(key("kind"), key("openai-chatgpt"));
+                        notes.push(format!(
+                            "provider `{id}`: model override uses `openai-chatgpt`"
+                        ));
+                        converted = true;
+                    }
+                }
+            }
+        }
+    }
+    if !converted {
+        return;
+    }
+
+    let Some(bundles) = root
+        .entry(key("bundles"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+    else {
+        return;
+    };
+    let Some(builtin) = bundles
+        .entry(key("builtin"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()))
+        .as_mapping_mut()
+    else {
+        return;
+    };
+    let bundle = key("hya/openai-oauth");
+    if let Some(disable) = builtin
+        .get_mut(key("disable"))
+        .and_then(Value::as_sequence_mut)
+    {
+        disable.retain(|id| id != &bundle);
+    }
+    if let Some(enable) = builtin
+        .entry(key("enable"))
+        .or_insert_with(|| Value::Sequence(Vec::new()))
+        .as_sequence_mut()
+        && !enable.contains(&bundle)
+    {
+        enable.push(bundle);
+        notes.push("bundles.builtin.enable: added `hya/openai-oauth` for `openai-chatgpt`".into());
+    }
+}
+
 /// Provider kinds that 0.52 serves from a provider bundle instead of the core.
-const MOVED_PROVIDER_KINDS: [(&str, &str); 5] = [
+const MOVED_PROVIDER_KINDS: [(&str, &str); 4] = [
     ("anthropic", "hya/provider-anthropic"),
     ("google", "hya/provider-google"),
     ("openai-response", "hya/provider-openai"),
-    ("openai-codex", "hya/provider-openai"),
     ("grok-build", "hya/provider-grok"),
 ];
 
 /// OAuth credential types whose login/refresh flows moved into a provider bundle.
-const MOVED_OAUTH_TYPES: [(&str, &str); 2] = [
-    ("openai-codex", "hya/provider-openai"),
-    ("grok-build", "hya/provider-grok"),
-];
+const MOVED_OAUTH_TYPES: [(&str, &str); 1] = [("grok-build", "hya/provider-grok")];
 
 /// Read stored OAuth credential `oauth_type` values from `<config-dir>/auth/*.yaml`.
 fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {

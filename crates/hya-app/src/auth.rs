@@ -100,6 +100,21 @@ impl AuthCredential {
         !matches!(self, Self::SignedOut(_))
     }
 
+    fn reject_retired_oauth(&self, provider: &str) -> io::Result<()> {
+        let oauth_type = match self {
+            Self::OAuth(credential) => &credential.oauth_type,
+            Self::SignedOut(account) => &account.oauth_type,
+            Self::Api { .. } => return Ok(()),
+        };
+        if oauth_type == "openai-codex" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::oauth::legacy_codex_hint(provider),
+            ));
+        }
+        Ok(())
+    }
+
     /// Bearer material currently usable for HTTP Authorization, or empty after sign-out.
     #[must_use]
     pub fn access_token(&self) -> &str {
@@ -646,6 +661,7 @@ impl CachedAuth {
             let snapshot = self.snapshot(force)?;
             let entry = snapshot.credential(provider)?;
             let Some(entry) = entry else { return Ok(None) };
+            entry.credential.reject_retired_oauth(provider)?;
             match &entry.credential {
                 AuthCredential::SignedOut(account) => {
                     return Err(io::Error::new(
@@ -743,10 +759,15 @@ impl AuthSnapshot {
 impl CredentialStore for JsonFileCredentialStore {
     fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>> {
         validate_provider_id(provider)?;
-        self.read()?
+        let credential = self
+            .read()?
             .remove(provider)
             .map(|saved| saved.active().clone().into_credential())
-            .transpose()
+            .transpose()?;
+        if let Some(credential) = &credential {
+            credential.reject_retired_oauth(provider)?;
+        }
+        Ok(credential)
     }
 
     fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32> {
@@ -923,7 +944,13 @@ impl JsonFileCredentialStore {
                     account.hint(provider, id),
                 ));
             }
-            Some(_) => saved.active = id,
+            Some(credential) => {
+                credential
+                    .clone()
+                    .into_credential()?
+                    .reject_retired_oauth(provider)?;
+                saved.active = id;
+            }
             None => return Ok(false),
         }
         self.write(entries)?;
@@ -1169,7 +1196,7 @@ mod tests {
         assert_eq!(list_tokens_in(&dir).unwrap(), vec!["anthropic"]);
 
         let oauth = AuthCredential::OAuth(OAuthCredential {
-            oauth_type: "openai-codex".into(),
+            oauth_type: "chatgpt-plan".into(),
             client_id: Some("issued-client".into()),
             access_token: "access-abc".into(),
             refresh_token: "refresh-xyz".into(),

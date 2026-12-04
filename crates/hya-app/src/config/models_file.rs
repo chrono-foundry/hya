@@ -77,8 +77,18 @@ pub(super) fn load_models_at(path: &Path) -> anyhow::Result<ModelsFile> {
 /// Validate the models file and enabled provider declarations offline.
 pub fn validate_models_file(path: &Path) -> anyhow::Result<()> {
     let models = load_models_at(path)?;
-    super::provider::resolve_providers_filtered(&models, None, None, false)
+    let providers = super::provider::resolve_providers_filtered(&models, None, None, false)
         .with_context(|| format!("validate {}", path.display()))?;
+    for provider in providers {
+        if provider.kind == "openai-codex"
+            || provider
+                .models
+                .iter()
+                .any(|model| model.kind == "openai-codex")
+        {
+            anyhow::bail!("{}", crate::oauth::legacy_codex_hint(&provider.id));
+        }
+    }
     Ok(())
 }
 

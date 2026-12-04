@@ -505,7 +505,7 @@ models = ["claude-opus"]
 "#,
     )?;
 
-    // 1. `hya --bare --pure auth login codex --oauth openai-codex` must
+    // 1. `hya --bare --pure auth login codex --oauth chatgpt-plan` must
     //    respect `--bare` and fail before any network request because no OAuth
     //    provider bundle is loaded in the bare selection.
     let oauth_bare = scratch
@@ -517,7 +517,7 @@ models = ["claude-opus"]
             "login",
             "codex",
             "--oauth",
-            "openai-codex",
+            "chatgpt-plan",
         ])
         .output()?;
     assert!(
@@ -527,7 +527,7 @@ models = ["claude-opus"]
     );
     let oauth_out = combined_text(&oauth_bare);
     assert!(
-        oauth_out.contains("unknown OAuth type `openai-codex`")
+        oauth_out.contains("unknown OAuth type `chatgpt-plan`")
             && oauth_out.contains("no OAuth types are registered"),
         "{oauth_out}"
     );
@@ -582,7 +582,7 @@ models = ["claude-opus"]
     )?;
     let broken_oauth = scratch
         .hya()
-        .args(["auth", "login", "p", "--oauth", "openai-codex"])
+        .args(["auth", "login", "p", "--oauth", "chatgpt-plan"])
         .output()?;
     assert!(!broken_oauth.status.success());
     let broken_out = combined_text(&broken_oauth);

@@ -57,6 +57,10 @@ hya auth logout chatgpt 1 --forget
 
 Logout attempts to revoke the renewable session and then clears the local tokens. Hya keeps the issued client ID, saved identity, and host ID for a later sign-in. Use `--forget` to delete the account registration locally. If remote revocation could not be confirmed, you can disconnect the app in ChatGPT Settings. The lowest-numbered signed-in account takes over when the active one signs out.
 
+### Upgrade from the retired Codex login
+
+Install and enable `hya/openai-oauth`, then run `hya auth login <provider> --oauth chatgpt-plan` using your old provider ID. This sets its kind to `openai-chatgpt` and its base URL to `https://api.openai.com/v1`. Change any explicit `openai-codex` model kind overrides to `openai-chatgpt`. The offline migration rewrites legacy YAML provider declarations and omits the retired OAuth credentials. If the old credentials are already in `auth.json`, you can remove them with `hya auth logout <provider> <account> --forget`.
+
 ---
 
 ## Configure providers in `models.toml`

@@ -20,6 +20,7 @@ use crate::tui_v1_to_v2::TuiMigrationPlan;
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub(crate) notes: Vec<String>,
     writes: Vec<(PathBuf, ArtifactKind, Vec<u8>)>,
     deletes: Vec<BackupTarget>,
     empty_dirs: BTreeSet<PathBuf>,
@@ -31,7 +32,14 @@ impl Plan {
         config: &ConfigMigrationPlan,
         tui: &TuiMigrationPlan,
     ) -> Result<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            notes: if config.needs_migration {
+                config.notes.clone()
+            } else {
+                Vec::new()
+            },
+            ..Self::default()
+        };
         let legacy_permissions = plan.config(targets, config)?;
         plan.permissions(targets, legacy_permissions).await?;
         plan.auth(targets)?;
@@ -329,6 +337,19 @@ impl Plan {
                 Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
                 _ => return Err(invalid(&path, "invalid credential type")),
             };
+            if kind == "oauth"
+                && value
+                    .get("oauth_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.trim() == "openai-codex")
+            {
+                self.notes.push(format!(
+                    "Retired OAuth credentials for `{id}`: install and enable `hya/openai-oauth`, then sign in again with `hya auth login {id} --oauth chatgpt-plan`"
+                ));
+                self.delete(&path, ArtifactKind::AuthYaml);
+                self.empty_dirs.insert(targets.auth_dir.clone());
+                continue;
+            }
             if kind == "api" {
                 let token_missing = match value.get("token") {
                     None | Some(Value::Null) => true,
@@ -360,13 +381,18 @@ impl Plan {
             return Ok(());
         }
         let path = &targets.auth_json;
-        let mut auth: BTreeMap<String, Credential> = read_json(path)?.unwrap_or_default();
-        for (id, credential) in &auth {
-            validate_provider(path, id)?;
-            credential.validate(path)?;
+        let mut auth: BTreeMap<String, Value> = read_json(path)?.unwrap_or_default();
+        let store = hya_app::auth::JsonFileCredentialStore::new(path.clone());
+        for id in auth.keys() {
+            store
+                .accounts(id)
+                .map_err(|_| invalid(path, "existing credentials do not match the auth schema"))?;
         }
         for (id, credential) in legacy {
-            auth.entry(id).or_insert(credential);
+            auth.entry(id).or_insert(
+                serde_json::to_value(credential)
+                    .map_err(|_| invalid(path, "cannot serialize migrated credential"))?,
+            );
         }
         self.json(path, ArtifactKind::AuthJson, &auth)?;
         self.empty_dirs.insert(targets.auth_dir.clone());

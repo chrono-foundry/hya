@@ -339,14 +339,14 @@ mod tests {
     #[ignore = "serial release baseline"]
     async fn read_in_code_oauth_bearer() {
         use std::time::Instant;
-        let flow = FakeFlow::new("openai-codex");
+        let flow = FakeFlow::new("chatgpt-plan");
         for entries in [1, 32] {
             let dir = tempfile::tempdir().unwrap();
             for i in 0..entries - 1 {
                 save_token_in(dir.path(), &format!("provider-{i}"), &"x".repeat(512)).unwrap();
             }
             let credential = OAuthCredential {
-                oauth_type: "openai-codex".into(),
+                oauth_type: "chatgpt-plan".into(),
                 client_id: None,
                 access_token: "x".repeat(512),
                 refresh_token: "r".repeat(128),
@@ -443,7 +443,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ProviderAuthFlow for SlowFlow {
         fn oauth_type(&self) -> &str {
-            "openai-codex"
+            "chatgpt-plan"
         }
         fn default_base_url(&self) -> &str {
             "http://127.0.0.1:9/v1"
@@ -488,7 +488,7 @@ mod tests {
     async fn api_token_returns_without_refresh() {
         let dir = tempdir();
         save_token_in(&dir, "anthropic", "sk-test").unwrap();
-        let token = ensure_access_token_in(&dir, "anthropic", &FakeFlow::new("openai-codex"))
+        let token = ensure_access_token_in(&dir, "anthropic", &FakeFlow::new("chatgpt-plan"))
             .await
             .unwrap();
         assert_eq!(token.expose_secret(), "sk-test");
@@ -505,7 +505,7 @@ mod tests {
             &dir,
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
-                oauth_type: "openai-codex".into(),
+                oauth_type: "chatgpt-plan".into(),
                 client_id: None,
                 access_token: "fresh-access".into(),
                 refresh_token: "rt".into(),
@@ -515,7 +515,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let token = ensure_access_token_in(&dir, "codex", &FakeFlow::new("openai-codex"))
+        let token = ensure_access_token_in(&dir, "codex", &FakeFlow::new("chatgpt-plan"))
             .await
             .unwrap();
         assert_eq!(token.expose_secret(), "fresh-access");
@@ -560,8 +560,8 @@ mod tests {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
 
-        // Live route was constructed for `openai-codex`.
-        let codex_flow = FakeFlow::new("openai-codex");
+        // Live route was constructed for `chatgpt-plan`.
+        let codex_flow = FakeFlow::new("chatgpt-plan");
 
         // Case 1: The stored credential is switched to an expired `grok-build` credential.
         save_credential_in(
@@ -588,7 +588,7 @@ mod tests {
                     ref provider,
                     ref expected,
                     ref actual,
-                } if provider == "shared" && expected == "openai-codex" && actual == "grok-build"
+                } if provider == "shared" && expected == "chatgpt-plan" && actual == "grok-build"
             ),
             "{err:?}"
         );
@@ -605,7 +605,7 @@ mod tests {
         assert!(matches!(err, OAuthError::TypeMismatch { .. }), "{err:?}");
         assert_eq!(codex_flow.refresh_calls.load(Ordering::SeqCst), 0);
 
-        // Case 3: Even a fresh `grok-build` access token is refused on the stale `openai-codex` route.
+        // Case 3: Even a fresh `grok-build` access token is refused on the stale `chatgpt-plan` route.
         save_credential_in(
             &dir,
             "shared",
@@ -626,13 +626,13 @@ mod tests {
         assert!(matches!(err, OAuthError::TypeMismatch { .. }), "{err:?}");
         assert_eq!(codex_flow.refresh_calls.load(Ordering::SeqCst), 0);
 
-        // Case 4: Credential changes from `openai-codex` to `grok-build` *while waiting*
+        // Case 4: Credential changes from `chatgpt-plan` to `grok-build` *while waiting*
         // on the single-flight refresh lock (post-lock re-read catches it).
         save_credential_in(
             &dir,
             "shared",
             &AuthCredential::OAuth(OAuthCredential {
-                oauth_type: "openai-codex".into(),
+                oauth_type: "chatgpt-plan".into(),
                 client_id: None,
                 access_token: "codex-stale".into(),
                 refresh_token: "codex-rt".into(),
@@ -647,7 +647,7 @@ mod tests {
         let guard = pending.lock().await;
         let waiter_dir = dir.clone();
         let waiter = tokio::spawn(async move {
-            let flow = FakeFlow::new("openai-codex");
+            let flow = FakeFlow::new("chatgpt-plan");
             let calls = Arc::clone(&flow.refresh_calls);
             let res = ensure_access_token_in(&waiter_dir, "shared", &flow).await;
             (res, calls.load(Ordering::SeqCst))
@@ -788,7 +788,7 @@ mod tests {
             &dir,
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
-                oauth_type: "openai-codex".into(),
+                oauth_type: "chatgpt-plan".into(),
                 client_id: None,
                 access_token: "stale".into(),
                 refresh_token: "rt".into(),
@@ -818,7 +818,7 @@ mod tests {
             &dir,
             "codex",
             &AuthCredential::OAuth(OAuthCredential {
-                oauth_type: "openai-codex".into(),
+                oauth_type: "chatgpt-plan".into(),
                 client_id: None,
                 access_token: "stale-t0".into(),
                 refresh_token: "rt-0".into(),
@@ -848,7 +848,7 @@ mod tests {
                     &task_dir,
                     "codex",
                     "stale-t0",
-                    "openai-codex",
+                    "chatgpt-plan",
                     move |latest| {
                         let calls = Arc::clone(&task_calls);
                         async move {
@@ -903,7 +903,7 @@ mod tests {
             crate::auth::auth_file_in(&dir),
             br#"{
                 "api": {"type":"api","token":"sk-051"},
-                "codex": {"type":"oauth","oauth_type":"openai-codex","access_token":"codex-access",
+                "codex": {"type":"oauth","oauth_type":"chatgpt-plan","access_token":"codex-access",
                           "refresh_token":"codex-refresh","expires_at":"2020-01-01T00:00:00Z",
                           "account_id":"acct-051","id_token":"id.jwt"},
                 "grok": {"type":"oauth","oauth_type":"grok-build","access_token":"grok-access",
@@ -912,7 +912,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_access_token_in(&dir, "api", &FakeFlow::new("openai-codex"))
+            ensure_access_token_in(&dir, "api", &FakeFlow::new("chatgpt-plan"))
                 .await
                 .unwrap()
                 .expose_secret(),
@@ -923,7 +923,7 @@ mod tests {
         // type (the bundles' `registers_kind_*` tests pin that they register
         // these two types).
         let mut kinds = crate::provider_kinds::ProviderKinds::core();
-        for oauth_type in ["openai-codex", "grok-build"] {
+        for oauth_type in ["chatgpt-plan", "grok-build"] {
             let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow::new(oauth_type));
             kinds
                 .register(
