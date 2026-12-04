@@ -299,6 +299,7 @@ export function createController({ client, store, directory, remote: startedRemo
   const rules = createRulesController({ store, client })
   const subscriptions = createSubscriptions({
     store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: rules.grantsChanged,
+    refreshExtensions: refreshExtensions ?? (() => Promise.resolve()),
   })
   const { refreshMessages, loadOlderMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
   const modes = createModeSwitcher({
