@@ -566,22 +566,23 @@ pub(crate) async fn prepare_source(
                 let reducer = raw.stateful_reducer()?;
                 (tools, native_hooks, reducer)
             } else {
-                if !permission_modes.is_empty() {
-                    return Err(CoreError::Invalid(format!(
-                        "bundle `{id}` native hooks: permission modes require a permission.approve interceptor"
-                    )));
-                }
                 let tools = hya_tool_loader::prepare_v3_tools_lazy(
                     bundle,
                     &loaded.description,
                     Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
                 )
                 .map_err(CoreError::Invalid)?;
+                let native_hooks = crate::native_v3::hooks::entries_lazy(
+                    bundle,
+                    &loaded,
+                    host,
+                    !permission_modes.is_empty(),
+                )?;
                 let reducer = hya_tool_loader::stateful_reducer_lazy(
                     &loaded.description,
                     Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
                 )?;
-                (tools, Vec::new(), reducer)
+                (tools, native_hooks, reducer)
             };
             let native_apis = crate::native_v3::apis(bundle, &loaded)?;
             let governor = registrations.governor.take();

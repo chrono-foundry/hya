@@ -838,15 +838,21 @@ pub fn cli_main() -> anyhow::Result<()> {
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
         Err(scan) => {
-            let runtime = build_runtime()?;
+            let runtime = build_current_thread_runtime()?;
             match runtime.block_on(bundle_cli::parse_bundled(argv, scan))? {
-                bundle_cli::Parsed::Core(cli) => run(cli, Some(runtime)),
+                bundle_cli::Parsed::Core(cli) => {
+                    let reused = uses_current_thread_runtime(&cli).then_some(runtime);
+                    run(cli, reused)
+                }
                 bundle_cli::Parsed::Bundle {
                     cli,
                     route,
                     args,
                     label,
-                } => runtime.block_on(run_bundle_command(cli, route, args, &label)),
+                } => {
+                    drop(runtime);
+                    build_runtime()?.block_on(run_bundle_command(cli, route, args, &label))
+                }
             }
         }
     }
@@ -878,6 +884,9 @@ fn uses_current_thread_runtime(cli: &Cli) -> bool {
                 | Command::Config { .. }
                 | Command::Auth { .. }
                 | Command::Provider { .. }
+                | Command::Bundle {
+                    command: hya_bundle_tooling::cli::BundleCommand::List { .. }
+                }
                 | Command::Server {
                     action: cli_args::ServerCommand::Start { .. }
                         | cli_args::ServerCommand::Stop { .. }

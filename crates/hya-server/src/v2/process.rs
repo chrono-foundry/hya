@@ -260,17 +260,11 @@ async fn hydrate_tui(
     };
     let place = catalog_scope(&st, scope_dir).await?.with_trust(&st).await?;
 
-    let agents = super::catalog::agent_rows(&st, &place).await?;
     let snapshot = st.engine.provider_catalog_snapshot();
     let models = super::catalog::model_rows(&snapshot);
-    let providers = super::catalog::provider_rows(&st, &snapshot).await;
     let protocols = super::catalog::provider_protocols(&st);
-    let (commands, command_diagnostics) =
-        super::catalog::command_listing(&st, &place, None).await?;
     let (skills, skill_diagnostics) = super::catalog::skill_listing(&st, &place);
     let tools = super::catalog::tool_rows(&st);
-    let interactions = super::interaction::all_interactions(&st).await;
-    let saved_rules = super::catalog::saved_rule_rows(&st).await?;
     let context_files = match place.workdir() {
         Some(workdir) if !st.pure_guidance => hya_engine::context_file_entries(workdir)
             .into_iter()
@@ -283,9 +277,38 @@ async fn hydrate_tui(
         _ => Vec::new(),
     };
     let location = location_info(place.workdir());
+
+    let (
+        agents,
+        providers,
+        commands_res,
+        interactions,
+        saved_rules,
+        config_value,
+        store_rows_res,
+        tui_extensions_res,
+        bundles_res,
+    ) = tokio::join!(
+        super::catalog::agent_rows(&st, &place),
+        super::catalog::provider_rows(&st, &snapshot),
+        super::catalog::command_listing(&st, &place, None),
+        super::interaction::all_interactions(&st),
+        super::catalog::saved_rule_rows(&st),
+        st.global.config(),
+        st.engine.store().list_sessions_in(None),
+        super::catalog::tui_extension_rows(&st, &place, &known),
+        super::catalog::bundle_summaries(&st, place.workdir()),
+    );
+    let agents = agents?;
+    let (commands, command_diagnostics) = commands_res?;
+    let saved_rules = saved_rules?;
+    let mut store_rows = store_rows_res?;
+    let tui_extensions = tui_extensions_res?;
+    let bundles = bundles_res.unwrap_or_default();
+
     let bootstrap_snapshot = pb::Bootstrap {
         location: Some(location.clone()),
-        config: Some(super::convert::to_struct(st.global.config().await)),
+        config: Some(super::convert::to_struct(config_value)),
         agents,
         models,
         providers,
@@ -299,13 +322,13 @@ async fn hydrate_tui(
     };
 
     // Read all sessions once (newest-first, matching `Session.List`).
-    let mut store_rows = st.engine.store().list_sessions_in(None).await?;
     store_rows.reverse();
 
     struct ScannedSession {
         id: hya_proto::SessionId,
         started: i64,
         updated: i64,
+        projection: std::sync::Arc<hya_proto::Projection>,
         parent: Option<hya_proto::SessionId>,
         project: Option<hya_proto::ProjectId>,
         archived: bool,
@@ -315,27 +338,42 @@ async fn hydrate_tui(
     let mut scanned = Vec::with_capacity(store_rows.len());
     for row in &store_rows {
         let projection = st.engine.read_projection_shared(row.session).await?;
+        let parent = projection.session.parent;
+        let project = projection.session.project;
+        let archived = projection.session.is_archived();
+        let ephemeral = projection.session.ephemeral;
         scanned.push(ScannedSession {
             id: row.session,
             started: row.started_millis,
             updated: row.updated_millis,
-            parent: projection.session.parent,
-            project: projection.session.project,
-            archived: projection.session.is_archived(),
-            ephemeral: projection.session.ephemeral,
+            projection,
+            parent,
+            project,
+            archived,
+            ephemeral,
         });
     }
 
+    let mut info_ctx = super::session::SessionInfoContext::default();
     let mut sessions = Vec::new();
     for entry in scanned.iter().filter(|entry| !entry.archived).take(500) {
         sessions.push(
-            super::session::projection_info_at(&st, entry.id, entry.started, entry.updated).await?,
+            super::session::projection_info_from_projection(
+                &st,
+                entry.id,
+                &entry.projection,
+                entry.started,
+                entry.updated,
+                Some(&mut info_ctx),
+            )
+            .await?,
         );
     }
 
     let active_project_id = active_project_model.as_ref().map(|project| project.id);
     let mut initial_session_id: Option<hya_proto::SessionId> = None;
     let mut initial_session_info: Option<pb::SessionInfo> = None;
+    let mut initial_session_projection: Option<std::sync::Arc<hya_proto::Projection>> = None;
     let mut initial_session_created = false;
     let mut initial_session_resumed = false;
     let mut initial_session_missing = String::new();
@@ -387,15 +425,18 @@ async fn hydrate_tui(
                     _ => Some(entry),
                 });
             if let Some(chosen) = best {
-                let info = super::session::projection_info_at(
+                let info = super::session::projection_info_from_projection(
                     &st,
                     chosen.id,
+                    &chosen.projection,
                     chosen.started,
                     chosen.updated,
+                    Some(&mut info_ctx),
                 )
                 .await?;
                 initial_session_id = Some(chosen.id);
                 initial_session_info = Some(info);
+                initial_session_projection = Some(std::sync::Arc::clone(&chosen.projection));
             } else {
                 initial_session_missing = " · no earlier session in this project".to_owned();
             }
@@ -461,17 +502,43 @@ async fn hydrate_tui(
         };
         let prior = pick_newest(&waiting_roots).or_else(|| pick_newest(&durable_roots));
         if let Some(chosen) = prior {
-            if chosen.archived && request.unarchive_initial {
+            let (info, chosen_projection) = if chosen.archived && request.unarchive_initial {
                 st.engine.unarchive_session(chosen.id).await?;
-            }
-            let info =
-                super::session::projection_info_at(&st, chosen.id, chosen.started, chosen.updated)
-                    .await?;
+                let fresh = st.engine.read_projection_shared(chosen.id).await?;
+                let info = super::session::projection_info_from_projection(
+                    &st,
+                    chosen.id,
+                    &fresh,
+                    chosen.started,
+                    chosen.updated,
+                    Some(&mut info_ctx),
+                )
+                .await?;
+                (info, fresh)
+            } else {
+                let id_str = chosen.id.to_string();
+                let info = match sessions.iter().find(|s| s.id == id_str).cloned() {
+                    Some(info) => info,
+                    None => {
+                        super::session::projection_info_from_projection(
+                            &st,
+                            chosen.id,
+                            &chosen.projection,
+                            chosen.started,
+                            chosen.updated,
+                            Some(&mut info_ctx),
+                        )
+                        .await?
+                    }
+                };
+                (info, std::sync::Arc::clone(&chosen.projection))
+            };
             if !info.archived && !sessions.iter().any(|s| s.id == info.id) {
                 sessions.insert(0, info.clone());
             }
             initial_session_id = Some(chosen.id);
             initial_session_info = Some(info);
+            initial_session_projection = Some(chosen_projection);
             initial_session_resumed = true;
         } else if request.create_ephemeral_if_none {
             let create_req = pb::CreateSessionRequest {
@@ -495,7 +562,10 @@ async fn hydrate_tui(
 
     let (initial_messages, has_older_messages, older_messages_cursor, initial_todos) =
         if let Some(selected) = initial_session_id {
-            let projection = st.engine.read_projection_shared(selected).await?;
+            let projection = match initial_session_projection {
+                Some(projection) => projection,
+                None => st.engine.read_projection_shared(selected).await?,
+            };
             let (messages, has_older, older_cursor) = super::message::tail_messages(
                 selected,
                 &projection.session.messages,
@@ -508,7 +578,11 @@ async fn hydrate_tui(
             (Vec::new(), false, String::new(), None)
         };
 
-    let projects = super::project::all_project_infos(&st).await?;
+    let (projects_res, permission_modes_res) = tokio::join!(
+        super::project::all_project_infos(&st),
+        super::catalog::permission_mode_rows(&st, &place, initial_session_id),
+    );
+    let projects = projects_res?;
     let active_project = match active_project_model.as_ref() {
         Some(project) => {
             let id_str = project.id.to_string();
@@ -519,12 +593,7 @@ async fn hydrate_tui(
         }
         None => None,
     };
-    let permission_modes =
-        super::catalog::permission_mode_rows(&st, &place, initial_session_id).await?;
-    let tui_extensions = super::catalog::tui_extension_rows(&st, &place, &known).await?;
-    let bundles = super::catalog::bundle_summaries(&st, place.workdir())
-        .await
-        .unwrap_or_default();
+    let permission_modes = permission_modes_res?;
 
     Ok(Json(pb::HydrateTuiResponse {
         location: Some(location),

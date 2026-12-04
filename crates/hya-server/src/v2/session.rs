@@ -1,7 +1,7 @@
 //! `/v2` session domain: lifecycle, fork, compact, summarize, context
 //! refresh, and revert.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -299,6 +299,12 @@ pub(crate) async fn projection_info(
     projection_info_at(st, session, started, updated).await
 }
 
+/// Per-request cache of reusable runtime bindings for session summary listings.
+#[derive(Default)]
+pub(crate) struct SessionInfoContext {
+    bindings: HashMap<(Option<hya_proto::ProjectId>, String), hya_engine::TurnBinding>,
+}
+
 /// `SessionInfo` from the cached projection and already-known log bounds.
 pub(crate) async fn projection_info_at(
     st: &ServerState,
@@ -307,7 +313,25 @@ pub(crate) async fn projection_info_at(
     updated: i64,
 ) -> Result<pb::SessionInfo, V2Error> {
     let projection = st.engine.read_projection_shared(session).await?;
-    let mut info = session_info(&projection, started, updated);
+    projection_info_from_projection(st, session, &projection, started, updated, None).await
+}
+
+/// `SessionInfo` from an already-loaded projection, reusing per-request
+/// `(project, workdir)` bindings for unpinned root sessions without overrides.
+pub(crate) async fn projection_info_from_projection(
+    st: &ServerState,
+    session: SessionId,
+    projection: &hya_proto::Projection,
+    started: i64,
+    updated: i64,
+    ctx: Option<&mut SessionInfoContext>,
+) -> Result<pb::SessionInfo, V2Error> {
+    let mut info = session_info(projection, started, updated);
+    let busy = st.is_busy(session);
+    let bundles_outdated = st
+        .engine
+        .session_bundles_outdated(session, projection)
+        .await?;
     let mut permission_binding = None;
     if let Some(model) = projection.session.model.as_ref() {
         // Same resolver as the turn loop, including the session Agent's
@@ -318,8 +342,24 @@ pub(crate) async fn projection_info_at(
             .agent
             .as_ref()
             .map(|agent| agent.as_str());
-        let workdir = std::path::Path::new(projection.session.workdir.as_deref().unwrap_or("."));
-        let binding = st.engine.bind_session_runtime(session, workdir).await?;
+        let workdir_str = projection.session.workdir.as_deref().unwrap_or(".");
+        let cacheable = projection.session.parent.is_none()
+            && projection.session.agent_model_overrides.is_empty()
+            && !bundles_outdated
+            && !busy;
+        let cache_key = cacheable.then(|| (projection.session.project, workdir_str.to_owned()));
+        let binding = if let (Some(key), Some(ctx)) = (cache_key.as_ref(), ctx.as_deref())
+            && let Some(cached) = ctx.bindings.get(key)
+        {
+            cached.clone()
+        } else {
+            let workdir = std::path::Path::new(workdir_str);
+            let bound = st.engine.bind_session_runtime(session, workdir).await?;
+            if let (Some(key), Some(ctx)) = (cache_key, ctx) {
+                ctx.bindings.insert(key, bound.clone());
+            }
+            bound
+        };
         let resolved = st
             .engine
             .effective_effort(model, agent, None, Some(&binding))
@@ -338,11 +378,8 @@ pub(crate) async fn projection_info_at(
             hya_engine::EffortSource::None => pb::EffortSource::None,
         } as i32;
     }
-    info.busy = st.is_busy(session);
-    info.bundles_outdated = st
-        .engine
-        .session_bundles_outdated(session, &projection)
-        .await?;
+    info.busy = busy;
+    info.bundles_outdated = bundles_outdated;
     info.permission_mode = st
         .engine
         .permission_mode_for_binding(session, permission_binding.as_ref())
@@ -385,15 +422,24 @@ async fn list_sessions(
             request.include_archived || !archived
         };
         if listed {
-            listed_rows.push(row);
+            listed_rows.push((row, projection));
         }
     }
     listed_rows.reverse();
     let (rows, page) = super::catalog::paginate(listed_rows, &request.page)?;
+    let mut info_ctx = SessionInfoContext::default();
     let mut sessions = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (row, projection) in rows {
         sessions.push(
-            projection_info_at(&st, row.session, row.started_millis, row.updated_millis).await?,
+            projection_info_from_projection(
+                &st,
+                row.session,
+                &projection,
+                row.started_millis,
+                row.updated_millis,
+                Some(&mut info_ctx),
+            )
+            .await?,
         );
     }
     Ok(Json(pb::ListSessionsResponse {

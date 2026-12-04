@@ -119,19 +119,13 @@ impl LazyLoaded {
 
     pub(crate) fn can_stay_lazy(&self) -> bool {
         use hya_native_v3_wire::dispatch::host;
-        use w::handshake::registration::Descriptor;
         let has_service = self
             .description
             .exports
             .iter()
             .any(|export| export.interface == "hya.native.v3.bundle.Service");
-        let has_hook = self
-            .description
-            .registrations
-            .iter()
-            .any(|reg| matches!(reg.descriptor, Some(Descriptor::Hook(_))));
         let has_governor = self.granted(host::stream_governor::ID);
-        !has_service && !has_hook && !has_governor
+        !has_service && !has_governor
     }
 
     pub(crate) async fn shutdown(&self) -> hya_tool_loader::ShutdownReport {

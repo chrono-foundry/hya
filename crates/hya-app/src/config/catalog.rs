@@ -589,8 +589,7 @@ fn startup_registry_families<'a>(
     cache: &'a BTreeMap<String, Vec<crate::model_cache::CachedModel>>,
     kinds: &'a ProviderKinds,
     implicit_local: &BTreeSet<String>,
-    local: bool,
-) -> Option<BTreeSet<&'a str>> {
+) -> BTreeSet<&'a str> {
     let mut families = BTreeSet::from(["deepseek"]);
     for provider in providers {
         if implicit_local.contains(&provider.id) {
@@ -600,17 +599,6 @@ fn startup_registry_families<'a>(
             continue;
         };
         let rows = cache.get(&provider.id).map_or(&[][..], Vec::as_slice);
-        let preset_bootstrap = super::models_file::preset(&provider.id).is_some()
-            && !is_local_preset(&provider.id)
-            && !cache.contains_key(&provider.id);
-        if (local || !is_local_preset(&provider.id))
-            && rows.is_empty()
-            && provider.models.is_empty()
-            && !preset_bootstrap
-        {
-            // Blocking startup discovery can introduce vendor-qualified IDs from any family.
-            return None;
-        }
         families.extend([provider.id.as_str(), protocol.kind()]);
         families.extend(
             provider
@@ -626,7 +614,7 @@ fn startup_registry_families<'a>(
                 .filter_map(|id| id.split_once('/').map(|(vendor, _)| vendor)),
         );
     }
-    Some(families)
+    families
 }
 
 /// Resolve a parsed config against the registered provider `kinds`: resolve
@@ -674,12 +662,12 @@ pub async fn resolve(
     };
     let mut startup_registry_filtered = false;
     if parsed.iter().any(|provider| !is_local_preset(&provider.id)) {
-        let families = startup_registry_families(&parsed, &cache, kinds, &implicit_local, local);
-        startup_registry_filtered = families.is_some();
+        let families = startup_registry_families(&parsed, &cache, kinds, &implicit_local);
+        startup_registry_filtered = true;
         let registry = crate::model_cache::startup_registry(
             models.catalog.models_dev,
             models.catalog.refresh_ttl_hours,
-            families.as_ref(),
+            Some(&families),
         )
         .await
         .map(Arc::new);
@@ -689,9 +677,6 @@ pub async fn resolve(
             }
         }
     }
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut tasks = tokio::task::JoinSet::new();
     let mut plans = Vec::new();
     let mut pending_discovery = Vec::new();
     for mut provider in parsed {
@@ -716,9 +701,6 @@ pub async fn resolve(
             filtered_registry: !implicit && startup_registry_filtered,
         };
         let should_fetch = local || !is_local_preset(&provider.id);
-        let preset_bootstrap = super::models_file::preset(&provider.id).is_some()
-            && !is_local_preset(&provider.id)
-            && !provider.authoritative_discovery;
         if implicit && cached.is_empty() && provider.models.is_empty() {
             // Never block startup on implicit local presets (`ollama`, `lmstudio`);
             // probe them asynchronously via `pending_discovery`.
@@ -727,69 +709,20 @@ pub async fn resolve(
             }
             continue;
         }
-        if !should_fetch || !provider.models.is_empty() || !cached.is_empty() || preset_bootstrap {
-            if !implicit && should_fetch && (cached.is_empty() || provider.models.is_empty()) {
-                pending_discovery.push(pending);
-            }
-            plans.push(plan_supported(
-                &provider,
-                &credential,
-                &support,
-                &cached,
-                None,
-                kinds,
-            )?);
-            continue;
-        }
-        // Nothing cached and nothing configured: one bounded blocking
-        // request so a discovery-only provider is usable on first start. A
-        // queued refresh is kept only when this attempt fails.
-        if !implicit {
+        // Never block startup on remote/cloud HTTP discovery: serve cached,
+        // configured, or preset models immediately and refresh discovery
+        // asynchronously via `pending_discovery`.
+        if !implicit && should_fetch && (cached.is_empty() || provider.models.is_empty()) {
             pending_discovery.push(pending);
         }
-        let semaphore = Arc::clone(&semaphore);
-        let kinds = Arc::clone(kinds);
-        tasks.spawn(async move {
-            let discovery = match tokio::time::timeout_at(deadline, async {
-                let _permit = semaphore.acquire_owned().await.ok();
-                discover_provider(
-                    &kinds,
-                    &provider,
-                    &credential,
-                    Arc::clone(&support.protocol),
-                )
-                .await
-            })
-            .await
-            {
-                Ok(discovery) => discovery,
-                Err(_) => DiscoveryResult::timed_out(status_auth(&credential)),
-            };
-            if implicit && discovery.model_count() == 0 {
-                return Ok(None);
-            }
-            let rows = apply_discovery(&provider.id, Vec::new(), &discovery).await;
-            plan_supported(
-                &provider,
-                &credential,
-                &support,
-                &rows,
-                Some(&discovery),
-                &kinds,
-            )
-            .map(Some)
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        let Some(plan) =
-            result.map_err(|error| anyhow::anyhow!("catalog discovery task: {error}"))??
-        else {
-            continue;
-        };
-        if !plan.routes.is_empty() && !plan.models.is_empty() {
-            pending_discovery.retain(|entry| entry.provider_id != plan.state.provider_id);
-        }
-        plans.push(plan);
+        plans.push(plan_supported(
+            &provider,
+            &credential,
+            &support,
+            &cached,
+            None,
+            kinds,
+        )?);
     }
     plans.sort_by(|left, right| left.state.provider_id.cmp(&right.state.provider_id));
     let mut router = ProviderRouter::new();
@@ -936,9 +869,10 @@ pub async fn refresh_pending_catalogs(
         .map(|entry| entry.provider_id.clone())
         .collect::<BTreeSet<_>>();
     let mut cache = crate::model_cache::read_all_or_empty().await;
-    let mut full_registry: Option<Option<Arc<hya_provider::registry::ModelRegistry>>> = None;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut prepared = Vec::with_capacity(pending.len());
     let mut plans = Vec::with_capacity(pending.len());
-    for mut entry in pending {
+    for entry in pending {
         let credential = resolve_provider_credential(&entry.provider)?;
         let support = match provider_support(&entry.provider, &credential, &entry.kinds) {
             Ok(support) => support,
@@ -947,14 +881,28 @@ pub async fn refresh_pending_catalogs(
                 continue;
             }
         };
-        let discovery = discover_provider(
-            &entry.kinds,
-            &entry.provider,
-            &credential,
-            Arc::clone(&support.protocol),
-        )
-        .await;
         let cached = cache.remove(&entry.provider_id).unwrap_or_default();
+        prepared.push((entry, credential, support, cached));
+    }
+    let discovered = futures::future::join_all(prepared.into_iter().map(
+        |(entry, credential, support, cached)| {
+            let semaphore = Arc::clone(&semaphore);
+            async move {
+                let _permit = semaphore.acquire_owned().await.ok();
+                let discovery = discover_provider(
+                    &entry.kinds,
+                    &entry.provider,
+                    &credential,
+                    Arc::clone(&support.protocol),
+                )
+                .await;
+                (entry, credential, support, cached, discovery)
+            }
+        },
+    ))
+    .await;
+    let mut full_registry: Option<Option<Arc<hya_provider::registry::ModelRegistry>>> = None;
+    for (mut entry, credential, support, cached, discovery) in discovered {
         if entry.implicit && discovery.model_count() == 0 && cached.is_empty() {
             continue;
         }
