@@ -114,7 +114,8 @@ fn library_fixture() -> Vec<u8> {
     }
 }
 
-fn native_package(id: &str, major: u32) -> Vec<u8> {
+/// The prepared payload and source manifest of a native bundle at ABI `major`.
+fn native_parts(id: &str, major: u32) -> (Vec<u8>, String) {
     let source = BundleSource::new(
         id,
         vec![
@@ -164,6 +165,11 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
     )
     .unwrap()
     .replace("abi_version: 3", &format!("abi_version: {major}"));
+    (prepared, manifest)
+}
+
+fn native_package(id: &str, major: u32) -> Vec<u8> {
+    let (prepared, manifest) = native_parts(id, major);
     let library = library_fixture();
     let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
     writer.set_encrypt_header(false);
@@ -425,8 +431,9 @@ impl Drop for DaemonGuard {
 async fn seed_retired(path: &Path, id: &str, major: u32) {
     // Simulate a row written before this host retired the ABI, bypassing today's
     // installer and using the on-disk schema and canonical prepared payload.
-    let bytes = native_package(id, major);
-    let prepared = hya_bundle::inspect_public_package(&bytes).unwrap();
+    // Source preparation rejects retired majors, so decode the payload as stored.
+    let (bytes, _) = native_parts(id, major);
+    let prepared = hya_bundle::PreparedCatalog::decode(&bytes, &digest_bytes(&bytes)).unwrap();
     let sql = sqlx::SqlitePool::connect(path.to_str().unwrap())
         .await
         .unwrap();

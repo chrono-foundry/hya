@@ -204,7 +204,6 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
 
 #[tokio::test]
 async fn skill_catalog_directory_order_uses_first_match() {
-    hya_bundle::prepare::install_source_preparer();
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();

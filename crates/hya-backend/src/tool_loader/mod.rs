@@ -1,11 +1,9 @@
 //! Host-side loading of native v3 bundles.
 
 mod library;
-mod minimal_host;
 mod tool_descriptors;
 mod v3;
 
-pub(crate) use minimal_host::noop_host_runtime;
 pub(crate) use tool_descriptors::tool_effect_selector;
 pub use v3::ABI_V3_REVISIONS;
 pub use v3::ABI_VERSION_V3;

@@ -1,5 +1,5 @@
 //! One-off model calls an agent makes outside a turn
-//! (`HostCatalogReader::agent_call_options`): its prompt, model, and reasoning.
+//! (`HostRuntime::agent_call_options`): its prompt, model, and reasoning.
 
 use hya_native_v3_wire::domain::ModelRef;
 use hya_provider::ReasoningEffort;

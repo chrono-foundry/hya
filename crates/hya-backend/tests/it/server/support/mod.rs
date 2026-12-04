@@ -183,7 +183,6 @@ pub fn test_agents() -> Vec<AgentFixture> {
 /// One prepared bundle per agent, over the first-party `hya/core-agents` and
 /// `hya/multi-agent`.
 fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
-    hya_bundle::prepare::install_source_preparer();
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let is_core_agent = |id: &str| {
         core_agents.bundles()[0]

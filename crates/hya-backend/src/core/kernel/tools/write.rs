@@ -73,7 +73,7 @@ impl Tool for Write {
         }
 
         // Route URI handles (`local://`, read-only `artifact://`/`skill://`, and
-        // dynamic `UriSchemaHandler` schemes) generically through `HandleRouter`.
+        // dynamic `DynamicUriHandler` schemes) generically through `HandleRouter`.
         if let Some((scheme, _)) = path.split_once("://") {
             let router = ctx.handles();
             if SchemeRegistry::is_internal_scheme(scheme) {
@@ -158,7 +158,7 @@ impl Tool for Write {
         let mut final_text: Option<String> = None;
         let mut post_write_warnings = Vec::new();
         let mut post_write_normalized = false;
-        if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+        if let Some(plane) = &ctx.post_write
             && !plane.is_empty()
         {
             let outcome = hya_tool::tool_host::with_post_write_cancel(

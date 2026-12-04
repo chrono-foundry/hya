@@ -1215,8 +1215,8 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
         Mode::Allow,
     )]))
     .0;
-    let ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone())
-        .with_extension(PostWritePlane::new(vec![normalizer]));
+    let mut ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone());
+    ctx.post_write = Some(PostWritePlane::new(vec![normalizer]));
     let registry = crate::core::kernel::tools::standard_registry();
     let tool = registry.resolve("write").unwrap().tool;
     let output = tool

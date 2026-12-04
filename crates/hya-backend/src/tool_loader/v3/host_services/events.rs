@@ -1,5 +1,4 @@
 use super::*;
-use abi::HostEventBus as _;
 use hya_native_v3_wire::domain as p;
 use hya_native_v3_wire::wire::stream;
 use std::collections::{HashMap, VecDeque};
@@ -116,7 +115,7 @@ impl event_bus::Handler<Incoming, Attachment> for Services {
             let filter = Arc::clone(&filter);
             source(Arc::new(move |entry| filter.matches(entry))).map_err(host_error)?
         } else {
-            self.host.event_bus().subscribe().map_err(host_error)?
+            self.host.subscribe().map_err(host_error)?
         };
         let mut stream = Observations {
             receiver,
@@ -187,13 +186,10 @@ impl event_bus::Handler<Incoming, Attachment> for Services {
         req: Request<h::PublishExtensionRequest>,
     ) -> Response<w::Empty> {
         let msg = &req.message;
-        self.scoped
-            .publish_extension(
-                parse(&msg.session)?,
-                &msg.bundle,
-                &msg.kind,
-                body(&req, &msg.payload)?,
-            )
+        let (session, payload) = (parse(&msg.session)?, body(&req, &msg.payload)?);
+        self.own(&msg.bundle, "publish_extension")?;
+        self.host
+            .publish_extension(session, &msg.bundle, &msg.kind, payload)
             .await
             .map_err(host_error)?;
         Ok(Packet::default())
@@ -218,7 +214,6 @@ impl Observations {
             loop {
                 let entries = self
                     .host
-                    .session_store()
                     .read_events(session, Some(p::EventSeq(cursor)), Some(PAGE_ITEMS))
                     .await
                     .map_err(host_error)?;

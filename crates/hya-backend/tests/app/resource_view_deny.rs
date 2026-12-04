@@ -44,7 +44,6 @@ async fn install(registry: &BundleRegistry, id: &str, manifest: &str, files: &[&
 
 #[tokio::test]
 async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
-    hya_bundle::prepare::install_source_preparer();
     let runtime = RuntimeRegistry::new(
         hya_backend::app::bare_tool_registry(),
         hya_backend::app::builtin_agent_catalog().unwrap(),

@@ -102,7 +102,6 @@ impl Drop for Env {
 }
 
 fn env(label: &str, config_yaml: Option<&str>) -> Env {
-    hya_bundle::prepare::install_source_preparer();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

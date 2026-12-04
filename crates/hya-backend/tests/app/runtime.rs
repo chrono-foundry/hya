@@ -35,7 +35,6 @@ fn offline_notice_names_path_offline_mode_and_the_fix() {
 
 #[tokio::test]
 async fn hya_runtime_starts_and_shuts_down_an_offline_server() {
-    hya_bundle::prepare::install_source_preparer();
     let mut runtime = HyaRuntime::start(RuntimeOptions {
         model: None,
         db: String::new(),

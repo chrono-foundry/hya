@@ -53,10 +53,8 @@ impl model_caller::Handler<Incoming, Attachment> for Services {
         req: Request<h::ModelCall>,
     ) -> Response<h::CompleteResponse> {
         let request = model_call(&req)?;
-        let response = turn::cancellable(call, |cancel| {
-            self.host.model_caller().complete(request, cancel)
-        })
-        .await?;
+        let response =
+            turn::cancellable(call, |cancel| self.host.complete(request, cancel)).await?;
         let mut reply = Packet::<h::CompleteResponse, _>::default();
         let (text_value, text_body) = text(&mut reply, &response.text)?;
         let (reasoning, reasoning_body) = match response.reasoning {
@@ -96,7 +94,7 @@ impl model_caller::Handler<Incoming, Attachment> for Services {
         let _cancel_on_drop = cancel.clone().drop_guard();
         let mut receiver = tokio::select! {
             _ = call.cancelled() => return Err(STATUS_CANCELLED.into()),
-            result = self.host.model_caller().stream(request, cancel.clone()) => result.map_err(host_error)?,
+            result = self.host.stream(request, cancel.clone()) => result.map_err(host_error)?,
         };
         loop {
             call.wait_for_frame_credit().await?;
@@ -145,7 +143,6 @@ impl model_caller::Handler<Incoming, Attachment> for Services {
             .collect::<Result<Vec<_>>>()?;
         let marker = self
             .host
-            .model_caller()
             .compact_window(&model, &messages)
             .await
             .map_err(host_error)?;
@@ -176,7 +173,6 @@ impl model_caller::Handler<Incoming, Attachment> for Services {
             .collect::<Result<Vec<_>>>()?;
         let route = self
             .host
-            .model_caller()
             .resolve_model_route(&entries)
             .await
             .map_err(host_error)?;
@@ -190,12 +186,7 @@ impl model_caller::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::ModelCatalogResponse> {
         let fields = ["default_model", "providers", "models", "categories"];
         let selected = mask(req.message.field_mask.as_ref(), &fields, &fields)?;
-        let catalog = self
-            .host
-            .model_caller()
-            .model_catalog()
-            .await
-            .map_err(host_error)?;
+        let catalog = self.host.model_catalog().await.map_err(host_error)?;
         let (offset, max, key) = cursor(
             req.message.page.as_ref(),
             &(&self.bundle, "models", &req.message.field_mask),

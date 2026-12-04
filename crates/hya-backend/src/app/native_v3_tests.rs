@@ -1773,17 +1773,7 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     after.0.set(Arc::downgrade(&engine)).ok().unwrap();
     host.attach_engine(&engine);
     let (apis, provider) = super::apis(bundle, &loaded)?.unwrap();
-    let uri_handlers = registrations
-        .uri_schema_handlers
-        .into_iter()
-        .map(|handler| {
-            let description = handler.description().to_owned();
-            (
-                description,
-                hya_tool::host_runtime::adapt_uri_schema_handler(handler, Some(host.clone())),
-            )
-        })
-        .collect();
+    let uri_handlers = registrations.uri_handlers;
     engine.runtime_registry().refresh(|candidate| {
         candidate.upsert_sources(vec![
             crate::engine::RuntimeSource::new(
@@ -1819,7 +1809,7 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
             .await?;
     }
 
-    let run = host.turn_runner().run_turn(
+    let run = host.run_turn(
         TurnStartRequest {
             session,
             prompt: Some("probe".into()),

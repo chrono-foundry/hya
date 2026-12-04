@@ -120,15 +120,6 @@ impl ArtifactStore {
         &self.root
     }
 
-    /// Where the body for `id` is stored, whether or not it exists yet.
-    ///
-    /// Exposed so a reader that wants the raw artifact can open it in place
-    /// rather than copying the bytes through memory into a second file.
-    #[must_use]
-    pub fn body_path_of(&self, id: &ArtifactId) -> PathBuf {
-        self.body_path(id)
-    }
-
     /// Write `body` and return the metadata naming it.
     ///
     /// # Errors

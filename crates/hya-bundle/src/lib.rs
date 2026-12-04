@@ -1,9 +1,8 @@
 //! Prepared installable-bundle catalog model, archive verification, and runtime decoding.
 //!
-//! Source manifest parsing and authoring preparation live in [`prepare`], which
-//! the runtime reaches only through the hook a process installs with
-//! [`prepare::install_source_preparer`]. Runtime callers decode immutable
-//! pre-prepared data via [`PreparedCatalog::decode`] or [`read_public_package`].
+//! Source manifest parsing and preparation live in [`prepare`]. Runtime callers
+//! decode immutable pre-prepared data via [`PreparedCatalog::decode`] or
+//! [`read_public_package`].
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +11,6 @@ mod catalog_document;
 mod chat_params;
 mod cli_validation;
 mod error;
-mod hook;
 mod native_v3;
 mod package;
 pub mod prepare;
@@ -28,10 +26,6 @@ pub use cli_validation::{
     RESERVED_LONG_FLAGS, RESERVED_SHORT_FLAGS, is_reserved_long_flag, is_reserved_short_flag,
 };
 pub use error::BundleError;
-pub use hook::{
-    IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,
-    read_bundle_identity_via_hook, register_source_preparer,
-};
 pub use hya_native_v3_wire::domain::bundle::*;
 pub use native_v3::{
     MissingNativeV3Interface, NativeV3Encoding, NativeV3Interface, NativeV3Metadata,

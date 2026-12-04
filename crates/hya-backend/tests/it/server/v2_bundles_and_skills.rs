@@ -451,11 +451,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
 }
 
 #[tokio::test]
-async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
-    use hya_backend::engine::{
-        ApiPathTemplate, BundleApiProvider, BundleApiReply, BundleApiRequest, SourceApi,
-    };
-
+async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     const NATIVE_BUNDLE: &str = "hya/server-tests-native-api-test";
     const NATIVE_SEG: &str = "hya%2Fserver-tests-native-api-test";
 
@@ -477,31 +473,6 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
         }
     }
 
-    let api = |id: &str, method, scope, path: &str, description: &str| SourceApi {
-        id: id.into(),
-        method,
-        scope,
-        path: ApiPathTemplate::parse(path).unwrap(),
-        description: description.into(),
-        request_schema: None,
-        response_schema: None,
-    };
-    let apis = vec![
-        api(
-            "status",
-            ApiMethod::Get,
-            ApiScope::Global,
-            "/status",
-            "Global status",
-        ),
-        api(
-            "ping",
-            ApiMethod::Post,
-            ApiScope::Session,
-            "/items/{item}",
-            "Session ping",
-        ),
-    ];
     let runtime = support::runtime_with_catalog(
         Arc::new(hya_tool::ToolRegistry::default()),
         &[
@@ -515,7 +486,13 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
         Arc::new(()),
         Vec::new(),
     )
-    .with_apis(apis, Arc::new(NativeEcho));
+    .with_apis(
+        vec![
+            api("status", ApiMethod::Get, ApiScope::Global, "/status"),
+            api("ping", ApiMethod::Post, ApiScope::Session, "/items/{item}"),
+        ],
+        Arc::new(NativeEcho),
+    );
     runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
 
     let (perm, _) = PermissionPlane::new(PermissionRules::default());

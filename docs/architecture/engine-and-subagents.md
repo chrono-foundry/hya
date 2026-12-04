@@ -30,7 +30,7 @@ The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-a
 ### Key invariants
 
 - **Deterministic handles:** Minted on the team-root log as `main/<type>-<operator>` (e.g. `main/hya-scout-suzuran`).
-- **Transactional epoch fencing (`bundle_claim` / `ActorClaim`):** Every durable write by a subagent checks its fenced lease in SQLite's generic `bundle_claim` table (via `HostBundleStorage`). A stale or superseded worker can never commit late tool results or consume mail meant for its replacement.
+- **Transactional epoch fencing (`bundle_claim` / `ActorClaim`):** Every durable write by a subagent checks its fenced lease in SQLite's generic `bundle_claim` table (via the `host.BundleStorage` RPCs). A stale or superseded worker can never commit late tool results or consume mail meant for its replacement.
 - **Zero-cost sleep & Handoff revival:** On `report`, Hya checks that the subagent has no unread mail and no still-running children, summarizes its episode into a state-only **Handoff** (`model` summarizer or `deterministic` projection summary), refunds its concurrency/capacity lease, and archives it. Later downward mail on its `#DM` revives the same handle and session with `system prompt + handoff(n) + new DM` instead of replaying a huge stale transcript.
 - **Concurrency & runaway budgets:** Bounds concurrent streaming members (`max_concurrency`), live team members (`per_run_budget`), total team turns (`per_team_turn_budget`), and total mail events (`per_team_message_budget`), configured in `~/.config/hya/bundles/hya/multi-agent.toml`.
 
@@ -42,7 +42,7 @@ Inter-agent mail is event-sourced on the **team-root** session's `event_log` as 
 
 - **`#DM-{8}`:** Private 1-on-1 pipe between a parent and one direct child, persisted across archive/revive episodes.
 - **`#announce-{8}`:** Broadcast pipe owned by a unit leader (`main` or a depth-1 parent) to all of its live direct children. Siblings cannot discover or message each other sideways.
-- **Exactly-once cursor (`mail_consumed`):** Shared across in-turn `[NEW MAIL]` steering notices (`unread-mail-steer` `NativeHook`), mail-aware `wait` wakes, and `read channel://...` calls (`UriSchemaHandler`), preventing duplicate synthesis turns (`TEAM QUIESCED`) when a parent already read its children's reports during its turn.
+- **Exactly-once cursor (`mail_consumed`):** Shared across in-turn `[NEW MAIL]` steering notices (`unread-mail-steer` `NativeHook`), mail-aware `wait` wakes, and `read channel://...` calls (`bundle.UriHandler`), preventing duplicate synthesis turns (`TEAM QUIESCED`) when a parent already read its children's reports during its turn.
 - **When a notice may join a result:** the `unread-mail-steer` hook appends `[NEW MAIL]` only when its `tool.execute.after` input says `notices: true`. The engine sets it `false` for a turn-ending call and the rest of its round, a tool that withholds notices (`Tool::notices`), a paged or altered result, and a user shell command; it keeps no mail state of its own.
 - **Channel templates are bundle assets:** a template is an `assets:` entry at `channels/<id>.yaml`. `hya/agent-channels` owns the template types and validation: it parses its own templates (`unit-default`, `parent-dm-default`) when it registers and the other catalog bundles' templates when it compiles a scope's channel policy. `hya-bundle` has no channel types, and a top-level `channels:` key is rejected.
 
@@ -51,7 +51,7 @@ Inter-agent mail is event-sourced on the **team-root** session's `event_log` as 
 ## 4. Governed Execution (`hya/goal`, `hya/loop` & `hya/workflow`)
 
 - **Goal (`hya -p`, `hya/goal`) & Loop (`hya loop`, `hya/loop`) drivers:** Implemented as ABI v3 driver exports (`hya/goal:goal`, `hya/loop:loop`) in native bundles running over `HostRuntime` where stop authority belongs strictly to budgets, stall detection, `--until`/`--while` shell exit codes, and independent evaluator/verifier sessions or hooks.
-- **Durable Workflow executor (`hya/workflow`):** Compiles `*.hya.md` sources (project, user, and bundle `workflows/` assets) with its own `compile` module and runs the resulting `CompiledWorkflow` Stage DAGs on top of `HostTurnRunner` and `Event::Extension` (`extensions["hya/workflow"]`)—mapping anonymous Stages to one-shot episodes, `actor:` keys to persistent resident sessions woken by mail, and `mode: loop` Stages to fresh verifier sessions, exposed via `BundleApi` (`/workflows`, `/state`, `/command`).
+- **Durable Workflow executor (`hya/workflow`):** Compiles `*.hya.md` sources (project, user, and bundle `workflows/` assets) with its own `compile` module and runs the resulting `CompiledWorkflow` Stage DAGs on top of `host.TurnRunner` and `Event::Extension` (`extensions["hya/workflow"]`)—mapping anonymous Stages to one-shot episodes, `actor:` keys to persistent resident sessions woken by mail, and `mode: loop` Stages to fresh verifier sessions, exposed via `BundleApi` (`/workflows`, `/state`, `/command`).
 - **Sidecar wire contract:** Per-activation JavaScript sidecars and bundle processes speak newline-delimited JSON-RPC 2.0 using plugin protocol version 1 (`initialize` retains existing `protocol_version` and `host` fields, and the only activation-specific metadata is `{ activation_id, lifecycle }`).
 
 ---

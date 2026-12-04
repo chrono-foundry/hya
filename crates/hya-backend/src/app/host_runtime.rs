@@ -16,23 +16,21 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role, SessionId,
-    SessionKind, TokenUsage,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
+    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
+    SessionId, SessionKind, TokenUsage,
 };
-use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
+use hya_provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
+use hya_tool::AgentDef;
 use hya_tool::host_runtime::{
     AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError, HostRuntime,
     ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
-    ModelStreamChunk, ModelToolCall, ModelWindowInfo, NativeDriver, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
-    TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    ModelStreamChunk, ModelToolCall, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
+    ScopeCatalogSnapshot, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStatus,
 };
-use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -740,20 +738,13 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
     }
 }
 
-async fn complete_with_router(
-    engine: &SessionEngine,
+/// Open one unbound model stream on `router` for a bundle model call.
+async fn open_model_stream(
     router: &ProviderRouter,
     default_model: &ModelRef,
     request: ModelCallRequest,
-    cancel: CancellationToken,
-) -> Result<ModelCallResponse, HostError> {
-    if cancel.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    let _permit = engine
-        .admit_unbound_stream(&cancel)
-        .await
-        .map_err(HostError::from)?;
+    cancel: &CancellationToken,
+) -> Result<(ModelRef, EventStream), HostError> {
     let model = request.model.unwrap_or_else(|| default_model.clone());
     let completion = CompletionRequest {
         model: model.clone(),
@@ -768,13 +759,31 @@ async fn complete_with_router(
             .and_then(ReasoningEffort::parse),
         headers: Default::default(),
     };
-    let mut stream = tokio::select! {
+    let stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(HostError::Cancelled),
         res = router.stream(completion, SessionId::new(), MessageId::new()) => {
             res.map_err(|error| HostError::Unavailable(error.to_string()))?
         }
     };
+    Ok((model, stream))
+}
+
+async fn complete_with_router(
+    engine: &SessionEngine,
+    router: &ProviderRouter,
+    default_model: &ModelRef,
+    request: ModelCallRequest,
+    cancel: CancellationToken,
+) -> Result<ModelCallResponse, HostError> {
+    if cancel.is_cancelled() {
+        return Err(HostError::Cancelled);
+    }
+    let _permit = engine
+        .admit_unbound_stream(&cancel)
+        .await
+        .map_err(HostError::from)?;
+    let (model, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -833,27 +842,7 @@ async fn stream_with_router(
         .admit_unbound_stream(&cancel)
         .await
         .map_err(HostError::from)?;
-    let model = request.model.unwrap_or_else(|| default_model.clone());
-    let completion = CompletionRequest {
-        model,
-        system: request.system,
-        messages: request.messages,
-        tools: request.tools,
-        temperature: request.temperature,
-        max_output_tokens: request.max_tokens,
-        reasoning: request
-            .reasoning_effort
-            .as_deref()
-            .and_then(ReasoningEffort::parse),
-        headers: Default::default(),
-    };
-    let mut stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(HostError::Cancelled),
-        res = router.stream(completion, SessionId::new(), MessageId::new()) => {
-            res.map_err(|error| HostError::Unavailable(error.to_string()))?
-        }
-    };
+    let (_, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         let pump = async {
@@ -931,7 +920,7 @@ async fn stream_with_router(
 }
 
 #[async_trait]
-impl HostSessionStore for AppHostRuntime {
+impl HostRuntime for AppHostRuntime {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
         self.on_host(async move { self.storage.session_exists(session).await })
             .await
@@ -985,36 +974,10 @@ impl HostSessionStore for AppHostRuntime {
         })
     }
 
-    fn stage_extension_event(
-        &self,
-        during: SessionId,
-        target: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        self.engine()?
-            .stage_extension_event(during, target, bundle, kind, payload, on_commit)
-    }
-
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
         self.on_host(async move {
             let _pin = self.pin_service_projection(session);
             self.storage.read_projection(session).await
-        })
-        .await
-    }
-
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        let bundle = bundle.to_owned();
-        self.on_host(async move {
-            let _pin = self.pin_service_projection(session);
-            self.storage.read_extension_state(session, &bundle).await
         })
         .await
     }
@@ -1040,15 +1003,6 @@ impl HostSessionStore for AppHostRuntime {
                 .await
         })
         .await
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Err(HostError::Unavailable(
-            "list_sessions not implemented on AppHostRuntime".into(),
-        ))
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
@@ -1091,23 +1045,7 @@ impl HostSessionStore for AppHostRuntime {
         self.on_host(async move { self.storage.allowed_workspace_roots().await })
             .await
     }
-}
 
-/// The session fence `lease` holds, when it is a claim on a session id in
-/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
-fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
-        return None;
-    }
-    Some(ActorClaim {
-        actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
-        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
-    })
-}
-
-#[async_trait]
-impl HostBundleStorage for AppHostRuntime {
     fn get_transient_state(
         &self,
         bundle: &str,
@@ -1172,31 +1110,6 @@ impl HostBundleStorage for AppHostRuntime {
         .await
     }
 
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
-        let bundle = bundle.to_owned();
-        let scope = scope.to_owned();
-        let key = key.to_owned();
-        self.on_host(async move { self.storage.delete_state(&bundle, &scope, &key).await })
-            .await
-    }
-
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        let bundle = bundle.to_owned();
-        let scope = scope.to_owned();
-        let prefix = prefix.map(str::to_owned);
-        self.on_host(async move {
-            self.storage
-                .list_state(&bundle, &scope, prefix.as_deref())
-                .await
-        })
-        .await
-    }
-
     async fn acquire_claim(
         &self,
         request: BundleClaimRequest,
@@ -1242,49 +1155,6 @@ impl HostBundleStorage for AppHostRuntime {
     async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         let bundle = bundle.to_owned();
         self.on_host(async move { self.storage.list_claims(&bundle).await })
-            .await
-    }
-}
-
-#[async_trait]
-impl HostTurnRunner for AppHostRuntime {
-    async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let parent_meta = match request.parent {
-                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-                None => None,
-            };
-            let workdir = request
-                .workdir
-                .or_else(|| {
-                    parent_meta
-                        .as_ref()
-                        .and_then(|meta| meta.workdir.as_ref())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| self.default_agent.workdir.clone());
-            let model = request
-                .model
-                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-                .unwrap_or_else(|| self.default_agent.model.clone());
-            engine
-                .create(CreateSession {
-                    parent: request.parent,
-                    agent: request.agent,
-                    model,
-                    workdir: workdir.to_string_lossy().into_owned(),
-                    project: None,
-                    kind: SessionKind::Project,
-                })
-                .await
-                .map_err(map_core_error)
-        })
-        .await
-    }
-
-    async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        self.on_host(async move { self.storage.list_child_sessions(parent).await })
             .await
     }
 
@@ -1391,36 +1261,25 @@ impl HostTurnRunner for AppHostRuntime {
         .await
     }
 
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Err(HostError::Unavailable(
-            "steer_turn not wired on AppHostRuntime".into(),
-        ))
-    }
-
     async fn cancel_turn(
         &self,
         session: SessionId,
         reason: Option<String>,
     ) -> Result<bool, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .host_runtime()
-                .turn_runner()
-                .cancel_turn(session, reason)
-                .await
-        })
-        .await
+        // A wire `FinishCause` name (`archived`, `leader_failed`, …) records that
+        // cause; other text records `other` and no reason `user_cancel`.
+        let cause = reason.map_or(FinishCause::UserCancel, |reason| {
+            serde_json::from_value(Value::String(reason)).unwrap_or(FinishCause::Other)
+        });
+        Ok(self.engine()?.cancel_turn(session, cause))
     }
 
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .host_runtime()
-                .turn_runner()
-                .turn_status(session)
-                .await
+        Ok(if self.engine()?.turn_active(session) {
+            TurnStatus::Running
+        } else {
+            TurnStatus::Idle
         })
-        .await
     }
 
     async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
@@ -1436,10 +1295,7 @@ impl HostTurnRunner for AppHostRuntime {
     fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
         self.engine().ok()?.drain_cause()
     }
-}
 
-#[async_trait]
-impl HostModelCaller for AppHostRuntime {
     async fn complete(
         &self,
         request: ModelCallRequest,
@@ -1471,10 +1327,6 @@ impl HostModelCaller for AppHostRuntime {
         _model: &ModelRef,
         _messages: &[Message],
     ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
         Ok(None)
     }
 
@@ -1584,14 +1436,6 @@ impl HostModelCaller for AppHostRuntime {
         })
         .await
     }
-}
-
-#[async_trait]
-impl HostEventBus for AppHostRuntime {
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        self.engine()?.bus().publish(envelope);
-        Ok(())
-    }
 
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.engine()?.bus().subscribe())
@@ -1608,13 +1452,6 @@ impl HostEventBus for AppHostRuntime {
             .append_extension_event(session, bundle, kind, payload, None)
             .await?;
         Ok(())
-    }
-}
-
-#[async_trait]
-impl HostCatalogReader for AppHostRuntime {
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
     }
 
     async fn get_agent(
@@ -1639,29 +1476,6 @@ impl HostCatalogReader for AppHostRuntime {
                 .cloned())
         })
         .await
-    }
-
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        let Ok(binding) = self.bind_for_workdir(&self.default_agent.workdir).await else {
-            return Ok(Vec::new());
-        };
-        Ok(binding
-            .bundle_catalog()
-            .bundles()
-            .iter()
-            .map(|bundle| BundleCatalogSummary {
-                identity: bundle.identity().clone(),
-                enabled: true,
-                description: None,
-            })
-            .collect())
     }
 
     async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
@@ -1918,6 +1732,55 @@ impl HostCatalogReader for AppHostRuntime {
         })
         .await
     }
+
+    async fn has_bundle(&self, bundle_id: &str) -> Result<bool, HostError> {
+        Ok(self.get_bundle(bundle_id).await?.is_some())
+    }
+
+    async fn invoke_bundle_api(
+        &self,
+        call: BundleApiInvocation,
+    ) -> Result<BundleApiResult, HostError> {
+        self.invoke_api_with_offers(call)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
+        Ok(self
+            .declared_hook_chain(session, point)
+            .await?
+            .declares(point))
+    }
+
+    async fn invoke_hook(
+        &self,
+        session: Option<SessionId>,
+        point: &str,
+        input: Value,
+    ) -> Result<Option<Value>, HostError> {
+        self.on_host(async move {
+            Ok(self
+                .declared_hook_chain(session, point)
+                .await?
+                .invoke_declared_in(session, point, input)
+                .await)
+        })
+        .await
+    }
+}
+
+/// The session fence `lease` holds, when it is a claim on a session id in
+/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
+fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
+    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
+        return None;
+    }
+    Some(ActorClaim {
+        actor_id: lease.resource_key.parse().ok()?,
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
+    })
 }
 
 impl AppHostRuntime {
@@ -1969,105 +1832,6 @@ impl crate::tool_loader::PreparedApi for AppHostRuntime {
         call: BundleApiInvocation,
     ) -> Result<crate::tool_loader::PreparedApiReply, HostError> {
         self.invoke_api_with_offers(call).await
-    }
-}
-
-#[async_trait]
-impl HostExtensionRegistry for AppHostRuntime {
-    async fn list_extensions(
-        &self,
-        kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        let mut entries = Vec::new();
-        if kind.is_none() || kind == Some(ExtensionKind::Driver) {
-            for (bundle_id, name) in self.engine()?.runtime_registry().native_driver_names() {
-                entries.push(ExtensionEntry {
-                    bundle_id,
-                    kind: ExtensionKind::Driver,
-                    name,
-                    metadata: Value::Null,
-                });
-            }
-        }
-        Ok(entries)
-    }
-
-    async fn has_bundle(&self, bundle_id: &str) -> Result<bool, HostError> {
-        Ok(self.get_bundle(bundle_id).await?.is_some())
-    }
-
-    async fn invoke_bundle_api(
-        &self,
-        call: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        self.invoke_api_with_offers(call)
-            .await
-            .map(|(reply, _)| reply)
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable(
-            "extension_registry.invoke_tool not wired on AppHostRuntime".into(),
-        ))
-    }
-
-    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
-        Ok(self
-            .declared_hook_chain(session, point)
-            .await?
-            .declares(point))
-    }
-
-    async fn invoke_hook(
-        &self,
-        session: Option<SessionId>,
-        point: &str,
-        input: Value,
-    ) -> Result<Option<Value>, HostError> {
-        self.on_host(async move {
-            Ok(self
-                .declared_hook_chain(session, point)
-                .await?
-                .invoke_declared_in(session, point, input)
-                .await)
-        })
-        .await
-    }
-}
-
-impl HostRuntime for AppHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
-    }
-
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
-    }
-
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
     }
 }
 
@@ -2134,11 +1898,11 @@ mod tests {
         };
 
         let (normal_host, _normal_engine) = build_host(false);
-        let loaded = normal_host.catalog_reader().global_config().await.unwrap();
+        let loaded = normal_host.global_config().await.unwrap();
         assert_eq!(loaded["references"]["docs"]["path"], "./docs");
 
         let (pure_host, _pure_engine) = build_host(true);
-        let suppressed = pure_host.catalog_reader().global_config().await.unwrap();
+        let suppressed = pure_host.global_config().await.unwrap();
         assert_eq!(suppressed, Value::Null);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2192,7 +1956,7 @@ mod tests {
         ));
         host.attach_engine(&engine);
 
-        let reader = host.catalog_reader();
+        let reader = &host;
         assert_eq!(
             reader.get_bundle("test/native").await.unwrap(),
             Some(expected.clone())
@@ -2253,13 +2017,11 @@ mod tests {
             purpose: None,
         };
         let response = host
-            .model_caller()
             .complete(request.clone(), CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(response.text, "handoff");
         let mut stream = host
-            .model_caller()
             .stream(request, CancellationToken::new())
             .await
             .unwrap();

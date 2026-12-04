@@ -11,9 +11,7 @@ use hya_native_v3_wire::{
     rpc::{CallError, Encoded, Packet},
     wire::{self as w, bundle as b},
 };
-use hya_tool::{
-    AgentDef, Notices, ParentSession, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy,
-};
+use hya_tool::{Notices, Tool, ToolCtx, ToolError, ToolRegistry, ToolResultPolicy};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -400,10 +398,10 @@ impl Tool for NativeTool {
                 .unwrap_or_default();
         let metadata = b::ToolCallContext {
             session: ctx.session.map(|id| id.to_string()).unwrap_or_default(),
-            parent_session: ctx.extension::<ParentSession>().map(|p| p.0.to_string()),
+            parent_session: ctx.parent_session.map(|p| p.to_string()),
             roster: ctx
-                .extension::<Arc<[AgentDef]>>()
-                .into_iter()
+                .agents
+                .iter()
                 .flat_map(|roster| roster.iter())
                 .map(|a| b::RosterEntry {
                     name: a.name.clone(),

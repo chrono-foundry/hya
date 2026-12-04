@@ -5,13 +5,10 @@
 //! handlers, event projection reducers, custom URI scheme handlers, and
 //! drivers.
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::{Action, Decision, Resource};
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::bundle::{ApiMethod, ApiScope};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
     SessionId, ToolCallId,
@@ -209,13 +206,6 @@ impl HookPoint {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|point| point.name() == name)
     }
-}
-
-/// Whether `name` is a bundle-declared hook point (`<bundle-id>:<point>`).
-#[must_use]
-pub fn is_declared_hook_point(name: &str) -> bool {
-    name.split_once(':')
-        .is_some_and(|(bundle, point)| !bundle.is_empty() && !point.is_empty())
 }
 
 /// Input passed to `tool.execute.before` native hooks.
@@ -799,222 +789,6 @@ pub trait NativeHook: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// NativeBundleApiHandler
-// ---------------------------------------------------------------------------
-
-/// Endpoint metadata declared by a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeApiEndpoint {
-    /// Endpoint identifier matching the bundle manifest `apis:` entry.
-    pub id: String,
-    /// HTTP method.
-    pub method: ApiMethod,
-    /// Mount scope (`session` or `global`).
-    pub scope: ApiScope,
-    /// Path template relative to the bundle mount (e.g. `"/runs/{id}"`).
-    pub path: String,
-    /// Optional human-readable description.
-    pub description: String,
-}
-
-/// Routed bundle API request delivered to a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeBundleApiRequest {
-    /// Matched endpoint id.
-    pub api: String,
-    /// HTTP method.
-    pub method: ApiMethod,
-    /// Mount scope (`session` or `global`).
-    pub scope: ApiScope,
-    /// Concrete request path below the bundle mount.
-    pub path: String,
-    /// Path template parameters extracted from `path`.
-    pub path_params: BTreeMap<String, String>,
-    /// Query string parameters.
-    pub query: BTreeMap<String, String>,
-    /// JSON request body (`Value::Null` when absent).
-    pub body: Value,
-    /// Bound session id for session-scoped endpoints.
-    pub session: Option<SessionId>,
-}
-
-/// Response returned by a [`NativeBundleApiHandler`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeBundleApiReply {
-    /// HTTP status code (`200..=599`).
-    pub status: u16,
-    /// JSON response body (`Value::Null` for empty responses).
-    pub body: Value,
-}
-
-/// Request handler for native bundle HTTP/gRPC `BundleApi` routes.
-#[async_trait]
-pub trait NativeBundleApiHandler: Send + Sync {
-    /// Handler identifier within the bundle.
-    fn id(&self) -> &str;
-
-    /// Endpoints served by this handler.
-    fn endpoints(&self) -> &[NativeApiEndpoint];
-
-    /// Serve one routed request.
-    async fn handle(
-        &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError>;
-}
-
-// ---------------------------------------------------------------------------
-// UriSchemaHandler
-// ---------------------------------------------------------------------------
-
-/// Context supplied when resolving or writing a custom URI handle.
-pub struct UriResolveCtx<'a> {
-    /// Session id requesting the handle, if known.
-    pub session: Option<SessionId>,
-    /// Optional actor claim fencing the session's side effects.
-    pub actor_claim: Option<ActorClaim>,
-    /// Session working directory.
-    pub workdir: &'a Path,
-    /// Optional host runtime reference for backing lookups.
-    pub runtime: Option<&'a dyn HostRuntime>,
-}
-
-/// Resolved content returned by [`UriSchemaHandler::read`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UriContent {
-    /// Resolved UTF-8 text body.
-    pub body: String,
-    /// IANA media type (e.g. `"text/plain"`, `"application/json"`, `"text/markdown"`).
-    pub media_type: String,
-    /// Optional structured metadata.
-    pub metadata: Option<Value>,
-}
-
-/// Handler for a custom URI scheme (such as `channel://`) integrated with `HandleRouter`.
-#[async_trait]
-pub trait UriSchemaHandler: Send + Sync {
-    /// URI scheme token before `://` (e.g. `"channel"`).
-    fn scheme(&self) -> &str;
-
-    /// Model-facing description of this scheme's URIs: what they name and
-    /// their forms. The host lists it in a `read` that serves only URIs.
-    fn description(&self) -> &str;
-
-    /// Whether writes through [`UriSchemaHandler::write`] are permitted.
-    fn writable(&self) -> bool {
-        false
-    }
-
-    /// Resolve a full URI reference (e.g. `channel://main?last=20`).
-    async fn read(&self, ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError>;
-
-    /// Write content to a custom URI reference when [`UriSchemaHandler::writable`] is `true`.
-    async fn write(
-        &self,
-        _ctx: UriResolveCtx<'_>,
-        uri: &str,
-        _content: &str,
-    ) -> Result<Value, HostError> {
-        Err(HostError::PermissionDenied(format!(
-            "{}:// is read-only ({uri})",
-            self.scheme()
-        )))
-    }
-}
-
-/// Adapts a host-side [`UriSchemaHandler`] into `crate::handle::DynamicUriHandler`
-/// for registration on [`crate::handle::HandleRouter`].
-pub struct UriSchemaHandleAdapter {
-    handler: Arc<dyn UriSchemaHandler>,
-    runtime: Option<Arc<dyn HostRuntime>>,
-}
-
-impl UriSchemaHandleAdapter {
-    /// Wrap `handler` with an optional [`HostRuntime`] injected on every call.
-    #[must_use]
-    pub fn new(handler: Arc<dyn UriSchemaHandler>, runtime: Option<Arc<dyn HostRuntime>>) -> Self {
-        Self { handler, runtime }
-    }
-}
-
-/// Adapt a host-side [`UriSchemaHandler`] into a [`crate::handle::DynamicUriHandler`]
-/// ready for [`crate::handle::HandleRouter::with_uri_handler`] or
-/// [`crate::ToolCtx::with_uri_handler`].
-#[must_use]
-pub fn adapt_uri_schema_handler(
-    handler: Arc<dyn UriSchemaHandler>,
-    runtime: Option<Arc<dyn HostRuntime>>,
-) -> Arc<dyn crate::handle::DynamicUriHandler> {
-    Arc::new(UriSchemaHandleAdapter::new(handler, runtime))
-}
-
-fn map_host_error_to_handle_error(error: HostError) -> crate::handle::HandleError {
-    match error {
-        HostError::NotFound(msg) => crate::handle::HandleError::NotFound(msg),
-        HostError::InvalidInput(msg) => crate::handle::HandleError::MalformedPath(msg),
-        HostError::PermissionDenied(msg) => crate::handle::HandleError::PermissionDenied(msg),
-        other => crate::handle::HandleError::Handler(other.to_string()),
-    }
-}
-
-#[async_trait]
-impl crate::handle::DynamicUriHandler for UriSchemaHandleAdapter {
-    fn scheme(&self) -> &str {
-        self.handler.scheme()
-    }
-
-    fn writable(&self) -> bool {
-        self.handler.writable()
-    }
-
-    async fn read(
-        &self,
-        ctx: crate::handle::DynamicUriCtx<'_>,
-        uri: &str,
-    ) -> Result<crate::handle::DynamicUriContent, crate::handle::HandleError> {
-        let content = self
-            .handler
-            .read(
-                UriResolveCtx {
-                    session: ctx.session,
-                    actor_claim: ctx.actor_claim,
-                    workdir: ctx.workdir,
-                    runtime: self.runtime.as_deref(),
-                },
-                uri,
-            )
-            .await
-            .map_err(map_host_error_to_handle_error)?;
-        Ok(crate::handle::DynamicUriContent {
-            body: content.body,
-            media_type: content.media_type,
-            metadata: content.metadata,
-        })
-    }
-
-    async fn write(
-        &self,
-        ctx: crate::handle::DynamicUriCtx<'_>,
-        uri: &str,
-        content: &str,
-    ) -> Result<Value, crate::handle::HandleError> {
-        self.handler
-            .write(
-                UriResolveCtx {
-                    session: ctx.session,
-                    actor_claim: ctx.actor_claim,
-                    workdir: ctx.workdir,
-                    runtime: self.runtime.as_deref(),
-                },
-                uri,
-                content,
-            )
-            .await
-            .map_err(map_host_error_to_handle_error)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // NativeDriver
 // ---------------------------------------------------------------------------
 
@@ -1044,47 +818,6 @@ pub struct DriverReport {
     pub exit_code: i32,
 }
 
-/// Terminal outcome of an iterating driver run (goal or loop mode).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum DriverRunOutcome {
-    /// Target or goal condition was satisfied.
-    Achieved {
-        /// Iterations completed.
-        iterations: u32,
-        /// Reason reported by evaluator/verifier.
-        reason: String,
-    },
-    /// Hit a safety cap before satisfaction.
-    Capped {
-        /// Iterations completed.
-        iterations: u32,
-        /// Name of the triggered cap (`max_iterations`, `max_wall_clock`, etc.).
-        which: String,
-    },
-    /// Hit a safety cap and finished one wrap-up pass.
-    BudgetLimited {
-        /// Iterations completed before wrap-up.
-        iterations: u32,
-        /// Name of the triggered cap.
-        which: String,
-    },
-    /// Progress stalled before budget exhaustion.
-    Stalled {
-        /// Iterations completed.
-        iterations: u32,
-    },
-    /// Deterministic condition could not be evaluated.
-    InvalidCondition {
-        /// Iterations completed.
-        iterations: u32,
-        /// Condition failure diagnostic.
-        reason: String,
-    },
-    /// Cooperative cancellation was triggered.
-    Cancelled,
-}
-
 /// A run that owns a session until it returns: an iteration strategy such as
 /// goal mode or loop mode. The host knows only that a driver of this name
 /// exists (`<bundle-id>:<name>`).
@@ -1096,7 +829,6 @@ pub trait NativeDriver: Send + Sync {
     /// Run to completion.
     async fn run(
         &self,
-        runtime: Arc<dyn HostRuntime>,
         request: DriverRequest,
         cancel: CancellationToken,
     ) -> Result<DriverReport, HostError>;

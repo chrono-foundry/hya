@@ -1,7 +1,6 @@
-//! Prepared-only runtime verification (CHR-51): verifies `hya-bundle` decodes
-//! pre-prepared `.hyabundle` archives without any source preparer hook registered,
-//! fails closed on un-prepared or tampered archives, and enforces the 128 MiB
-//! archive size cap before reading files into memory.
+//! Archive verification (CHR-51): `hya-bundle` decodes pre-prepared
+//! `.hyabundle` archives, prepares source-only archives, and fails closed on
+//! tampered archives.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -9,8 +8,7 @@ use std::io::Cursor;
 
 use hya_bundle::prepare::package_closure_with_prepared;
 use hya_bundle::{
-    BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile, has_source_preparer,
-    read_public_package,
+    BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile, read_public_package,
 };
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 
@@ -53,12 +51,7 @@ resources:
 }
 
 #[test]
-fn prepared_archive_decodes_without_source_preparer_hook_and_rejects_tampering() {
-    assert!(
-        !has_source_preparer(),
-        "prepared_only_runtime must run with no source preparer hook registered"
-    );
-
+fn prepared_and_source_only_archives_decode_and_tampering_is_rejected() {
     let source = sample_source();
     let (prepared, closure) = package_closure_with_prepared(&source).expect("prepare");
     let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(closure.len() + 1);
@@ -67,20 +60,18 @@ fn prepared_archive_decodes_without_source_preparer_hook_and_rejects_tampering()
     entries.sort_by_key(|(path, _)| *path);
     let archive = copy_archive(&entries);
 
-    // 1. Valid pre-prepared archive decodes cleanly with zero source preparer hook.
+    // 1. Valid pre-prepared archive decodes cleanly.
     let (decoded, files) = read_public_package(&archive).expect("decode prepared archive");
     assert_eq!(decoded.digest(), prepared.digest());
     assert_eq!(files.len(), closure.len());
     assert!(files.iter().all(|f| f.path() != PREPARED_ARCHIVE_ENTRY));
 
-    // 2. Source-only archive without `.hya-prepared.json` fails closed without hook.
+    // 2. Source-only archive without `.hya-prepared.json` is prepared from source.
     let source_only_entries: Vec<(&str, &[u8])> =
         closure.iter().map(|f| (f.path(), f.bytes())).collect();
     let source_only = copy_archive(&source_only_entries);
-    assert!(matches!(
-        read_public_package(&source_only),
-        Err(BundleError::InvalidPackageFormat)
-    ));
+    let (from_source, _) = read_public_package(&source_only).expect("prepare source-only archive");
+    assert_eq!(from_source.digest(), prepared.digest());
 
     // 3. Tampered resource bytes inside a pre-prepared archive are rejected.
     let mut tampered_entries: Vec<(&str, &[u8])> = vec![(PREPARED_ARCHIVE_ENTRY, prepared.bytes())];
@@ -110,9 +101,7 @@ fn prepared_archive_decodes_without_source_preparer_hook_and_rejects_tampering()
 }
 
 #[test]
-fn prepared_archive_rejects_divergent_agent_prompts_without_source_hook() {
-    assert!(!has_source_preparer());
-
+fn prepared_archive_rejects_divergent_agent_prompts() {
     let benign = BundleSource::new(
         "agent-prompts",
         vec![
@@ -140,7 +129,7 @@ agents:
     );
     let (prepared, closure) = package_closure_with_prepared(&benign).expect("prepare benign");
 
-    // Baseline valid archive decodes cleanly without source hook.
+    // Baseline valid archive decodes cleanly.
     let mut valid_entries: Vec<(&str, &[u8])> = vec![(PREPARED_ARCHIVE_ENTRY, prepared.bytes())];
     valid_entries.extend(closure.iter().map(|f| (f.path(), f.bytes())));
     valid_entries.sort_by_key(|(path, _)| *path);

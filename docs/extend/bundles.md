@@ -290,7 +290,7 @@ Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migr
 | `resources` | Optional `{ tools: [...], skills: [...], commands: [...], mcp: [...], hooks: [...] }` (`{ id, path, aliases?, overrides? }`). See **[Descriptor Schemas](hyabundle-spec.md#4-standardized-descriptor-file-schemas)**. |
 | `assets` | Optional list of runtime data files (`[{ id, path }]`), including JSON schemas, TUI sources, Workflow sources (`workflows/<id>.hya.md`), and channel templates (`channels/<id>.yaml`). *(Legacy top-level `workflow:` and `channels:` keys are rejected.)* |
 | `agents` | Optional list of standalone Markdown agent references (`{ path: "agents/<id>.md" }`) or inline Agent definitions (`id`, `role: main \| subagent`, `description?`, `prompt?`, `model_policy?`, `resource_view?`, `advertise?`, `handoff?: model \| deterministic`, `private?`, `can_spawn?`, `hook_refs?`). |
-| `schemas` | Optional custom URI schemes (`[{ scheme, tool, writable? }]`) routed through `read`/`write` (native bundles may also register `UriSchemaHandler`). |
+| `schemas` | Optional custom URI schemes (`[{ scheme, tool, writable? }]`) routed through `read`/`write` (native bundles may also register a `bundle.UriHandler`). |
 | `apis` | Optional custom HTTP/gRPC endpoints mounted on `hya.v2.BundleApi` and served by a `js` `process` runtime or a native BundleApi registration. |
 | `permission_modes` | Optional custom session permission modes (`[{ id, title, description? }]`) backed by `permission.approve`. |
 | `cli` | Optional `hya` CLI subcommands contributed by this bundle (`driver:` or `api:` routes). |
@@ -303,7 +303,7 @@ Never embed API keys or secrets inside a bundle (`hya bundle verify --strict` sc
 - **User scope:** `~/.config/hya/bundles/<namespace>/<name>.toml` (or `<HYA_HOME>/config/bundles/...`)
 - **Project scope (`--scope project`):** `<project-root>/.hya/bundles/<dir>/config.toml`
 
-Hya injects `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (and expands `${BUNDLE_CONFIG_FILE}` in argv/MCP descriptors), and native bundles read their config through `HostCatalogReader::bundle_config`.
+Hya injects `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (and expands `${BUNDLE_CONFIG_FILE}` in argv/MCP descriptors), and native bundles read their config through `host.CatalogReader.BundleConfig`.
 
 ### 1.7 Tool plane, packaging & activation invariants
 

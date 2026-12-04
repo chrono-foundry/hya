@@ -3552,7 +3552,6 @@ mod native_v3 {
         let workdir = tempdir();
         let binaries = tempfile::tempdir()?;
         let _env = EnvGuard::with_home(&home, &workdir);
-        hya_bundle::prepare::install_source_preparer();
         let id = "acme/v3-demo";
         let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.0, publisher: acme }\ntool_plane: full\nruntime: { kind: native, abi_version: 3, library: libfixture.so, capabilities: [providers, apis], optional_interfaces: [{ interface_id: 6, min_revision: 2 }] }\n";
         let library = compile_v3_fixture(binaries.path(), 12);

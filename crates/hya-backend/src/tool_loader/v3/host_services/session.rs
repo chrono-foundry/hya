@@ -1,5 +1,4 @@
 use super::*;
-use abi::HostSessionStore as _;
 use hya_native_v3_wire::domain as p;
 use prost::Message as _;
 
@@ -11,7 +10,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::SessionExistsResponse> {
         let exists = self
             .host
-            .session_store()
             .session_exists(parse(&req.message.session)?)
             .await
             .map_err(host_error)?;
@@ -34,7 +32,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         }
         let entries = self
             .host
-            .session_store()
             .read_events(session, Some(p::EventSeq(after)), Some(max + 1))
             .await
             .map_err(host_error)?;
@@ -79,9 +76,14 @@ impl session_store::Handler<Incoming, Attachment> for Services {
             .iter()
             .cloned()
             .map(|event| decode_event(&req, session, event))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        for event in &events {
+            if let p::Event::Extension { bundle, .. } = event {
+                self.own(bundle, "append_events")?;
+            }
+        }
         let result = self
-            .scoped
+            .host
             .append_events(session, fence, events)
             .await
             .map_err(host_error)?;
@@ -106,9 +108,11 @@ impl session_store::Handler<Incoming, Attachment> for Services {
             fence,
         } = &req.message;
         let fence = self.fence(fence.as_ref()).await?;
+        let (session, payload) = (parse(session)?, body(&req, payload)?);
+        self.own(bundle, "append_extension_event")?;
         let entry = self
-            .scoped
-            .append_extension_event(parse(session)?, bundle, kind, body(&req, payload)?, fence)
+            .host
+            .append_extension_event(session, bundle, kind, payload, fence)
             .await
             .map_err(host_error)?;
         let mut reply = Packet::<h::AppendExtensionEventResponse, _>::default();
@@ -146,7 +150,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         )?;
         let projection = self
             .host
-            .session_store()
             .read_projection(parse(&session)?)
             .await
             .map_err(host_error)?;
@@ -316,7 +319,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         let session = parse(&req.message.session)?;
         let projection = self
             .host
-            .session_store()
             .read_projection(session)
             .await
             .map_err(host_error)?;
@@ -345,7 +347,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::SessionMetadataResponse> {
         let metadata = self
             .host
-            .session_store()
             .session_metadata(parse(&req.message.session)?)
             .await
             .map_err(host_error)?;
@@ -364,7 +365,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         Ok(Packet::new(h::RuntimeOwnerIdResponse {
             owner_run_id: self
                 .host
-                .session_store()
                 .runtime_owner_id()
                 .map(|id| id.as_uuid().to_string()),
         }))
@@ -378,7 +378,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         let h::FindSessionsWithExtensionRequest { bundle, kind, page } = req.message;
         let mut sessions = self
             .host
-            .session_store()
             .find_sessions_with_extension(&bundle, &kind)
             .await
             .map_err(host_error)?;
@@ -483,12 +482,7 @@ impl session_store::Handler<Incoming, Attachment> for Services {
             release,
         };
         self.consume_prepared(call, &grants)?;
-        let result = self
-            .host
-            .session_store()
-            .append_batch(batch)
-            .await
-            .map_err(host_error)?;
+        let result = self.host.append_batch(batch).await.map_err(host_error)?;
         let mut reply = Packet::<h::AppendBatchResponse, _>::default();
         for item in &result.envelopes {
             let wire = bounded_envelope(&mut reply, item)?;
@@ -520,7 +514,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
         };
         let changes = self
             .host
-            .session_store()
             .project_changes(
                 parse(&project)?,
                 since_millis,
@@ -584,7 +577,6 @@ impl session_store::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::AllowedWorkspaceRootsResponse> {
         let roots = self
             .host
-            .session_store()
             .allowed_workspace_roots()
             .await
             .map_err(host_error)?;

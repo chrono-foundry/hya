@@ -1,37 +1,22 @@
-//! Shared store-backed [`HostRuntime`] storage adapter ([`StoreHostAdapter`])
-//! and lightweight [`EngineHostRuntime`] backed by [`SessionEngine`]'s shared
-//! store, bus, and turn-gate handles.
-//!
-//! Both `crate::engine` and `crate::app` delegate their session-store, `bundle_state`,
-//! and `bundle_claim` operations to [`StoreHostAdapter`] so storage encoding,
-//! paged event reads, indexed child-session lookups, optimistic-concurrency CAS,
-//! and batch validation live in one place.
+//! The store-backed storage behind the app's [`hya_tool::host_runtime::HostRuntime`]
+//! ([`StoreHostAdapter`]): storage encoding, paged event reads, indexed
+//! child-session lookups, optimistic-concurrency CAS and batch validation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use async_trait::async_trait;
-use hya_bundle::{Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
-    ProjectChanges, ProjectId, Projection, SessionId, now_millis,
+    ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
+    SessionId, now_millis,
 };
 use hya_store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
 use hya_tool::host_runtime::{
-    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta,
-    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    AppendBatch, AppendedBatch, BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError,
+    SessionSummaryMeta,
 };
-use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
-use super::turn_gate::TurnGate;
-use crate::engine::bus::EventBus;
 use crate::engine::store_bridge::SessionStoreExt as _;
 
 type TransientKey = (SessionId, String, String);
@@ -265,27 +250,6 @@ impl StoreHostAdapter {
         }
     }
 
-    /// Append a single `Event::Extension` to `session`.
-    pub(crate) async fn append_extension_event(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        let event = Event::Extension {
-            session,
-            bundle: bundle.to_string(),
-            kind: kind.to_string(),
-            payload,
-        };
-        let mut appended = self.append_events(session, claim, vec![event]).await?;
-        appended.pop().ok_or_else(|| {
-            HostError::Internal("append_extension_event produced no envelope".into())
-        })
-    }
-
     /// Read the shared folded projection for `session`.
     pub(crate) async fn read_projection(
         &self,
@@ -295,16 +259,6 @@ impl StoreHostAdapter {
             .read_projection_shared(session)
             .await
             .map_err(map_store_err)
-    }
-
-    /// Read folded extension state for `(session, bundle)`.
-    pub(crate) async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        let projection = self.read_projection(session).await?;
-        Ok(projection.extensions.get(bundle).cloned())
     }
 
     /// Read summary metadata derived from `session`'s projection.
@@ -329,17 +283,6 @@ impl StoreHostAdapter {
             metadata: Value::Null,
             event_count: projection.last_seq,
         }))
-    }
-
-    /// List direct children of `parent` via the indexed `session.parent_id` column.
-    pub(crate) async fn list_child_sessions(
-        &self,
-        parent: SessionId,
-    ) -> Result<Vec<SessionId>, HostError> {
-        self.store
-            .list_child_sessions(parent)
-            .await
-            .map_err(map_store_err)
     }
 
     /// Find all sessions whose event log contains an `Event::Extension` matching `(bundle, kind)`.
@@ -507,34 +450,6 @@ impl StoreHostAdapter {
         })
     }
 
-    /// Delete one `bundle_state` entry by injective `(bundle, scope, key)`.
-    pub(crate) async fn delete_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-    ) -> Result<bool, HostError> {
-        self.store
-            .delete_scoped_bundle_state(bundle, scope, key)
-            .await
-            .map_err(map_store_err)
-    }
-
-    /// List `bundle_state` entries under injective `(bundle, scope)` matching optional `prefix`.
-    pub(crate) async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        let rows = self
-            .store
-            .list_scoped_bundle_state(bundle, scope, prefix)
-            .await
-            .map_err(map_store_err)?;
-        rows.into_iter().map(decode_state_entry).collect()
-    }
-
     /// Acquire a fenced lease in `bundle_claim`.
     pub(crate) async fn acquire_claim(
         &self,
@@ -621,473 +536,6 @@ fn decode_state_entry(row: hya_store::BundleStateEntry) -> Result<BundleStateEnt
     })
 }
 
-/// Minimal [`HostRuntime`] exposing store, bus, bundle claims, permission
-/// checks, and turn-runner mailbox hooks directly from `SessionEngine`'s shared
-/// `Arc` fields.
-pub(crate) struct EngineHostRuntime {
-    pub(crate) engine: super::SessionEngine,
-    pub(crate) adapter: StoreHostAdapter,
-    pub(crate) bus: EventBus,
-    pub(super) transient_state: TransientState,
-    pub(super) staged_events: StagedEvents,
-    pub(crate) turn_gate: Arc<TurnGate>,
-    pub(crate) permission: hya_tool::PermissionPlane,
-}
-
-#[async_trait]
-impl HostSessionStore for EngineHostRuntime {
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        self.adapter.session_exists(session).await
-    }
-
-    async fn read_events(
-        &self,
-        session: SessionId,
-        after_seq: Option<EventSeq>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        self.adapter.read_events(session, after_seq, limit).await
-    }
-
-    async fn append_events(
-        &self,
-        session: SessionId,
-        claim: Option<ActorClaim>,
-        events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        let envelopes = self.adapter.append_events(session, claim, events).await?;
-        self.engine.publish_envelopes(envelopes.clone());
-        Ok(envelopes)
-    }
-
-    async fn append_extension_event(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        let envelope = self
-            .adapter
-            .append_extension_event(session, bundle, kind, payload, claim)
-            .await?;
-        self.engine.publish_envelopes(vec![envelope.clone()]);
-        Ok(envelope)
-    }
-
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        self.adapter.read_projection(session).await
-    }
-
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        self.adapter.read_extension_state(session, bundle).await
-    }
-
-    async fn session_metadata(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        self.adapter.session_metadata(session).await
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Err(HostError::Unavailable(
-            "list_sessions is not implemented on EngineHostRuntime".into(),
-        ))
-    }
-
-    async fn find_sessions_with_extension(
-        &self,
-        bundle: &str,
-        kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        self.adapter
-            .find_sessions_with_extension(bundle, kind)
-            .await
-    }
-
-    async fn project_changes(
-        &self,
-        project: ProjectId,
-        since_ms: i64,
-        limit: usize,
-        exclude: Option<SessionId>,
-    ) -> Result<ProjectChanges, HostError> {
-        self.adapter
-            .project_changes(project, since_ms, limit, exclude)
-            .await
-    }
-
-    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
-        let result = self.adapter.append_batch(batch).await?;
-        self.engine.publish_envelopes(result.envelopes.clone());
-        Ok(result)
-    }
-
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        Some(self.adapter.runtime_owner())
-    }
-
-    fn stage_extension_event(
-        &self,
-        during: SessionId,
-        target: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        stage_event(
-            &self.staged_events,
-            during,
-            target,
-            bundle,
-            kind,
-            payload,
-            on_commit,
-        )
-    }
-
-    async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
-        self.adapter.allowed_workspace_roots().await
-    }
-}
-
-#[async_trait]
-impl HostBundleStorage for EngineHostRuntime {
-    fn get_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(get_transient(&self.transient_state, bundle, session, key))
-    }
-
-    fn set_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-        value: Option<Value>,
-    ) -> Result<(), HostError> {
-        set_transient(&self.transient_state, bundle, session, key, value);
-        Ok(())
-    }
-
-    fn subscribe_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-    ) -> Result<watch::Receiver<Option<Value>>, HostError> {
-        Ok(subscribe_transient(
-            &self.transient_state,
-            bundle,
-            session,
-            key,
-        ))
-    }
-
-    async fn get_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError> {
-        self.adapter.get_state(bundle, scope, key).await
-    }
-
-    async fn put_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-        value: Value,
-        expected_version: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError> {
-        self.adapter
-            .put_state(bundle, scope, key, value, expected_version)
-            .await
-    }
-
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
-        self.adapter.delete_state(bundle, scope, key).await
-    }
-
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        self.adapter.list_state(bundle, scope, prefix).await
-    }
-
-    async fn acquire_claim(
-        &self,
-        request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError> {
-        self.adapter.acquire_claim(request).await
-    }
-
-    async fn renew_claim(
-        &self,
-        lease: &BundleClaimLease,
-        ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        self.adapter.renew_claim(lease, ttl_millis).await
-    }
-
-    async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
-        self.adapter.release_claim(lease).await
-    }
-
-    async fn read_claim(
-        &self,
-        bundle: &str,
-        resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError> {
-        self.adapter.read_claim(bundle, resource_key).await
-    }
-
-    async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
-        self.adapter.list_claims(bundle).await
-    }
-}
-
-#[async_trait]
-impl HostTurnRunner for EngineHostRuntime {
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        self.adapter.list_child_sessions(parent).await
-    }
-
-    async fn run_turn(
-        &self,
-        _request: TurnStartRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn spawn_session_and_run(
-        &self,
-        _request: TurnSpawnRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn cancel_turn(
-        &self,
-        session: SessionId,
-        reason: Option<String>,
-    ) -> Result<bool, HostError> {
-        Ok(self
-            .turn_gate
-            .cancel(session, finish_cause(reason.as_deref())))
-    }
-
-    async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        if self.turn_gate.is_active(session) {
-            Ok(TurnStatus::Running)
-        } else {
-            Ok(TurnStatus::Idle)
-        }
-    }
-}
-
-#[async_trait]
-impl HostModelCaller for EngineHostRuntime {
-    async fn complete(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn stream(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-}
-
-#[async_trait]
-impl HostEventBus for EngineHostRuntime {
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
-        self.bus.publish(envelope);
-        Ok(())
-    }
-
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        Ok(self.bus.subscribe())
-    }
-
-    async fn publish_extension(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-    ) -> Result<(), HostError> {
-        self.bus.publish(Envelope {
-            seq: EventSeq(0),
-            ts_millis: now_millis(),
-            event: Event::Extension {
-                session,
-                bundle: bundle.to_string(),
-                kind: kind.to_string(),
-                payload,
-            },
-        });
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl HostCatalogReader for EngineHostRuntime {
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_agent(
-        &self,
-        _name: &AgentName,
-        _session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
-    }
-
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
-    }
-
-    async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
-    }
-
-    async fn authorize_permission(
-        &self,
-        action: hya_tool::Action,
-        resource: hya_tool::Resource,
-        tool: Option<&str>,
-        read_only: bool,
-    ) -> Result<(), HostError> {
-        let fallback = if read_only {
-            hya_tool::Mode::Allow
-        } else {
-            hya_tool::Mode::Ask
-        };
-        let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
-        self.permission
-            .check_non_interactive(action, &resource, invocation.as_ref())
-            .await
-            .map_err(|error| HostError::PermissionDenied(error.to_string()))
-    }
-}
-
-#[async_trait]
-impl HostExtensionRegistry for EngineHostRuntime {
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn invoke_bundle_api(
-        &self,
-        _invocation: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-}
-
-impl HostRuntime for EngineHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
-    }
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
-    }
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
-    }
-}
-
 fn claim_to_lease(row: BundleClaim) -> BundleClaimLease {
     BundleClaimLease {
         bundle: row.bundle,
@@ -1110,19 +558,6 @@ fn lease_to_claim(lease: &BundleClaimLease) -> BundleClaim {
         acquired_at: 0,
         updated_at: 0,
     }
-}
-
-/// The [`FinishCause`](hya_native_v3_wire::domain::FinishCause) a `cancel_turn` reason names
-/// on the wire (`archived`, `leader_failed`, …); other text records `other`
-/// and no reason records `user_cancel`.
-pub(crate) fn finish_cause(reason: Option<&str>) -> hya_native_v3_wire::domain::FinishCause {
-    reason.map_or(
-        hya_native_v3_wire::domain::FinishCause::UserCancel,
-        |reason| {
-            serde_json::from_value(Value::String(reason.to_string()))
-                .unwrap_or(hya_native_v3_wire::domain::FinishCause::Other)
-        },
-    )
 }
 
 fn map_store_err(error: StoreError) -> HostError {
@@ -1152,9 +587,13 @@ fn map_core_err(error: crate::core::CoreError) -> HostError {
 }
 
 #[cfg(test)]
+pub(crate) mod test_host;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::test_host::*;
     use super::*;
 
     #[tokio::test]
@@ -1183,15 +622,14 @@ mod tests {
         let child = create(Some(root)).await.unwrap();
         let leaf = create(Some(child)).await.unwrap();
         let sibling = create(Some(root)).await.unwrap();
-        let host = engine.host_runtime();
-        let turns = host.turn_runner();
+        let store = &engine.store;
 
         assert_eq!(
-            turns.list_child_sessions(root).await.unwrap(),
+            store.list_child_sessions(root).await.unwrap(),
             vec![child, sibling]
         );
-        assert_eq!(turns.list_child_sessions(child).await.unwrap(), vec![leaf]);
-        assert!(turns.list_child_sessions(leaf).await.unwrap().is_empty());
+        assert_eq!(store.list_child_sessions(child).await.unwrap(), vec![leaf]);
+        assert!(store.list_child_sessions(leaf).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1252,8 +690,8 @@ mod tests {
     async fn append_batch_is_atomic_across_sessions_claims_expect_and_fence() {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
-        let store = host.session_store();
-        let claims = host.bundle_storage();
+        let store = &host;
+        let claims = &host;
         let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let first = store
             .append_events(a, None, vec![ping(a, "t/x")])
@@ -1345,7 +783,7 @@ mod tests {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
         let session = SessionId::new();
-        let runner = host.turn_runner();
+        let runner = &host;
         assert_eq!(runner.turn_status(session).await.unwrap(), TurnStatus::Idle);
         assert!(!runner.cancel_turn(session, None).await.unwrap());
 
@@ -1392,7 +830,6 @@ mod tests {
         );
         let deny_err = deny_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 resource.clone(),
@@ -1422,7 +859,6 @@ mod tests {
         );
         let ask_err = ask_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 resource.clone(),
@@ -1452,7 +888,6 @@ mod tests {
         );
         allow_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(hya_tool::Action::custom("lsp"), resource, Some("lsp"), true)
             .await
             .unwrap();
@@ -1460,44 +895,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_catalog_reader_authorize_permission_fails_closed() {
-        struct MinimalCatalog;
-
-        #[async_trait]
-        impl HostCatalogReader for MinimalCatalog {
-            async fn list_agents(
-                &self,
-                _session: Option<SessionId>,
-            ) -> Result<Vec<AgentDef>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn get_agent(
-                &self,
-                _name: &AgentName,
-                _session: Option<SessionId>,
-            ) -> Result<Option<PreparedAgent>, HostError> {
-                Ok(None)
-            }
-            async fn list_skills(
-                &self,
-                _session: Option<SessionId>,
-            ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-                Ok(None)
-            }
-            async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-                Ok(Value::Null)
-            }
-            async fn global_config(&self) -> Result<Value, HostError> {
-                Ok(Value::Null)
-            }
-        }
-
-        let err = MinimalCatalog
+        let err = hya_tool::host_runtime::NoHost
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 hya_tool::Resource::Path("/tmp/workspace".into()),
@@ -1517,7 +915,7 @@ mod tests {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
 
-        // 1. Concurrent put_state CAS through HostBundleStorage.
+        // 1. Concurrent put_state CAS.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
         for idx in [1, 2] {
@@ -1525,8 +923,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                host.bundle_storage()
-                    .put_state("acme/b", "s", "k", serde_json::json!(idx), Some(0))
+                host.put_state("acme/b", "s", "k", serde_json::json!(idx), Some(0))
                     .await
             }));
         }
@@ -1557,51 +954,40 @@ mod tests {
         let child_a = engine.create(create(Some(root))).await.unwrap();
         let child_b = engine.create(create(Some(root))).await.unwrap();
         let grandchild = engine.create(create(Some(child_a))).await.unwrap();
-        host.session_store()
-            .append_events(
-                child_b,
-                None,
-                vec![Event::SessionArchived {
-                    session: child_b,
-                    archived: serde_json::Number::from(1u64),
-                }],
-            )
-            .await
-            .unwrap();
+        host.append_events(
+            child_b,
+            None,
+            vec![Event::SessionArchived {
+                session: child_b,
+                archived: serde_json::Number::from(1u64),
+            }],
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            host.turn_runner().list_child_sessions(root).await.unwrap(),
+            engine.store.list_child_sessions(root).await.unwrap(),
             vec![child_a, child_b]
         );
         assert_eq!(
-            host.turn_runner()
-                .list_child_sessions(child_a)
-                .await
-                .unwrap(),
+            engine.store.list_child_sessions(child_a).await.unwrap(),
             vec![grandchild]
         );
 
         // 3. Paged read_events uses replay_page semantics.
         for i in 0..4 {
-            host.session_store()
-                .append_extension_event(root, "acme/b", "tick", serde_json::json!({"i": i}), None)
+            host.append_extension_event(root, "acme/b", "tick", serde_json::json!({"i": i}), None)
                 .await
                 .unwrap();
         }
         assert!(
-            host.session_store()
-                .read_events(root, None, Some(0))
+            host.read_events(root, None, Some(0))
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let page1 = host
-            .session_store()
-            .read_events(root, None, Some(2))
-            .await
-            .unwrap();
+        let page1 = host.read_events(root, None, Some(2)).await.unwrap();
         assert_eq!(page1.len(), 2);
         let page2 = host
-            .session_store()
             .read_events(root, Some(page1[1].seq), Some(2))
             .await
             .unwrap();
@@ -1611,7 +997,6 @@ mod tests {
         // 4. commit_fenced rejects claim.actor_id != session.
         let owner = hya_native_v3_wire::domain::OwnerRunId::new();
         let lease = host
-            .bundle_storage()
             .acquire_claim(BundleClaimRequest {
                 bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 resource_key: child_a.to_string(),
@@ -1627,7 +1012,6 @@ mod tests {
             owner_run_id: owner,
         };
         let mismatched = host
-            .session_store()
             .append_extension_event(
                 child_b,
                 "acme/b",
@@ -1643,7 +1027,6 @@ mod tests {
 
         // 5. append_batch rejects any (session, event) tuple where event.session() != Some(session).
         let bad_batch = host
-            .session_store()
             .append_batch(AppendBatch {
                 events: vec![(
                     child_a,
@@ -1668,7 +1051,7 @@ mod tests {
                 engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
             guard
                 .scope(async {
-                    host.session_store()
+                    engine
                         .stage_extension_event(
                             root,
                             root,
@@ -1682,7 +1065,7 @@ mod tests {
                 .await;
         }
         assert!(matches!(
-            host.session_store().stage_extension_event(
+            engine.stage_extension_event(
                 root,
                 root,
                 "acme/b",
@@ -1696,23 +1079,14 @@ mod tests {
         assert!(engine.staged_events.lock().unwrap().is_empty());
 
         // 7. delete_session sweeps transient_state for root and descendants.
-        host.bundle_storage()
-            .set_transient_state("acme/b", root, "k", Some(serde_json::json!("r")))
+        host.set_transient_state("acme/b", root, "k", Some(serde_json::json!("r")))
             .unwrap();
-        host.bundle_storage()
-            .set_transient_state("acme/b", child_a, "k", Some(serde_json::json!("c")))
+        host.set_transient_state("acme/b", child_a, "k", Some(serde_json::json!("c")))
             .unwrap();
         assert!(engine.delete_session(root).await.unwrap());
+        assert_eq!(host.get_transient_state("acme/b", root, "k").unwrap(), None);
         assert_eq!(
-            host.bundle_storage()
-                .get_transient_state("acme/b", root, "k")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            host.bundle_storage()
-                .get_transient_state("acme/b", child_a, "k")
-                .unwrap(),
+            host.get_transient_state("acme/b", child_a, "k").unwrap(),
             None
         );
     }

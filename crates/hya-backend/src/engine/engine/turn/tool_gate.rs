@@ -1879,14 +1879,6 @@ impl TurnToolGate<'_> {
                             mut grants,
                             mut parent_roots,
                         )) => {
-                            let mut extensions =
-                                hya_tool::ExtensionPlanes::new().with(agents.clone());
-                            if let Some(parent) = parent_session {
-                                extensions.insert(hya_tool::ParentSession(parent));
-                            }
-                            if !binding.post_write().is_empty() {
-                                extensions.insert(binding.post_write().clone());
-                            }
                             let mut ctx = ToolCtx {
                                 workdir: binding.workdir().to_path_buf(),
                                 roots: workspace.roots.clone(),
@@ -1900,7 +1892,10 @@ impl TurnToolGate<'_> {
                                 artifacts: engine.artifacts,
                                 schemas: binding.uri_plane().clone(),
                                 nested: hya_tool::NestedToolPlane::disconnected(),
-                                extensions,
+                                parent_session,
+                                agents: Some(agents.clone()),
+                                post_write: (!binding.post_write().is_empty())
+                                    .then(|| binding.post_write().clone()),
                                 guidance: guidance.clone(),
                             };
                             let visibility = if own_call {

@@ -68,7 +68,6 @@ pub(super) type EventInterest = dyn Fn(&hya_native_v3_wire::domain::Envelope) ->
 struct Services {
     bundle: String,
     host: Arc<dyn abi::HostRuntime>,
-    scoped: abi::ScopedHostRuntime,
     prepared_api: Option<Arc<dyn PreparedApi>>,
     prepared_commit: std::sync::Mutex<()>,
     events: Option<Arc<EventSource>>,
@@ -119,7 +118,6 @@ pub(crate) fn runtime_host_rpc_with_events(
 ) -> HostRpc {
     let services = Arc::new(Services {
         bundle: bundle.to_owned(),
-        scoped: abi::ScopedHostRuntime::new(bundle, Arc::clone(&host)),
         host,
         prepared_api,
         prepared_commit: std::sync::Mutex::new(()),
@@ -151,6 +149,19 @@ pub(crate) fn runtime_host_rpc_with_events(
         };
     }
     runtime_interfaces!(route)
+}
+
+impl Services {
+    /// Refuse a write into another bundle's namespace.
+    fn own(&self, bundle: &str, op: &str) -> Result<()> {
+        if bundle == self.bundle {
+            return Ok(());
+        }
+        Err(host_error(abi::HostError::PermissionDenied(format!(
+            "bundle `{}` cannot perform `{op}` in namespace `{bundle}`",
+            self.bundle
+        ))))
+    }
 }
 
 // Inspection can negotiate lease support before a service runtime is attached.

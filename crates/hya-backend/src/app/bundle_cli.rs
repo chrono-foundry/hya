@@ -10,16 +10,13 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hya_bundle::{
-    ApiScope, BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedAgent,
-    PreparedCatalog, PreparedRuntimeKind,
+    ApiScope, BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedCatalog,
+    PreparedRuntimeKind,
 };
-use hya_native_v3_wire::domain::{AgentName, SessionId};
-use hya_tool::host_runtime::{
-    BundleCatalogSummary, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    NativeBundleApiReply, ScopeCatalogSnapshot,
-};
-use hya_tool::{AgentDef, SkillCatalogEntry};
+use hya_native_v3_wire::domain::SessionId;
+use hya_tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
+
+use crate::engine::BundleApiReply;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -116,7 +113,7 @@ pub(crate) async fn invoke_read_only_bundle_api(
     project_roots: Vec<PathBuf>,
     bare: bool,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_read_only_bundle_api_for(
         bundle_id,
         api_id,
@@ -145,7 +142,7 @@ pub(crate) async fn invoke_read_only_bundle_api_for(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_offline_bundle_api(
         bundle_id,
         api_id,
@@ -173,7 +170,7 @@ pub(crate) async fn invoke_stateless_bundle_api_for(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     invoke_offline_bundle_api(
         bundle_id,
         api_id,
@@ -199,7 +196,7 @@ async fn invoke_offline_bundle_api(
     bundles: Option<&str>,
     pure: bool,
     read_only: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
     // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
     // errors still surface.
@@ -226,7 +223,6 @@ async fn invoke_offline_bundle_api(
     let snapshot =
         build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
-        noop: crate::tool_loader::noop_host_runtime(),
         config_file: crate::app::config::active_config_path(),
         snapshot,
     });
@@ -252,7 +248,7 @@ async fn invoke_v3_global(
     api_id: &str,
     body: Value,
     stateless: bool,
-) -> anyhow::Result<Option<NativeBundleApiReply>> {
+) -> anyhow::Result<Option<BundleApiReply>> {
     let bundle_id = &bundle.identity().id;
     let missing = || format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`");
     let (apis, provider) = crate::app::native_v3::apis(bundle, loaded)?.with_context(missing)?;
@@ -278,7 +274,7 @@ async fn invoke_v3_global(
             body,
         })
         .await?;
-    Ok(Some(NativeBundleApiReply {
+    Ok(Some(BundleApiReply {
         status: reply.status,
         body: reply.body,
     }))
@@ -358,7 +354,7 @@ fn build_read_only_scope_snapshot(
             dirs.sort();
             for dir in dirs {
                 let declared_id = if crate::app::project_bundles::bundle_manifests_are_local(&dir) {
-                    hya_bundle::read_bundle_identity_via_hook(&dir)
+                    hya_bundle::prepare::read_bundle_identity(&dir)
                         .ok()
                         .map(|(id, _)| id)
                 } else {
@@ -379,7 +375,7 @@ fn build_read_only_scope_snapshot(
                                 dir.display()
                             )
                         })?;
-                        let catalog = hya_bundle::prepare_source_via_hook(source)
+                        let catalog = hya_bundle::prepare::prepare_package(source)
                             .map_err(|e| e.to_string())?;
                         if catalog.bundles().len() != 1 {
                             return Err(format!(
@@ -472,75 +468,12 @@ fn build_read_only_scope_snapshot(
 /// Minimal read-only [`HostRuntime`] backing `database: read` native CLI
 /// commands without booting `SessionEngine` or starting any `NativeService`.
 struct ReadOnlyCliHostRuntime {
-    noop: Arc<dyn HostRuntime>,
     config_file: PathBuf,
     snapshot: ScopeCatalogSnapshot,
 }
 
-impl HostRuntime for ReadOnlyCliHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self.noop.session_store()
-    }
-
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self.noop.bundle_storage()
-    }
-
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self.noop.turn_runner()
-    }
-
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self.noop.model_caller()
-    }
-
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self.noop.event_bus()
-    }
-
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self.noop.extension_registry()
-    }
-}
-
 #[async_trait]
-impl HostCatalogReader for ReadOnlyCliHostRuntime {
-    async fn list_agents(&self, session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        self.noop.catalog_reader().list_agents(session).await
-    }
-
-    async fn get_agent(
-        &self,
-        name: &AgentName,
-        session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        self.noop.catalog_reader().get_agent(name, session).await
-    }
-
-    async fn list_skills(
-        &self,
-        session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        self.noop.catalog_reader().list_skills(session).await
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(self
-            .snapshot
-            .bundles
-            .iter()
-            .map(|bundle| BundleCatalogSummary {
-                identity: bundle.identity().clone(),
-                enabled: true,
-                description: None,
-            })
-            .collect())
-    }
-
+impl HostRuntime for ReadOnlyCliHostRuntime {
     async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
         Ok(self
             .snapshot
@@ -557,10 +490,6 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
         )
         .read(bundle_id)
         .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
-    }
-
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
     }
 
     async fn resolve_scope_catalog(

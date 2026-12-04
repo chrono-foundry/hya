@@ -1194,23 +1194,6 @@ impl RuntimeRegistry {
             .collect()
     }
 
-    /// The qualified driver names in the newest base publication.
-    #[must_use]
-    pub(crate) fn native_driver_names(&self) -> Vec<(String, String)> {
-        self.active()
-            .sources
-            .values()
-            .flat_map(|source| {
-                source.owner.drivers().iter().map(|driver| {
-                    (
-                        source.id.configured_id().to_owned(),
-                        driver.name().to_owned(),
-                    )
-                })
-            })
-            .collect()
-    }
-
     /// Look up a driver in the newest base publication, retaining its source.
     #[must_use]
     pub(crate) fn native_driver(
@@ -1336,11 +1319,10 @@ impl hya_tool::host_runtime::NativeDriver for BoundDriver {
 
     async fn run(
         &self,
-        runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
         request: hya_tool::host_runtime::DriverRequest,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<hya_tool::host_runtime::DriverReport, hya_tool::host_runtime::HostError> {
-        self.driver.run(runtime, request, cancel).await
+        self.driver.run(request, cancel).await
     }
 }
 

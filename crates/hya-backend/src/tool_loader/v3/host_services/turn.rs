@@ -217,12 +217,7 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
         let request = self
             .turn(&req.message, decode_body(&req, &req.message.metadata)?)
             .await?;
-        turn_outcome(
-            cancellable(call, |cancel| {
-                self.host.turn_runner().run_turn(request, cancel)
-            })
-            .await?,
-        )
+        turn_outcome(cancellable(call, |cancel| self.host.run_turn(request, cancel)).await?)
     }
 
     async fn run_turn_with_admission(
@@ -248,7 +243,6 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
         turn_outcome(
             cancellable(call, |cancel| {
                 self.host
-                    .turn_runner()
                     .run_turn_with_admission(request, admission, cancel)
             })
             .await?,
@@ -262,7 +256,6 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
     ) -> Response<w::Empty> {
         let claim = required(self.fence(Some(&req.message)).await?, "session fence")?;
         self.host
-            .turn_runner()
             .stop_fenced_sidecar(claim)
             .await
             .map_err(host_error)?;
@@ -286,9 +279,7 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
         };
         turn_outcome(
             cancellable(call, |cancel| {
-                self.host
-                    .turn_runner()
-                    .spawn_session_and_run(request, cancel)
+                self.host.spawn_session_and_run(request, cancel)
             })
             .await?,
         )
@@ -301,7 +292,6 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::CancelTurnResponse> {
         let signalled = self
             .host
-            .turn_runner()
             .cancel_turn(parse(&req.message.session)?, req.message.reason)
             .await
             .map_err(host_error)?;
@@ -315,7 +305,6 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::TurnStatusResponse> {
         let status = self
             .host
-            .turn_runner()
             .turn_status(parse(&req.message.session)?)
             .await
             .map_err(host_error)?;
@@ -339,7 +328,6 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::UserTextResponse> {
         let value = self
             .host
-            .turn_runner()
             .user_text(parse(&req.message.session)?, req.message.text)
             .await
             .map_err(host_error)?;
@@ -354,7 +342,7 @@ impl turn_runner::Handler<Incoming, Attachment> for Services {
         _: Request<w::Empty>,
     ) -> Response<h::DrainCauseResponse> {
         Ok(Packet::new(h::DrainCauseResponse {
-            cause: self.host.turn_runner().drain_cause().map(cause),
+            cause: self.host.drain_cause().map(cause),
         }))
     }
 }

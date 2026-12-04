@@ -121,7 +121,7 @@ impl Tool for Edit {
         let mut post_write_warnings = Vec::new();
         let mut post_write_normalized = false;
         if !is_handle
-            && let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+            && let Some(plane) = &ctx.post_write
             && !plane.is_empty()
         {
             let outcome = hya_tool::tool_host::with_post_write_cancel(

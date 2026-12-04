@@ -167,7 +167,7 @@ agents:
   #   hook_refs: [tool.execute.before]
 
 # Advanced capabilities
-schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
+schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native bundle.UriHandler)
 apis: []                        # Custom HTTP/gRPC endpoint resources for JS process mode
 permission_modes: []            # Custom permission modes paired with hook/permission.approve
 cli: []                         # `hya` commands this bundle contributes (see "CLI commands" below)
@@ -429,7 +429,7 @@ A hook may also implement a **bundle-declared hook point**, named
 `<bundle-id>:<point>` (for example `hya/goal:evaluate` or `hya/loop:verifier`).
 The declaring bundle registers the local point name in
 `NativeRegistrations::hook_points`, owns the JSON payload shapes, and
-dispatches the point through `HostExtensionRegistry::invoke_hook`. The first
+dispatches the point through `host.ExtensionRegistry.InvokeHook`. The first
 implementer that answers wins (`null` defers), and a failing implementer is
 skipped. A JSON-RPC process registers the full name in `hooks:` and receives
 `hook/<bundle-id>:<point>`. The core hook names of earlier releases for these

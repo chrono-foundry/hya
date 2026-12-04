@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,178 +32,10 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }
 
-/// Parent session identity attached to [`ToolCtx::extensions`] for nested or
-/// subagent turns.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct ParentSession(pub SessionId);
-
-/// Stable capability token identifying a typed extension plane carried in
-/// [`ExtensionPlanes`].
-///
-/// Keying by an explicit capability enum rather than [`std::any::TypeId`] or
-/// [`std::any::type_name`] pointer casts keeps extension lookup 100% sound and
-/// safe across lockstep Native ABI v2 `cdylib` boundaries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[non_exhaustive]
-pub enum ExtensionPlaneId {
-    /// Parent session identity ([`ParentSession`]).
-    ParentSession,
-    /// Agent roster available to tools (`Arc<[AgentDef]>`).
-    AgentRoster,
-    /// Ordered in-lock post-write file normalizers ([`crate::PostWritePlane`]).
-    PostWrite,
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::ParentSession {}
-    impl Sealed for std::sync::Arc<[crate::AgentDef]> {}
-    impl Sealed for crate::PostWritePlane {}
-}
-
-#[doc(hidden)]
-#[derive(Clone)]
-pub enum StoredPlane {
-    ParentSession(ParentSession),
-    AgentRoster(Arc<[crate::AgentDef]>),
-    PostWrite(crate::PostWritePlane),
-}
-
-/// Typed capability plane that can be soundly stored in [`ExtensionPlanes`]
-/// across the lockstep Native ABI v2 boundary without `unsafe` downcasting.
-pub trait ExtensionPlane: sealed::Sealed + Send + Sync + 'static {
-    /// Stable capability token identifying this plane.
-    const ID: ExtensionPlaneId;
-
-    #[doc(hidden)]
-    fn into_stored(self) -> StoredPlane;
-
-    #[doc(hidden)]
-    fn from_stored(stored: &StoredPlane) -> Option<&Self>;
-}
-
-impl ExtensionPlane for ParentSession {
-    const ID: ExtensionPlaneId = ExtensionPlaneId::ParentSession;
-
-    fn into_stored(self) -> StoredPlane {
-        StoredPlane::ParentSession(self)
-    }
-
-    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
-        match stored {
-            StoredPlane::ParentSession(value) => Some(value),
-            StoredPlane::AgentRoster(_) | StoredPlane::PostWrite(_) => None,
-        }
-    }
-}
-
-impl ExtensionPlane for Arc<[crate::AgentDef]> {
-    const ID: ExtensionPlaneId = ExtensionPlaneId::AgentRoster;
-
-    fn into_stored(self) -> StoredPlane {
-        StoredPlane::AgentRoster(self)
-    }
-
-    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
-        match stored {
-            StoredPlane::AgentRoster(value) => Some(value),
-            StoredPlane::ParentSession(_) | StoredPlane::PostWrite(_) => None,
-        }
-    }
-}
-
-impl ExtensionPlane for crate::PostWritePlane {
-    const ID: ExtensionPlaneId = ExtensionPlaneId::PostWrite;
-
-    fn into_stored(self) -> StoredPlane {
-        StoredPlane::PostWrite(self)
-    }
-
-    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
-        match stored {
-            StoredPlane::PostWrite(value) => Some(value),
-            StoredPlane::ParentSession(_) | StoredPlane::AgentRoster(_) => None,
-        }
-    }
-}
-
-/// Capability-indexed container of optional domain planes attached to [`ToolCtx`].
-///
-/// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Host adapters attach
-/// typed planes implementing [`ExtensionPlane`] (such as [`ParentSession`] or
-/// `Arc<[AgentDef]>`) keyed by [`ExtensionPlaneId`] so tools can read host
-/// state safely across the lockstep Native ABI v2 boundary (ADR-0039).
-#[derive(Clone, Default)]
-pub struct ExtensionPlanes {
-    planes: Option<Arc<BTreeMap<ExtensionPlaneId, StoredPlane>>>,
-}
-
-impl std::fmt::Debug for ExtensionPlanes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExtensionPlanes")
-            .field("count", &self.len())
-            .finish()
-    }
-}
-
-impl ExtensionPlanes {
-    /// Create an empty extension plane set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Number of registered extension planes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.planes.as_ref().map_or(0, |map| map.len())
-    }
-
-    /// Whether no extension planes are attached.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Insert or replace an extension plane of type `T`.
-    pub fn insert<T: ExtensionPlane>(&mut self, plane: T) {
-        let map = Arc::make_mut(self.planes.get_or_insert_with(|| Arc::new(BTreeMap::new())));
-        map.insert(T::ID, plane.into_stored());
-    }
-
-    /// Builder-style variant of [`Self::insert`].
-    #[must_use]
-    pub fn with<T: ExtensionPlane>(mut self, plane: T) -> Self {
-        self.insert(plane);
-        self
-    }
-
-    /// Borrow an attached extension plane of type `T`, if present.
-    #[must_use]
-    pub fn get<T: ExtensionPlane>(&self) -> Option<&T> {
-        self.planes.as_ref()?.get(&T::ID).and_then(T::from_stored)
-    }
-
-    /// Whether an extension plane of type `T` is attached.
-    #[must_use]
-    pub fn contains<T: ExtensionPlane>(&self) -> bool {
-        self.contains_id(T::ID)
-    }
-
-    /// Whether an extension plane matching capability token `id` is attached.
-    #[must_use]
-    pub fn contains_id(&self, id: ExtensionPlaneId) -> bool {
-        self.planes
-            .as_ref()
-            .is_some_and(|map| map.contains_key(&id))
-    }
-}
-
 /// Per-call runtime context passed to every [`Tool::execute`].
 ///
-/// Contains only single-agent v2 core planes plus [`ExtensionPlanes`] for
-/// optional bundle/domain planes (ADR-0039); tools assert permissions and call
-/// planes without holding the session engine itself.
+/// Tools assert permissions and call planes without holding the session
+/// engine itself.
 #[derive(Clone)]
 pub struct ToolCtx {
     /// Session working directory used for path resolution.
@@ -234,8 +65,12 @@ pub struct ToolCtx {
     /// The calling agent's other tools, callable as part of this call
     /// (disconnected inside a nested call; see [`crate::nested`]).
     pub nested: crate::NestedToolPlane,
-    /// Optional domain planes attached by extension bundles and host adapters.
-    pub extensions: ExtensionPlanes,
+    /// Parent session of a nested or subagent turn.
+    pub parent_session: Option<SessionId>,
+    /// Agent roster available to tools, when the host supplies one.
+    pub agents: Option<Arc<[crate::AgentDef]>>,
+    /// Ordered in-lock post-write file normalizers, when any are registered.
+    pub post_write: Option<crate::PostWritePlane>,
     /// Guidance layer of the calling turn's system prompt (for example the
     /// project's `AGENTS.md`), for turns the call starts on its behalf.
     pub guidance: Option<Arc<str>>,
@@ -243,7 +78,7 @@ pub struct ToolCtx {
 
 impl ToolCtx {
     /// Build a minimal single-agent [`ToolCtx`] with disconnected optional
-    /// planes and empty [`ExtensionPlanes`].
+    /// planes.
     #[must_use]
     pub fn new(workdir: PathBuf, permission: PermissionPlane, cancel: CancellationToken) -> Self {
         let roots = vec![workdir.clone()];
@@ -259,22 +94,11 @@ impl ToolCtx {
             artifacts: ArtifactPlane,
             schemas: UriSchemaPlane::default(),
             nested: crate::NestedToolPlane::disconnected(),
-            extensions: ExtensionPlanes::default(),
+            parent_session: None,
+            agents: None,
+            post_write: None,
             guidance: None,
         }
-    }
-
-    /// Attach or replace a typed domain plane in [`Self::extensions`].
-    #[must_use]
-    pub fn with_extension<T: ExtensionPlane>(mut self, plane: T) -> Self {
-        self.extensions.insert(plane);
-        self
-    }
-
-    /// Borrow a typed domain plane from [`Self::extensions`], if attached.
-    #[must_use]
-    pub fn extension<T: ExtensionPlane>(&self) -> Option<&T> {
-        self.extensions.get::<T>()
     }
 
     /// Internal resource URLs reachable from this call.
@@ -545,59 +369,5 @@ mod result_policy_tests {
         };
         assert_eq!(named.name(), "alias");
         assert_eq!(named.result_policy(), ToolResultPolicy::CodingWithDiff);
-    }
-
-    #[test]
-    fn extension_planes_insert_get_replace_and_clone() {
-        let first = SessionId::new();
-        let second = SessionId::new();
-        let roster: Arc<[crate::AgentDef]> = Arc::from([crate::AgentDef {
-            name: "scout".to_string(),
-            description: Some("reads files".to_string()),
-            category: None,
-            mode: "subagent".to_string(),
-            effort: None,
-            effort_source: None,
-        }]);
-
-        let mut planes = ExtensionPlanes::new();
-        assert!(planes.is_empty());
-        assert_eq!(planes.len(), 0);
-        assert!(!planes.contains::<ParentSession>());
-        assert!(!planes.contains_id(ExtensionPlaneId::ParentSession));
-        assert_eq!(planes.get::<ParentSession>(), None);
-
-        planes.insert(ParentSession(first));
-        assert!(!planes.is_empty());
-        assert_eq!(planes.len(), 1);
-        assert!(planes.contains::<ParentSession>());
-        assert!(planes.contains_id(ExtensionPlaneId::ParentSession));
-        assert_eq!(planes.get::<ParentSession>(), Some(&ParentSession(first)));
-
-        let cloned = planes.clone();
-        planes.insert(ParentSession(second));
-        assert_eq!(planes.get::<ParentSession>(), Some(&ParentSession(second)));
-        assert_eq!(cloned.get::<ParentSession>(), Some(&ParentSession(first)));
-
-        let (permission, _rx) = PermissionPlane::new(crate::PermissionRules::default());
-        let post_write = crate::PostWritePlane::new(Vec::new());
-        let ctx = ToolCtx::new(PathBuf::from("."), permission, CancellationToken::new())
-            .with_extension(ParentSession(first))
-            .with_extension(Arc::clone(&roster))
-            .with_extension(post_write);
-        assert_eq!(
-            ctx.extension::<ParentSession>(),
-            Some(&ParentSession(first))
-        );
-        let Some(got_roster) = ctx.extension::<Arc<[crate::AgentDef]>>() else {
-            panic!("agent roster present");
-        };
-        assert_eq!(got_roster.len(), 1);
-        assert_eq!(got_roster[0].name, "scout");
-        assert!(Arc::ptr_eq(got_roster, &roster));
-        assert!(ctx.extension::<crate::PostWritePlane>().is_some());
-        assert_eq!(ctx.extensions.len(), 3);
-        assert!(ctx.extensions.contains_id(ExtensionPlaneId::AgentRoster));
-        assert!(ctx.extensions.contains_id(ExtensionPlaneId::PostWrite));
     }
 }
