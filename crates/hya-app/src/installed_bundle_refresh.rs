@@ -479,6 +479,7 @@ pub(crate) async fn compose(
                         permission_modes,
                         reads: reads.cloned(),
                         host_runtime,
+                        official: bundles.is_official(id),
                         startup_native_hooks: cache
                             .startup_native_hooks
                             .get(bundle.digest())
@@ -851,6 +852,10 @@ impl InstalledBundleRefresh {
                 candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources.clone())
             })
             .map_err(CoreError::runtime_refresh)?;
+        #[cfg(unix)]
+        if let Some(host) = self.host_runtime() {
+            host.governor().retain_owner(&composition.bundles)?;
+        }
         self.sources
             .commit_base(composition.sources, &runtime.scope_keys());
         *watched_configs = composition.watched;

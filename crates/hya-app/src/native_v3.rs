@@ -43,7 +43,8 @@ pub(crate) fn load_read_only(
 pub(crate) fn load_scoped(
     bundle: &Bundle,
     host: Option<&Arc<AppHostRuntime>>,
-) -> Result<Arc<LoadedV3>, V3LoadError> {
+    official: bool,
+) -> anyhow::Result<Arc<LoadedV3>> {
     let Some(host) = host else {
         let loaded = hya_tool_loader::load_bundle_v3(bundle)?;
         loaded.manage_services_externally();
@@ -53,19 +54,7 @@ pub(crate) fn load_scoped(
     if let Some(generation) = host.native_generation(bundle) {
         return Ok(generation);
     }
-    let events = Arc::clone(host);
-    let loaded = hya_tool_loader::load_bundle_v3_with_host(
-        bundle,
-        hya_tool_loader::runtime_host_rpc_with_events(
-            &bundle.identity().id,
-            host.clone(),
-            Some(host.clone()),
-            Some(Arc::new(move |interest| {
-                events.subscribe_native_events(interest)
-            })),
-        ),
-    )?;
-    loaded.manage_services_externally();
+    let (loaded, _, _) = load_generation(bundle, host, official)?;
     Ok(Arc::new(loaded))
 }
 
@@ -74,13 +63,13 @@ pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
 ) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
-    load_with_governor(bundle, host, None)
+    load_generation(bundle, host, false)
 }
 
-pub(crate) fn load_with_governor(
+pub(crate) fn load_generation(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
-    governor: Option<&Arc<governor::Control>>,
+    official: bool,
 ) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
@@ -94,13 +83,16 @@ pub(crate) fn load_with_governor(
         })),
     );
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
-    let rpc = match governor {
-        Some(governor) => governor.offer(&bundle.identity().id, rpc),
-        None => rpc,
+    let (rpc, governor) = if official {
+        let (rpc, instance) = host.governor().offer(&bundle.identity().id, rpc);
+        (rpc, Some(instance))
+    } else {
+        (rpc, None)
     };
     let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
     loaded.manage_services_externally();
-    let (registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
+    let (mut registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
+    registrations.governor = governor;
     Ok((loaded, registrations, services))
 }
 
@@ -480,6 +472,7 @@ pub(crate) mod conformance;
 
 #[derive(Default)]
 pub(crate) struct Registrations {
+    pub governor: Option<Arc<governor::Instance>>,
     pub rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
     pub post_write_normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
     pub uri_schema_handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,

@@ -2230,6 +2230,7 @@ for line in sys.stdin:
             permission_modes: &[],
             reads: None,
             host_runtime: None,
+            official: false,
             startup_native_hooks: None,
             project_native_hooks: false,
         },

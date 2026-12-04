@@ -1034,14 +1034,18 @@ async fn build_session_engine_with_mcp_defer(
     let builtins = settings.builtin_bundles().clone();
     let categories = Arc::new(settings.categories()?);
     let router = Arc::new(router);
-    let app_host_runtime = Arc::new(crate::host_runtime::AppHostRuntime::new(
+    let app_host_runtime = crate::host_runtime::AppHostRuntime::new(
         store.clone(),
         owner_run_id,
         settings.resolved_config_file(),
         Arc::clone(&router),
         agent.clone(),
         Arc::clone(&categories),
-    ));
+    );
+    #[cfg(unix)]
+    let app_host_runtime =
+        app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
+    let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime> = app_host_runtime.clone();
     let active =
         crate::installed_bundle_refresh::resolve_active_bundles(&builtins, options.pure).await?;
@@ -1057,14 +1061,11 @@ async fn build_session_engine_with_mcp_defer(
     let mut native_hooks = hya_engine::HookChain::default();
     let mut native_v3 = Vec::new();
     #[cfg(unix)]
-    let governor = Arc::new(crate::native_v3::governor::Control::new(
-        settings.admission(),
-        settings.has_stream_override(),
-    ));
-    #[cfg(unix)]
     let mut native_v3_apis = Vec::new();
     #[cfg(unix)]
     let mut native_v3_services = Vec::new();
+    #[cfg(unix)]
+    let mut governor_instances = Vec::new();
     let mut startup_native_hooks = BTreeMap::new();
     let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
     for prepared in &active.installed {
@@ -1080,13 +1081,10 @@ async fn build_session_engine_with_mcp_defer(
             }
             #[cfg(unix)]
             {
-                let (loaded, regs, services) = crate::native_v3::load_with_governor(
+                let (loaded, regs, services) = crate::native_v3::load_generation(
                     bundle,
                     &app_host_runtime,
-                    catalog
-                        .bundles()
-                        .is_official(&bundle.identity().id)
-                        .then_some(&governor),
+                    catalog.bundles().is_official(&bundle.identity().id),
                 )?;
                 hya_tool_loader::register_v3_tools(&registry, bundle, &loaded)
                     .map_err(anyhow::Error::msg)?;
@@ -1095,6 +1093,7 @@ async fn build_session_engine_with_mcp_defer(
                 uri_schema_handlers.extend(regs.uri_schema_handlers);
                 app_host_runtime.register_drivers(&bundle.identity().id, regs.drivers);
                 native_v3_services.extend(services);
+                governor_instances.extend(regs.governor);
                 if let Some((apis, provider)) = crate::native_v3::apis(bundle, &loaded)? {
                     native_v3_apis.push((
                         bundle.identity().id.clone(),
@@ -1262,7 +1261,7 @@ async fn build_session_engine_with_mcp_defer(
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
     #[cfg(unix)]
-    governor.attach(&engine)?;
+    app_host_runtime.governor().attach(&engine)?;
     #[cfg(unix)]
     {
         let mut reducers = Vec::new();
@@ -1362,6 +1361,10 @@ async fn build_session_engine_with_mcp_defer(
                 tracing::warn!(service = service.name(), %error, "v3 service health check failed")
             }
         }
+    }
+    #[cfg(unix)]
+    for instance in governor_instances {
+        app_host_runtime.governor().publish(&instance)?;
     }
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.

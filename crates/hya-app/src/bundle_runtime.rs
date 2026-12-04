@@ -311,6 +311,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     /// Read-only host services behind the process's capabilities.
     pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
+    pub(crate) official: bool,
     pub(crate) startup_native_hooks: Option<&'a [hya_engine::HookEntry]>,
     /// Project native hooks are bound to the scope. Installed hooks use the startup chain.
     pub(crate) project_native_hooks: bool,
@@ -373,6 +374,7 @@ pub(crate) async fn prepare_source(
         permission_modes,
         reads,
         host_runtime,
+        official,
         startup_native_hooks,
         project_native_hooks,
     } = parts;
@@ -438,11 +440,13 @@ pub(crate) async fn prepare_source(
         _native_v3: (startup_native_hooks.is_none() && hya_tool_loader::is_v3_bundle(bundle))
             .then(|| {
                 #[cfg(unix)]
-                return crate::native_v3::load_scoped(bundle, host_runtime);
+                return crate::native_v3::load_scoped(bundle, host_runtime, official);
                 #[cfg(not(unix))]
                 {
-                    let _ = host_runtime;
-                    hya_tool_loader::load_bundle_v3(bundle).map(Arc::new)
+                    let _ = (host_runtime, official);
+                    hya_tool_loader::load_bundle_v3(bundle)
+                        .map(Arc::new)
+                        .map_err(anyhow::Error::from)
                 }
             })
             .transpose()
@@ -829,6 +833,7 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
+                official: false,
                 startup_native_hooks: None,
                 project_native_hooks: false,
             },
@@ -967,6 +972,7 @@ for line in sys.stdin:
                 permission_modes: &[],
                 reads: None,
                 host_runtime: None,
+                official: false,
                 startup_native_hooks: None,
                 project_native_hooks: false,
             },
@@ -1044,6 +1050,7 @@ for line in sys.stdin:
                 permission_modes: modes,
                 reads: None,
                 host_runtime: None,
+                official: false,
                 startup_native_hooks: None,
                 project_native_hooks: false,
             },

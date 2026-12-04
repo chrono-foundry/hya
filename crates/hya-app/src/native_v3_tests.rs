@@ -2568,7 +2568,7 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
 }
 
 #[tokio::test]
-async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
+async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
     let f = Fixture::new(vec![], None).await;
     let bundle = &prepared().bundles()[0];
     let request = h::ConfigureRequest {
@@ -2598,9 +2598,29 @@ async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
         let mut policy = hya_engine::StreamGovernorPolicy::default();
         policy.depths[1].streams = 1000;
         policy.queue_capacity = 0;
-        let control = Arc::new(super::governor::Control::new(policy, host_override));
-        control.attach(&f.engine).unwrap();
-        let peer = control.load(bundle, &f.host).unwrap();
+        let host = Arc::new(
+            AppHostRuntime::new(
+                f.engine.store().clone(),
+                OwnerRunId::new(),
+                f._dir.path().join("config.toml"),
+                Arc::new(ProviderRouter::new()),
+                AgentSpec {
+                    name: AgentName::new("build"),
+                    model: ModelRef::new("fake"),
+                    workdir: f._dir.path().into(),
+                    system_prompt: String::new(),
+                    reasoning: None,
+                },
+                Arc::new(hya_engine::CategoryRegistry::default()),
+            )
+            .with_governor(policy, host_override),
+        );
+        host.governor().attach(&f.engine).unwrap();
+        let scoped = super::load_scoped(bundle, Some(&host), true).unwrap();
+        assert!(scoped.granted(stream_governor::ID));
+        scoped.shutdown().await;
+        let (peer, registrations, _) = super::load_generation(bundle, &host, true).unwrap();
+        assert!(peer.granted(stream_governor::ID));
         super::governor::start_governor_services(&peer)
             .await
             .unwrap();
@@ -2613,6 +2633,9 @@ async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
         .await
         .unwrap_err();
         assert_eq!(err.code, STATUS_ALREADY_EXISTS);
+        host.governor()
+            .publish(&registrations.governor.unwrap())
+            .unwrap();
         let count = if host_override { 1000 } else { 2 };
         let mut permits = Vec::with_capacity(count);
         for _ in 0..count {
@@ -2635,6 +2658,48 @@ async fn v3_governor_configures_once_and_host_capacity_takes_precedence() {
         ));
         drop(permits);
         assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
+        let (newer, registrations, _) = super::load_generation(bundle, &host, true).unwrap();
+        let mut replacement = request.clone();
+        replacement.tiers[1].capacity = 1;
+        replacement.tiers[1].reserved = 1;
+        replacement.total_capacity = 5;
+        unary(
+            &newer.client(),
+            stream_governor::CONFIGURE,
+            Packet::new(replacement),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap();
+        host.governor()
+            .publish(&registrations.governor.unwrap())
+            .unwrap();
+        let stale = unary(
+            &peer.client(),
+            stream_governor::CONFIGURE,
+            Packet::new(request.clone()),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, STATUS_FAILED_PRECONDITION);
+        let limit = if host_override { 1000 } else { 1 };
+        let mut permits = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            permits.push(
+                f.engine
+                    .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            f.engine
+                .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+                .await,
+            Err(hya_tool::ToolError::Overloaded(_))
+        ));
+        newer.shutdown().await;
         peer.shutdown().await;
     }
     f.loaded.shutdown().await;

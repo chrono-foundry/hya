@@ -51,6 +51,8 @@ pub(crate) struct AppHostRuntime {
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
+    #[cfg(unix)]
+    governor: crate::native_v3::governor::Control,
     /// Runtime generations already started by the installed bundle tier.
     #[cfg(unix)]
     native_generations: std::sync::RwLock<
@@ -85,10 +87,27 @@ impl AppHostRuntime {
             sidecar_environment: OnceLock::new(),
             #[cfg(unix)]
             native_generations: Default::default(),
+            #[cfg(unix)]
+            governor: crate::native_v3::governor::Control::new(Default::default(), false),
             drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
             fenced_sidecars: Arc::default(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_governor(
+        mut self,
+        policy: hya_engine::StreamGovernorPolicy,
+        override_: bool,
+    ) -> Self {
+        self.governor = crate::native_v3::governor::Control::new(policy, override_);
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn governor(&self) -> &crate::native_v3::governor::Control {
+        &self.governor
     }
 
     async fn close_archived_sidecars(&self, appended: &[Envelope]) {
