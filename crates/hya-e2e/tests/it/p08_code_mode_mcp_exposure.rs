@@ -1,4 +1,4 @@
-//! MCP exposure tiers under each Code Mode setting: `code` tools are called
+//! T2.64 — MCP exposure tiers under each Code Mode setting: `code` tools are called
 //! from scripts and listed by namespace where Code Mode is offered, and offered
 //! directly where it is not; `hidden` tools are never registered.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
