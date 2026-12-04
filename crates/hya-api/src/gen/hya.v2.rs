@@ -2268,10 +2268,10 @@ pub struct BundleApiInfo {
     pub description: ::prost::alloc::string::String,
     /// JSON Schema of the request body; absent when not declared.
     #[prost(message, optional, tag = "7")]
-    pub request_schema: ::core::option::Option<::pbjson_types::Value>,
+    pub request_schema: ::core::option::Option<crate::protobuf::Value>,
     /// JSON Schema of the response body; absent when not declared.
     #[prost(message, optional, tag = "8")]
-    pub response_schema: ::core::option::Option<::pbjson_types::Value>,
+    pub response_schema: ::core::option::Option<crate::protobuf::Value>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBundleApisResponse {
@@ -2306,7 +2306,7 @@ pub struct InvokeSessionBundleApiRequest {
     /// JSON request body; absent for none (HTTP: the request body, at most
     /// 512 KiB).
     #[prost(message, optional, tag = "6")]
-    pub body: ::core::option::Option<::pbjson_types::Value>,
+    pub body: ::core::option::Option<crate::protobuf::Value>,
     /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
     #[prost(bytes = "vec", optional, tag = "7")]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
@@ -2330,7 +2330,7 @@ pub struct InvokeGlobalBundleApiRequest {
     >,
     /// JSON request body; absent for none (at most 512 KiB).
     #[prost(message, optional, tag = "5")]
-    pub body: ::core::option::Option<::pbjson_types::Value>,
+    pub body: ::core::option::Option<crate::protobuf::Value>,
     /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
     #[prost(bytes = "vec", optional, tag = "6")]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
@@ -2354,7 +2354,7 @@ pub struct BundleApiResponse {
     pub content_type: ::prost::alloc::string::String,
     /// Legacy JSON answer; numbers in this field are doubles.
     #[prost(message, optional, tag = "5")]
-    pub body: ::core::option::Option<::pbjson_types::Value>,
+    pub body: ::core::option::Option<crate::protobuf::Value>,
     /// UTF-8 JSON answer preserving exact integer values; absent for an empty body.
     #[prost(bytes = "vec", optional, tag = "6")]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
@@ -2578,10 +2578,10 @@ pub struct Interaction {
     /// parsed arguments object exactly as recorded on the tool part: e.g.
     /// `command` for bash; the path and old/new text or patch for edit tools).
     #[prost(message, optional, tag = "7")]
-    pub payload: ::core::option::Option<::pbjson_types::Struct>,
+    pub payload: ::core::option::Option<crate::protobuf::Struct>,
     /// When the request was created.
     #[prost(message, optional, tag = "8")]
-    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Typed group details when the request supports grouped responses.
     #[prost(message, optional, tag = "9")]
     pub group: ::core::option::Option<PermissionGroupInfo>,
@@ -2684,7 +2684,7 @@ pub struct SavedRule {
     /// When the rule was saved; absent for rules saved before creation times
     /// were recorded.
     #[prost(message, optional, tag = "5")]
-    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Legacy Project ID for a SQLite grant, or `"global"` for a global rule.
     /// Project-scoped TOML rules use project_path.
     #[prost(string, tag = "6")]
@@ -2745,7 +2745,7 @@ pub struct PermissionGroupMember {
     #[prost(string, tag = "6")]
     pub tool: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "7")]
-    pub input: ::core::option::Option<::pbjson_types::Struct>,
+    pub input: ::core::option::Option<crate::protobuf::Struct>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionGroupInfo {
@@ -3436,11 +3436,11 @@ pub struct MessageInfo {
     pub parts: ::prost::alloc::vec::Vec<PartInfo>,
     /// When the message was created (its `MessageStarted` event).
     #[prost(message, optional, tag = "8")]
-    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the message projection last changed (parts, live deltas, usage,
     /// error, finish).
     #[prost(message, optional, tag = "9")]
-    pub time_updated: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_updated: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Harness cause of the finish (cancel, shutdown, crash recovery, provider failure).
     #[prost(enumeration = "FinishCause", tag = "10")]
     pub finish_cause: i32,
@@ -4100,7 +4100,7 @@ pub struct StreamEvent {
     pub session: ::prost::alloc::string::String,
     /// When the event was recorded.
     #[prost(message, optional, tag = "3")]
-    pub time_recorded: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_recorded: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
@@ -4229,7 +4229,7 @@ pub struct ExtensionEvent {
     pub kind: ::prost::alloc::string::String,
     /// Bundle-defined JSON payload.
     #[prost(message, optional, tag = "4")]
-    pub payload: ::core::option::Option<::pbjson_types::Value>,
+    pub payload: ::core::option::Option<crate::protobuf::Value>,
 }
 /// A catalog changed.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4785,7 +4785,7 @@ pub struct IngestLogRequest {
     pub message: ::prost::alloc::string::String,
     /// Structured extras as a JSON object.
     #[prost(message, optional, tag = "4")]
-    pub extra: ::core::option::Option<::pbjson_types::Struct>,
+    pub extra: ::core::option::Option<crate::protobuf::Struct>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct IngestLogResponse {}
@@ -5533,7 +5533,7 @@ pub struct GetConfigRequest {
 pub struct GetConfigResponse {
     /// Effective merged configuration as a JSON object.
     #[prost(message, optional, tag = "1")]
-    pub values: ::core::option::Option<::pbjson_types::Struct>,
+    pub values: ::core::option::Option<crate::protobuf::Struct>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateConfigRequest {
@@ -5542,7 +5542,7 @@ pub struct UpdateConfigRequest {
     pub directory: ::prost::alloc::string::String,
     /// JSON object deep-merged into the stored config.
     #[prost(message, optional, tag = "2")]
-    pub patch: ::core::option::Option<::pbjson_types::Struct>,
+    pub patch: ::core::option::Option<crate::protobuf::Struct>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetBootstrapRequest {
@@ -5559,7 +5559,7 @@ pub struct Bootstrap {
     pub location: ::core::option::Option<LocationInfo>,
     /// Effective runtime configuration for the directory.
     #[prost(message, optional, tag = "2")]
-    pub config: ::core::option::Option<::pbjson_types::Struct>,
+    pub config: ::core::option::Option<crate::protobuf::Struct>,
     /// Available agents bound to this directory.
     #[prost(message, repeated, tag = "3")]
     pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
@@ -5843,10 +5843,10 @@ pub struct ProjectInfo {
     pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// When the Project was created.
     #[prost(message, optional, tag = "5")]
-    pub created_at: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub created_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the Project was last renamed or its roots replaced.
     #[prost(message, optional, tag = "6")]
-    pub updated_at: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub updated_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Root sessions (not subagent sessions) of the Project that still exist,
     /// archived ones included.
     #[prost(uint32, tag = "7")]
@@ -7166,7 +7166,7 @@ pub struct RelayStatus {
     pub last_error: ::prost::alloc::string::String,
     /// When the room was registered (unset unless connected).
     #[prost(message, optional, tag = "9")]
-    pub connected_since: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub connected_since: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Relay streams (client connections) currently served.
     #[prost(uint32, tag = "10")]
     pub active_streams: u32,
@@ -7499,10 +7499,10 @@ pub struct SessionInfo {
     pub background: bool,
     /// When the session was created.
     #[prost(message, optional, tag = "8")]
-    pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the session projection last changed.
     #[prost(message, optional, tag = "9")]
-    pub time_updated: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub time_updated: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Highest event sequence number recorded for this session.
     #[prost(uint64, tag = "10")]
     pub last_seq: u64,
@@ -7518,7 +7518,7 @@ pub struct SessionInfo {
     /// Per-bundle extension state folded from `Event::Extension` events,
     /// keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
     #[prost(message, optional, tag = "13")]
-    pub extensions: ::core::option::Option<::pbjson_types::Struct>,
+    pub extensions: ::core::option::Option<crate::protobuf::Struct>,
     /// Billed usage of the session: every provider call made for it (turn
     /// rounds plus title/summarizer side calls), summed. Never decreases
     /// (compaction, revert, and deletion keep billed usage). Unset when none.
@@ -7539,7 +7539,7 @@ pub struct SessionInfo {
     pub archived: bool,
     /// When the session was archived; unset when it is not archived.
     #[prost(message, optional, tag = "18")]
-    pub archived_at: ::core::option::Option<::pbjson_types::Timestamp>,
+    pub archived_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Whether this root session was created `ephemeral` and is still unused
     /// (no message, title, archive, or fork from it yet): the server deletes
     /// it once no client has a `StreamSessionEvents` stream open on it.

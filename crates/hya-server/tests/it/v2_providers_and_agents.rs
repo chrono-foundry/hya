@@ -1104,7 +1104,7 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         ]
     );
     let millis = |ts: &Value| {
-        let p: pbjson_types::Timestamp = serde_json::from_value(ts.clone()).unwrap();
+        let p: hya_api::protobuf::Timestamp = serde_json::from_value(ts.clone()).unwrap();
         p.seconds * 1000 + i64::from(p.nanos) / 1_000_000
     };
     assert!(

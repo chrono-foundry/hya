@@ -11,6 +11,7 @@
 //! - [`error`] — the stable error-code table mapped to HTTP statuses and
 //!   gRPC status codes.
 //! - [`cursor`] — opaque pagination cursor helpers for list operations.
+//! - [`protobuf`] — the `google.protobuf` well-known types the contract uses.
 //!
 //! The crate intentionally has no runtime dependencies beyond the protobuf
 //! stack: business logic lives behind the engine/app control handles, and
@@ -18,6 +19,7 @@
 
 pub mod cursor;
 pub mod error;
+pub mod protobuf;
 
 /// Generated protobuf code for the `hya.v2` contract.
 ///
@@ -31,7 +33,7 @@ pub mod generated {
     pub mod hya {
         /// The `hya.v2` proto package: all v2 services and messages, plus
         /// canonical protojson serde implementations. Well-known protobuf
-        /// types resolve to the `pbjson_types` crate.
+        /// types resolve to [`crate::protobuf`].
         pub mod v2 {
             include!("gen/hya.v2.rs");
             include!("gen/hya.v2.serde.rs");

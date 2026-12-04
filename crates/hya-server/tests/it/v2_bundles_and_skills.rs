@@ -354,7 +354,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
 
     // gRPC passthrough preserves status as data and maps host errors canonically.
     let mut grpc = BundleApiClient::new(V2Grpc::new(state));
-    let g_req = |method: &str, path: &str, body: Option<pbjson_types::Value>| {
+    let g_req = |method: &str, path: &str, body: Option<hya_api::protobuf::Value>| {
         tonic::Request::new(pb::InvokeGlobalBundleApiRequest {
             body_json: None,
             bundle: BUNDLE.into(),

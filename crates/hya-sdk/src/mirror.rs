@@ -117,7 +117,7 @@ impl SessionMirror {
     }
 
     /// Replace seeded per-bundle extension state from `SessionInfo.extensions`.
-    pub fn seed_extensions(&mut self, extensions: Option<&pbjson_types::Struct>) {
+    pub fn seed_extensions(&mut self, extensions: Option<&hya_api::protobuf::Struct>) {
         self.extensions.clear();
         let Some(extensions) = extensions else {
             return;
@@ -1030,8 +1030,8 @@ mod tests {
                 session_id: "s".into(),
                 bundle: "hya/multi-agent".into(),
                 kind: "member_spawned".into(),
-                payload: Some(pbjson_types::Value {
-                    kind: Some(pbjson_types::value::Kind::StructValue(
+                payload: Some(hya_api::protobuf::Value {
+                    kind: Some(hya_api::protobuf::value::Kind::StructValue(
                         serde_json::from_value(serde_json::json!({
                             "member": "mem",
                             "child": "child",

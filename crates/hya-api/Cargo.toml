@@ -16,8 +16,11 @@ client = []
 
 [dependencies]
 base64 = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 pbjson = { workspace = true }
-pbjson-types = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 tonic = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

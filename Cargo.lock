@@ -1471,10 +1471,11 @@ name = "hya-api"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "pbjson",
- "pbjson-types",
  "prost",
  "serde",
+ "serde_json",
  "tonic",
 ]
 
@@ -2049,7 +2050,6 @@ dependencies = [
  "hya-server",
  "hya-store",
  "hya-tool",
- "pbjson-types",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2086,7 +2086,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "pbjson-types",
  "prost",
  "rand_core 0.9.5",
  "regex",
@@ -3370,21 +3369,6 @@ dependencies = [
  "itertools 0.13.0",
  "prost",
  "prost-types",
-]
-
-[[package]]
-name = "pbjson-types"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e54e5e7bfb1652f95bc361d76f3c780d8e526b134b85417e774166ee941f0887"
-dependencies = [
- "bytes",
- "chrono",
- "pbjson",
- "pbjson-build",
- "prost",
- "prost-build",
- "serde",
 ]
 
 [[package]]

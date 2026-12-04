@@ -65,7 +65,7 @@ pub fn run(_args: Vec<String>) -> Result<()> {
         .client_mod_attribute(".", "#[cfg(feature = \"client\")]")
         .build_server(false)
         .compile_well_known_types(true)
-        .extern_path(".google.protobuf", "::pbjson_types")
+        .extern_path(".google.protobuf", "crate::protobuf")
         .out_dir(&gen_dir)
         .compile_fds(fds)
         .context("tonic/prost codegen")?;

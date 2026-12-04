@@ -258,7 +258,7 @@ fn session_list_frame(notice: crate::session_list::SessionListNotice) -> pb::Str
 }
 
 /// Milliseconds since the Unix epoch, as the frames' `timeRecorded`.
-fn now_timestamp() -> Option<pbjson_types::Timestamp> {
+fn now_timestamp() -> Option<hya_api::protobuf::Timestamp> {
     super::convert::timestamp(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

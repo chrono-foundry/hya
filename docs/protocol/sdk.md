@@ -260,7 +260,7 @@ The request methods return `Result<_, ClientError>`.
 | `SessionMirror::default()` | Creates an empty mirror at `last_seq == 0`. |
 | `SessionMirror::from_messages(messages: Vec<pb::MessageInfo>, last_seq: u64) -> Self` | Seeds from `ListMessages` at the durable watermark `last_seq`. Pending tool calls with empty `input_json` are marked live-lost until full input arrives. |
 | `SessionMirror::from_session(session: &pb::SessionInfo, messages: Vec<pb::MessageInfo>) -> Self` | Seeds messages at `session.last_seq` and seeds `session.extensions`. |
-| `seed_extensions(&mut self, extensions: Option<&pbjson_types::Struct>)` | Replaces the per-bundle `extensions` map from `SessionInfo.extensions`. |
+| `seed_extensions(&mut self, extensions: Option<&hya_api::protobuf::Struct>)` | Replaces the per-bundle `extensions` map from `SessionInfo.extensions`. |
 | `apply(&mut self, frame: &pb::StreamFrame) -> bool` | Folds one `StreamFrame`. Returns `true` on `Resync` or `SessionReverted` (caller must re-read durable messages/session). Ignores durable frames with `seq <= self.last_seq`. |
 | `last_seq: u64` | Public field holding the highest applied durable sequence number. |
 | `message(&self, id: &str) -> Option<&pb::MessageInfo>` | Looks up one mirrored message by ID. |

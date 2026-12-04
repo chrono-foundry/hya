@@ -725,7 +725,7 @@ fn bundle_api_call(
     method: &str,
     path: String,
     query: std::collections::HashMap<String, String>,
-    body: Option<pbjson_types::Value>,
+    body: Option<hya_api::protobuf::Value>,
     body_json: Option<Vec<u8>>,
 ) -> Result<hya_engine::BundleApiCall, super::V2Error> {
     let session = session.map(super::session::parse_session).transpose()?;
