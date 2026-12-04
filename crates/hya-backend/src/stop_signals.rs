@@ -134,27 +134,14 @@ impl StopSignals {
 
 /// Start a [`crate::startup::HeadlessSession`] while guarding the startup window with
 /// `signals`; on signal, drains and reports the store before exiting with 130/143.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_headless_with_signals(
     signals: &mut StopSignals,
     store: SessionStore,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     session: Option<SessionId>,
 ) -> anyhow::Result<crate::startup::HeadlessSession> {
     let stop = tokio::select! {
-        res = crate::startup::HeadlessSession::start(
-            store.clone(),
-            model_override,
-            yolo,
-            bare,
-            bundles,
-            pure,
-            session,
-        ) => {
+        res = crate::startup::HeadlessSession::start(store.clone(), flags, session) => {
             if res.is_err() {
                 signals.finish_with_store_report(
                     &store, false, hya_tool::deadline::shutdown_background_jobs(),
