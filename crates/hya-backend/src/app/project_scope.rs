@@ -1113,7 +1113,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             } else if let Some(root) = trusted.first() {
                 crate::engine::skill_catalog::skill_dirs_for(root, &trusted)
             } else {
-                crate::engine::skill_catalog::user_skill_dirs()
+                crate::engine::skill_catalog::skill_dirs(&[])
             };
         let mut paths: Vec<_> = skills
             .into_iter()
