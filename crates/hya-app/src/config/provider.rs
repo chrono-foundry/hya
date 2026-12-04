@@ -787,6 +787,9 @@ pub(super) fn kind_protocol(
     model_id: Option<&str>,
     label: &str,
 ) -> anyhow::Result<Arc<dyn Protocol>> {
+    if label == "openai-codex" {
+        anyhow::bail!("{}", crate::oauth::legacy_codex_hint(provider_id));
+    }
     kinds.protocol(label).cloned().ok_or_else(|| {
         let owner = model_id.map_or_else(
             || format!("provider {provider_id}"),
@@ -832,6 +835,9 @@ pub(super) fn provider_support(
     credential: &ProviderCredential,
     kinds: &ProviderKinds,
 ) -> Result<ProviderSupport, String> {
+    if provider.kind == "openai-codex" {
+        return Err(crate::oauth::legacy_codex_hint(&provider.id));
+    }
     let protocol = kinds.protocol(&provider.kind).cloned().ok_or_else(|| {
         missing_kind_reason(&format!("provider {}", provider.id), &provider.kind, kinds)
     })?;
@@ -904,12 +910,20 @@ pub(super) fn merge_provider_models(
     let mut skipped = Vec::new();
     let mut skipped_ids = BTreeSet::new();
     for model in &provider.models {
-        let Some(protocol) = kinds.protocol(&model.kind).cloned() else {
-            let reason = missing_kind_reason(
-                &format!("provider {} model {}", provider.id, model.id),
-                &model.kind,
-                kinds,
-            );
+        let Some(protocol) = kinds
+            .protocol(&model.kind)
+            .cloned()
+            .filter(|_| model.kind != "openai-codex")
+        else {
+            let reason = if model.kind == "openai-codex" {
+                crate::oauth::legacy_codex_hint(&provider.id)
+            } else {
+                missing_kind_reason(
+                    &format!("provider {} model {}", provider.id, model.id),
+                    &model.kind,
+                    kinds,
+                )
+            };
             skipped_ids.insert(model.id.as_str());
             skipped.push(SkippedModel {
                 model_id: model.id.clone(),
@@ -1338,13 +1352,14 @@ impl LiveAuth {
         let saved = self
             .auth
             .credential(&self.id, false)
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
+            .map_err(|error| self.credential_error(error))?;
         match saved.as_deref().map(|saved| saved.credential()) {
             None => self
                 .fallback
                 .clone()
                 .map(|credential| (credential, self.own_protocol))
                 .map_err(ProviderError::Http),
+            Some(AuthCredential::SignedOut(_)) => unreachable!("cached usable credential"),
             Some(AuthCredential::Api { token }) => Ok((
                 Some(RouteCredential::new(token.clone(), None)),
                 self.own_protocol,
@@ -1357,11 +1372,17 @@ impl LiveAuth {
                 let current = self
                     .auth
                     .credential(&self.id, false)
-                    .map_err(|error| ProviderError::Http(error.to_string()))?;
-                let current_oauth = current
-                    .as_deref()
-                    .and_then(|entry| entry.credential().oauth())
-                    .filter(|oauth| oauth.access_token == *token.expose_secret());
+                    .map_err(|error| self.credential_error(error))?;
+                let current = current.as_deref().map(|entry| entry.credential());
+                if current
+                    .is_none_or(|credential| credential.access_token() != *token.expose_secret())
+                {
+                    return Err(ProviderError::AuthExpired {
+                        provider: self.id.clone(),
+                        hint: "the active credential changed during request preparation; retry the request".into(),
+                    });
+                }
+                let current_oauth = current.and_then(AuthCredential::oauth);
                 let session_headers = self.own_protocol
                     || current_oauth.is_some_and(|oauth| oauth.oauth_type == self.protocol);
                 Ok((
@@ -1375,15 +1396,27 @@ impl LiveAuth {
         }
     }
 
+    fn credential_error(&self, error: std::io::Error) -> hya_provider::ProviderError {
+        use hya_provider::ProviderError;
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            ProviderError::AuthExpired {
+                provider: self.id.clone(),
+                hint: error.to_string(),
+            }
+        } else {
+            ProviderError::Http(error.to_string())
+        }
+    }
+
     async fn refresh(
         &self,
         stale: hya_provider::SecretString,
     ) -> Result<(), hya_provider::ProviderError> {
-        use hya_provider::{ExposeSecret as _, ProviderError};
+        use hya_provider::ExposeSecret as _;
         let current = self
             .auth
             .credential(&self.id, true)
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
+            .map_err(|error| self.credential_error(error))?;
         if let Some(oauth) = current
             .as_deref()
             .and_then(|entry| entry.credential().oauth())

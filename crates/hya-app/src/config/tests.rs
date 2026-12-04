@@ -165,7 +165,7 @@ fn kinds() -> std::sync::Arc<ProviderKinds> {
             false,
         ),
         ("openai-response", RESPONSES, 16, false, false),
-        ("openai-codex", RESPONSES, 16, false, true),
+        ("openai-chatgpt", RESPONSES, 16, false, true),
         (
             "grok-build",
             &["low", "medium", "high"][..],
@@ -185,7 +185,11 @@ fn kinds() -> std::sync::Arc<ProviderKinds> {
                         prompt_cache,
                     }),
                     auth_flow: oauth.then(|| {
-                        std::sync::Arc::new(TestFlow(label))
+                        std::sync::Arc::new(TestFlow(if label == "openai-chatgpt" {
+                            "chatgpt-plan"
+                        } else {
+                            label
+                        }))
                             as std::sync::Arc<dyn hya_provider::ProviderAuthFlow>
                     }),
                 },
@@ -267,7 +271,7 @@ fn parses_provider_kinds_aliases_empty_and_no_apikey() {
         assert_eq!(p[0].api_key, None);
         assert_eq!(p[0].models[0].reasoning_default, None);
     }
-    let codex = parse_providers("[providers.c]\nkind = \"openai-codex\"\nbase_url = \"https://chatgpt.com/backend-api/codex\"\nmodels = [\"gpt-5.3-codex\"]\n").unwrap();
+    let codex = parse_providers("[providers.c]\nkind = \"openai-chatgpt\"\nbase_url = \"https://api.openai.com/v1\"\nmodels = [\"gpt-5.3-codex\"]\n").unwrap();
     let codex_state = plan(&codex[0]).unwrap().state;
     assert_eq!(
         (
@@ -275,7 +279,7 @@ fn parses_provider_kinds_aliases_empty_and_no_apikey() {
             codex_state.supports_oauth,
             codex_state.min_output_tokens
         ),
-        ("openai-codex", true, 16)
+        ("openai-chatgpt", true, 16)
     );
     let grok = parse_providers("[providers.g]\nkind = \"grok-build\"\nbase_url = \"https://grok.example/v1\"\nmodels = [\"grok-4.5\"]\n").unwrap();
     assert_eq!(
@@ -283,6 +287,47 @@ fn parses_provider_kinds_aliases_empty_and_no_apikey() {
         vec!["low", "medium", "high"]
     );
     assert_eq!(grok[0].models[0].reasoning_default, None);
+}
+
+#[test]
+fn retired_codex_provider_kind_and_oauth_credential_show_the_upgrade_command() {
+    let provider = parse_providers(
+        "[providers.chatgpt]\nkind = 'openai-codex'\nbase_url = 'https://chatgpt.com/backend-api/codex'\nmodels = ['m']",
+    ).unwrap().remove(0);
+    let no_auth = ProviderCredential {
+        saved: false,
+        token: None,
+        account_id: None,
+        oauth_type: None,
+    };
+    let kinds = ProviderKinds::core();
+    let Err(reason) = super::provider::provider_support(&provider, &no_auth, &kinds) else {
+        panic!("the retired kind was accepted");
+    };
+    for text in [
+        "hya/openai-oauth",
+        "hya auth login chatgpt --oauth chatgpt-plan",
+    ] {
+        assert!(reason.contains(text), "{reason}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let models_path = dir.path().join("models.toml");
+    std::fs::write(&models_path, "schema_version = 1\n[providers.chatgpt]\nkind = 'openai-codex'\nbase_url = 'https://chatgpt.com/backend-api/codex'\nmodels = ['m']\n").unwrap();
+    assert_eq!(
+        super::validate_models_file(&models_path)
+            .unwrap_err()
+            .to_string(),
+        reason
+    );
+    std::fs::write(
+        crate::auth::auth_file_in(dir.path()),
+        r#"{"chatgpt":{"type":"oauth","oauth_type":"openai-codex","access_token":"retired-access","refresh_token":"retired-refresh","expires_at":"2030-01-01T00:00:00Z"}}"#,
+    ).unwrap();
+    let err = crate::auth::load_credential_in(dir.path(), "chatgpt")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, reason);
+    assert!(!err.contains("retired-access") && !err.contains("retired-refresh"));
 }
 
 #[test]
@@ -637,8 +682,8 @@ fn upsert_provider_and_oauth_entries_preserve_other_keys_and_models() {
     upsert_oauth_provider(
         &oauth_path,
         "codex",
-        "openai-codex",
-        "https://chatgpt.com/backend-api/codex",
+        "openai-chatgpt",
+        "https://api.openai.com/v1",
     )
     .unwrap();
     let parsed =
@@ -646,12 +691,12 @@ fn upsert_provider_and_oauth_entries_preserve_other_keys_and_models() {
             .unwrap();
     assert!(parsed.providers["codex"].models.is_empty());
     assert!(!oauth_path.exists());
-    std::fs::write(oauth_path.with_file_name("models.toml"), "schema_version = 1\n\n[providers.codex]\nkind = \"openai-codex\"\nbase_url = \"https://old\"\nmodels = [\"user-model\"]\n").unwrap();
+    std::fs::write(oauth_path.with_file_name("models.toml"), "schema_version = 1\n\n[providers.codex]\nkind = \"openai-chatgpt\"\nbase_url = \"https://old\"\nmodels = [\"user-model\"]\n").unwrap();
     upsert_oauth_provider(
         &oauth_path,
         "codex",
-        "openai-codex",
-        "https://chatgpt.com/backend-api/codex",
+        "openai-chatgpt",
+        "https://api.openai.com/v1",
     )
     .unwrap();
     let parsed =
@@ -1027,7 +1072,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
                     headers.push(RequestHeader::new("x-grok-model-override", m, true));
                 }
             }
-            if self.kind == "openai-codex"
+            if self.kind == "openai-chatgpt"
                 && let Some(acct) = credential.and_then(|c| c.account_id.as_deref())
             {
                 headers.push(RequestHeader::new("chatgpt-account-id", acct, true));
@@ -1059,7 +1104,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     }
 
     let mut kinds = ProviderKinds::core();
-    for kind in ["grok-build", "openai-codex"] {
+    for kind in ["grok-build", "openai-chatgpt"] {
         kinds
             .register(
                 "test",
@@ -1091,7 +1136,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     });
 
     let yaml = format!(
-        "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"gpt-5\", {{ id = \"grok-via-gw\", kind = \"grok-build\" }}, {{ id = \"codex-via-gw\", kind = \"openai-codex\" }}]\n\n[providers.grok_direct]\nkind = \"grok-build\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"grok-4.5\"]\n\n[providers.codex_direct]\nkind = \"openai-codex\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"gpt-5-codex\"]\n"
+        "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"gpt-5\", {{ id = \"grok-via-gw\", kind = \"grok-build\" }}, {{ id = \"codex-via-gw\", kind = \"openai-chatgpt\" }}]\n\n[providers.grok_direct]\nkind = \"grok-build\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"grok-4.5\"]\n\n[providers.codex_direct]\nkind = \"openai-chatgpt\"\nbase_url = \"http://{addr}/v1\"\nmodels = [\"gpt-5-codex\"]\n"
     );
     let providers = parse_providers(&yaml).unwrap();
     let shared_cred = ProviderCredential {
@@ -1111,7 +1156,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     let codex_gw_route = gw_plan
         .routes
         .iter()
-        .find(|r| r.kind() == "openai-codex")
+        .find(|r| r.kind() == "openai-chatgpt")
         .unwrap();
 
     let grok_direct = providers.iter().find(|p| p.id == "grok_direct").unwrap();
@@ -1427,7 +1472,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             .await?,
     );
     for (issuer, access) in [
-        ("openai-codex", "external-first"),
+        ("chatgpt-plan", "external-first"),
         ("grok-build", "external-second"),
     ] {
         let staging = tempfile::tempdir_in(&dir)?;
@@ -1436,7 +1481,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             "oauth-test",
             &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
                 oauth_type: issuer.into(),
-                client_id: None,
+                client_id: Some(format!("client-{issuer}")),
                 access_token: access.into(),
                 refresh_token: "refresh".into(),
                 expires_at: "2099-01-01T00:00:00Z".into(),
@@ -1472,6 +1517,35 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
                 .await?,
         );
     }
+    let store = crate::auth::JsonFileCredentialStore::new(crate::auth::auth_file_in(&dir));
+    let logout = store.begin_logout("oauth-test", 1)?.unwrap();
+    let Err(during) = route
+        .stream(
+            request(),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+    else {
+        panic!("route used an account during revocation");
+    };
+    assert!(during.to_string().contains("is signing out"));
+    logout.finish(false)?;
+    let Err(after) = route
+        .stream(
+            request(),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+    else {
+        panic!("route used a signed-out account");
+    };
+    assert!(
+        after
+            .to_string()
+            .contains("hya auth login oauth-test --oauth grok-build --account 1")
+    );
     let requests = requests.lock().unwrap();
     for (request, token) in
         requests

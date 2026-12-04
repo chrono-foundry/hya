@@ -23,12 +23,15 @@ impl Fixture {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "proto"));
-        for source in schemas.chain([root.join(HEADER), root.join(LEDGER_PATH)]) {
+        for source in schemas.chain([
+            root.join(HEADER),
+            root.join(LEDGER_PATH),
+            root.join("versions.toml"),
+        ]) {
             let target = dir.join(source.strip_prefix(&root).unwrap());
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::copy(source, target).unwrap();
         }
-        fixture.host_release(55);
         fixture
     }
 
@@ -275,7 +278,7 @@ fn optional_field_method_and_new_revisions_are_compatible() {
             "methods": [{"name": "AddedRpc", "id": 1, "revision": 1, "introduced_in": "0.55.0"}]
         }));
     });
-    assert_eq!(check(fixture.0.path(), BASELINE).unwrap(), (29, 121));
+    assert_eq!(check(fixture.0.path(), BASELINE).unwrap(), (29, 122));
 }
 
 #[test]
@@ -284,25 +287,28 @@ fn retirement_requires_a_release_after_the_three_minor_window() {
         let fixture = Fixture::new();
         fixture.replace(file, declaration, "");
         fixture.sync_dispatch();
-        fixture.ledger(|ledger| {
-            let interface = ledger["interfaces"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|row| row["id"] == interface_id)
-                .unwrap();
-            let row = if interface_id == 1 {
-                &mut interface["methods"][0]
-            } else {
-                interface
-            };
-            row["deprecated_in"] = json!("0.55.0");
-            row["remove_after"] = json!("0.57.0");
-            row["retired"] = json!(true);
-        });
+        let retire = |remove_after: &str| {
+            fixture.ledger(|ledger| {
+                let interface = ledger["interfaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| row["id"] == interface_id)
+                    .unwrap();
+                let row = if interface_id == 1 {
+                    &mut interface["methods"][0]
+                } else {
+                    interface
+                };
+                row["deprecated_in"] = json!("0.55.0");
+                row["remove_after"] = json!(remove_after);
+                row["retired"] = json!(true);
+            });
+        };
+        retire("0.57.0");
         fixture.host_release(57);
         fixture.rejects(BASELINE, "at least three host minor releases");
-        fixture.replace(LEDGER_PATH, "0.57.0", "0.58.0");
+        retire("0.58.0");
         fixture.rejects(BASELINE, "retirement requires a host release after 0.58.0");
         fixture.host_release(58);
         fixture.rejects(BASELINE, "retirement requires a host release after 0.58.0");

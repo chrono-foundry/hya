@@ -1302,7 +1302,9 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         Some(Command::Auth { command }) => {
             let (label, caps) = match &command {
                 auth_cmd::AuthCommand::Login { .. } => ("hya auth login", FlagCaps::BUNDLES_AND_DB),
-                auth_cmd::AuthCommand::Logout { .. } => ("hya auth logout", FlagCaps::DB_ONLY),
+                auth_cmd::AuthCommand::Logout { .. } => {
+                    ("hya auth logout", FlagCaps::BUNDLES_AND_DB)
+                }
                 auth_cmd::AuthCommand::Use { .. } => ("hya auth use", FlagCaps::DB_ONLY),
                 auth_cmd::AuthCommand::List { .. } => ("hya auth list", FlagCaps::NONE),
             };

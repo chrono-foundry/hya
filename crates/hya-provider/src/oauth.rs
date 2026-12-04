@@ -232,10 +232,14 @@ impl OAuthHttpClient for ReqwestOAuthHttpClient {
 }
 
 /// Options of one interactive login.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct OAuthLoginRequest {
     /// Issued client id from the provider's previous credential of this type.
     pub client_id: Option<String>,
+    /// Email saved from the selected account's ID token.
+    pub login_hint: Option<String>,
+    /// ID token from the selected signed-in account. Only for the browser URL.
+    pub id_token_hint: Option<secrecy::SecretString>,
     /// Use a localhost callback instead of the flow's default (`--loopback`).
     pub loopback: bool,
     /// `--browser` (`Some(true)`) or `--no-browser` (`Some(false)`); `None`
@@ -257,6 +261,20 @@ pub trait ProviderAuthFlow: Send + Sync {
     /// Whether the flow accepts `--loopback`.
     fn supports_loopback(&self) -> bool {
         false
+    }
+    /// Whether this flow supports revoking a saved renewable session.
+    fn supports_revoke(&self) -> bool {
+        false
+    }
+    /// Revoke a saved renewable session.
+    async fn revoke(
+        &self,
+        _credential: &OAuthCredential,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<(), OAuthError> {
+        Err(OAuthError::Protocol(
+            "OAuth revocation is unsupported".into(),
+        ))
     }
     /// Run the interactive login using `http` and return the new credential.
     async fn login(

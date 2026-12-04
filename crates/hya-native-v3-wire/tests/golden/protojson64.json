@@ -380,6 +380,11 @@
     "credentialHandle": "18446744073709551615",
     "expiresAtMillis": "-9223372036854775808"
   },
+  "hya.native.v3.provider.OAuthPrompt": {
+    "secretQuery": {
+      "sample": "18446744073709551615"
+    }
+  },
   "hya.native.v3.provider.OAuthRegistration": {
     "protocolHandle": "18446744073709551615"
   },
@@ -411,6 +416,10 @@
   "hya.native.v3.provider.ReleaseRequest": {
     "flow": "18446744073709551615"
   },
+  "hya.native.v3.provider.RevokeRequest": {
+    "handle": "18446744073709551615",
+    "credentialToken": "18446744073709551615"
+  },
   "hya.native.v3.provider.RequestAuthority": {
     "token": "18446744073709551615",
     "bearerToken": "18446744073709551615"
@@ -427,7 +436,8 @@
   },
   "hya.native.v3.provider.StartRequest": {
     "handle": "18446744073709551615",
-    "credentialToken": "18446744073709551615"
+    "credentialToken": "18446744073709551615",
+    "idTokenHint": "18446744073709551615"
   },
   "hya.native.v3.stream.CommitReceipt": {
     "stagingToken": "18446744073709551615",

@@ -133,7 +133,8 @@ Set `OAuthRegistration.loopback_only` to `true` for a flow that always uses
 the localhost callback. Such a registration must also set `supports_loopback`
 to `true` and accepts an explicit `--loopback`. For loopback-only flows and
 other flows invoked with `--loopback`, the host binds `127.0.0.1:1455` and
-passes `http://localhost:1455/auth/callback` as `redirect_uri`. A loopback
+passes `http://127.0.0.1:1455/auth/callback` as `redirect_uri` for OAuth revision 3.
+Earlier revisions receive `http://localhost:1455/auth/callback`. A loopback
 prompt supplies the expected callback state. The host validates it, mints a
 token for the authorization code, and passes it as `redirect_token` on
 `Advance`. `AdvanceRequest.redirect_params` is a string-to-string map of the
@@ -142,6 +143,27 @@ For example, a bundle can read the issued `client_id` and granted `scope`
 from that map before exchanging the code. If the callback has valid state
 and no code, the host includes the provider's `error` value when present.
 Canceling the login or reaching its deadline closes the listener.
+
+OAuth revision 3 uses a `Describe` export with interface
+`hya.native.v3.provider.OAuth` (ID 202), revision 3, and the same handle as
+the `OAuthRegistration`. Set `supports_revoke` on that registration to
+opt into `OAuth.Revoke` (method 4). The request carries the issued
+`client_id` and a host-scoped `credential_token` for the saved refresh
+token. Use the token as a secret form value in `OAuthHost.Post`. During
+revocation this call returns the HTTP status, including for empty or
+non-JSON responses. Return `revoked` on confirmation or `poll_after_millis`
+to retry through `Advance`. The host bounds the revoke to 60 seconds
+and releases the flow once its handle is known.
+
+On a revision 3 login with `--account <id>`, `StartRequest.login_hint`
+contains the saved email when available. `StartRequest.id_token_hint`
+is an opaque token supplied only if the account still has a retained
+ID token. In the prompt, put the query name and its opaque token in
+`OAuthPrompt.secret_query`. The host requires exactly one entry
+named `id_token_hint` with the current flow's hint token. The prompt URL must
+carry `response_type=code` and the same `client_id` that was sent to `Start`. It URL-encodes the resolved value in
+the browser URL, and prints the base URL without the secret parameters.
+The ID-token hint token is scoped to the browser prompt.
 
 ### Rewriter and post-write normalizer
 

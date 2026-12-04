@@ -290,7 +290,7 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
         path: targets.config.with_file_name("config.toml"),
         migrated: applied(ArtifactKind::ConfigToml),
         bundle_configs_written: Vec::new(),
-        notes: Vec::new(),
+        notes: plan.notes,
     };
     let tui = TuiMigrationReport {
         tui_toml_migrated: applied(ArtifactKind::TuiToml),

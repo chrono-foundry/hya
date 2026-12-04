@@ -73,6 +73,7 @@ struct Operation {
     http: Arc<dyn OAuthHttpClient>,
     origins: Arc<HashSet<String>>,
     oauth_type: String,
+    revoking: bool,
     data: Mutex<OperationData>,
 }
 
@@ -154,6 +155,13 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
             self.http.post_form(url.as_str(), &form).await
         }
         .map_err(|_| STATUS_UNAVAILABLE)?;
+        if self.revoking {
+            // Revocation replies carry only a status, including an empty 200.
+            return Ok(Packet::new(p::PostResponse {
+                status: u32::from(response.status),
+                ..Default::default()
+            }));
+        }
         let mut body: Value = serde_json::from_str(&response.body).map_err(|_| STATUS_DATA_LOSS)?;
         let fields = ["access_token", "refresh_token", "id_token"]
             .into_iter()
@@ -225,6 +233,9 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
         _: &Incoming,
         input: Packet<p::SaveCredentialRequest, Attachment>,
     ) -> Result<Packet<p::OAuthCredentialReceipt, Attachment>, CallError> {
+        if self.revoking {
+            return Err(STATUS_FAILED_PRECONDITION.into());
+        }
         let request = input.message;
         let mut data = self
             .data
@@ -280,6 +291,7 @@ pub(super) struct Flow {
     _generation: Arc<LoadedV3>,
     peer: Peer,
     handle: u64,
+    revision: u32,
     facts: p::OAuthRegistration,
     origins: Arc<HashSet<String>>,
     flows: Arc<Flows>,
@@ -322,7 +334,19 @@ impl Flow {
                 Ok(url.origin().ascii_serialization())
             })
             .collect::<anyhow::Result<_>>()?;
+        let revision = generation
+            .description
+            .exports
+            .iter()
+            .find(|export| {
+                export.handle == handle
+                    && (export.interface_id == oauth::ID
+                        || (export.interface_id == 0
+                            && export.interface == "hya.native.v3.provider.OAuth"))
+            })
+            .map_or(1, |export| export.revision);
         Ok(Arc::new(Self {
+            revision,
             peer: Peer::new(&generation),
             _generation: generation,
             handle,
@@ -338,7 +362,6 @@ impl Flow {
         credential: Option<&OAuthCredential>,
         http: Arc<dyn OAuthHttpClient>,
     ) -> Result<OAuthCredential, OAuthError> {
-        let context = scope_token();
         let loopback = login
             .as_ref()
             .is_some_and(|login| login.loopback || self.facts.loopback_only);
@@ -356,22 +379,16 @@ impl Flow {
         let mut data = OperationData::default();
         let credential_token =
             credential.map(|credential| data.insert(credential.refresh_token.clone()));
-        let operation = Arc::new(Operation {
-            http,
-            oauth_type: self.facts.oauth_type.clone(),
-            origins: self.origins.clone(),
-            data: Mutex::new(data),
-        });
-        self.flows
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(context, operation.clone());
-        let mut guard = FlowGuard {
-            flow: self,
-            context,
-            handle: None,
+        let client_id = match credential {
+            Some(credential) => credential.client_id.as_deref(),
+            None => login.as_ref().and_then(|login| login.client_id.as_deref()),
         };
+        let hints = login.as_ref().filter(|_| self.revision >= 3);
+        let login_hint = hints.and_then(|login| login.login_hint.clone());
+        // Its token is intentionally absent from the OAuthHost secret table.
+        let id_token_hint = hints.and_then(|login| login.id_token_hint.as_ref());
+        let hint_token = id_token_hint.map(|_| scope_token());
+        let (operation, mut guard) = self.operation(http, data, false);
         let call = self
             .peer
             .start(
@@ -385,33 +402,24 @@ impl Flow {
                     } as i32,
                     loopback,
                     credential_token,
-                    redirect_uri: loopback
-                        .then(|| "http://localhost:1455/auth/callback".to_owned()),
-                    client_id: match credential {
-                        Some(credential) => credential.client_id.clone(),
-                        None => login.as_ref().and_then(|login| login.client_id.clone()),
-                    },
+                    redirect_uri: loopback.then(|| {
+                        if self.revision >= 3 {
+                            "http://127.0.0.1:1455/auth/callback"
+                        } else {
+                            "http://localhost:1455/auth/callback"
+                        }
+                        .to_owned()
+                    }),
+                    client_id: client_id.map(str::to_owned),
                     host_id,
+                    login_hint,
+                    id_token_hint: hint_token,
                 }),
                 None,
-                context,
+                guard.context,
             )
             .map_err(protocol_error)?;
-        let mut reply = self
-            .peer
-            .finish::<p::OAuthStepResponse>(call, None)
-            .await
-            .map_err(protocol_error)?
-            .message;
-        if reply.flow == 0 {
-            return Err(protocol_error("native OAuth returned a zero flow handle"));
-        }
-        guard.handle = Some(reply.flow);
-        operation
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flow = guard.handle;
+        let mut reply = guard.step(call, &operation).await?;
         let flow = reply.flow;
 
         loop {
@@ -436,6 +444,9 @@ impl Flow {
                     return result
                         .ok_or_else(|| protocol_error("invalid OAuth credential receipt"));
                 }
+                Outcome::Revoked(_) => {
+                    return Err(protocol_error("unexpected OAuth revocation outcome"));
+                }
                 Outcome::PollAfterMillis(delay) => {
                     tokio::time::sleep(Duration::from_millis(delay.max(1))).await
                 }
@@ -443,20 +454,31 @@ impl Flow {
                     let login = login
                         .as_ref()
                         .ok_or_else(|| protocol_error("refresh tried to prompt for login"))?;
-                    let url = reqwest::Url::parse(&prompt.url).map_err(protocol_error)?;
+                    let url = reqwest::Url::parse(&prompt.url)
+                        .map_err(|_| protocol_error("invalid OAuth browser URL"))?;
                     if url.scheme() != "https"
                         || !self.origins.contains(&url.origin().ascii_serialization())
                         || !url.username().is_empty()
                         || url.password().is_some()
+                        || url.query_pairs().any(|(name, _)| name == "id_token_hint")
                     {
                         return Err(protocol_error("unsafe OAuth browser URL"));
                     }
+                    validate_hint_query(&url, &prompt.secret_query, hint_token, client_id)?;
                     eprintln!("Open {url}");
                     if let Some(code) = prompt.verification_code {
                         eprintln!("Enter code {code}");
                     }
                     if login.browser.unwrap_or(prompt.loopback) {
-                        open_browser(url.as_str());
+                        let mut browser_url = url;
+                        if let Some(hint) =
+                            id_token_hint.filter(|_| !prompt.secret_query.is_empty())
+                        {
+                            browser_url
+                                .query_pairs_mut()
+                                .append_pair("id_token_hint", hint.expose_secret());
+                        }
+                        open_browser(browser_url.as_str());
                     }
                     if prompt.loopback {
                         let listener = listener
@@ -478,18 +500,79 @@ impl Flow {
                     }
                 }
             }
-            let call = self
-                .peer
-                .start(oauth::ADVANCE, Packet::new(advance), None, context)
-                .map_err(protocol_error)?;
-            reply = self
-                .peer
-                .finish::<p::OAuthStepResponse>(call, None)
-                .await
-                .map_err(protocol_error)?
-                .message;
-            if reply.flow != flow {
-                return Err(protocol_error("native OAuth changed its flow handle"));
+            reply = guard.advance(advance, &operation).await?;
+        }
+    }
+
+    fn operation(
+        &self,
+        http: Arc<dyn OAuthHttpClient>,
+        data: OperationData,
+        revoking: bool,
+    ) -> (Arc<Operation>, FlowGuard<'_>) {
+        let context = scope_token();
+        let operation = Arc::new(Operation {
+            http,
+            oauth_type: self.facts.oauth_type.clone(),
+            origins: self.origins.clone(),
+            revoking,
+            data: Mutex::new(data),
+        });
+        self.flows
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(context, operation.clone());
+        (
+            operation,
+            FlowGuard {
+                flow: self,
+                context,
+                handle: None,
+            },
+        )
+    }
+
+    async fn revoke_session(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<(), OAuthError> {
+        use p::o_auth_step_response::Outcome;
+
+        let mut data = OperationData::default();
+        let credential_token = data.insert(credential.refresh_token.clone());
+        let (operation, mut guard) = self.operation(http, data, true);
+        let call = self
+            .peer
+            .start(
+                oauth::REVOKE,
+                Packet::new(p::RevokeRequest {
+                    handle: self.handle,
+                    credential_token,
+                    client_id: credential.client_id.clone(),
+                }),
+                None,
+                guard.context,
+            )
+            .map_err(protocol_error)?;
+        let mut reply = guard.step(call, &operation).await?;
+        loop {
+            match reply.outcome {
+                Some(Outcome::Revoked(_)) => return Ok(()),
+                Some(Outcome::PollAfterMillis(delay)) => {
+                    tokio::time::sleep(Duration::from_millis(delay.max(1))).await;
+                    reply = guard
+                        .advance(
+                            p::AdvanceRequest {
+                                flow: reply.flow,
+                                ..Default::default()
+                            },
+                            &operation,
+                        )
+                        .await?;
+                }
+                _ => return Err(protocol_error("unexpected OAuth revoke outcome")),
             }
         }
     }
@@ -499,6 +582,51 @@ struct FlowGuard<'a> {
     flow: &'a Flow,
     context: u64,
     handle: Option<u64>,
+}
+
+impl FlowGuard<'_> {
+    async fn step(
+        &mut self,
+        call: hya_tool_loader::Call,
+        operation: &Operation,
+    ) -> Result<p::OAuthStepResponse, OAuthError> {
+        let reply = self
+            .flow
+            .peer
+            .finish::<p::OAuthStepResponse>(call, None)
+            .await
+            .map_err(protocol_error)?
+            .message;
+        if let Some(handle) = self.handle {
+            if reply.flow != handle {
+                return Err(protocol_error("native OAuth changed its flow handle"));
+            }
+        } else {
+            if reply.flow == 0 {
+                return Err(protocol_error("native OAuth returned a zero flow handle"));
+            }
+            self.handle = Some(reply.flow);
+            operation
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flow = self.handle;
+        }
+        Ok(reply)
+    }
+
+    async fn advance(
+        &mut self,
+        request: p::AdvanceRequest,
+        operation: &Operation,
+    ) -> Result<p::OAuthStepResponse, OAuthError> {
+        let call = self
+            .flow
+            .peer
+            .start(oauth::ADVANCE, Packet::new(request), None, self.context)
+            .map_err(protocol_error)?;
+        self.step(call, operation).await
+    }
 }
 
 impl Drop for FlowGuard<'_> {
@@ -533,6 +661,28 @@ impl ProviderAuthFlow for Flow {
     }
     fn supports_loopback(&self) -> bool {
         self.facts.supports_loopback
+    }
+
+    fn supports_revoke(&self) -> bool {
+        self.revision >= 3 && self.facts.supports_revoke
+    }
+
+    async fn revoke(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<(), OAuthError> {
+        if !self.supports_revoke() || credential.oauth_type != self.facts.oauth_type {
+            return Err(protocol_error(
+                "revocation is unsupported for this OAuth credential",
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.revoke_session(credential, http),
+        )
+        .await
+        .map_err(|_| OAuthError::Timeout("native OAuth revocation".into()))?
     }
 
     async fn login(
@@ -572,8 +722,43 @@ impl ProviderAuthFlow for Flow {
         if refreshed.client_id.is_none() {
             refreshed.client_id.clone_from(&credential.client_id);
         }
+        if refreshed.id_token.is_none() {
+            refreshed.id_token.clone_from(&credential.id_token);
+        }
         Ok(refreshed)
     }
+}
+
+fn validate_hint_query(
+    url: &reqwest::Url,
+    query: &BTreeMap<String, u64>,
+    hint_token: Option<u64>,
+    client_id: Option<&str>,
+) -> Result<(), OAuthError> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    if query.len() != 1
+        || !hint_token.is_some_and(|token| query.get("id_token_hint") == Some(&token))
+    {
+        return Err(protocol_error("invalid OAuth browser query token"));
+    }
+    let has_parameter = |name, expected| {
+        url.query_pairs()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .eq([expected])
+    };
+    if !client_id
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| has_parameter("client_id", id))
+        || !has_parameter("response_type", "code")
+    {
+        return Err(protocol_error(
+            "OAuth ID-token hint requires a code authorization request for the selected client",
+        ));
+    }
+    Ok(())
 }
 
 fn protocol_error(error: impl std::fmt::Display) -> OAuthError {
@@ -632,6 +817,8 @@ fn open_browser(url: &str) {
     tokio::spawn(async move {
         let _ = tokio::process::Command::new(command)
             .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .await;
     });
@@ -724,6 +911,36 @@ fn jwt_exp_millis(token: Option<&str>) -> Option<i64> {
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn id_token_hint_requires_one_parameter_and_the_selected_authorization_client() {
+        let url = |query: &str| {
+            reqwest::Url::parse(&format!("https://example.invalid/authorize?{query}")).unwrap()
+        };
+        let valid = url("response_type=code&client_id=client%2B1");
+        let hint = BTreeMap::from([("id_token_hint".into(), 42)]);
+        assert!(validate_hint_query(&valid, &hint, Some(42), Some("client+1")).is_ok());
+        for query in [
+            BTreeMap::from([("other".into(), 42)]),
+            BTreeMap::from([("id_token_hint".into(), 42), ("extra".into(), 42)]),
+            BTreeMap::from([("id_token_hint".into(), 43)]),
+        ] {
+            assert!(validate_hint_query(&valid, &query, Some(42), Some("client+1")).is_err());
+        }
+        for query in [
+            "response_type=code",
+            "response_type=code&client_id=other",
+            "response_type=code&client_id=client%2B1&client_id=other",
+            "client_id=client%2B1",
+            "response_type=token&client_id=client%2B1",
+        ] {
+            assert!(
+                validate_hint_query(&url(query), &hint, Some(42), Some("client+1")).is_err(),
+                "{query}"
+            );
+        }
+        assert!(validate_hint_query(&valid, &hint, Some(42), None).is_err());
+    }
 
     #[test]
     fn oauth_host_id_is_stable_private_and_validated() {

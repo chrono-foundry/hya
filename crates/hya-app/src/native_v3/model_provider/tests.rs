@@ -466,9 +466,16 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
     let _ = server.await;
 }
 
-struct OAuthHttp(std::path::PathBuf);
+#[derive(Default)]
+struct OAuthHttp {
+    host_id: std::path::PathBuf,
+    expected_probe: Vec<(String, String)>,
+    invalid_hint: bool,
+    revoke_status: std::sync::Mutex<std::collections::VecDeque<u16>>,
+}
 
 const ACCESS_JWT: &str = "e30.eyJzdWIiOiJhY2Nlc3MifQ.sig";
+const ID_JWT: &str = "e30.eyJzdWIiOiJmaXh0dXJlIiwiZW1haWwiOiJmaXh0dXJlQGV4YW1wbGUuaW52YWxpZCJ9.sig";
 
 #[async_trait]
 impl OAuthHttpClient for OAuthHttp {
@@ -480,14 +487,16 @@ impl OAuthHttpClient for OAuthHttp {
         use tokio::io::AsyncWriteExt as _;
         let body = match url {
             "https://example.invalid/probe" => {
-                let host_id = std::fs::read_to_string(&self.0).unwrap();
-                assert_eq!(
-                    form,
-                    &[
-                        ("client_id".into(), "previous-client".into()),
-                        ("host_id".into(), host_id)
-                    ]
-                );
+                let host_id = std::fs::read_to_string(&self.host_id).unwrap();
+                let mut expected = self.expected_probe.clone();
+                expected.insert(1, ("host_id".into(), host_id));
+                assert_eq!(form, expected);
+                if self.invalid_hint {
+                    return Ok(OAuthHttpResponse {
+                        status: 200,
+                        body: json!({"refresh_token": "never-in-a-url"}).to_string(),
+                    });
+                }
                 let mut callback =
                     tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 1455))
                         .await
@@ -499,7 +508,7 @@ impl OAuthHttpClient for OAuthHttp {
                 json!({
                     "access_token": ACCESS_JWT,
                     "refresh_token": "refresh",
-                    "id_token": "e30.eyJzdWIiOiJmaXh0dXJlIn0.sig"
+                    "id_token": ID_JWT
                 })
             }
             "https://example.invalid/token" => {
@@ -511,6 +520,20 @@ impl OAuthHttpClient for OAuthHttp {
                     ]
                 );
                 json!({"access_token": ACCESS_JWT})
+            }
+            "https://example.invalid/revoke" => {
+                assert_eq!(
+                    form,
+                    &[
+                        ("token".into(), "refresh".into()),
+                        ("token_type_hint".into(), "refresh_token".into()),
+                        ("client_id".into(), "issued-client".into()),
+                    ]
+                );
+                return Ok(OAuthHttpResponse {
+                    status: self.revoke_status.lock().unwrap().pop_front().unwrap(),
+                    body: String::new(),
+                });
             }
             _ => panic!("unexpected OAuth request to {url}"),
         };
@@ -533,9 +556,15 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
     assert!(flow.supports_loopback());
     let host_id_path = root.path().join("data/oauth-host-id");
-    let http = Arc::new(OAuthHttp(host_id_path.clone()));
+    let http = Arc::new(OAuthHttp {
+        host_id: host_id_path.clone(),
+        expected_probe: vec![("client_id".into(), "previous-client".into())],
+        ..Default::default()
+    });
     let request = OAuthLoginRequest {
         client_id: Some("previous-client".into()),
+        login_hint: None,
+        id_token_hint: None,
         loopback: false,
         browser: Some(false),
         timeout: Duration::from_secs(5),
@@ -550,6 +579,154 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
         !host_id_path.exists(),
         "refresh must not create the host id"
     );
+}
+
+#[tokio::test]
+async fn oauth_revision_three_revoke_confirms_retries_and_allows_local_signout_on_failure() {
+    use crate::auth::{AuthCredential, CredentialStore as _, JsonFileCredentialStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonFileCredentialStore::new(dir.path().join("auth.json"));
+    let kinds = kinds();
+    let flow = kinds.auth_flow("fixture-oauth").unwrap();
+    assert!(flow.supports_revoke());
+    for (statuses, confirmed) in [
+        (vec![200], true),
+        (vec![503, 200], true),
+        (vec![400], false),
+    ] {
+        let credential = OAuthCredential {
+            oauth_type: "fixture-oauth".into(),
+            client_id: Some("issued-client".into()),
+            access_token: ACCESS_JWT.into(),
+            refresh_token: "refresh".into(),
+            id_token: Some(ID_JWT.into()),
+            account_id: Some("fixture".into()),
+            expires_at: "2033-05-18T03:33:20Z".into(),
+        };
+        let id = store
+            .save("test", &AuthCredential::OAuth(credential))
+            .unwrap();
+        let logout = store.begin_logout("test", id).unwrap().unwrap();
+        let http = Arc::new(OAuthHttp {
+            revoke_status: std::sync::Mutex::new(statuses.into()),
+            ..Default::default()
+        });
+        let warning =
+            crate::oauth::logout_with_http(logout, false, Some(&kinds), || Ok(http.clone()))
+                .await
+                .unwrap();
+        assert_eq!(warning.is_none(), confirmed);
+        if let Some(warning) = warning {
+            assert!(warning.contains("remote revocation was not confirmed"));
+            assert!(warning.contains("ChatGPT Settings"));
+            assert!(!warning.contains(ACCESS_JWT) && !warning.contains(ID_JWT));
+        }
+        assert!(http.revoke_status.lock().unwrap().is_empty());
+        let stored = store.load("test").unwrap().unwrap();
+        let AuthCredential::SignedOut(account) = stored else {
+            panic!("expected signed-out record")
+        };
+        assert_eq!(account.email.as_deref(), Some("fixture@example.invalid"));
+        assert_eq!(account.client_id, "issued-client");
+    }
+}
+
+#[tokio::test]
+async fn oauth_revision_three_scopes_browser_hint_and_rejects_other_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = crate::test_env::EnvGuard::new();
+    env.set("HYA_HOME", root.path());
+    use std::os::unix::fs::PermissionsExt as _;
+    let opener = root.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    let captured_url = root.path().join("browser-url");
+    std::fs::write(
+        &opener,
+        r#"#!/bin/sh
+printf '%s' "$1" > "$HYA_TEST_BROWSER_URL"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![root.path().to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    env.set("PATH", std::env::join_paths(paths).unwrap());
+    env.set("HYA_TEST_BROWSER_URL", &captured_url);
+    let hint = format!("{ID_JWT}+ /?&=");
+    let kinds = kinds();
+    let flow = kinds.auth_flow("fixture-oauth").unwrap();
+    for (saved, signed_in, invalid_hint) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let client_id = saved.then(|| "issued-client".to_owned());
+        let login_hint = saved.then(|| "fixture@example.invalid".to_owned());
+        let id_token_hint = signed_in.then(|| hya_provider::SecretString::new(hint.clone()));
+        let mut expected_probe = vec![("client_id".into(), client_id.clone().unwrap_or_default())];
+        if let Some(email) = &login_hint {
+            expected_probe.push(("login_hint".into(), email.clone()));
+        }
+        if signed_in {
+            expected_probe.push(("has_id_token_hint".into(), "yes".into()));
+        }
+        let result = flow
+            .login(
+                OAuthLoginRequest {
+                    client_id,
+                    login_hint,
+                    id_token_hint,
+                    loopback: false,
+                    browser: Some(signed_in && !invalid_hint),
+                    timeout: Duration::from_secs(5),
+                },
+                Arc::new(OAuthHttp {
+                    host_id: root.path().join("data/oauth-host-id"),
+                    expected_probe,
+                    invalid_hint,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        if invalid_hint {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("invalid OAuth browser query token"));
+            assert!(!error.contains("never-in-a-url"));
+            assert!(!error.contains(ID_JWT));
+        } else {
+            assert_eq!(result.unwrap().id_token.as_deref(), Some(ID_JWT));
+        }
+        if signed_in && !invalid_hint {
+            let url = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(body) = std::fs::read_to_string(&captured_url)
+                        && let Ok(url) = reqwest::Url::parse(&body)
+                        && url.query().is_some()
+                    {
+                        break url;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(url.path(), "/authorize");
+            assert_eq!(
+                url.query_pairs().collect::<Vec<_>>(),
+                [
+                    ("response_type".into(), "code".into()),
+                    ("client_id".into(), "issued-client".into()),
+                    ("id_token_hint".into(), hint.as_str().into()),
+                ]
+            );
+            assert!(url.query().unwrap().ends_with("%2B+%2F%3F%26%3D"));
+        }
+    }
 }
 
 struct StoreTranscript {

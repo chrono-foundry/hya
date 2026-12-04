@@ -1693,15 +1693,41 @@ fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
     );
     assert_eq!(
         enabled(&config),
-        ["hya/plan", "hya/provider-anthropic", "hya/provider-openai"]
+        ["hya/plan", "hya/openai-oauth", "hya/provider-anthropic"]
     );
     assert_eq!(
-        notes
-            .iter()
-            .filter(|note| note.contains("now provides a provider kind"))
-            .count(),
-        2
+        config["providers"]["gw"]["models"][1]["kind"].as_str(),
+        Some("openai-chatgpt")
     );
+    assert_eq!(
+        config["providers"]["gw"]["base_url"].as_str(),
+        Some("https://gw.example/v1")
+    );
+    assert!(notes.iter().any(|note| note.contains("hya/openai-oauth")));
+
+    let (config, _) = migrated(
+        "retired-model-route",
+        r#"
+providers:
+  mixed:
+    kind: openai-response
+    base_url: https://chatgpt.com/backend-api/codex
+    models: [{id: codex, kind: openai-codex}]
+  already-chatgpt:
+    kind: openai-chatgpt
+    base_url: https://chatgpt.com/backend-api/another-route
+    models: [gpt-5]
+"#,
+    );
+    let mixed = &config["providers"]["mixed"];
+    assert_eq!(mixed["kind"].as_str(), Some("openai-response"));
+    assert_eq!(mixed["models"][0]["kind"].as_str(), Some("openai-chatgpt"));
+    for id in ["mixed", "already-chatgpt"] {
+        assert_eq!(
+            config["providers"][id]["base_url"].as_str(),
+            Some("https://api.openai.com/v1")
+        );
+    }
 
     // Full configs already enable every provider bundle; bare configs on core kinds need none.
     let (config, _) = migrated(
@@ -1751,15 +1777,14 @@ providers:
 ";
     fs::write(&cfg_path, original_yaml).unwrap();
 
-    // Stored OAuth credentials under sibling `auth/` for `gw` (gateway on core
-    // `openai` kind using a Codex OAuth credential) and a saved Grok credential.
+    // The retired OAuth type also needs the replacement bundle when the
+    // provider uses a gateway kind.
     let auth_dir = ws.root.join("auth");
     fs::create_dir_all(&auth_dir).unwrap();
     fs::write(
-        auth_dir.join("gw.yaml"),
+        auth_dir.join("gw.yml"),
         "type: oauth\noauth_type: openai-codex\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
-    )
-    .unwrap();
+    ).unwrap();
     fs::write(
         auth_dir.join("grok.yaml"),
         "type: oauth\noauth_type: grok-build\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
@@ -1784,7 +1809,7 @@ providers:
         report
             .reasons
             .iter()
-            .any(|r| r.contains("hya/provider-openai")),
+            .any(|r| r.contains("hya/openai-oauth")),
         "{:?}",
         report.reasons
     );
@@ -1809,6 +1834,17 @@ providers:
     let upgraded: serde_norway::Value =
         serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(upgraded["schema_version"].as_u64(), Some(2));
+    assert_eq!(upgraded["providers"]["gw"]["kind"].as_str(), Some("openai"));
+    assert_eq!(
+        upgraded["providers"]["gw"]["base_url"].as_str(),
+        Some("https://gw.example/v1")
+    );
+    assert!(
+        applied
+            .notes
+            .iter()
+            .any(|note| note.contains("hya auth login <provider> --oauth chatgpt-plan"))
+    );
     let enabled: Vec<&str> = upgraded["bundles"]["builtin"]["enable"]
         .as_sequence()
         .unwrap()
@@ -1820,7 +1856,7 @@ providers:
         [
             "hya/plan",
             "hya/provider-anthropic",
-            "hya/provider-openai",
+            "hya/openai-oauth",
             "hya/provider-grok",
         ]
     );
@@ -2320,6 +2356,7 @@ async fn migration_merges_existing_destinations_and_restores_them_exactly() {
 default_agent: legacy
 providers:
   openai: {models: [legacy]}
+  chatgpt: {kind: openai-codex, base_url: 'https://chatgpt.com/backend-api/codex', models: [gpt-5]}
 permission:
   mode: yolo
   rules:
@@ -2331,6 +2368,9 @@ permission:
     fs::create_dir(&targets.auth_dir).unwrap();
     fs::write(targets.auth_dir.join("openai.yaml"), "token: legacy\n").unwrap();
     fs::write(targets.auth_dir.join("anthropic.yaml"), "token: added\n").unwrap();
+    let old_auth = targets.auth_dir.join("chatgpt.yaml");
+    let old_tokens = "type: oauth\noauth_type: openai-codex\naccess_token: retired-access\nrefresh_token: retired-refresh\nexpires_at: 2030-01-01T00:00:00Z\n";
+    fs::write(&old_auth, old_tokens).unwrap();
     fs::write(
         &targets.tui_json,
         r#"{"seenNotices":["legacy"],"extensionEnabled":{"hya/network":true}}"#,
@@ -2347,10 +2387,41 @@ permission:
     )
     .await
     .unwrap();
-    assert!(!report.v3_files.iter().any(|f| f.path == models));
-    assert_eq!(fs::read_to_string(&models).unwrap(), existing[2].1);
+    assert!(report.v3_files.iter().any(|f| f.path == models));
+    let migrated_models: toml::Value =
+        toml::from_str(&fs::read_to_string(&models).unwrap()).unwrap();
+    assert_eq!(
+        migrated_models["providers"]["openai"]["models"]
+            .as_array()
+            .unwrap()[0]
+            .as_str(),
+        Some("existing")
+    );
+    assert_eq!(
+        migrated_models["providers"]["chatgpt"]["kind"].as_str(),
+        Some("openai-chatgpt")
+    );
+    assert_eq!(
+        migrated_models["providers"]["chatgpt"]["base_url"].as_str(),
+        Some("https://api.openai.com/v1")
+    );
     let config = hya_app::config::load_effective_config(&config_toml, &[]).unwrap();
     assert_eq!(config.table["default_agent"].as_str(), Some("preserved"));
+    assert!(
+        config.table["bundles"]["builtin"]["enable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == Some("hya/openai-oauth"))
+    );
+    assert!(
+        report
+            .config
+            .notes
+            .iter()
+            .any(|note| note.contains("Retired OAuth credentials")
+                && note.contains("hya auth login chatgpt --oauth chatgpt-plan"))
+    );
     let file = hya_app::config::PermissionsStore::open(permissions.clone())
         .unwrap()
         .snapshot();
@@ -2361,7 +2432,9 @@ permission:
     );
     assert_eq!(file.deny, ["Bash(re:^git push$)"]);
     assert_eq!(file.allow, ["Tool(read)", "Bash(re:^git push$)"]);
+    assert!(!old_auth.exists());
     let auth = JsonFileCredentialStore::new(targets.auth_json.clone());
+    assert_eq!(auth.load("chatgpt").unwrap(), None);
     assert_eq!(
         auth.load("openai").unwrap().unwrap().access_token(),
         "existing"
@@ -2374,6 +2447,7 @@ permission:
     assert_eq!(state["seenNotices"], json!(["existing"]));
     assert_eq!(state["extensionEnabled"]["hya/network"], true);
     rollback(&backup).unwrap();
+    assert_eq!(fs::read_to_string(old_auth).unwrap(), old_tokens);
     for (path, data) in existing {
         assert_eq!(fs::read_to_string(path).unwrap(), data);
     }

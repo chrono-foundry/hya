@@ -324,6 +324,8 @@ message OAuthRegistration {
   // Revision 2: every login uses the loopback callback, with or without the
   // user's `--loopback`; the flow has no device-code login.
   bool loopback_only = 7;
+  // Revision 3: the flow implements `OAuth.Revoke`.
+  bool supports_revoke = 8;
 }
 
 enum OAuthOperation {
@@ -337,6 +339,10 @@ message OAuthPrompt {
   optional string verification_code = 2;
   bool loopback = 3;
   optional string callback_state = 4;
+  // Revision 3: query parameters the host appends, URL-encoded, to `url` with
+  // the secret values of these tokens. The host adds them only to the URL it
+  // opens in the browser, never to a URL it prints or logs.
+  map<string, uint64> secret_query = 5;
 }
 
 // A receipt for host-owned credential storage.
@@ -352,13 +358,15 @@ message OAuthStepResponse {
     OAuthPrompt prompt = 2;
     uint64 poll_after_millis = 3;
     OAuthCredentialReceipt credential = 4;
+    // Revision 3: a revoke flow finished and the issuer confirmed it.
+    Empty revoked = 5;
   }
 }
 
 // The host restricts HTTP and credential authority to the auth flow. Polling and browser interaction remain host-owned.
 service OAuth {
   option (hya.native.v3.interface_id) = 202;
-  option (hya.native.v3.interface_revision) = 2;
+  option (hya.native.v3.interface_revision) = 3;
 
   rpc Start(StartRequest) returns (OAuthStepResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -371,6 +379,23 @@ service OAuth {
   rpc Release(ReleaseRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 3;
   }
+
+  // Revision 3: end the renewable session of a stored credential at the
+  // issuer, for a registration that sets `supports_revoke`. Answers `revoked`
+  // once the issuer confirms, `poll_after_millis` to retry through `Advance`
+  // after a network or server error, or an error when the flow gives up.
+  rpc Revoke(RevokeRequest) returns (OAuthStepResponse) {
+    option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 3;
+  }
+}
+
+message RevokeRequest {
+  uint64 handle = 1;
+  // Token for the stored refresh token.
+  uint64 credential_token = 2;
+  // The client id saved with the credential.
+  optional string client_id = 3;
 }
 
 message StartRequest {
@@ -385,6 +410,13 @@ message StartRequest {
   // Revision 2: stable opaque id of this host installation (`urn:uuid:...`),
   // generated once and persisted by the host. Set on login only.
   optional string host_id = 7;
+  // Revision 3, login to a saved account (`--account`): the email saved from
+  // the account's validated ID token.
+  optional string login_hint = 8;
+  // Revision 3, login to a saved account that is still signed in: token for
+  // the ID token retained from its last sign-in. Usable only as a value in
+  // `OAuthPrompt.secret_query`.
+  optional uint64 id_token_hint = 9;
 }
 
 message AdvanceRequest {

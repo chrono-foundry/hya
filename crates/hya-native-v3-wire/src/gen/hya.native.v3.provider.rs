@@ -407,6 +407,9 @@ pub struct OAuthRegistration {
     /// user's `--loopback`; the flow has no device-code login.
     #[prost(bool, tag = "7")]
     pub loopback_only: bool,
+    /// Revision 3: the flow implements `OAuth.Revoke`.
+    #[prost(bool, tag = "8")]
+    pub supports_revoke: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OAuthPrompt {
@@ -418,6 +421,14 @@ pub struct OAuthPrompt {
     pub loopback: bool,
     #[prost(string, optional, tag = "4")]
     pub callback_state: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 3: query parameters the host appends, URL-encoded, to `url` with
+    /// the secret values of these tokens. The host adds them only to the URL it
+    /// opens in the browser, never to a URL it prints or logs.
+    #[prost(btree_map = "string, uint64", tag = "5")]
+    pub secret_query: ::prost::alloc::collections::BTreeMap<
+        ::prost::alloc::string::String,
+        u64,
+    >,
 }
 /// A receipt for host-owned credential storage.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -433,7 +444,7 @@ pub struct OAuthCredentialReceipt {
 pub struct OAuthStepResponse {
     #[prost(uint64, tag = "1")]
     pub flow: u64,
-    #[prost(oneof = "o_auth_step_response::Outcome", tags = "2, 3, 4")]
+    #[prost(oneof = "o_auth_step_response::Outcome", tags = "2, 3, 4, 5")]
     pub outcome: ::core::option::Option<o_auth_step_response::Outcome>,
 }
 /// Nested message and enum types in `OAuthStepResponse`.
@@ -446,7 +457,21 @@ pub mod o_auth_step_response {
         PollAfterMillis(u64),
         #[prost(message, tag = "4")]
         Credential(super::OAuthCredentialReceipt),
+        /// Revision 3: a revoke flow finished and the issuer confirmed it.
+        #[prost(message, tag = "5")]
+        Revoked(super::super::Empty),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevokeRequest {
+    #[prost(uint64, tag = "1")]
+    pub handle: u64,
+    /// Token for the stored refresh token.
+    #[prost(uint64, tag = "2")]
+    pub credential_token: u64,
+    /// The client id saved with the credential.
+    #[prost(string, optional, tag = "3")]
+    pub client_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartRequest {
@@ -468,6 +493,15 @@ pub struct StartRequest {
     /// generated once and persisted by the host. Set on login only.
     #[prost(string, optional, tag = "7")]
     pub host_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 3, login to a saved account (`--account`): the email saved from
+    /// the account's validated ID token.
+    #[prost(string, optional, tag = "8")]
+    pub login_hint: ::core::option::Option<::prost::alloc::string::String>,
+    /// Revision 3, login to a saved account that is still signed in: token for
+    /// the ID token retained from its last sign-in. Usable only as a value in
+    /// `OAuthPrompt.secret_query`.
+    #[prost(uint64, optional, tag = "9")]
+    pub id_token_hint: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AdvanceRequest {

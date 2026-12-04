@@ -4089,6 +4089,9 @@ impl serde::Serialize for OAuthPrompt {
         if self.callback_state.is_some() {
             len += 1;
         }
+        if !self.secret_query.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OAuthPrompt", len)?;
         if !self.url.is_empty() {
             struct_ser.serialize_field("url", &self.url)?;
@@ -4101,6 +4104,11 @@ impl serde::Serialize for OAuthPrompt {
         }
         if let Some(v) = self.callback_state.as_ref() {
             struct_ser.serialize_field("callbackState", v)?;
+        }
+        if !self.secret_query.is_empty() {
+            let v: std::collections::HashMap<_, _> = self.secret_query.iter()
+                .map(|(k, v)| (k, v.to_string())).collect();
+            struct_ser.serialize_field("secretQuery", &v)?;
         }
         struct_ser.end()
     }
@@ -4118,6 +4126,8 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
             "loopback",
             "callback_state",
             "callbackState",
+            "secret_query",
+            "secretQuery",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4126,6 +4136,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
             VerificationCode,
             Loopback,
             CallbackState,
+            SecretQuery,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4152,6 +4163,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                             "verificationCode" | "verification_code" => Ok(GeneratedField::VerificationCode),
                             "loopback" => Ok(GeneratedField::Loopback),
                             "callbackState" | "callback_state" => Ok(GeneratedField::CallbackState),
+                            "secretQuery" | "secret_query" => Ok(GeneratedField::SecretQuery),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4175,6 +4187,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                 let mut verification_code__ = None;
                 let mut loopback__ = None;
                 let mut callback_state__ = None;
+                let mut secret_query__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Url => {
@@ -4201,6 +4214,15 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                             }
                             callback_state__ = map_.next_value()?;
                         }
+                        GeneratedField::SecretQuery => {
+                            if secret_query__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("secretQuery"));
+                            }
+                            secret_query__ = Some(
+                                map_.next_value::<std::collections::BTreeMap<_, ::pbjson::private::NumberDeserialize<u64>>>()?
+                                    .into_iter().map(|(k,v)| (k, v.0)).collect()
+                            );
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4211,6 +4233,7 @@ impl<'de> serde::Deserialize<'de> for OAuthPrompt {
                     verification_code: verification_code__,
                     loopback: loopback__.unwrap_or_default(),
                     callback_state: callback_state__,
+                    secret_query: secret_query__.unwrap_or_default(),
                 })
             }
         }
@@ -4246,6 +4269,9 @@ impl serde::Serialize for OAuthRegistration {
         if self.loopback_only {
             len += 1;
         }
+        if self.supports_revoke {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.OAuthRegistration", len)?;
         if !self.oauth_type.is_empty() {
             struct_ser.serialize_field("oauthType", &self.oauth_type)?;
@@ -4269,6 +4295,9 @@ impl serde::Serialize for OAuthRegistration {
         }
         if self.loopback_only {
             struct_ser.serialize_field("loopbackOnly", &self.loopback_only)?;
+        }
+        if self.supports_revoke {
+            struct_ser.serialize_field("supportsRevoke", &self.supports_revoke)?;
         }
         struct_ser.end()
     }
@@ -4294,6 +4323,8 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             "httpOrigins",
             "loopback_only",
             "loopbackOnly",
+            "supports_revoke",
+            "supportsRevoke",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4305,6 +4336,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
             ProtocolHandle,
             HttpOrigins,
             LoopbackOnly,
+            SupportsRevoke,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4334,6 +4366,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             "protocolHandle" | "protocol_handle" => Ok(GeneratedField::ProtocolHandle),
                             "httpOrigins" | "http_origins" => Ok(GeneratedField::HttpOrigins),
                             "loopbackOnly" | "loopback_only" => Ok(GeneratedField::LoopbackOnly),
+                            "supportsRevoke" | "supports_revoke" => Ok(GeneratedField::SupportsRevoke),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4360,6 +4393,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                 let mut protocol_handle__ = None;
                 let mut http_origins__ = None;
                 let mut loopback_only__ = None;
+                let mut supports_revoke__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::OauthType => {
@@ -4406,6 +4440,12 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                             }
                             loopback_only__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SupportsRevoke => {
+                            if supports_revoke__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("supportsRevoke"));
+                            }
+                            supports_revoke__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4419,6 +4459,7 @@ impl<'de> serde::Deserialize<'de> for OAuthRegistration {
                     protocol_handle: protocol_handle__.unwrap_or_default(),
                     http_origins: http_origins__.unwrap_or_default(),
                     loopback_only: loopback_only__.unwrap_or_default(),
+                    supports_revoke: supports_revoke__.unwrap_or_default(),
                 })
             }
         }
@@ -4458,6 +4499,9 @@ impl serde::Serialize for OAuthStepResponse {
                 o_auth_step_response::Outcome::Credential(v) => {
                     struct_ser.serialize_field("credential", v)?;
                 }
+                o_auth_step_response::Outcome::Revoked(v) => {
+                    struct_ser.serialize_field("revoked", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -4475,6 +4519,7 @@ impl<'de> serde::Deserialize<'de> for OAuthStepResponse {
             "poll_after_millis",
             "pollAfterMillis",
             "credential",
+            "revoked",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4483,6 +4528,7 @@ impl<'de> serde::Deserialize<'de> for OAuthStepResponse {
             Prompt,
             PollAfterMillis,
             Credential,
+            Revoked,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4509,6 +4555,7 @@ impl<'de> serde::Deserialize<'de> for OAuthStepResponse {
                             "prompt" => Ok(GeneratedField::Prompt),
                             "pollAfterMillis" | "poll_after_millis" => Ok(GeneratedField::PollAfterMillis),
                             "credential" => Ok(GeneratedField::Credential),
+                            "revoked" => Ok(GeneratedField::Revoked),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4558,6 +4605,13 @@ impl<'de> serde::Deserialize<'de> for OAuthStepResponse {
                                 return Err(serde::de::Error::duplicate_field("credential"));
                             }
                             outcome__ = map_.next_value::<::std::option::Option<_>>()?.map(o_auth_step_response::Outcome::Credential)
+;
+                        }
+                        GeneratedField::Revoked => {
+                            if outcome__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("revoked"));
+                            }
+                            outcome__ = map_.next_value::<::std::option::Option<_>>()?.map(o_auth_step_response::Outcome::Revoked)
 ;
                         }
                         GeneratedField::__SkipField__ => {
@@ -5943,6 +5997,145 @@ impl<'de> serde::Deserialize<'de> for RequestPurpose {
         deserializer.deserialize_any(GeneratedVisitor)
     }
 }
+impl serde::Serialize for RevokeRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.handle != 0 {
+            len += 1;
+        }
+        if self.credential_token != 0 {
+            len += 1;
+        }
+        if self.client_id.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.RevokeRequest", len)?;
+        if self.handle != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("handle", ToString::to_string(&self.handle).as_str())?;
+        }
+        if self.credential_token != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("credentialToken", ToString::to_string(&self.credential_token).as_str())?;
+        }
+        if let Some(v) = self.client_id.as_ref() {
+            struct_ser.serialize_field("clientId", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for RevokeRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "handle",
+            "credential_token",
+            "credentialToken",
+            "client_id",
+            "clientId",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Handle,
+            CredentialToken,
+            ClientId,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(fmt, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "handle" => Ok(GeneratedField::Handle),
+                            "credentialToken" | "credential_token" => Ok(GeneratedField::CredentialToken),
+                            "clientId" | "client_id" => Ok(GeneratedField::ClientId),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = RevokeRequest;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("struct hya.native.v3.provider.RevokeRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<RevokeRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut handle__ = None;
+                let mut credential_token__ = None;
+                let mut client_id__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Handle => {
+                            if handle__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("handle"));
+                            }
+                            handle__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::CredentialToken => {
+                            if credential_token__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("credentialToken"));
+                            }
+                            credential_token__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::ClientId => {
+                            if client_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientId"));
+                            }
+                            client_id__ = map_.next_value()?;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RevokeRequest {
+                    handle: handle__.unwrap_or_default(),
+                    credential_token: credential_token__.unwrap_or_default(),
+                    client_id: client_id__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.native.v3.provider.RevokeRequest", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for SaveCredentialRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -6523,6 +6716,12 @@ impl serde::Serialize for StartRequest {
         if self.host_id.is_some() {
             len += 1;
         }
+        if self.login_hint.is_some() {
+            len += 1;
+        }
+        if self.id_token_hint.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.native.v3.provider.StartRequest", len)?;
         if self.handle != 0 {
             #[allow(clippy::needless_borrow)]
@@ -6551,6 +6750,14 @@ impl serde::Serialize for StartRequest {
         if let Some(v) = self.host_id.as_ref() {
             struct_ser.serialize_field("hostId", v)?;
         }
+        if let Some(v) = self.login_hint.as_ref() {
+            struct_ser.serialize_field("loginHint", v)?;
+        }
+        if let Some(v) = self.id_token_hint.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("idTokenHint", ToString::to_string(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -6572,6 +6779,10 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             "clientId",
             "host_id",
             "hostId",
+            "login_hint",
+            "loginHint",
+            "id_token_hint",
+            "idTokenHint",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -6583,6 +6794,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
             RedirectUri,
             ClientId,
             HostId,
+            LoginHint,
+            IdTokenHint,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6612,6 +6825,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                             "redirectUri" | "redirect_uri" => Ok(GeneratedField::RedirectUri),
                             "clientId" | "client_id" => Ok(GeneratedField::ClientId),
                             "hostId" | "host_id" => Ok(GeneratedField::HostId),
+                            "loginHint" | "login_hint" => Ok(GeneratedField::LoginHint),
+                            "idTokenHint" | "id_token_hint" => Ok(GeneratedField::IdTokenHint),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6638,6 +6853,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                 let mut redirect_uri__ = None;
                 let mut client_id__ = None;
                 let mut host_id__ = None;
+                let mut login_hint__ = None;
+                let mut id_token_hint__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Handle => {
@@ -6686,6 +6903,20 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                             }
                             host_id__ = map_.next_value()?;
                         }
+                        GeneratedField::LoginHint => {
+                            if login_hint__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("loginHint"));
+                            }
+                            login_hint__ = map_.next_value()?;
+                        }
+                        GeneratedField::IdTokenHint => {
+                            if id_token_hint__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("idTokenHint"));
+                            }
+                            id_token_hint__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6699,6 +6930,8 @@ impl<'de> serde::Deserialize<'de> for StartRequest {
                     redirect_uri: redirect_uri__,
                     client_id: client_id__,
                     host_id: host_id__,
+                    login_hint: login_hint__,
+                    id_token_hint: id_token_hint__,
                 })
             }
         }

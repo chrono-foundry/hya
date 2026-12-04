@@ -57,6 +57,7 @@ struct State {
     next: AtomicU64,
     encoders: Mutex<HashMap<u64, Encoder>>,
     decoders: Mutex<HashMap<u64, Decoder>>,
+    revocations: Mutex<HashMap<u64, p::RevokeRequest>>,
 }
 
 /// # Safety
@@ -72,6 +73,7 @@ pub unsafe extern "C" fn hya_v3_entry(
         next: AtomicU64::new(10),
         encoders: Mutex::default(),
         decoders: Mutex::default(),
+        revocations: Mutex::default(),
     });
     let status = unsafe {
         bundle_runtime::enter(ID, host, bundle, move || Config {
@@ -159,6 +161,7 @@ impl State {
                                     http_origins: vec!["https://example.invalid".into()],
                                     supports_loopback: true,
                                     loopback_only: true,
+                                    supports_revoke: true,
                                 },
                             )),
                         },
@@ -176,6 +179,14 @@ impl State {
                         revision: 1,
                         ..Default::default()
                     })
+                    .chain([hs::Export {
+                        interface: "hya.native.v3.provider.OAuth".into(),
+                        interface_id: oauth::ID,
+                        handle: 2,
+                        name: "OAuth".into(),
+                        revision: 3,
+                        ..Default::default()
+                    }])
                     .collect(),
                     ..Default::default()
                 },
@@ -404,13 +415,16 @@ impl State {
                     .unwrap()
                     .message;
                 assert_eq!(start.handle, 2);
-                let mut form = vec![oauth_text("client_id", start.client_id.unwrap())];
+                let client_id = start.client_id.unwrap_or_default();
+                let mut form = vec![oauth_text("client_id", client_id.clone())];
                 if let Some(token) = start.credential_token {
                     assert_eq!(
                         start.operation,
                         p::OAuthOperation::OauthOperationRefresh as i32
                     );
                     assert!(start.host_id.is_none());
+                    assert!(start.login_hint.is_none());
+                    assert!(start.id_token_hint.is_none());
                     assert!(!start.loopback);
                     assert!(start.redirect_uri.is_none());
                     form.push(oauth_token("refresh_token", token));
@@ -424,28 +438,47 @@ impl State {
                 assert!(start.loopback);
                 assert_eq!(
                     start.redirect_uri.as_deref(),
-                    Some("http://localhost:1455/auth/callback")
+                    Some("http://127.0.0.1:1455/auth/callback")
                 );
                 form.push(oauth_text("host_id", start.host_id.unwrap()));
-                req.call_host_typed(
-                    oauth_host::POST,
-                    Packet::new(p::PostRequest {
-                        flow: 7,
-                        url: "https://example.invalid/probe".into(),
-                        form,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap();
+                if let Some(email) = start.login_hint {
+                    form.push(oauth_text("login_hint", email));
+                }
+                if start.id_token_hint.is_some() {
+                    form.push(oauth_text("has_id_token_hint", "yes".into()));
+                }
+                let probe = req
+                    .call_host_typed(
+                        oauth_host::POST,
+                        Packet::new(p::PostRequest {
+                            flow: 7,
+                            url: "https://example.invalid/probe".into(),
+                            form,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let hint_token = probe
+                    .message
+                    .secret_tokens
+                    .get("refresh_token")
+                    .copied()
+                    .or(start.id_token_hint);
                 response(
                     encoding,
                     p::OAuthStepResponse {
                         flow: 7,
                         outcome: Some(p::o_auth_step_response::Outcome::Prompt(p::OAuthPrompt {
-                            url: "https://example.invalid/authorize".into(),
+                            url: format!(
+                                "https://example.invalid/authorize?response_type=code&client_id={client_id}"
+                            ),
                             loopback: true,
                             callback_state: Some("fixture-state".into()),
+                            secret_query: hint_token
+                                .into_iter()
+                                .map(|token| ("id_token_hint".into(), token))
+                                .collect(),
                             ..Default::default()
                         })),
                     },
@@ -457,6 +490,11 @@ impl State {
                     .decode::<p::AdvanceRequest>(encoding)
                     .unwrap()
                     .message;
+                let revoke = self.revocations.lock().unwrap().remove(&advance.flow);
+                if let Some(revoke) = revoke {
+                    let status = oauth_revoke(&req, advance.flow, &revoke).await;
+                    return revoke_response(encoding, advance.flow, status);
+                }
                 assert_eq!(advance.flow, 7);
                 assert_eq!(advance.redirect_params.len(), 2);
                 assert_eq!(advance.redirect_params["scope"], "openid email");
@@ -467,7 +505,38 @@ impl State {
                 )
                 .await
             }
-            (oauth::ID, method) if method == oauth::RELEASE.id.method => Response::ok(Vec::new()),
+            (oauth::ID, method) if method == oauth::REVOKE.id.method => {
+                let revoke = req
+                    .take_packet()
+                    .decode::<p::RevokeRequest>(encoding)
+                    .unwrap()
+                    .message;
+                assert_eq!(revoke.handle, 2);
+                let flow = self.next.fetch_add(1, Ordering::Relaxed);
+                let status = oauth_revoke(&req, flow, &revoke).await;
+                if status == 503 {
+                    self.revocations.lock().unwrap().insert(flow, revoke);
+                    response(
+                        encoding,
+                        p::OAuthStepResponse {
+                            flow,
+                            outcome: Some(p::o_auth_step_response::Outcome::PollAfterMillis(1)),
+                        },
+                    )
+                } else {
+                    revoke_response(encoding, flow, status)
+                }
+            }
+            (oauth::ID, method) if method == oauth::RELEASE.id.method => {
+                let flow = req
+                    .take_packet()
+                    .decode::<p::ReleaseRequest>(encoding)
+                    .unwrap()
+                    .message
+                    .flow;
+                self.revocations.lock().unwrap().remove(&flow);
+                Response::ok(Vec::new())
+            }
             _ => Response::status(STATUS_UNIMPLEMENTED),
         }
     }
@@ -874,6 +943,41 @@ fn oauth_token(name: &str, token: u64) -> p::FormField {
     }
 }
 
+async fn oauth_revoke(req: &Request<'_>, flow: u64, revoke: &p::RevokeRequest) -> u32 {
+    let reply = req
+        .call_host_typed(
+            oauth_host::POST,
+            Packet::new(p::PostRequest {
+                flow,
+                url: "https://example.invalid/revoke".into(),
+                form: vec![
+                    oauth_token("token", revoke.credential_token),
+                    oauth_text("token_type_hint", "refresh_token".into()),
+                    oauth_text("client_id", revoke.client_id.clone().unwrap()),
+                ],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(reply.message.public_body.is_none());
+    reply.message.status
+}
+
+fn revoke_response(encoding: u32, flow: u64, status: u32) -> Response {
+    if status == 200 {
+        response(
+            encoding,
+            p::OAuthStepResponse {
+                flow,
+                outcome: Some(p::o_auth_step_response::Outcome::Revoked(w::Empty {})),
+            },
+        )
+    } else {
+        Response::status(STATUS_UNAVAILABLE)
+    }
+}
+
 async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: String) -> Response {
     let post = req
         .call_host_typed(
@@ -894,7 +998,10 @@ async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: S
     if client_id.is_empty() {
         assert!(public.get("id_token_claims").is_none());
     } else {
-        assert_eq!(public["id_token_claims"], json!({"sub": "fixture"}));
+        assert_eq!(
+            public["id_token_claims"],
+            json!({"sub": "fixture", "email": "fixture@example.invalid"})
+        );
         assert!(post.message.secret_tokens.contains_key("id_token"));
     }
     let receipt = req
@@ -904,10 +1011,10 @@ async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: S
                 flow: 7,
                 access_token: post.message.secret_tokens["access_token"],
                 refresh_token: post.message.secret_tokens.get("refresh_token").copied(),
+                id_token: post.message.secret_tokens.get("id_token").copied(),
                 expires_at_millis: Some(2_000_000_000_000),
                 account_id: Some("fixture".into()),
                 client_id: Some(client_id),
-                ..Default::default()
             }),
         )
         .await

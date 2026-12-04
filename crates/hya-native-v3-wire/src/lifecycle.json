@@ -326,12 +326,13 @@
     {
       "name": "hya.native.v3.provider.OAuth",
       "id": 202,
-      "revision": 2,
+      "revision": 3,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Start", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
         {"name": "Advance", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
-        {"name": "Release", "id": 3, "revision": 1, "introduced_in": "0.55.0"}
+        {"name": "Release", "id": 3, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "Revoke", "id": 4, "revision": 3, "introduced_in": "0.57.0"}
       ]
     },
     {

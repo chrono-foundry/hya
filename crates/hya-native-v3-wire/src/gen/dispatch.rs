@@ -287,6 +287,8 @@ pub const OAUTH_START: u32 = 1;
 pub const OAUTH_ADVANCE: u32 = 2;
 /// Dispatch method ID for OAuth.Release.
 pub const OAUTH_RELEASE: u32 = 3;
+/// Dispatch method ID for OAuth.Revoke.
+pub const OAUTH_REVOKE: u32 = 4;
 /// Dispatch interface ID for OAuthHost.
 pub const INTERFACE_OAUTH_HOST: u32 = 203;
 /// Dispatch method ID for OAuthHost.Post.
@@ -352,7 +354,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.bundle.PostWrite", 110, 1),
     ("hya.native.v3.bundle.CommitObserver", 111, 1),
     ("hya.native.v3.provider.Protocol", 201, 1),
-    ("hya.native.v3.provider.OAuth", 202, 2),
+    ("hya.native.v3.provider.OAuth", 202, 3),
     ("hya.native.v3.provider.OAuthHost", 203, 2),
 ];
 /// Typed bundle service contracts.
@@ -559,10 +561,11 @@ pub mod provider {
         COMPACT_REPLY: compact_reply(crate::wire::provider::CompactReplyRequest) -> crate::wire::provider::CompactReplyResponse = (9, 1);
     }
     crate::rpc::service! {
-        oauth = (202, 2);
+        oauth = (202, 3);
         START: start(crate::wire::provider::StartRequest) -> crate::wire::provider::OAuthStepResponse = (1, 1);
         ADVANCE: advance(crate::wire::provider::AdvanceRequest) -> crate::wire::provider::OAuthStepResponse = (2, 1);
         RELEASE: release(crate::wire::provider::ReleaseRequest) -> crate::wire::Empty = (3, 1);
+        REVOKE: revoke(crate::wire::provider::RevokeRequest) -> crate::wire::provider::OAuthStepResponse = (4, 3);
     }
     crate::rpc::service! {
         oauth_host = (203, 2);

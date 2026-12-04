@@ -1,4 +1,4 @@
-//! Provider credentials in `auth.json` under the Hya data directory.
+//! Provider credentials and signed-out registrations in the Hya data directory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use std::path::{Component, Path, PathBuf};
 use std::{fmt, fs, io};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use hya_provider::OAuthCredential;
 
@@ -23,6 +23,32 @@ pub enum AuthCredential {
     },
     /// OAuth subscription credential with refresh support.
     OAuth(OAuthCredential),
+    /// Saved OAuth registration whose tokens were cleared.
+    SignedOut(SignedOutAccount),
+}
+
+/// A saved OAuth registration with no bearer, refresh, or ID token.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SignedOutAccount {
+    /// Type of the flow that issued the registration.
+    pub oauth_type: String,
+    /// Issued OAuth client id to reuse on sign-in.
+    pub client_id: String,
+    /// Account id reported by the OAuth flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Email from the last ID token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl SignedOutAccount {
+    pub(crate) fn hint(&self, provider: &str, id: u32) -> String {
+        format!(
+            "`{provider}` account {id} is signed out; run `hya auth login {provider} --oauth {} --account {id}`",
+            self.oauth_type
+        )
+    }
 }
 
 impl fmt::Debug for AuthCredential {
@@ -30,6 +56,7 @@ impl fmt::Debug for AuthCredential {
         match self {
             Self::Api { .. } => f.debug_struct("Api").field("token", &"[REDACTED]").finish(),
             Self::OAuth(oauth) => f.debug_tuple("OAuth").field(oauth).finish(),
+            Self::SignedOut(account) => f.debug_tuple("SignedOut").field(account).finish(),
         }
     }
 }
@@ -67,12 +94,34 @@ pub fn validate_provider_id(provider: &str) -> std::io::Result<()> {
 }
 
 impl AuthCredential {
-    /// Bearer material currently usable for HTTP Authorization.
+    /// Whether this account currently holds credentials.
+    #[must_use]
+    pub fn signed_in(&self) -> bool {
+        !matches!(self, Self::SignedOut(_))
+    }
+
+    fn reject_retired_oauth(&self, provider: &str) -> io::Result<()> {
+        let oauth_type = match self {
+            Self::OAuth(credential) => &credential.oauth_type,
+            Self::SignedOut(account) => &account.oauth_type,
+            Self::Api { .. } => return Ok(()),
+        };
+        if oauth_type == "openai-codex" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::oauth::legacy_codex_hint(provider),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bearer material currently usable for HTTP Authorization, or empty after sign-out.
     #[must_use]
     pub fn access_token(&self) -> &str {
         match self {
             Self::Api { token } => token,
             Self::OAuth(oauth) => oauth.access_token.as_str(),
+            Self::SignedOut(_) => "",
         }
     }
 
@@ -81,7 +130,7 @@ impl AuthCredential {
     pub fn oauth(&self) -> Option<&OAuthCredential> {
         match self {
             Self::OAuth(oauth) => Some(oauth),
-            Self::Api { .. } => None,
+            Self::Api { .. } | Self::SignedOut(_) => None,
         }
     }
 }
@@ -91,6 +140,12 @@ impl AuthCredential {
 enum StoredCredential {
     Api { token: String },
     OAuth(#[serde(with = "StoredOAuth")] OAuthCredential),
+}
+
+#[derive(Clone)]
+enum StoredAccount {
+    SignedIn(StoredCredential),
+    SignedOut(SignedOutAccount),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,13 +183,29 @@ impl StoredCredential {
     }
 }
 
-impl From<&AuthCredential> for StoredCredential {
+impl StoredAccount {
+    fn into_credential(self) -> io::Result<AuthCredential> {
+        match self {
+            Self::SignedIn(credential) => credential.into_credential(),
+            Self::SignedOut(mut account) => {
+                account.oauth_type = required_field(account.oauth_type, "oauth_type")?;
+                account.client_id = required_field(account.client_id, "client_id")?;
+                account.email = account.email.and_then(nonempty);
+                account.account_id = account.account_id.and_then(nonempty);
+                Ok(AuthCredential::SignedOut(account))
+            }
+        }
+    }
+}
+
+impl From<&AuthCredential> for StoredAccount {
     fn from(credential: &AuthCredential) -> Self {
         match credential {
-            AuthCredential::Api { token } => Self::Api {
+            AuthCredential::Api { token } => Self::SignedIn(StoredCredential::Api {
                 token: token.clone(),
-            },
-            AuthCredential::OAuth(oauth) => Self::OAuth(oauth.clone()),
+            }),
+            AuthCredential::OAuth(oauth) => Self::SignedIn(StoredCredential::OAuth(oauth.clone())),
+            AuthCredential::SignedOut(account) => Self::SignedOut(account.clone()),
         }
     }
 }
@@ -154,7 +225,19 @@ enum StoredEntry {
 /// The accounts saved under one provider id; `active` is the one in use.
 struct ProviderAccounts {
     active: u32,
-    accounts: BTreeMap<u32, StoredCredential>,
+    accounts: BTreeMap<u32, StoredAccount>,
+}
+
+type Registrations = BTreeMap<String, BTreeMap<u32, SignedOutAccount>>;
+
+struct AuthEntries {
+    providers: BTreeMap<String, ProviderAccounts>,
+    registrations_on_disk: Registrations,
+}
+
+enum WriteOrder {
+    CredentialsFirst,
+    RegistrationsFirst,
 }
 
 impl ProviderAccounts {
@@ -181,27 +264,64 @@ impl ProviderAccounts {
                 format!("provider `{provider}` has no active account {active}"),
             ));
         }
-        Ok(Self { active, accounts })
-    }
-
-    // A lone account 1 keeps the pre-account format, which older versions read.
-    fn into_stored(mut self) -> StoredEntry {
-        if self.accounts.len() == 1
-            && let Some(credential) = self.accounts.remove(&1)
-        {
-            return StoredEntry::Single(credential);
-        }
-        StoredEntry::Accounts {
-            active: self.active,
-            accounts: self
-                .accounts
+        Ok(Self {
+            active,
+            accounts: accounts
                 .into_iter()
-                .map(|(id, credential)| (id.to_string(), credential))
+                .map(|(id, credential)| (id, StoredAccount::SignedIn(credential)))
                 .collect(),
+        })
+    }
+
+    fn into_stored(mut self) -> (Option<StoredEntry>, BTreeMap<u32, SignedOutAccount>) {
+        self.select_active();
+        let mut credentials = BTreeMap::new();
+        let mut registrations = BTreeMap::new();
+        for (id, account) in self.accounts {
+            match account {
+                StoredAccount::SignedIn(credential) => {
+                    credentials.insert(id.to_string(), credential);
+                }
+                StoredAccount::SignedOut(registration) => {
+                    registrations.insert(id, registration);
+                }
+            }
+        }
+        let entry = if credentials.is_empty() {
+            None
+        } else if credentials.len() == 1
+            && let Some(credential) = credentials.remove("1")
+        {
+            Some(StoredEntry::Single(credential))
+        } else {
+            Some(StoredEntry::Accounts {
+                active: self.active,
+                accounts: credentials,
+            })
+        };
+        (entry, registrations)
+    }
+
+    // If every account is signed out, keep an id to use in the sign-in hint.
+    fn select_active(&mut self) {
+        if self
+            .accounts
+            .get(&self.active)
+            .is_some_and(|c| matches!(c, StoredAccount::SignedIn(_)))
+        {
+            return;
+        }
+        if let Some((&id, _)) = self
+            .accounts
+            .iter()
+            .find(|(_, c)| matches!(c, StoredAccount::SignedIn(_)))
+            .or_else(|| self.accounts.first_key_value())
+        {
+            self.active = id;
         }
     }
 
-    fn active(&self) -> &StoredCredential {
+    fn active(&self) -> &StoredAccount {
         &self.accounts[&self.active]
     }
 }
@@ -242,6 +362,9 @@ fn same_account(old: &AuthCredential, new: &AuthCredential) -> bool {
                     }
                     _ => false,
                 }
+        }
+        (AuthCredential::SignedOut(old), AuthCredential::OAuth(new)) => {
+            old.oauth_type == new.oauth_type && new.client_id.as_ref() == Some(&old.client_id)
         }
         _ => false,
     }
@@ -288,38 +411,49 @@ impl JsonFileCredentialStore {
         Self { path }
     }
 
+    fn registrations_path(&self) -> PathBuf {
+        self.path.with_file_name("auth-registrations.json")
+    }
+
     fn read(&self) -> io::Result<BTreeMap<String, ProviderAccounts>> {
-        let content = match fs::read(&self.path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("read {}: {error}", self.path.display()),
-                ));
-            }
-        };
-        // Serde errors can include the offending input, which may be a token.
-        let entries: BTreeMap<String, StoredEntry> =
-            serde_json::from_slice(&content).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid credential JSON in {} at line {}, column {}",
-                        self.path.display(),
-                        error.line(),
-                        error.column()
-                    ),
-                )
-            })?;
-        entries
+        let _lock = self.lock()?;
+        Ok(self.read_locked()?.providers)
+    }
+
+    fn read_locked(&self) -> io::Result<AuthEntries> {
+        let entries: BTreeMap<String, StoredEntry> = read_auth_json(&self.path)?;
+        let mut providers = entries
             .into_iter()
             .map(|(provider, entry)| {
                 validate_provider_id(&provider)?;
                 let accounts = ProviderAccounts::from_stored(&provider, entry)?;
                 Ok((provider, accounts))
             })
-            .collect()
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let registrations_on_disk: Registrations = read_auth_json(&self.registrations_path())?;
+        for (provider, registrations) in &registrations_on_disk {
+            validate_provider_id(provider)?;
+            if registrations.is_empty() {
+                continue;
+            }
+            let saved = providers
+                .entry(provider.clone())
+                .or_insert_with(|| ProviderAccounts {
+                    active: 0,
+                    accounts: BTreeMap::new(),
+                });
+            for (&id, registration) in registrations {
+                saved
+                    .accounts
+                    .entry(id)
+                    .or_insert_with(|| StoredAccount::SignedOut(registration.clone()));
+            }
+            saved.select_active();
+        }
+        Ok(AuthEntries {
+            providers,
+            registrations_on_disk,
+        })
     }
 
     fn lock(&self) -> io::Result<fs::File> {
@@ -334,6 +468,27 @@ impl JsonFileCredentialStore {
             builder.create(parent)?;
         }
         crate::agent_model_config::lock_for(&self.path).map_err(io::Error::other)
+    }
+
+    fn logout_lock_path(&self, provider: &str, id: u32) -> PathBuf {
+        self.path
+            .with_extension(format!("logout-{provider}-{id}.lock"))
+    }
+
+    fn check_logout(&self, provider: &str, id: u32) -> io::Result<bool> {
+        let file = match fs::File::open(self.logout_lock_path(provider, id)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("`{provider}` account {id} is signing out"),
+            )),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     fn invalidate_cache(&self) {
@@ -355,8 +510,8 @@ impl JsonFileCredentialStore {
         refreshed: OAuthCredential,
     ) -> io::Result<bool> {
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        let Some(saved) = entries.get_mut(provider) else {
+        let mut entries = self.read_locked()?;
+        let Some(saved) = entries.providers.get_mut(provider) else {
             return Ok(false);
         };
         // The refreshed account may no longer be the active one.
@@ -373,38 +528,103 @@ impl JsonFileCredentialStore {
         let Some(id) = refreshed_account else {
             return Ok(false);
         };
-        saved
-            .accounts
-            .insert(id, StoredCredential::OAuth(refreshed));
-        self.write(entries)?;
-        self.invalidate_cache();
+        match self.check_logout(provider, id) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        saved.accounts.insert(
+            id,
+            StoredAccount::SignedIn(StoredCredential::OAuth(refreshed)),
+        );
+        self.write(entries, WriteOrder::CredentialsFirst)?;
         Ok(true)
     }
 
-    fn write(&self, entries: BTreeMap<String, ProviderAccounts>) -> io::Result<()> {
-        let entries: BTreeMap<String, StoredEntry> = entries
-            .into_iter()
-            .map(|(provider, accounts)| (provider, accounts.into_stored()))
-            .collect();
-        let body = serde_json::to_string_pretty(&entries).map_err(io::Error::other)?;
-        crate::agent_model_config::atomic_replace(&self.path, &body, None).map_err(io::Error::other)
+    fn write(&self, entries: AuthEntries, order: WriteOrder) -> io::Result<()> {
+        let mut credentials = BTreeMap::new();
+        let mut registrations = BTreeMap::new();
+        for (provider, accounts) in entries.providers {
+            let (entry, signed_out) = accounts.into_stored();
+            if let Some(entry) = entry {
+                credentials.insert(provider.clone(), entry);
+            }
+            if !signed_out.is_empty() {
+                registrations.insert(provider, signed_out);
+            }
+        }
+        let write_credentials = || write_auth_json(&self.path, &credentials);
+        let write_registrations = || {
+            if registrations != entries.registrations_on_disk {
+                write_auth_json(&self.registrations_path(), &registrations)?;
+            }
+            Ok(())
+        };
+        // If interrupted between the replacements, the signed-in entry wins
+        // any collision. Keep the registration until re-login is persisted,
+        // and persist it before deleting the credentials during logout.
+        let result = match order {
+            WriteOrder::CredentialsFirst => {
+                write_credentials().and_then(|()| write_registrations())
+            }
+            WriteOrder::RegistrationsFirst => {
+                write_registrations().and_then(|()| write_credentials())
+            }
+        };
+        self.invalidate_cache();
+        result
     }
 }
 
+fn read_auth_json<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("read {}: {error}", path.display()),
+            ));
+        }
+    };
+    // Serde errors can include the offending input, which may be a token.
+    serde_json::from_slice(&content).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid credential JSON in {} at line {}, column {}",
+                path.display(),
+                error.line(),
+                error.column()
+            ),
+        )
+    })
+}
+
+fn write_auth_json(path: &Path, entries: &impl Serialize) -> io::Result<()> {
+    let body = serde_json::to_string_pretty(entries).map_err(io::Error::other)?;
+    crate::agent_model_config::atomic_replace(path, &body, None).map_err(io::Error::other)
+}
+
 pub(crate) struct CachedCredential {
+    id: u32,
     credential: AuthCredential,
     expiry: Option<Result<time::OffsetDateTime, String>>,
 }
 
 impl CachedCredential {
-    fn new(credential: AuthCredential) -> Self {
+    fn new(id: u32, credential: AuthCredential) -> Self {
         let expiry = credential.oauth().map(|oauth| {
             crate::oauth::parse_expires_at(&oauth.expires_at).map_err(|error| match error {
                 hya_provider::OAuthError::Protocol(detail) => detail,
                 other => other.to_string(),
             })
         });
-        Self { credential, expiry }
+        Self {
+            id,
+            credential,
+            expiry,
+        }
     }
 
     pub(crate) fn expired(&self, skew: time::Duration) -> Result<bool, hya_provider::OAuthError> {
@@ -457,6 +677,7 @@ impl FileFingerprint {
 struct AuthSnapshot {
     generation: Option<u64>,
     fingerprint: Option<FileFingerprint>,
+    registrations_fingerprint: Option<FileFingerprint>,
     entries: HashMap<String, Result<Arc<CachedCredential>, io::Error>>,
 }
 
@@ -534,9 +755,37 @@ impl CachedAuth {
     pub(crate) fn credential(
         &self,
         provider: &str,
-        force: bool,
+        mut force: bool,
     ) -> io::Result<Option<Arc<CachedCredential>>> {
         validate_provider_id(provider)?;
+        loop {
+            let snapshot = self.snapshot(force)?;
+            let entry = snapshot.credential(provider)?;
+            let Some(entry) = entry else { return Ok(None) };
+            entry.credential.reject_retired_oauth(provider)?;
+            match &entry.credential {
+                AuthCredential::SignedOut(account) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        account.hint(provider, entry.id),
+                    ));
+                }
+                AuthCredential::OAuth(_) => {
+                    // A logout can finish before the file watcher sees the replacement.
+                    if self.store.check_logout(provider, entry.id)?
+                        && FileFingerprint::read(&self.store.path)? != snapshot.fingerprint
+                    {
+                        force = true;
+                        continue;
+                    }
+                }
+                AuthCredential::Api { .. } => {}
+            }
+            return Ok(Some(entry));
+        }
+    }
+
+    fn snapshot(&self, force: bool) -> io::Result<Arc<AuthSnapshot>> {
         let snapshot = self.snapshot.load();
         let generation = self.changes.native_generation();
         if !force
@@ -544,7 +793,7 @@ impl CachedAuth {
             && let Some(snapshot) = snapshot.as_ref()
             && snapshot.generation == generation
         {
-            return snapshot.credential(provider);
+            return Ok(Arc::clone(snapshot));
         }
         drop(snapshot);
         #[cfg(test)]
@@ -556,22 +805,29 @@ impl CachedAuth {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = self.changes.native_generation();
         let fingerprint = FileFingerprint::read(&self.store.path)?;
+        let registrations_path = self.store.registrations_path();
+        let registrations_fingerprint = FileFingerprint::read(&registrations_path)?;
         if !force
             && let Some(snapshot) = self.snapshot.load().as_ref()
             && snapshot.fingerprint == fingerprint
+            && snapshot.registrations_fingerprint == registrations_fingerprint
             && snapshot.generation == generation
         {
-            return snapshot.credential(provider);
+            return Ok(Arc::clone(snapshot));
         }
-        self.changes.set_paths([(
-            self.store.path.clone(),
-            crate::file_changes::WatchPath::File,
-        )]);
+        self.changes.set_paths([
+            (
+                self.store.path.clone(),
+                crate::file_changes::WatchPath::File,
+            ),
+            (registrations_path, crate::file_changes::WatchPath::File),
+        ]);
         // The generation and fingerprint precede the read so a replacement
         // racing this load cannot be marked as already observed.
         let snapshot = Arc::new(AuthSnapshot {
             generation,
             fingerprint,
+            registrations_fingerprint,
             entries: self
                 .store
                 .read()?
@@ -583,15 +839,14 @@ impl CachedAuth {
                             .active()
                             .clone()
                             .into_credential()
-                            .map(CachedCredential::new)
+                            .map(|credential| CachedCredential::new(entry.active, credential))
                             .map(Arc::new),
                     )
                 })
                 .collect(),
         });
-        let result = snapshot.credential(provider);
-        self.snapshot.store(Some(snapshot));
-        result
+        self.snapshot.store(Some(Arc::clone(&snapshot)));
+        Ok(snapshot)
     }
 }
 
@@ -612,17 +867,22 @@ impl AuthSnapshot {
 impl CredentialStore for JsonFileCredentialStore {
     fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>> {
         validate_provider_id(provider)?;
-        self.read()?
+        let credential = self
+            .read()?
             .remove(provider)
             .map(|saved| saved.active().clone().into_credential())
-            .transpose()
+            .transpose()?;
+        if let Some(credential) = &credential {
+            credential.reject_retired_oauth(provider)?;
+        }
+        Ok(credential)
     }
 
     fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<u32> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        let id = match entries.get_mut(provider) {
+        let mut entries = self.read_locked()?;
+        let id = match entries.providers.get_mut(provider) {
             Some(saved) => {
                 let mut same = None;
                 for (id, stored) in &saved.accounts {
@@ -635,14 +895,23 @@ impl CredentialStore for JsonFileCredentialStore {
                         same = Some(*id);
                     }
                 }
-                let id = same
-                    .unwrap_or_else(|| saved.accounts.last_key_value().map_or(1, |(id, _)| id + 1));
+                let id = match same {
+                    Some(id) => id,
+                    None => saved
+                        .accounts
+                        .last_key_value()
+                        .map_or(0, |(&id, _)| id)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            io::Error::other(format!("`{provider}` has exhausted its account ids"))
+                        })?,
+                };
                 saved.accounts.insert(id, credential.into());
                 saved.active = id;
                 id
             }
             None => {
-                entries.insert(
+                entries.providers.insert(
                     provider.to_owned(),
                     ProviderAccounts {
                         active: 1,
@@ -652,20 +921,18 @@ impl CredentialStore for JsonFileCredentialStore {
                 1
             }
         };
-        self.write(entries)?;
-        self.invalidate_cache();
+        self.write(entries, WriteOrder::CredentialsFirst)?;
         Ok(id)
     }
 
     fn remove(&self, provider: &str) -> io::Result<bool> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        if entries.remove(provider).is_none() {
+        let mut entries = self.read_locked()?;
+        if entries.providers.remove(provider).is_none() {
             return Ok(false);
         }
-        self.write(entries)?;
-        self.invalidate_cache();
+        self.write(entries, WriteOrder::RegistrationsFirst)?;
         Ok(true)
     }
 
@@ -687,35 +954,69 @@ impl JsonFileCredentialStore {
             .map(|(id, stored)| {
                 Ok(SavedAccount {
                     id,
-                    active: id == saved.active,
+                    active: id == saved.active && !matches!(stored, StoredAccount::SignedOut(_)),
                     credential: stored.into_credential()?,
                 })
             })
             .collect()
     }
 
-    /// Remove one account. When it was active, the lowest remaining id becomes
+    /// Remove one account. When it was active, the lowest signed-in id becomes
     /// active. Returns the removed credential, or `None` for an unknown account.
     pub fn remove_account(&self, provider: &str, id: u32) -> io::Result<Option<AuthCredential>> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        let Some(saved) = entries.get_mut(provider) else {
+        let mut entries = self.read_locked()?;
+        let Some(saved) = entries.providers.get_mut(provider) else {
             return Ok(None);
         };
         let Some(removed) = saved.accounts.remove(&id) else {
             return Ok(None);
         };
-        match saved.accounts.first_key_value() {
-            None => {
-                entries.remove(provider);
-            }
-            Some((&first, _)) if saved.active == id => saved.active = first,
-            Some(_) => {}
+        if saved.accounts.is_empty() {
+            entries.providers.remove(provider);
         }
-        self.write(entries)?;
-        self.invalidate_cache();
+        self.write(entries, WriteOrder::RegistrationsFirst)?;
         removed.into_credential().map(Some)
+    }
+
+    /// Reserve an account for logout so new requests cannot use it during revocation.
+    pub fn begin_logout(&self, provider: &str, id: u32) -> io::Result<Option<AccountLogout<'_>>> {
+        validate_provider_id(provider)?;
+        let _write = self.lock()?;
+        let Some(stored) = self
+            .read_locked()?
+            .providers
+            .remove(provider)
+            .and_then(|mut saved| saved.accounts.remove(&id))
+        else {
+            return Ok(None);
+        };
+        let path = self.logout_lock_path(provider, id);
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let lock = options.open(path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::other(format!(
+                    "`{provider}` account {id} is already signing out"
+                )));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(Some(AccountLogout {
+            store: self,
+            provider: provider.to_owned(),
+            id,
+            credential: stored.into_credential()?,
+            _lock: lock,
+        }))
     }
 
     /// Replace account `id` with a new login of it and make it active.
@@ -728,16 +1029,15 @@ impl JsonFileCredentialStore {
     ) -> io::Result<bool> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        match entries.get_mut(provider) {
+        let mut entries = self.read_locked()?;
+        match entries.providers.get_mut(provider) {
             Some(saved) if saved.accounts.contains_key(&id) => {
                 saved.accounts.insert(id, credential.into());
                 saved.active = id;
             }
             _ => return Ok(false),
         }
-        self.write(entries)?;
-        self.invalidate_cache();
+        self.write(entries, WriteOrder::CredentialsFirst)?;
         Ok(true)
     }
 
@@ -745,14 +1045,104 @@ impl JsonFileCredentialStore {
     pub fn activate(&self, provider: &str, id: u32) -> io::Result<bool> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
-        let mut entries = self.read()?;
-        match entries.get_mut(provider) {
-            Some(saved) if saved.accounts.contains_key(&id) => saved.active = id,
-            _ => return Ok(false),
+        let mut entries = self.read_locked()?;
+        let Some(saved) = entries.providers.get_mut(provider) else {
+            return Ok(false);
+        };
+        match saved.accounts.get(&id) {
+            Some(StoredAccount::SignedOut(account)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    account.hint(provider, id),
+                ));
+            }
+            Some(credential) => {
+                credential
+                    .clone()
+                    .into_credential()?
+                    .reject_retired_oauth(provider)?;
+                saved.active = id;
+            }
+            None => return Ok(false),
         }
-        self.write(entries)?;
-        self.invalidate_cache();
+        self.write(entries, WriteOrder::CredentialsFirst)?;
         Ok(true)
+    }
+}
+
+/// An account reserved for logout until this guard is dropped.
+pub struct AccountLogout<'a> {
+    store: &'a JsonFileCredentialStore,
+    provider: String,
+    id: u32,
+    credential: AuthCredential,
+    _lock: fs::File,
+}
+
+impl AccountLogout<'_> {
+    /// Credential to revoke before clearing the local tokens.
+    pub fn credential(&self) -> &AuthCredential {
+        &self.credential
+    }
+
+    /// Finish logout, keeping the issued registration unless asked to forget it.
+    pub fn finish(self, forget: bool) -> io::Result<()> {
+        if !forget && !self.credential.signed_in() {
+            return Err(io::Error::other(format!(
+                "`{}` account {} is already signed out; use `hya auth logout {} {} --forget` to remove it",
+                self.provider, self.id, self.provider, self.id
+            )));
+        }
+        let _write = self.store.lock()?;
+        let mut entries = self.store.read_locked()?;
+        let saved = entries
+            .providers
+            .get_mut(&self.provider)
+            .ok_or_else(|| self.changed())?;
+        if saved
+            .accounts
+            .get(&self.id)
+            .cloned()
+            .map(StoredAccount::into_credential)
+            .transpose()?
+            .as_ref()
+            != Some(&self.credential)
+        {
+            return Err(self.changed());
+        }
+        let retained = self
+            .credential
+            .oauth()
+            .filter(|_| !forget)
+            .and_then(|oauth| {
+                Some(SignedOutAccount {
+                    oauth_type: oauth.oauth_type.clone(),
+                    client_id: oauth.client_id.clone()?,
+                    account_id: oauth.account_id.clone(),
+                    email: oauth
+                        .id_token
+                        .as_deref()
+                        .and_then(crate::oauth::id_token_email),
+                })
+            });
+        if let Some(account) = retained {
+            saved
+                .accounts
+                .insert(self.id, StoredAccount::SignedOut(account));
+        } else {
+            saved.accounts.remove(&self.id);
+        }
+        if saved.accounts.is_empty() {
+            entries.providers.remove(&self.provider);
+        }
+        self.store.write(entries, WriteOrder::RegistrationsFirst)
+    }
+
+    fn changed(&self) -> io::Error {
+        io::Error::other(format!(
+            "`{}` account {} changed during logout",
+            self.provider, self.id
+        ))
     }
 }
 
@@ -807,7 +1197,9 @@ pub fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
 
 /// Load the bearer access token for `provider` from the given data directory.
 pub fn load_token_in(dir: &Path, provider: &str) -> io::Result<Option<String>> {
-    Ok(load_credential_in(dir, provider)?.map(|credential| credential.access_token().to_string()))
+    Ok(load_credential_in(dir, provider)?
+        .filter(AuthCredential::signed_in)
+        .map(|credential| credential.access_token().to_string()))
 }
 
 /// Load the full credential for `provider` from the given data directory.
@@ -856,7 +1248,9 @@ pub fn load_credential(provider: &str) -> io::Result<Option<AuthCredential>> {
 
 /// Load the bearer access token for `provider` from the default store.
 pub fn load_token(provider: &str) -> io::Result<Option<String>> {
-    Ok(load_credential(provider)?.map(|credential| credential.access_token().to_string()))
+    Ok(load_credential(provider)?
+        .filter(AuthCredential::signed_in)
+        .map(|credential| credential.access_token().to_string()))
 }
 
 #[cfg(test)]
@@ -910,7 +1304,7 @@ mod tests {
         assert_eq!(list_tokens_in(&dir).unwrap(), vec!["anthropic"]);
 
         let oauth = AuthCredential::OAuth(OAuthCredential {
-            oauth_type: "openai-codex".into(),
+            oauth_type: "chatgpt-plan".into(),
             client_id: Some("issued-client".into()),
             access_token: "access-abc".into(),
             refresh_token: "refresh-xyz".into(),
@@ -1074,6 +1468,173 @@ mod tests {
             load_token_in(&dir, "openai").unwrap().as_deref(),
             Some("sk-2")
         );
+    }
+
+    #[tokio::test]
+    async fn signed_out_accounts_stop_requests_and_cannot_be_restored_by_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let cache = cached_auth(dir.path());
+        store.save("other", &api_credential("other-key")).unwrap();
+        let credential = |id: u32| OAuthCredential {
+            oauth_type: "chatgpt-plan".into(),
+            client_id: Some(format!("client-{id}")),
+            access_token: format!("secret-access-{id}"),
+            refresh_token: format!("secret-refresh-{id}"),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            account_id: Some(format!("account-{id}")),
+            id_token: Some("e30.eyJlbWFpbCI6Im1lQGV4YW1wbGUuaW52YWxpZCJ9.secret-id-token".into()),
+        };
+        for id in 1..=3 {
+            assert_eq!(
+                store
+                    .save("chatgpt", &AuthCredential::OAuth(credential(id)))
+                    .unwrap(),
+                id
+            );
+        }
+        assert_eq!(cache.credential("chatgpt", false).unwrap().unwrap().id, 3);
+        let logout = store.begin_logout("chatgpt", 3).unwrap().unwrap();
+        let Err(pending) = cache.credential("chatgpt", false) else {
+            panic!("account was usable while revoking")
+        };
+        assert!(pending.to_string().contains("is signing out"));
+        assert!(
+            !store
+                .save_refresh("chatgpt", &credential(3), credential(3))
+                .unwrap()
+        );
+        logout.finish(false).unwrap();
+        assert!(
+            !store
+                .save_refresh("chatgpt", &credential(3), credential(3))
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .accounts("chatgpt")
+                .unwrap()
+                .into_iter()
+                .find(|a| a.active)
+                .unwrap()
+                .id,
+            1
+        );
+
+        let json: serde_json::Value = read_auth_json(&store.path).unwrap();
+        assert_eq!(json["chatgpt"]["active"], 1);
+        assert_eq!(json["chatgpt"]["accounts"].as_object().unwrap().len(), 2);
+        assert_eq!(json["chatgpt"]["accounts"]["1"]["type"], "oauth");
+        assert_eq!(json["chatgpt"]["accounts"]["2"]["type"], "oauth");
+
+        for id in 1..3 {
+            store
+                .begin_logout("chatgpt", id)
+                .unwrap()
+                .unwrap()
+                .finish(false)
+                .unwrap();
+        }
+        let hint = "`chatgpt` account 1 is signed out; run `hya auth login chatgpt --oauth chatgpt-plan --account 1`";
+        let Err(error) = cache.credential("chatgpt", false) else {
+            panic!("signed-out account was usable")
+        };
+        assert_eq!(error.to_string(), hint);
+        assert_eq!(store.activate("chatgpt", 1).unwrap_err().to_string(), hint);
+        assert!(
+            store
+                .accounts("chatgpt")
+                .unwrap()
+                .iter()
+                .all(|account| !account.active)
+        );
+        assert_eq!(load_token_in(dir.path(), "chatgpt").unwrap(), None);
+        // The 0.57.0 parser only accepts api and oauth credentials. The
+        // remaining entry uses its original flat API credential form.
+        let json: serde_json::Value = read_auth_json(&store.path).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"other": {"type": "api", "token": "other-key"}})
+        );
+        assert_eq!(
+            load_token_in(dir.path(), "other").unwrap().as_deref(),
+            Some("other-key")
+        );
+        assert!(matches!(
+            store.load("chatgpt").unwrap(),
+            Some(AuthCredential::SignedOut(_))
+        ));
+        let path = store.registrations_path();
+        let json: serde_json::Value = read_auth_json(&path).unwrap();
+        assert_eq!(
+            json["chatgpt"]["3"],
+            serde_json::json!({
+                "oauth_type": "chatgpt-plan", "client_id": "client-3",
+                "account_id": "account-3", "email": "me@example.invalid",
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn signed_in_downgrade_collision_wins_and_new_ids_include_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let registration = |id| SignedOutAccount {
+            oauth_type: "chatgpt-plan".into(),
+            client_id: format!("client-{id}"),
+            account_id: None,
+            email: None,
+        };
+        let path = store.registrations_path();
+        write_auth_json(
+            &path,
+            &Registrations::from([(
+                "chatgpt".into(),
+                BTreeMap::from([(1, registration(1)), (3, registration(3))]),
+            )]),
+        )
+        .unwrap();
+        // An older Hya sees no signed-out registrations and allocates id 1.
+        write_auth_json(
+            &store.path,
+            &serde_json::json!({
+                "chatgpt": {"type": "api", "token": "downgrade-key"}
+            }),
+        )
+        .unwrap();
+
+        let accounts = store.accounts("chatgpt").unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|a| (a.id, a.active))
+                .collect::<Vec<_>>(),
+            [(1, true), (3, false)]
+        );
+        assert_eq!(accounts[0].credential, api_credential("downgrade-key"));
+        assert_eq!(
+            store
+                .save("chatgpt", &oauth("new-account", "new-access"))
+                .unwrap(),
+            4
+        );
+        let registrations: Registrations = read_auth_json(&path).unwrap();
+        assert_eq!(
+            registrations["chatgpt"],
+            BTreeMap::from([(3, registration(3))])
+        );
+
+        assert!(store.remove("chatgpt").unwrap());
+        assert!(store.list().unwrap().is_empty());
+        assert!(read_auth_json::<Registrations>(&path).unwrap().is_empty());
     }
 
     #[test]
