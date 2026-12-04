@@ -302,7 +302,7 @@ impl AppStateBuilder {
         mut self,
         control: crate::app::PersistentAgentModelControl,
     ) -> Self {
-        self.state.agent_model_control = Some(control);
+        self.state.agent_model_control = Some(Arc::new(control));
         self
     }
 
@@ -330,7 +330,7 @@ impl AppStateBuilder {
         mut self,
         control: crate::bundle_tooling::admin::BundleManager,
     ) -> Self {
-        self.state.bundle_control = Some(control);
+        self.state.bundle_control = Some(Arc::new(control));
         self
     }
 }
@@ -360,10 +360,10 @@ pub struct ServerState {
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) global: support::global_state::GlobalState,
     pub(crate) mcp_control: Arc<dyn McpControl>,
-    pub(crate) agent_model_control: Option<crate::app::PersistentAgentModelControl>,
+    pub(crate) agent_model_control: Option<Arc<crate::app::PersistentAgentModelControl>>,
     pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
     pub(crate) provider_control: Option<Arc<crate::app::ProviderManager>>,
-    pub(crate) bundle_control: Option<crate::bundle_tooling::admin::BundleManager>,
+    pub(crate) bundle_control: Option<Arc<crate::bundle_tooling::admin::BundleManager>>,
     pub(crate) pty: support::pty_state::PtyState,
     pub(crate) default_agent: Option<String>,
     pub(crate) catalog_updates: broadcast::Sender<Value>,

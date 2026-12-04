@@ -37,7 +37,7 @@ pub(crate) fn router() -> Router<ServerState> {
 /// The installed control, or `unavailable` without an application runtime.
 fn control(st: &ServerState) -> Result<&PersistentAgentModelControl, V2Error> {
     st.agent_model_control
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| V2Error::unavailable("agent model control is unavailable"))
 }
 

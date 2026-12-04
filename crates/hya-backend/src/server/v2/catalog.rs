@@ -193,7 +193,7 @@ fn bundle_error(error: crate::server::BundleControlError) -> V2Error {
 /// The installed bundle manager.
 fn bundles(st: &ServerState) -> Result<&crate::bundle_tooling::admin::BundleManager, V2Error> {
     st.bundle_control
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| V2Error::unavailable("bundle control is unavailable"))
 }
 
