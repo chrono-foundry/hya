@@ -188,15 +188,16 @@ pub async fn login(
     let auth_cred = AuthCredential::OAuth(credential.clone());
     let account = match selected {
         Some((id, previous)) => {
-            // Signing in again must return the selected account's identity.
-            if let (Some(was), Some(now)) = (
-                crate::auth::account_identity(&previous),
-                crate::auth::account_identity(&credential),
-            ) && was != now
-            {
-                return Err(OAuthError::Protocol(format!(
-                    "signed in as `{now}`, but account {id} of `{provider}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account"
-                )));
+            // Signing in again must return the selected account's identity;
+            // only an account saved without one cannot be checked.
+            if let Some(was) = crate::auth::account_identity(&previous) {
+                let now = crate::auth::account_identity(&credential);
+                if now.as_ref() != Some(&was) {
+                    let now = now.unwrap_or_else(|| "an unidentified account".to_owned());
+                    return Err(OAuthError::Protocol(format!(
+                        "signed in as `{now}`, but account {id} of `{provider}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account"
+                    )));
+                }
             }
             if !store.replace_account(provider, id, &auth_cred)? {
                 return Err(OAuthError::Protocol(format!(
@@ -344,7 +345,7 @@ mod tests {
     }
     struct CustomFlow {
         expected_client_id: Option<&'static str>,
-        /// Account id of the credential the login returns; `None` stops it.
+        /// Account id of the credential the login returns (`""`: none); `None` stops it.
         signs_in: Option<&'static str>,
     }
     #[async_trait::async_trait]
@@ -367,7 +368,9 @@ mod tests {
             let account = self
                 .signs_in
                 .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
-            Ok(acme_credential(account, req.client_id))
+            let mut credential = acme_credential(account, req.client_id);
+            credential.account_id = Some(account.to_owned()).filter(|id| !id.is_empty());
+            Ok(credential)
         }
         async fn refresh(
             &self,
@@ -534,6 +537,31 @@ mod tests {
             "{err}"
         );
         assert_eq!(store.accounts("acme").unwrap().len(), 1);
+        assert_eq!(store.load("acme").unwrap(), Some(alice.clone()));
+
+        // A sign-in that reports no identity cannot prove it is the same account.
+        let err = login(
+            OAuthLoginOptions {
+                provider: "acme".into(),
+                oauth_type: "acme-sso".into(),
+                account: Some(1),
+                loopback: false,
+                browser: None,
+                model: None,
+                base_url: None,
+                auth_dir: Some(dir.path().to_owned()),
+                config_path: None,
+                timeout: Duration::from_secs(5),
+            },
+            &kinds_signing_in(Some("client-alice"), Some("")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("signed in as `an unidentified account`, but account 1"),
+            "{err}"
+        );
         assert_eq!(store.load("acme").unwrap(), Some(alice));
     }
 }
