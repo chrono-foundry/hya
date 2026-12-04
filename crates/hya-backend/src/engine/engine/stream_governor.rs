@@ -672,7 +672,7 @@ impl SessionEngine {
     }
 
     /// Restore the configured host policy and its stream authority.
-    pub fn reset_stream_governor(
+    pub(crate) fn reset_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
         host_owned: bool,

@@ -62,7 +62,7 @@ impl BindingPlace {
 impl TurnBinding {
     /// Prepared prompt-template commands in this bound catalog.
     #[must_use]
-    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+    pub(crate) fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
         self.snapshot
             .sources
             .values()
@@ -112,7 +112,7 @@ impl TurnBinding {
     }
 
     /// Native hooks retained by the bound bundle sources.
-    pub fn native_hooks(&self) -> impl Iterator<Item = &crate::engine::hooks::HookEntry> {
+    pub(crate) fn native_hooks(&self) -> impl Iterator<Item = &crate::engine::hooks::HookEntry> {
         self.snapshot
             .sources
             .values()

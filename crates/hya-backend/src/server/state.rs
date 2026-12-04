@@ -272,16 +272,6 @@ impl AppState {
         self.reconfigured()
     }
 
-    /// Supply prompt-template commands discovered from active bundles.
-    #[must_use]
-    pub(crate) fn with_bundle_commands(
-        mut self,
-        commands: Vec<crate::server::BundleCommandTemplate>,
-    ) -> Self {
-        self.bundle_commands = Some(Arc::from(commands));
-        self.reconfigured()
-    }
-
     /// Set the agent selected by default when a workdir does not configure one.
     #[must_use]
     pub(crate) fn with_default_agent(mut self, agent: Option<String>) -> Self {

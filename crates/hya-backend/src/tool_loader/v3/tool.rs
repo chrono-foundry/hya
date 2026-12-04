@@ -98,7 +98,7 @@ pub(crate) struct NativeTools {
 impl NativeTools {
     /// The tools and invocation metadata exported by this instance.
     #[must_use]
-    pub fn exports(&self) -> &hya_tool::ToolRegistrySnapshot {
+    pub(crate) fn exports(&self) -> &hya_tool::ToolRegistrySnapshot {
         &self.exports
     }
 
@@ -106,7 +106,7 @@ impl NativeTools {
     ///
     /// # Errors
     /// Returns a diagnostic for unsupported overrides or conflicting names.
-    pub fn register(&self, registry: &ToolRegistry) -> Result<(), String> {
+    pub(crate) fn register(&self, registry: &ToolRegistry) -> Result<(), String> {
         let bundle_slots = self.tools.first().and_then(|tool| tool.permits.clone());
         let queries = self
             .tools

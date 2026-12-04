@@ -181,4 +181,5 @@ pub(crate) fn render_transcript(projection: &hya_native_v3_wire::domain::Project
 }
 
 mod service_activity;
-pub(crate) use service_activity::{PushService, ServiceLease};
+pub use service_activity::PushService;
+pub(crate) use service_activity::ServiceLease;

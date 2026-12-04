@@ -91,7 +91,7 @@ macro_rules! runtime_interfaces {
 }
 
 /// The runtime reverse interfaces offered before a session host is attached.
-pub const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
+pub(crate) const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
     macro_rules! descriptors {
         ($($name:ident => $module:ident),+ $(,)?) => {
             &[$((concat!("hya.native.v3.host.", stringify!($name)), $module::ID, $module::REVISION)),+]

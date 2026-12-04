@@ -173,14 +173,14 @@ impl SessionEngine {
 
     /// The configured idle interval for stateless bundle activation.
     #[must_use]
-    pub fn bundle_session_idle_secs(&self) -> u64 {
+    pub(crate) fn bundle_session_idle_secs(&self) -> u64 {
         self.bundle_session_idle.as_secs()
     }
 
     /// Set how long a session tree must remain quiescent before its next root
     /// turn activates the currently published stateless bundles.
     #[must_use]
-    pub fn with_bundle_session_idle(mut self, idle: Duration) -> Self {
+    pub(crate) fn with_bundle_session_idle(mut self, idle: Duration) -> Self {
         self.bundle_session_idle = idle;
         self
     }

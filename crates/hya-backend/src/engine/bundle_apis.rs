@@ -663,21 +663,4 @@ impl SourceApis {
             _owner: None,
         }
     }
-
-    /// Build a standalone [`SourceApis`] backed by native ABI v2 handlers.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Invalid`] if any native endpoint path template is
-    /// invalid or duplicated.
-    pub(crate) fn from_native_handlers(
-        bundle_id: &str,
-        handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
-    ) -> Result<Self, CoreError> {
-        let (apis, provider) = source_apis_from_native_handlers(bundle_id, handlers)?;
-        Ok(Self {
-            apis,
-            provider,
-            _owner: None,
-        })
-    }
 }

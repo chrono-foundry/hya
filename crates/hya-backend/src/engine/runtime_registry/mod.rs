@@ -440,7 +440,7 @@ impl RuntimeRegistry {
     ///
     /// # Errors
     /// Returns the configuration error if the tool cannot be registered.
-    pub fn with_tool_configuration(
+    pub(crate) fn with_tool_configuration(
         mut self,
         configure: impl Fn(&ToolRegistry) -> Result<(), RuntimeRefreshError> + Send + Sync + 'static,
     ) -> Result<Self, RuntimeRefreshError> {
@@ -933,7 +933,7 @@ impl RuntimeRegistry {
 
     /// Apply prepared process-wide state after validation and immediately before
     /// a new base snapshot becomes visible.
-    pub fn refresh_prepared(
+    pub(crate) fn refresh_prepared(
         &self,
         build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,
         before_publish: impl FnOnce() -> Result<(), RuntimeRefreshError>,
@@ -1172,7 +1172,7 @@ impl RuntimeRegistry {
 
     /// Whether the latest base publication declares a native hook point.
     #[must_use]
-    pub fn declares_native_hook(&self, point: &str) -> bool {
+    pub(crate) fn declares_native_hook(&self, point: &str) -> bool {
         self.active()
             .sources
             .values()
@@ -1186,16 +1186,6 @@ impl RuntimeRegistry {
             })
     }
 
-    /// Prepared prompt-template commands in the newest base publication.
-    #[must_use]
-    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
-        self.active()
-            .sources
-            .values()
-            .flat_map(|source| source.commands.iter().cloned())
-            .collect()
-    }
-
     pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
         self.active()
             .sources
@@ -1206,7 +1196,7 @@ impl RuntimeRegistry {
 
     /// The qualified driver names in the newest base publication.
     #[must_use]
-    pub fn native_driver_names(&self) -> Vec<(String, String)> {
+    pub(crate) fn native_driver_names(&self) -> Vec<(String, String)> {
         self.active()
             .sources
             .values()
@@ -1223,7 +1213,7 @@ impl RuntimeRegistry {
 
     /// Look up a driver in the newest base publication, retaining its source.
     #[must_use]
-    pub fn native_driver(
+    pub(crate) fn native_driver(
         &self,
         qualified_name: &str,
     ) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {

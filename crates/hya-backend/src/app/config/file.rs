@@ -233,7 +233,7 @@ impl EngineSettings {
     }
 
     /// Idle interval for session bundle activation.
-    pub fn bundle_session_idle(&self) -> Duration {
+    pub(crate) fn bundle_session_idle(&self) -> Duration {
         Duration::from_secs(self.file.bundles.session_idle_secs)
     }
 

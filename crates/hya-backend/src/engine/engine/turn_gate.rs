@@ -639,12 +639,6 @@ impl AdmittedTurn {
     pub(crate) fn prompt(&self) -> MessageId {
         self.prompt
     }
-
-    /// The claim and the prompt, for a turn that decides itself whether it
-    /// answers the prompt ([`crate::engine::DrivenTurn`]).
-    pub(crate) fn into_parts(self) -> (TurnLease, MessageId) {
-        (self.lease, self.prompt)
-    }
 }
 
 /// Run `future` with `session` recorded as held by the current task.
@@ -739,7 +733,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lineage lookup or turn admission errors.
-    pub async fn begin_turn(
+    pub(crate) async fn begin_turn(
         &self,
         session: SessionId,
         cancel: &tokio_util::sync::CancellationToken,

@@ -569,7 +569,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lookup errors for the lineage or its catalog scope.
-    pub async fn session_bundles_outdated(
+    pub(crate) async fn session_bundles_outdated(
         &self,
         session: SessionId,
         projection: &Projection,
@@ -602,30 +602,11 @@ impl SessionEngine {
             .await
     }
 
-    /// The skills `session`'s current agent can load with the `skill` tool
-    /// (`ListSkills` with `session`): the directory skills of its recorded
-    /// workdir and Project roots, the built-in ones, and the bundle and
-    /// plugin skills (`SkillCatalogOrigin::Virtual`) its resource view
-    /// selects, from a lenient bind of the session's scope. A bundle agent
-    /// sees only what its view selects. A session without a recorded agent
-    /// lists the binding's directory skills.
-    ///
-    /// # Errors
-    /// `CoreError::Invalid("session not found")` for an unknown session,
-    /// plus bind and resource-view failures.
-    pub(crate) async fn session_skill_catalog(
-        &self,
-        session: SessionId,
-    ) -> Result<Vec<hya_tool::SkillCatalogEntry>, CoreError> {
-        let binding = self.acquire_session_catalog(session).await?;
-        self.session_skills_for_binding(session, &binding).await
-    }
-
     /// Resolve the session's skill view in a binding already held by the caller.
     ///
     /// # Errors
     /// Returns projection lookup or resource view errors.
-    pub async fn session_skills_for_binding(
+    pub(crate) async fn session_skills_for_binding(
         &self,
         session: SessionId,
         binding: &TurnBinding,
@@ -963,7 +944,10 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup, trust or runtime binding errors.
-    pub async fn prepare_turn_runtime(&self, lease: &TurnLease) -> Result<TurnBinding, CoreError> {
+    pub(crate) async fn prepare_turn_runtime(
+        &self,
+        lease: &TurnLease,
+    ) -> Result<TurnBinding, CoreError> {
         let session = lease.session();
         if let Some(binding) = self.active_turn_binding(session) {
             return Ok(binding);
@@ -990,7 +974,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lineage lookup, trust or runtime binding errors.
-    pub async fn prepare_fenced_turn_runtime(
+    pub(crate) async fn prepare_fenced_turn_runtime(
         &self,
         lease: &TurnLease,
         parent: SessionId,

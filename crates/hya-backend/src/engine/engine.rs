@@ -541,7 +541,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store errors resolving the session's lineage.
-    pub async fn acquire_service_lease(
+    pub(crate) async fn acquire_service_lease(
         &self,
         session: SessionId,
     ) -> Result<crate::engine::ServiceLease, CoreError> {

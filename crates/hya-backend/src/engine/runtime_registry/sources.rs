@@ -683,14 +683,14 @@ impl RuntimeSource {
 
     /// Mark a bundle source whose negotiated instance owns shared state.
     #[must_use]
-    pub fn with_stateful(mut self, stateful: bool) -> Self {
+    pub(crate) fn with_stateful(mut self, stateful: bool) -> Self {
         self.stateful = stateful;
         self
     }
 
     /// Whether this bundle source must follow the newest publication.
     #[must_use]
-    pub fn is_stateful(&self) -> bool {
+    pub(crate) fn is_stateful(&self) -> bool {
         self.stateful
     }
 
@@ -790,17 +790,6 @@ impl RuntimeSource {
             crate::engine::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner))
                 .with_live_events(),
         ];
-        self
-    }
-
-    /// Attach negotiated native hook entries to this runtime generation.
-    #[must_use]
-    pub(crate) fn with_hook_entries(mut self, hooks: Vec<crate::engine::hooks::HookEntry>) -> Self {
-        self.hooks.extend(
-            hooks
-                .into_iter()
-                .map(|entry| entry.retain_owner(Arc::clone(&self.owner))),
-        );
         self
     }
 
