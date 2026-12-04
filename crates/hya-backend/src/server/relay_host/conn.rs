@@ -59,7 +59,7 @@ pub(crate) async fn serve<T>(
 pub(crate) struct ActiveGuard(Arc<AtomicUsize>);
 
 impl ActiveGuard {
-    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Self {
+    pub fn new(count: &Arc<AtomicUsize>) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
         Self(count.clone())
     }
@@ -84,7 +84,7 @@ pub(crate) struct Killable<T> {
 }
 
 impl<T> Killable<T> {
-    pub(crate) fn new(
+    pub fn new(
         inner: T,
         cancel: &CancellationToken,
         active: ActiveGuard,

@@ -15,13 +15,13 @@ use crate::app::config::{CodeJudgeConfig, CodeMode, resolve_secret};
 
 /// Directory storing Code Mode traces, saved scripts, and optional legacy config.
 #[must_use]
-pub fn config_dir(config_file: &Path) -> PathBuf {
+pub(crate) fn config_dir(config_file: &Path) -> PathBuf {
     config_file.with_file_name("code-mode")
 }
 
 /// Build the native Code Mode tool using paths relative to the selected config.
 #[must_use]
-pub fn build_tool(
+pub(crate) fn build_tool(
     config_file: &Path,
     judge: Option<CodeJudgeConfig>,
     agent_run: bool,
@@ -38,7 +38,7 @@ pub fn build_tool(
 
 /// Resolve the tool offered by `tools.code.mode`, if Code Mode is enabled.
 #[must_use]
-pub fn tool_for_mode(
+pub(crate) fn tool_for_mode(
     mode: CodeMode,
     config_file: &Path,
     judge: Option<CodeJudgeConfig>,

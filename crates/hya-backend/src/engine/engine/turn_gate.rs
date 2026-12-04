@@ -91,7 +91,7 @@ pub struct TurnOutcome {
 
 impl TurnOutcome {
     /// Convert a run result using the same diagnostics as the durable turn log.
-    pub fn from_result(result: &Result<FinishReason, CoreError>) -> Self {
+    pub(crate) fn from_result(result: &Result<FinishReason, CoreError>) -> Self {
         let (finish, error_code, error_message) = match result {
             Ok(finish) => (*finish, String::new(), String::new()),
             Err(CoreError::Cancelled) => (FinishReason::Cancelled, String::new(), String::new()),
@@ -120,7 +120,7 @@ impl TurnOutcomeWatch {
     /// Wait for engine leases to settle and return the last observed outcome.
     /// The epoch identifies this idle observation. If no lease reported an
     /// outcome, use the supplied run result.
-    pub async fn wait_settled(
+    pub(crate) async fn wait_settled(
         &self,
         result: &Result<FinishReason, CoreError>,
     ) -> (u64, TurnOutcome) {
@@ -146,7 +146,7 @@ impl TurnOutcomeWatch {
     }
 
     /// Verify that the session is still idle at the observed epoch.
-    pub fn still_settled(&self, epoch: u64) -> bool {
+    pub(crate) fn still_settled(&self, epoch: u64) -> bool {
         let state = self.gate.state();
         !state.active.contains_key(&self.session) && state.outcomes[&self.session].epoch == epoch
     }
@@ -177,7 +177,7 @@ pub(crate) struct TurnGate {
 }
 
 impl TurnGate {
-    pub(crate) fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
+    pub fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
         Self {
             state: Mutex::default(),
             store,
@@ -587,7 +587,7 @@ impl TurnLease {
 
     /// The session this lease owns.
     #[must_use]
-    pub fn session(&self) -> SessionId {
+    pub(crate) fn session(&self) -> SessionId {
         self.session
     }
 
@@ -625,20 +625,20 @@ pub struct AdmittedTurn {
 
 impl AdmittedTurn {
     /// Let the turn's first step use `step`, reserved before admission.
-    pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
+    pub(crate) fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
         self.step = Some(step);
         self
     }
 
     /// The admitted prompt.
     #[must_use]
-    pub fn prompt(&self) -> MessageId {
+    pub(crate) fn prompt(&self) -> MessageId {
         self.prompt
     }
 
     /// The claim and the prompt, for a turn that decides itself whether it
     /// answers the prompt ([`crate::engine::DrivenTurn`]).
-    pub fn into_parts(self) -> (TurnLease, MessageId) {
+    pub(crate) fn into_parts(self) -> (TurnLease, MessageId) {
         (self.lease, self.prompt)
     }
 }
@@ -662,7 +662,7 @@ pub(super) fn held_session() -> Option<SessionId> {
 
 impl SessionEngine {
     /// Observe engine outcomes from leases on this session until the handle is dropped.
-    pub fn watch_turn_outcomes(&self, session: SessionId) -> TurnOutcomeWatch {
+    pub(crate) fn watch_turn_outcomes(&self, session: SessionId) -> TurnOutcomeWatch {
         let outcomes = self
             .turn_gate
             .state()
@@ -700,7 +700,7 @@ impl SessionEngine {
 
     /// Identity of the live turn lease for a session, if one exists.
     #[must_use]
-    pub fn active_turn_identity(&self, session: SessionId) -> Option<u64> {
+    pub(crate) fn active_turn_identity(&self, session: SessionId) -> Option<u64> {
         self.turn_gate
             .state()
             .active
@@ -710,7 +710,10 @@ impl SessionEngine {
 
     /// The [`crate::engine::TurnBinding`] pinned by `session`'s active turn, if any.
     #[must_use]
-    pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::engine::TurnBinding> {
+    pub(crate) fn active_turn_binding(
+        &self,
+        session: SessionId,
+    ) -> Option<crate::engine::TurnBinding> {
         self.turn_gate
             .state()
             .active

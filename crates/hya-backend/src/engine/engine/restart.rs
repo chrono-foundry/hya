@@ -46,7 +46,7 @@ impl SessionEngine {
     /// # Errors
     /// A bundle failed to start its recovered work: startup fails as it did
     /// when the core installed recovered episodes.
-    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
+    pub(crate) async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
         self.global_hooks()
             .runtime_restored()
             .await

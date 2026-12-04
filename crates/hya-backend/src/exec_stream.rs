@@ -186,7 +186,7 @@ pub(crate) struct JsonStreamPrinter<W: std::io::Write> {
 impl<W: std::io::Write> JsonStreamPrinter<W> {
     /// Start with nothing printed; live-only frames stay excluded by the
     /// durable-seq rule.
-    pub(crate) fn new(out: W, scope: StreamScope) -> Self {
+    pub fn new(out: W, scope: StreamScope) -> Self {
         Self {
             out,
             scope,

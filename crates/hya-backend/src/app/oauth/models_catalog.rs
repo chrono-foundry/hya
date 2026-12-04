@@ -13,7 +13,7 @@ use super::OAuthError;
 /// authentication headers, and normalization; the host bounds the response
 /// and pagination. Results are process-local preview data; callers must not
 /// persist fetched or guessed ids into empty provider lists.
-pub async fn fetch_oauth_models(
+pub(crate) async fn fetch_oauth_models(
     protocol: Arc<dyn Protocol>,
     access_token: &str,
     account_id: Option<&str>,

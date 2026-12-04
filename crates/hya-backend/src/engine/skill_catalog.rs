@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-pub use hya_tool::{
-    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,
-    SkillCatalogOrigin, SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillParseError,
-    is_embedded_skill, skill_name_problem, skills_section,
+pub(crate) use hya_tool::{
+    MAX_SKILL_DESCRIPTION_CHARS, ParsedSkill, SkillCatalogEntry, SkillCatalogOrigin,
+    SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillParseError, skill_name_problem,
 };
 
 /// Discover skills and diagnostics for a workdir and its Project roots.
@@ -23,7 +22,7 @@ pub fn discover(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
 /// Discover filesystem skills and diagnostics for a workdir and its Project
 /// roots without merging the built-in `hya/core-skills` bundle (bare mode).
 #[must_use]
-pub fn discover_native(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
+pub(crate) fn discover_native(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
     let dirs = match workdir {
         Some(workdir) => skill_dirs_for(workdir, roots),
         None => user_skill_dirs(),
@@ -55,7 +54,7 @@ pub fn skill_dirs_for_workdir(workdir: &Path) -> Vec<PathBuf> {
 
 /// User (non-project) skill search roots, for listings with no workdir.
 #[must_use]
-pub fn user_skill_dirs() -> Vec<PathBuf> {
+pub(crate) fn user_skill_dirs() -> Vec<PathBuf> {
     skill_dirs(None)
 }
 
@@ -93,7 +92,7 @@ fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// then the `.codex`/`.agents` user directories as today. Directories are
 /// deduped (e.g. when a root equals `workdir`).
 #[must_use]
-pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
@@ -122,7 +121,7 @@ pub fn discover_skills(workdir: &Path) -> Vec<SkillCatalogEntry> {
 /// [`discover_skills_for_roots_with_builtins`] with the diagnostics of the
 /// files it skipped or warns about.
 #[must_use]
-pub fn discover_skills_for_roots_with_diagnostics(
+pub(crate) fn discover_skills_for_roots_with_diagnostics(
     workdir: &Path,
     roots: &[PathBuf],
 ) -> SkillDiscovery {
@@ -135,7 +134,7 @@ pub fn discover_skills_for_roots_with_diagnostics(
 /// [`discover_user_skills_with_builtins`] with the diagnostics of the files
 /// it skipped or warns about.
 #[must_use]
-pub fn discover_user_skills_with_diagnostics() -> SkillDiscovery {
+pub(crate) fn discover_user_skills_with_diagnostics() -> SkillDiscovery {
     let mut discovery = discover_skills_from_dirs_with_diagnostics(&user_skill_dirs());
     discovery.skills = merge_skill_catalog(discovery.skills);
     discovery
@@ -151,7 +150,7 @@ pub fn discover_skills_with_builtins(workdir: &Path) -> Vec<SkillCatalogEntry> {
 /// [`discover_skills_with_builtins`] without a project: user skills plus
 /// bundled builtins.
 #[must_use]
-pub fn discover_user_skills_with_builtins() -> Vec<SkillCatalogEntry> {
+pub(crate) fn discover_user_skills_with_builtins() -> Vec<SkillCatalogEntry> {
     merge_skill_catalog(discover_skills_from_dirs(&user_skill_dirs()))
 }
 
@@ -159,7 +158,7 @@ pub fn discover_user_skills_with_builtins() -> Vec<SkillCatalogEntry> {
 /// discovery over [`skill_dirs_for`] (workdir + roots, first-found-wins by
 /// name), then bundled builtins appended for names not already present.
 #[must_use]
-pub fn discover_skills_for_roots_with_builtins(
+pub(crate) fn discover_skills_for_roots_with_builtins(
     workdir: &Path,
     roots: &[PathBuf],
 ) -> Vec<SkillCatalogEntry> {
@@ -169,7 +168,7 @@ pub fn discover_skills_for_roots_with_builtins(
 /// Discover project, user, and supplied bundle skills with diagnostics for
 /// skipped skill files.
 #[must_use]
-pub fn discover_with_builtins(
+pub(crate) fn discover_with_builtins(
     workdir: Option<&Path>,
     roots: &[PathBuf],
     builtins: &[SkillCatalogEntry],
@@ -181,7 +180,7 @@ pub fn discover_with_builtins(
 
 /// Merge additional bundle-provided skills after native entries (first name wins).
 #[must_use]
-pub fn merge_skills(
+pub(crate) fn merge_skills(
     mut native: Vec<SkillCatalogEntry>,
     extra: impl IntoIterator<Item = SkillCatalogEntry>,
 ) -> Vec<SkillCatalogEntry> {
@@ -369,7 +368,7 @@ pub fn parse_skill(content: &str) -> Option<ParsedSkill> {
 /// # Errors
 /// [`SkillParseError`]: no or unclosed frontmatter, YAML that does not
 /// parse, no `name` or `description`, or `disable: true`.
-pub fn parse_skill_checked(content: &str) -> Result<ParsedSkill, SkillParseError> {
+pub(crate) fn parse_skill_checked(content: &str) -> Result<ParsedSkill, SkillParseError> {
     let after = content
         .strip_prefix("---")
         .ok_or(SkillParseError::NoFrontmatter)?;

@@ -52,7 +52,7 @@ impl Notice {
 
 impl RenderedTranscriptCache {
     /// Projection cut whose event tail the next update starts after.
-    pub fn seq(&self) -> Option<u64> {
+    pub(crate) fn seq(&self) -> Option<u64> {
         self.seq
     }
 
@@ -308,7 +308,7 @@ impl RenderedTranscriptCache {
     }
 
     /// Read the current history for compaction preflight.
-    pub fn messages(&self) -> &[Message] {
+    pub(crate) fn messages(&self) -> &[Message] {
         &self.messages
     }
 

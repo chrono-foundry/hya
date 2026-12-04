@@ -178,7 +178,7 @@ impl DesiredRecord {
 
 impl PreparedSource {
     #[must_use]
-    pub(crate) fn new(
+    pub fn new(
         id: SourceId,
         declaration_digest: [u8; 32],
         owner: Arc<dyn RuntimeSourceOwner>,
@@ -224,7 +224,7 @@ impl PreparedSource {
 
 impl PreparedFailure {
     #[must_use]
-    pub(crate) fn new(source: SourceId, error: impl Into<String>) -> Self {
+    pub fn new(source: SourceId, error: impl Into<String>) -> Self {
         Self {
             source,
             error: error.into(),
@@ -255,7 +255,7 @@ impl PreparedResult {
 
 impl RuntimeReconciler {
     #[must_use]
-    pub(crate) fn new(registry: Arc<RuntimeRegistry>) -> Self {
+    pub fn new(registry: Arc<RuntimeRegistry>) -> Self {
         Self {
             registry,
             state: Mutex::new(ReconcileState::default()),

@@ -417,13 +417,13 @@ impl RuntimeSourceId {
 
     #[must_use]
     /// Return the source kind.
-    pub fn kind(&self) -> RuntimeSourceKind {
+    pub(crate) fn kind(&self) -> RuntimeSourceKind {
         self.kind
     }
 
     #[must_use]
     /// Return the configured id string.
-    pub fn configured_id(&self) -> &str {
+    pub(crate) fn configured_id(&self) -> &str {
         &self.configured_id
     }
 }
@@ -463,21 +463,24 @@ impl RuntimeSourceExport {
 
     /// Keep the tool from the model's offer while a Code Mode tool is offered.
     #[must_use]
-    pub fn with_code_only(mut self, code_only: bool) -> Self {
+    pub(crate) fn with_code_only(mut self, code_only: bool) -> Self {
         self.code_only = code_only;
         self
     }
 
     /// Attach what the source says about the tool's namespace.
     #[must_use]
-    pub fn with_namespace(mut self, namespace: Option<Arc<hya_tool::ToolNamespace>>) -> Self {
+    pub(crate) fn with_namespace(
+        mut self,
+        namespace: Option<Arc<hya_tool::ToolNamespace>>,
+    ) -> Self {
         self.namespace = namespace;
         self
     }
 
     /// Attach the optional scheduling declaration without changing permission.
     #[must_use]
-    pub fn with_effect_selector(mut self, effects: Option<EffectSelector>) -> Self {
+    pub(crate) fn with_effect_selector(mut self, effects: Option<EffectSelector>) -> Self {
         self.effects = effects;
         self
     }
@@ -512,31 +515,31 @@ impl RuntimeSourceSkill {
 
     /// Stable resource id used in bundle resource views.
     #[must_use]
-    pub fn stable_id(&self) -> &str {
+    pub(crate) fn stable_id(&self) -> &str {
         &self.stable_id
     }
 
     /// Bundle or plugin-local Skill id.
     #[must_use]
-    pub fn local_id(&self) -> &str {
+    pub(crate) fn local_id(&self) -> &str {
         &self.local_id
     }
 
     /// Declared SHA-256 digest of the complete Skill content.
     #[must_use]
-    pub fn digest(&self) -> &str {
+    pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
 
     /// Complete Skill Markdown declaration bytes.
     #[must_use]
-    pub fn content(&self) -> &str {
+    pub(crate) fn content(&self) -> &str {
         &self.content
     }
 
     /// Parsed Skill metadata retained by the source.
     #[must_use]
-    pub fn entry(&self) -> &SkillCatalogEntry {
+    pub(crate) fn entry(&self) -> &SkillCatalogEntry {
         &self.entry
     }
 }
@@ -628,7 +631,9 @@ impl RuntimeSource {
 
     /// The session permission modes this source declares.
     #[must_use]
-    pub fn permission_modes(&self) -> &[crate::engine::permission_mode::RuntimePermissionMode] {
+    pub(crate) fn permission_modes(
+        &self,
+    ) -> &[crate::engine::permission_mode::RuntimePermissionMode] {
         &self.permission_modes
     }
 
@@ -644,7 +649,7 @@ impl RuntimeSource {
 
     /// Attach negotiated native hook entries to this runtime generation.
     #[must_use]
-    pub fn with_hook_entries(mut self, hooks: Vec<crate::engine::hooks::HookEntry>) -> Self {
+    pub(crate) fn with_hook_entries(mut self, hooks: Vec<crate::engine::hooks::HookEntry>) -> Self {
         self.hooks.extend(
             hooks
                 .into_iter()
@@ -669,20 +674,20 @@ impl RuntimeSource {
 
     #[must_use]
     /// Attach opaque JSON resources to the source.
-    pub fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
+    pub(crate) fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
         self.resources = Arc::new(resources);
         self
     }
 
     #[must_use]
     /// Borrow the source identifier.
-    pub fn id(&self) -> &RuntimeSourceId {
+    pub(crate) fn id(&self) -> &RuntimeSourceId {
         &self.id
     }
 
     #[must_use]
     /// The external URI-scheme claims this source makes.
-    pub fn schemas(&self) -> &[SourceSchema] {
+    pub(crate) fn schemas(&self) -> &[SourceSchema] {
         &self.schemas
     }
 }

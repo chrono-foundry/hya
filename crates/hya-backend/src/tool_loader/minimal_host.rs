@@ -10,14 +10,14 @@ type BundleConfigCallback = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 /// Lightweight [`HostRuntime`] implementation for callers that only need
 /// per-bundle configuration lookup (or no-op defaults for standalone tool
 /// family / test loading).
-pub struct MinimalHostRuntime {
+pub(crate) struct MinimalHostRuntime {
     bundle_config: BundleConfigCallback,
 }
 
 impl MinimalHostRuntime {
     /// Create a no-op runtime whose `bundle_config` always returns `Value::Null`.
     #[must_use]
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             bundle_config: Arc::new(|_| Value::Null),
         }
@@ -25,7 +25,7 @@ impl MinimalHostRuntime {
 
     /// Create a runtime backed by a custom per-bundle config reader callback.
     #[must_use]
-    pub fn with_bundle_config<F>(reader: F) -> Self
+    pub(crate) fn with_bundle_config<F>(reader: F) -> Self
     where
         F: Fn(&str) -> Value + Send + Sync + 'static,
     {
@@ -384,7 +384,7 @@ impl HostRuntime for MinimalHostRuntime {
 
 /// Minimal [`HostRuntime`] whose capability planes return no-op / unavailable defaults.
 #[must_use]
-pub fn noop_host_runtime() -> Arc<dyn HostRuntime> {
+pub(crate) fn noop_host_runtime() -> Arc<dyn HostRuntime> {
     static NOOP: std::sync::OnceLock<Arc<dyn HostRuntime>> = std::sync::OnceLock::new();
     Arc::clone(NOOP.get_or_init(|| Arc::new(MinimalHostRuntime::empty())))
 }

@@ -21,7 +21,7 @@ use serde_json::Value;
 use coding_envelope::cap_coding_result;
 
 /// Return the serialized byte width of one character inside a JSON string.
-pub fn json_char_len(character: char) -> usize {
+pub(crate) fn json_char_len(character: char) -> usize {
     match character {
         '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
         character if character < ' ' => 6,
@@ -37,7 +37,7 @@ pub fn json_char_len(character: char) -> usize {
 ///
 /// # Returns
 /// The quoted JSON string width, saturating on arithmetic overflow.
-pub fn serialized_string_len(text: &str) -> usize {
+pub(crate) fn serialized_string_len(text: &str) -> usize {
     text.as_bytes()
         .iter()
         .fold(text.len().saturating_add(2), |len, &byte| {
@@ -68,41 +68,41 @@ fn json_byte_extra(byte: u8) -> usize {
 }
 
 /// Maximum characters of ordinary tool output before it is truncated.
-pub const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
+pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
 /// Characters kept from the start of a truncated ordinary result (headers,
 /// summaries, and the leading JSON keys usually live there).
-pub const TRUNCATED_HEAD_CHARS: usize = 2000;
+pub(crate) const TRUNCATED_HEAD_CHARS: usize = 2000;
 /// Characters kept from the end of a truncated ordinary result (the latest
 /// lines of a log or command output).
-pub const TRUNCATED_TAIL_CHARS: usize = 2500;
+pub(crate) const TRUNCATED_TAIL_CHARS: usize = 2500;
 
 /// Maximum raw UTF-8 bytes retained in a coding tool's model-facing output.
-pub const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 /// Maximum raw UTF-8 bytes retained in a coding tool title.
-pub const MAX_CODING_TITLE_BYTES: usize = 512;
+pub(crate) const MAX_CODING_TITLE_BYTES: usize = 512;
 /// Maximum raw UTF-8 bytes retained in one coding display text field.
-pub const MAX_CODING_DISPLAY_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_CODING_DISPLAY_BYTES: usize = 50 * 1024;
 /// Maximum raw UTF-8 bytes retained in one Edit diff or patch field.
-pub const MAX_CODING_DIFF_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_CODING_DIFF_BYTES: usize = 50 * 1024;
 /// Maximum serialized bytes retained for an artifact path that must stay atomic.
-pub const MAX_CODING_OUTPUT_PATH_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_CODING_OUTPUT_PATH_BYTES: usize = 32 * 1024;
 /// Maximum attachment entries retained after validation.
 const MAX_CODING_ATTACHMENT_ENTRIES: usize = 16;
 /// Maximum serialized bytes retained for one path-keyed diagnostic identity.
 const MAX_CODING_DIAGNOSTIC_PATH_BYTES: usize = 4 * 1024;
 /// Maximum warning or diagnostic rows retained in one metadata field.
-pub const MAX_CODING_DIAGNOSTIC_ROWS: usize = 16;
+pub(crate) const MAX_CODING_DIAGNOSTIC_ROWS: usize = 16;
 /// Maximum raw UTF-8 bytes retained in one warning or diagnostic row.
-pub const MAX_CODING_DIAGNOSTIC_ROW_BYTES: usize = 2 * 1024;
+pub(crate) const MAX_CODING_DIAGNOSTIC_ROW_BYTES: usize = 2 * 1024;
 /// Maximum Grep display groups retained in one result.
-pub const MAX_CODING_GREP_GROUPS: usize = 100;
+pub(crate) const MAX_CODING_GREP_GROUPS: usize = 100;
 /// Maximum Grep display rows retained across all groups.
-pub const MAX_CODING_GREP_ROWS: usize = 2000;
+pub(crate) const MAX_CODING_GREP_ROWS: usize = 2000;
 /// Maximum serialized bytes retained by Grep display rows and groups.
-pub const MAX_CODING_GREP_DISPLAY_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_CODING_GREP_DISPLAY_BYTES: usize = 50 * 1024;
 /// Maximum serialized JSON bytes retained by a coding result envelope, not
 /// counting its attachment array (bounded by [`MAX_CODING_ATTACHMENT_BYTES`]).
-pub const MAX_CODING_ENVELOPE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CODING_ENVELOPE_BYTES: usize = 256 * 1024;
 
 const MAX_GENERIC_METADATA_ITEMS: usize = 128;
 const MAX_METADATA_KEY_BYTES: usize = 128;
@@ -197,7 +197,7 @@ enum TruncationKind {
 /// characters of the display text, with a marker between them naming the
 /// omitted size.
 #[must_use]
-pub fn cap_tool_output(output: Value) -> Value {
+pub(crate) fn cap_tool_output(output: Value) -> Value {
     let text = value_as_display_text(&output);
     let n = text.chars().count();
     if n <= MAX_TOOL_OUTPUT_CHARS {
@@ -230,7 +230,7 @@ fn head_and_tail(text: &str, n: usize, artifact: Option<&str>) -> String {
 /// and bounded presentation fields. A non-object coding result is treated as
 /// an ordinary result because it is not an approved presentation envelope.
 #[must_use]
-pub fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> Value {
+pub(crate) fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> Value {
     match policy {
         ToolResultPolicy::Default => cap_tool_output(output),
         ToolResultPolicy::SelfBudgeted => output,
@@ -251,7 +251,7 @@ pub fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> V
 /// describes a file the model can re-read by path, so an artifact would be a
 /// second copy of something that is addressable.
 #[must_use]
-pub fn cap_tool_output_spilling(
+pub(crate) fn cap_tool_output_spilling(
     output: Value,
     policy: ToolResultPolicy,
     store: &ArtifactStore,

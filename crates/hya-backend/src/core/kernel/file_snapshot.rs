@@ -43,16 +43,16 @@ use super::ToolFileCheckpoint;
 use crate::core::error::CoreError;
 
 /// Prepared blobs, revert event, and workspace observations for a completed tool.
-pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
+pub(crate) type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
 
 /// Largest file whose content is kept for revert.
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest total of kept contents per session.
-pub const MAX_SESSION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SESSION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// Most dirty files the bash pre-capture reads.
-pub const MAX_DIRTY_FILES: usize = 2_000;
+pub(crate) const MAX_DIRTY_FILES: usize = 2_000;
 /// Most bytes the bash pre-capture reads in total.
-pub const MAX_DIRTY_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_DIRTY_BYTES: u64 = 16 * 1024 * 1024;
 /// Bound on each git call of the bash capture.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -176,16 +176,16 @@ impl GitCache {
 
 /// The paths a tool may read or change, with pre-call content for revert.
 #[derive(Clone, Debug, Default)]
-pub struct FileCapture(Capture);
+pub(crate) struct FileCapture(Capture);
 
 impl FileCapture {
     /// Capture a tool's reads or potential writes before execution.
-    pub async fn full(tool: &str, input: &Value, workdir: &Path) -> Self {
+    pub(crate) async fn full(tool: &str, input: &Value, workdir: &Path) -> Self {
         Self::full_watched(tool, input, workdir, &super::WorkspaceWatches::default()).await
     }
 
     /// Use the runtime's worktree watch and Git snapshot cache.
-    pub async fn full_watched(
+    pub(crate) async fn full_watched(
         tool: &str,
         input: &Value,
         workdir: &Path,
@@ -215,7 +215,7 @@ impl FileCapture {
     }
 
     /// Capture additional resolved writes before handing them to a native tool.
-    pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    pub(crate) async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut additional = None;
         for path in paths {
             let captured = match &mut self.0 {
@@ -233,7 +233,7 @@ impl FileCapture {
     }
 
     /// Merge write pre-images collected as a tool resolved secondary targets.
-    pub fn merge_writes(&mut self, late: Self) {
+    pub(crate) fn merge_writes(&mut self, late: Self) {
         let Capture::Paths(late) = late.0 else {
             return;
         };
@@ -268,7 +268,7 @@ impl FileCapture {
     }
 
     /// Check both sides of the snapshot fence without starting Git.
-    pub async fn shell_unchanged(&self, watches: &super::WorkspaceWatches) -> bool {
+    pub(crate) async fn shell_unchanged(&self, watches: &super::WorkspaceWatches) -> bool {
         let Capture::Shell(Some(capture)) = &self.0 else {
             return false;
         };
@@ -277,7 +277,7 @@ impl FileCapture {
     }
 
     /// Whether a canonical shell directory still belongs to this capture's checkout.
-    pub fn covers_shell_cwd(&self, cwd: &Path) -> bool {
+    pub(crate) fn covers_shell_cwd(&self, cwd: &Path) -> bool {
         if let Capture::Shell(Some(capture)) = &self.0
             && let Some((root, marker)) = git_checkout(cwd)
         {
@@ -289,7 +289,7 @@ impl FileCapture {
 
     /// Prepare the revert snapshot and stamps once the tool has ended.
     /// A failed mutation can still leave changed files behind.
-    pub async fn finish(
+    pub(crate) async fn finish(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -312,7 +312,7 @@ impl FileCapture {
 
     /// Finish a shell interval. A shared interval has no individual call ID.
     #[allow(clippy::too_many_arguments)]
-    pub async fn finish_span(
+    pub(crate) async fn finish_span(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -330,7 +330,7 @@ impl FileCapture {
 
     /// Finish a receipt using the completion wave's notification fence and blob budget.
     #[allow(clippy::too_many_arguments)]
-    pub async fn finish_in_wave(
+    pub(crate) async fn finish_in_wave(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -545,7 +545,11 @@ pub(super) async fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec
 }
 
 /// A nonempty batch of stamps for the session log.
-pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) -> Option<Event> {
+pub(crate) fn observation(
+    session: SessionId,
+    external: bool,
+    files: Vec<FileStamp>,
+) -> Option<Event> {
     (!files.is_empty()).then_some(Event::FilesObserved {
         session,
         external,
@@ -1104,7 +1108,7 @@ impl BudgetState {
 /// publication. That makes checking and reserving bytes atomic across both
 /// concurrent receipts and successive batches, including RAM acknowledgments.
 #[derive(Default)]
-pub struct BatchBlobBudget {
+pub(crate) struct BatchBlobBudget {
     state: BudgetState,
     content: HashMap<Vec<u8>, String>,
     #[cfg(test)]
@@ -1115,7 +1119,7 @@ pub struct BatchBlobBudget {
 
 impl BatchBlobBudget {
     /// Load eagerly for revert, which propagates store errors before changing files.
-    pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
+    pub(crate) async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
         Ok(Self {
             state: BudgetState::load(store, session).await?,
             ..Self::default()
@@ -1123,7 +1127,7 @@ impl BatchBlobBudget {
     }
 
     /// The current state of `path`, its content kept as a blob.
-    pub async fn snapshot_path(
+    pub(crate) async fn snapshot_path(
         &mut self,
         store: &SessionStore,
         session: SessionId,

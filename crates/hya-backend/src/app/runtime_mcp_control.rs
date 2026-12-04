@@ -19,7 +19,7 @@ pub(crate) struct RuntimeMcpControl {
 
 impl RuntimeMcpControl {
     #[must_use]
-    pub(crate) fn new(reconciler: Arc<RuntimeReconciler>) -> Self {
+    pub fn new(reconciler: Arc<RuntimeReconciler>) -> Self {
         Self { reconciler }
     }
 

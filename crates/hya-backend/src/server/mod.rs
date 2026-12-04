@@ -27,8 +27,10 @@ mod origin;
 mod pending;
 mod permissions_control;
 mod provider_control;
-pub use hya_api::v2::RulePermission;
-pub use permissions_control::{PermissionsControl, ProjectTrustView, StoredRuleView};
+pub(crate) use hya_api::v2::RulePermission;
+pub use permissions_control::PermissionsControl;
+pub use permissions_control::ProjectTrustView;
+pub use permissions_control::StoredRuleView;
 pub mod relay_host;
 mod runs;
 mod runtime_tasks;
@@ -47,41 +49,61 @@ mod support;
 mod test_support;
 mod v2;
 
-pub use agent_model_control::{
-    AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_CONTROL_UNAVAILABLE,
-    AGENT_MODEL_INVALID_REQUEST, AGENT_MODEL_UNAVAILABLE, AGENT_MODEL_UNKNOWN_AGENT,
-    AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelEffective,
-    AgentModelIdentity, AgentModelSource, AgentModelState,
-};
-pub use bundle_control::{
-    BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_CONTROL_UNAVAILABLE, BUNDLE_IMMUTABLE,
-    BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND, BundleControl, BundleControlError,
-    BundleControlFuture, BundleListing, BundleListingComponents,
-};
+pub use agent_model_control::AGENT_MODEL_CONFIGURED;
+pub use agent_model_control::AGENT_MODEL_CONTROL_FAILURE;
+pub(crate) use agent_model_control::AGENT_MODEL_INVALID_REQUEST;
+pub use agent_model_control::AGENT_MODEL_UNAVAILABLE;
+pub use agent_model_control::AgentModelControl;
+pub use agent_model_control::AgentModelControlError;
+pub use agent_model_control::AgentModelControlFuture;
+pub use agent_model_control::AgentModelEffective;
+pub use agent_model_control::AgentModelIdentity;
+pub use agent_model_control::AgentModelState;
+pub use agent_model_control::{AGENT_MODEL_UNKNOWN_AGENT, AgentModelSource};
+pub(crate) use bundle_control::BUNDLE_CONFLICT;
+pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
+pub(crate) use bundle_control::BUNDLE_CONTROL_UNAVAILABLE;
+pub(crate) use bundle_control::BUNDLE_IMMUTABLE;
+pub(crate) use bundle_control::BUNDLE_INVALID_REQUEST;
+pub(crate) use bundle_control::BUNDLE_NOT_FOUND;
+pub use bundle_control::BundleControl;
+pub use bundle_control::BundleControlError;
+pub use bundle_control::BundleControlFuture;
+pub use bundle_control::BundleListing;
+pub(crate) use bundle_control::BundleListingComponents;
 pub use ephemeral::EphemeralGrace;
-pub use host::{GrpcHostGuard, GrpcHostLayer, HostPolicy, LOOPBACK_HOSTS};
+pub use host::HostPolicy;
 pub use mcp_control::McpControl;
 pub use origin::Origin;
-pub use provider_control::{
-    PROVIDER_CONTROL_FAILURE, PROVIDER_CONTROL_UNAVAILABLE, PROVIDER_INVALID_REQUEST,
-    PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
-    ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
-    ProviderProtocol, ProviderSettings, ProviderUpsert,
-};
-pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
-pub use runtime_tasks::RuntimeTaskOwner;
-pub use sanitize::display_text;
-pub use server::{Server, build};
+pub(crate) use provider_control::PROVIDER_CONTROL_FAILURE;
+pub(crate) use provider_control::PROVIDER_INVALID_REQUEST;
+pub use provider_control::PROVIDER_NOT_FOUND;
+pub use provider_control::ProviderChange;
+pub use provider_control::ProviderControl;
+pub use provider_control::ProviderControlFuture;
+pub use provider_control::ProviderDiscoveryReport;
+pub use provider_control::ProviderKeySource;
+pub use provider_control::ProviderProtocol;
+pub use provider_control::ProviderUpsert;
+pub use provider_control::{ProviderControlError, ProviderModelOverride, ProviderSettings};
+pub use relay_host::RelayHost;
+pub use relay_host::RelayHostConfig;
+pub use relay_host::RelaySettings;
+pub(crate) use runtime_tasks::RuntimeTaskOwner;
+pub(crate) use sanitize::display_text;
+pub use server::Server;
+pub use server::build;
 pub use state::AppState;
 pub(crate) use state::ServerState;
-pub use streams::{ShutdownReason, StreamShutdown};
-pub use support::command_catalog::{BundleCommandTemplate, commands_from_bundles};
+pub use streams::ShutdownReason;
+pub use streams::StreamShutdown;
+pub(crate) use support::command_catalog::{BundleCommandTemplate, commands_from_bundles};
 pub use v2::V2Grpc;
 
 /// Largest `CreateTurn` HTTP JSON body the server reads: room for the 20 MiB
 /// prompt-attachment budget after base64 (4/3) plus the rest of the request.
 /// A larger body fails in the transport (HTTP 413) before any validation.
-pub const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
 /// Largest `CreateTurn` gRPC message (`TurnServer::max_decoding_message_size`):
 /// binary bytes that still fit [`MAX_TURN_REQUEST_BYTES`] once the binding
@@ -152,4 +174,4 @@ fn cors() -> CorsLayer {
 }
 
 /// Shared HTTP and gRPC error using the stable v2 code table.
-pub use v2::ApiError;
+pub(crate) use v2::ApiError;

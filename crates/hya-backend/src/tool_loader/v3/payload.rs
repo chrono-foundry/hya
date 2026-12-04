@@ -47,7 +47,7 @@ impl Drop for SlabAllocation {
 }
 
 /// An encoded message and its out-of-band attachments.
-pub type Payload = hya_native_v3_wire::rpc::Encoded<Attachment>;
+pub(crate) type Payload = hya_native_v3_wire::rpc::Encoded<Attachment>;
 
 /// Attachment data owned by Rust after the FFI callback.
 #[derive(Debug)]

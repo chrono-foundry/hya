@@ -29,7 +29,7 @@ pub use hya_bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 use crate::core::error::CoreError;
 
 /// Upper bound on sessions folded into one usage report (cycle/runaway guard).
-pub const MAX_USAGE_REPORT_SESSIONS: usize = 512;
+pub(crate) const MAX_USAGE_REPORT_SESSIONS: usize = 512;
 
 /// Which sessions a `session.usage` report covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +299,7 @@ pub struct BundleApiCall {
 impl BundleApiCall {
     /// Scope implied by the presence of a session.
     #[must_use]
-    pub fn scope(&self) -> ApiScope {
+    pub(crate) fn scope(&self) -> ApiScope {
         if self.session.is_some() {
             ApiScope::Session
         } else {
@@ -440,7 +440,7 @@ pub struct SourceApis {
 impl SourceApis {
     /// Declared endpoints, sorted by id.
     #[must_use]
-    pub fn apis(&self) -> &[SourceApi] {
+    pub(crate) fn apis(&self) -> &[SourceApi] {
         &self.apis
     }
 
@@ -452,7 +452,7 @@ impl SourceApis {
     /// # Errors
     /// [`BundleApiError::MethodNotAllowed`] when other methods match the
     /// path, otherwise [`BundleApiError::NotFound`].
-    pub fn route(
+    pub(crate) fn route(
         &self,
         bundle: &str,
         method: ApiMethod,
@@ -559,7 +559,7 @@ pub struct PublishedBundleApis {
 
 /// [`BundleApiProvider`] forwarding routed requests to native ABI v2
 /// [`hya_tool::host_runtime::NativeBundleApiHandler`] instances.
-pub struct NativeBundleApiProvider {
+pub(crate) struct NativeBundleApiProvider {
     handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
 }
 
@@ -615,7 +615,7 @@ impl BundleApiProvider for NativeBundleApiProvider {
 /// # Errors
 /// Returns [`CoreError::Invalid`] if any declared path template fails to parse
 /// or duplicate `(method, scope, path)` / endpoint ids are encountered.
-pub fn source_apis_from_native_handlers(
+pub(crate) fn source_apis_from_native_handlers(
     bundle_id: &str,
     handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
 ) -> Result<(Vec<SourceApi>, Arc<dyn BundleApiProvider>), CoreError> {
@@ -653,7 +653,10 @@ pub fn source_apis_from_native_handlers(
 
 impl SourceApis {
     /// Create a native API source from its checked declarations and provider.
-    pub fn from_provider(apis: Vec<SourceApi>, provider: Arc<dyn BundleApiProvider>) -> Self {
+    pub(crate) fn from_provider(
+        apis: Vec<SourceApi>,
+        provider: Arc<dyn BundleApiProvider>,
+    ) -> Self {
         Self {
             apis,
             provider,
@@ -666,7 +669,7 @@ impl SourceApis {
     /// # Errors
     /// Returns [`CoreError::Invalid`] if any native endpoint path template is
     /// invalid or duplicated.
-    pub fn from_native_handlers(
+    pub(crate) fn from_native_handlers(
         bundle_id: &str,
         handlers: Vec<Arc<dyn hya_tool::host_runtime::NativeBundleApiHandler>>,
     ) -> Result<Self, CoreError> {

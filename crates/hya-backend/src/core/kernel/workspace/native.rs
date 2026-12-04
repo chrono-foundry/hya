@@ -177,7 +177,7 @@ pub(super) struct Filter {
 }
 
 impl Filter {
-    pub fn new(root: PathBuf, db: Option<&DatabasePaths>, git: bool) -> Self {
+    pub(super) fn new(root: PathBuf, db: Option<&DatabasePaths>, git: bool) -> Self {
         let mut excluded = Vec::new();
         if let Some(db) = db {
             excluded.extend(
@@ -206,11 +206,11 @@ impl Filter {
 
     // Tool calls may explicitly observe files through symlinks or outside the
     // watched tree. Poll only these exceptions between native checkpoints.
-    pub fn requires_stat(&self, path: &Path) -> bool {
+    pub(super) fn requires_stat(&self, path: &Path) -> bool {
         !self.contains(path) || path.canonicalize().is_ok_and(|p| p != path)
     }
 
-    pub fn contains(&self, path: &Path) -> bool {
+    pub(super) fn contains(&self, path: &Path) -> bool {
         path.strip_prefix(&self.root).is_ok_and(|rel| {
             if self.git {
                 // Git still reports tracked or unignored changes in directories
@@ -462,7 +462,7 @@ impl Shard {
 }
 
 impl Monitor {
-    pub fn new(path: &Path, filter: Arc<Filter>, collect_initial: bool) -> io::Result<Self> {
+    pub(super) fn new(path: &Path, filter: Arc<Filter>, collect_initial: bool) -> io::Result<Self> {
         static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
         static POOL: Mutex<[Weak<Mutex<Shard>>; SHARDS]> =
             Mutex::new([const { Weak::new() }; SHARDS]);
@@ -716,7 +716,7 @@ impl Monitor {
         Arc::downgrade(&self.journal)
     }
 
-    pub fn snapshot(
+    pub(super) fn snapshot(
         &mut self,
         root: &Path,
         filter: &Arc<Filter>,

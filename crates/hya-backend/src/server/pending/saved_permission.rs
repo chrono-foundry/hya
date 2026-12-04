@@ -15,7 +15,7 @@ pub(crate) struct SavedPermissions {
 
 impl SavedPermissions {
     #[must_use]
-    pub(crate) fn new(store: SessionStore) -> Self {
+    pub fn new(store: SessionStore) -> Self {
         Self {
             store,
             mutation: Arc::default(),

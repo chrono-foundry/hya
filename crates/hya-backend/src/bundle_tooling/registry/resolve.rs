@@ -14,7 +14,7 @@ use super::{
 
 /// A qualified bundle identifier with an optional exact SemVer pin.
 #[derive(Clone, Debug)]
-pub struct BundleSpec {
+pub(crate) struct BundleSpec {
     /// Qualified publisher/name identifier.
     pub id: String,
     /// Exact version when pinned.
@@ -39,7 +39,7 @@ impl FromStr for BundleSpec {
 
 /// Native build identity to resolve for, including for a future host.
 #[derive(Clone, Debug)]
-pub struct ArtifactTarget {
+pub(crate) struct ArtifactTarget {
     /// Rust target triple.
     pub target: String,
     /// Whether this target can load ABI v3 artifacts.
@@ -53,7 +53,7 @@ impl ArtifactTarget {
     ///
     /// # Errors
     /// The compiled release version is invalid.
-    pub fn current() -> anyhow::Result<Self> {
+    pub(crate) fn current() -> anyhow::Result<Self> {
         Ok(Self {
             target: hya_version::TARGET.into(),
             allow_v3: cfg!(unix),
@@ -64,7 +64,7 @@ impl ArtifactTarget {
 
 /// Structured failures that callers can use to offer a source build.
 #[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
+pub(crate) enum RegistryError {
     /// No bundle manifest exists in the selected registries.
     #[error("bundle {0} was not found in the selected registries")]
     BundleNotFound(String),
@@ -89,7 +89,7 @@ pub enum RegistryError {
 
 /// One release selected for installation, together with its exact archive.
 #[derive(Clone, Debug)]
-pub struct ResolvedBundle {
+pub(crate) struct ResolvedBundle {
     /// Registry supplying the release, archive and advisories.
     pub registry: RegistryClient,
     /// Bundle manifest supplying the publisher and trust claim.
@@ -125,7 +125,7 @@ impl ResolvedBundle {
     ///
     /// # Errors
     /// The package is invalid or its identity disagrees with the manifest.
-    pub fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
+    pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let (catalog, files) = hya_bundle::read_public_package(bytes)?;
         let [bundle] = catalog.bundles() else {
             anyhow::bail!("public package must contain exactly one bundle");
@@ -198,7 +198,7 @@ impl ResolvedBundle {
 ///
 /// # Errors
 /// A registry request fails or no registry carries the ID.
-pub async fn find_bundle(
+pub(crate) async fn find_bundle(
     clients: &[RegistryClient],
     id: &str,
 ) -> anyhow::Result<(RegistryClient, RegistryBundleManifest)> {
@@ -214,7 +214,7 @@ pub async fn find_bundle(
 ///
 /// # Errors
 /// A registry request fails or no registry carries the profile.
-pub async fn find_profile(
+pub(crate) async fn find_profile(
     clients: &[RegistryClient],
     name: &str,
 ) -> anyhow::Result<(usize, RegistryProfile)> {
@@ -298,7 +298,7 @@ fn select_artifact<'a>(
 ///
 /// # Errors
 /// No compatible release or archive exists, or the metadata is invalid.
-pub fn select(
+pub(crate) fn select(
     manifest: &RegistryBundleManifest,
     pin: Option<&Version>,
     target: &ArtifactTarget,
@@ -417,7 +417,7 @@ pub(super) fn select_for_install(
 ///
 /// # Errors
 /// A manifest is unavailable, inconsistent or has no compatible artifact.
-pub async fn resolve(
+pub(crate) async fn resolve(
     clients: &[RegistryClient],
     roots: &[BundleSpec],
     target: &ArtifactTarget,

@@ -16,14 +16,11 @@ use hya_provider::OAuthLoginRequest;
 use crate::app::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
 use crate::app::config;
 
-pub use ensure::{
-    OAuthStatus, ensure_access_token, ensure_access_token_in, force_refresh_access_token,
-    force_refresh_access_token_in, oauth_status_in,
-};
+pub(crate) use ensure::{OAuthStatus, oauth_status_in};
 pub(crate) use ensure::{ensure_access_token_cached, force_refresh_access_token_cached};
-pub use models_catalog::fetch_oauth_models;
+pub(crate) use models_catalog::fetch_oauth_models;
 
-pub use hya_provider::OAuthError;
+pub(crate) use hya_provider::OAuthError;
 
 /// Unverified JWT payload claims, for reading non-secret facts out of a token.
 pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
@@ -37,7 +34,7 @@ pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
 }
 
 /// The `email` claim of an ID token, for showing which account is signed in.
-pub fn id_token_email(id_token: &str) -> Option<String> {
+pub(crate) fn id_token_email(id_token: &str) -> Option<String> {
     Some(
         decode_jwt_payload(id_token)?
             .get("email")?
@@ -48,7 +45,7 @@ pub fn id_token_email(id_token: &str) -> Option<String> {
 
 /// Options for `oauth login`.
 #[derive(Debug, Clone)]
-pub struct OAuthLoginOptions {
+pub(crate) struct OAuthLoginOptions {
     /// Provider id written under `providers.<id>` and as a key in `auth.json`.
     pub provider: String,
     /// OAuth type of the registered flow to run (`--type`).
@@ -75,7 +72,7 @@ pub struct OAuthLoginOptions {
 
 /// Result of a successful OAuth login.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuthLoginResult {
+pub(crate) struct OAuthLoginResult {
     /// Provider id that was written.
     pub provider: String,
     /// OAuth type of the flow that completed.
@@ -106,7 +103,7 @@ pub(crate) fn legacy_codex_hint(provider: &str) -> String {
 
 /// Run the interactive login of the flow `kinds` registers for
 /// `options.oauth_type`, save the credential, and declare the provider.
-pub async fn login(
+pub(crate) async fn login(
     options: OAuthLoginOptions,
     kinds: &ProviderKinds,
 ) -> Result<OAuthLoginResult, OAuthError> {
@@ -310,7 +307,7 @@ pub async fn login(
 }
 
 /// Attempt remote revocation, then finish local sign-out and return any warning.
-pub async fn logout(
+pub(crate) async fn logout(
     account: crate::app::auth::AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,

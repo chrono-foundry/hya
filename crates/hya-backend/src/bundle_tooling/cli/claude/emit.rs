@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 /// One translated file emitted by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ManifestFile {
+pub(super) struct ManifestFile {
     /// `/`-separated path relative to the bundle source root.
     pub path: String,
     /// UTF-8 content of the translated file.
@@ -31,7 +31,7 @@ pub struct ManifestFile {
 
 /// The complete `--emit-bundle-manifest` stdout envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ManifestEmit {
+pub(super) struct ManifestEmit {
     /// Complete standard bundle source manifest (YAML) referencing `files`.
     pub manifest: String,
     /// Translated resource files referenced by `manifest`.
@@ -47,7 +47,7 @@ pub struct ManifestEmit {
 /// # Errors
 ///
 /// Returns a descriptive error when stdout is not exactly one envelope object.
-pub fn parse_manifest_emit(stdout: &str) -> Result<ManifestEmit, String> {
+pub(super) fn parse_manifest_emit(stdout: &str) -> Result<ManifestEmit, String> {
     let trimmed = stdout.trim();
     serde_json::from_str(trimmed)
         .map_err(|error| format!("invalid --emit-bundle-manifest envelope: {error}"))

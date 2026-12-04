@@ -19,7 +19,7 @@
 //! rpcs (`hya serve relay …`) and by `hya serve --relay`.
 
 mod conn;
-pub mod identity;
+pub(crate) mod identity;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,20 +40,20 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub use identity::{IdentityError, RelayIdentity};
+pub(crate) use identity::RelayIdentity;
 
 /// Default deadline of one Noise handshake on an accepted stream. The
 /// client sends its hello right after `opened`, so a healthy handshake
 /// takes one round trip.
-pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default deadline of one room registration.
-pub const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default cap on relay streams being served at once.
-pub const DEFAULT_MAX_STREAMS: usize = 64;
+pub(crate) const DEFAULT_MAX_STREAMS: usize = 64;
 /// Default cap on relay streams in the Noise handshake at once.
-pub const DEFAULT_MAX_HANDSHAKES: usize = 16;
+pub(crate) const DEFAULT_MAX_HANDSHAKES: usize = 16;
 /// Default time open relay streams get to finish at a graceful shutdown.
-pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// How long [`RelayHost::shutdown`] lingers after the relay streams it was
 /// serving finished, so their final frames (`serverStopping`) leave the
 /// relay transport's writer tasks before the room is released.
@@ -132,7 +132,7 @@ impl RelaySettings {
     ///
     /// # Errors
     /// [`RelayHostError::InvalidArgument`] for an unparsable URL.
-    pub fn address(&self) -> Result<RelayAddress, RelayHostError> {
+    pub(crate) fn address(&self) -> Result<RelayAddress, RelayHostError> {
         parse_proxy_url(&self.proxy_url)
     }
 }
@@ -143,7 +143,7 @@ impl RelaySettings {
 ///
 /// # Errors
 /// [`RelayHostError::InvalidArgument`].
-pub fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
+pub(crate) fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
     let url = url.trim();
     // Never echo a pasted link's secret fragment.
     let shown = hya_relay::link::redact_input(url);
@@ -203,7 +203,7 @@ pub enum RelayState {
 impl RelayState {
     /// `disconnected`, `connecting`, `connected`, or `backoff`.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             RelayState::Disconnected => "disconnected",
             RelayState::Connecting => "connecting",
@@ -240,7 +240,7 @@ pub struct RelayStatus {
 
 /// Called with the new settings after a connect (`Some`) or a disconnect
 /// (`None`), so the backend can record them (the discovery file).
-pub type SettingsHook = Arc<dyn Fn(Option<&RelaySettings>) + Send + Sync>;
+pub(crate) type SettingsHook = Arc<dyn Fn(Option<&RelaySettings>) + Send + Sync>;
 
 /// The relay host connector. Cheap to clone; clones share one connector.
 #[derive(Clone)]
@@ -349,7 +349,7 @@ impl RelayHost {
     }
 
     /// Record settings changes (connect / disconnect) through `hook`.
-    pub fn set_settings_hook(&self, hook: SettingsHook) {
+    pub(crate) fn set_settings_hook(&self, hook: SettingsHook) {
         *lock(&self.inner.hook) = Some(hook);
     }
 
@@ -364,7 +364,7 @@ impl RelayHost {
 
     /// The current settings, while connected (or reconnecting).
     #[must_use]
-    pub fn settings(&self) -> Option<RelaySettings> {
+    pub(crate) fn settings(&self) -> Option<RelaySettings> {
         lock(&self.inner.shared).settings.clone()
     }
 
@@ -465,7 +465,7 @@ impl RelayHost {
 
     /// Leave the relay: close the control stream (the proxy releases the
     /// room) and every open relay stream. Returns whether it was connected.
-    pub async fn disconnect(&self) -> bool {
+    pub(crate) async fn disconnect(&self) -> bool {
         let mut control = self.inner.control.lock().await;
         let Some(session) = control.take() else {
             return false;
@@ -501,7 +501,7 @@ impl RelayHost {
     /// [`RelayHostError::FailedPrecondition`] when there is no identity (an
     /// in-memory database that never connected),
     /// [`RelayHostError::Identity`] when it cannot be saved.
-    pub async fn rotate(&self) -> Result<Option<RelayLink>, RelayHostError> {
+    pub(crate) async fn rotate(&self) -> Result<Option<RelayLink>, RelayHostError> {
         let control = self.inner.control.lock().await;
         if self.inner.stopped.load(Ordering::SeqCst) {
             return Err(RelayHostError::Stopping);
@@ -567,7 +567,7 @@ impl RelayHost {
 
     /// The full link while connected (or reconnecting). A secret.
     #[must_use]
-    pub fn link(&self) -> Option<RelayLink> {
+    pub(crate) fn link(&self) -> Option<RelayLink> {
         let shared = lock(&self.inner.shared);
         match (&shared.address, &shared.settings, &shared.identity) {
             (Some(address), Some(settings), Some(identity)) => {

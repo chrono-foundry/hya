@@ -55,7 +55,7 @@ impl SessionEngine {
     /// # Errors
     /// [`CoreError::Invalid`] when no hook claims `!` or the hook returned an
     /// empty tool name; store/admission failures otherwise.
-    pub async fn claim_shell_command(
+    pub(crate) async fn claim_shell_command(
         &self,
         session: SessionId,
         command: String,

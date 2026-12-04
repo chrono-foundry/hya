@@ -15,7 +15,7 @@ use crate::app::BuiltSessionEngine;
 ///
 /// # Errors
 /// Returns an error naming the bundle when no enabled bundle exports `name`.
-pub fn prepare_driver(
+pub(crate) fn prepare_driver(
     built: &BuiltSessionEngine,
     name: &str,
     request: DriverRequest,

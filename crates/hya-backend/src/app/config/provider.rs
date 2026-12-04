@@ -1432,7 +1432,7 @@ impl LiveAuth {
 ///
 /// # Errors
 /// Returns a user-facing message naming what is wrong.
-pub fn validate_base_url(base_url: &str) -> Result<(), String> {
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(base_url)
         .map_err(|error| format!("invalid base URL `{base_url}`: {error}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {

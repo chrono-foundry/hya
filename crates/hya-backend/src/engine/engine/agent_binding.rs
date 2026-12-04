@@ -33,7 +33,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns [`CoreError::AgentDefinitionMissing`] or bundle errors.
-    pub fn agent_spec_for_binding(
+    pub(crate) fn agent_spec_for_binding(
         &self,
         binding: &TurnBinding,
         base: &AgentSpec,

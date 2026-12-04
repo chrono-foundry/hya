@@ -103,7 +103,7 @@ struct Job {
 }
 
 impl Controls {
-    pub async fn drain_jobs(&self) {
+    pub(super) async fn drain_jobs(&self) {
         lock(&self.jobs).closed = true;
         self.shutdown.cancel();
         loop {
@@ -115,7 +115,7 @@ impl Controls {
         }
     }
 
-    pub async fn dispatch(self: &Arc<Self>, call: Incoming, message: &[u8]) -> Reply {
+    pub(super) async fn dispatch(self: &Arc<Self>, call: Incoming, message: &[u8]) -> Reply {
         let result = match call.options.interface_id {
             dispatch::INTERFACE_DEADLINE_SERVICE => self.deadline(call, message),
             dispatch::INTERFACE_BACKGROUND_JOBS => self.background(call, message).await,

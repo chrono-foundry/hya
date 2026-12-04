@@ -39,7 +39,7 @@ impl AgentModelConfigFiles {
 
     /// Return the active base configuration path.
     #[must_use]
-    pub fn global_path(&self) -> &Path {
+    pub(crate) fn global_path(&self) -> &Path {
         &self.global_file
     }
 
@@ -47,7 +47,7 @@ impl AgentModelConfigFiles {
     ///
     /// # Errors
     /// The config is unreadable or invalid.
-    pub fn load(&self) -> anyhow::Result<AgentModelConfiguration> {
+    pub(crate) fn load(&self) -> anyhow::Result<AgentModelConfiguration> {
         Ok(self.load_with_efforts(|_| true)?.0)
     }
 

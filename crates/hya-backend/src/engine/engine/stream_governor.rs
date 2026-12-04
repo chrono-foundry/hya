@@ -16,7 +16,7 @@ const HASHLINE_SESSION_READERS: u32 = 8;
 
 /// Process capacity for sessions at one recursion depth.
 #[derive(Clone, Copy, Debug)]
-pub struct DepthCapacity {
+pub(crate) struct DepthCapacity {
     /// Concurrent model streams.
     pub streams: u32,
     /// Steps from admission through completion of their tool batch.
@@ -27,7 +27,7 @@ pub struct DepthCapacity {
 
 /// Host admission policy. The process ceiling is the sum of the depth capacities.
 #[derive(Clone, Copy, Debug)]
-pub struct StreamGovernorPolicy {
+pub(crate) struct StreamGovernorPolicy {
     /// Capacity indexed by recursion depth (0, 1, 2).
     pub depths: [DepthCapacity; DEPTH_COUNT],
     /// Waiting slots per depth, independently for steps and streams.
@@ -67,7 +67,7 @@ impl Default for StreamGovernorPolicy {
 
 impl StreamGovernorPolicy {
     /// Validate policy supplied through startup configuration or the host control plane.
-    pub fn validate(&self) -> Result<(), crate::core::CoreError> {
+    pub(crate) fn validate(&self) -> Result<(), crate::core::CoreError> {
         if self
             .depths
             .iter()
@@ -86,7 +86,7 @@ impl StreamGovernorPolicy {
 
 /// Counters and current occupancy for one admission pool, since engine creation.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AdmissionMetrics {
+pub(crate) struct AdmissionMetrics {
     /// Permits granted.
     pub admitted: u64,
     /// Requests that entered the queue, including those later admitted.
@@ -107,7 +107,7 @@ pub struct AdmissionMetrics {
 
 /// Stream, step and tool metrics at one depth.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct DepthAdmissionMetrics {
+pub(crate) struct DepthAdmissionMetrics {
     /// Stream pool.
     pub streams: AdmissionMetrics,
     /// Step pool.
@@ -559,7 +559,7 @@ enum Entry {
 
 /// A step permit or queue slot taken when a client submits a turn, redeemed by
 /// the turn's first step. Dropping it releases the slot.
-pub struct StepReservation {
+pub(crate) struct StepReservation {
     entry: Entry,
     deadline: tokio::time::Instant,
 }
@@ -611,7 +611,7 @@ impl SessionEngine {
     /// Reserve a stream for a host side call. An active child keeps its depth.
     /// Calls without child context use depth 1, leaving root capacity for turns.
     /// Keep the returned guard alive until the stream closes.
-    pub async fn admit_unbound_stream(
+    pub(crate) async fn admit_unbound_stream(
         &self,
         cancel: &CancellationToken,
     ) -> Result<impl Drop + Send + use<>, ToolError> {
@@ -635,7 +635,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`ToolError::Overloaded`] when the session depth's steps and queue are full.
-    pub async fn reserve_turn_step(
+    pub(crate) async fn reserve_turn_step(
         &self,
         session: SessionId,
     ) -> Result<StepReservation, crate::core::CoreError> {
@@ -644,7 +644,7 @@ impl SessionEngine {
     }
 
     /// Replace the shared host policy in place. Existing permits drain normally.
-    pub fn configure_stream_governor(
+    pub(crate) fn configure_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
     ) -> Result<(), crate::core::CoreError> {
@@ -658,7 +658,7 @@ impl SessionEngine {
     }
 
     /// Select the host as the sole admission authority for model streams.
-    pub fn configure_host_stream_governor(
+    pub(crate) fn configure_host_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
     ) -> Result<(), crate::core::CoreError> {
@@ -670,7 +670,7 @@ impl SessionEngine {
     }
 
     /// Snapshot admission counters and occupancy for each depth, starting at root.
-    pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
+    pub(crate) fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
         self.stream_governor.state().pools.each_ref().map(|pools| {
             let read = |resource: Resource| {
                 let pool = &pools[resource as usize];

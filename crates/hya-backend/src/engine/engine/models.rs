@@ -21,7 +21,7 @@ pub struct ProviderSnapshot {
 impl ProviderSnapshot {
     /// Process-local version, starting at zero and incrementing on publication.
     #[must_use]
-    pub fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -33,7 +33,7 @@ impl ProviderSnapshot {
 
     /// Presentation catalog for the same generation.
     #[must_use]
-    pub fn catalog(&self) -> &ProviderCatalogSnapshot {
+    pub(crate) fn catalog(&self) -> &ProviderCatalogSnapshot {
         &self.catalog
     }
 }
@@ -251,7 +251,7 @@ impl SessionEngine {
     /// # Errors
     ///
     /// Store read failure for a preference.
-    pub async fn effective_effort(
+    pub(crate) async fn effective_effort(
         &self,
         model: &ModelRef,
         agent_id: Option<&str>,
@@ -339,7 +339,7 @@ impl SessionEngine {
 
     /// Provider catalog models exposed to the UI/API.
     #[must_use]
-    pub fn provider_catalog(&self) -> Vec<ProviderModel> {
+    pub(crate) fn provider_catalog(&self) -> Vec<ProviderModel> {
         self.provider_catalog_snapshot().models().to_vec()
     }
 

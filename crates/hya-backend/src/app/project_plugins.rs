@@ -27,7 +27,7 @@ use crate::app::plugin_adapter::source::prepared_plugin_host;
 
 /// How a [`crate::app::ProjectScopeRefresh`] loads project plugins.
 #[derive(Clone, Debug)]
-pub struct ProjectPluginSettings {
+pub(crate) struct ProjectPluginSettings {
     enabled: bool,
     configured: BTreeSet<String>,
     host: HostInfo,
@@ -52,7 +52,7 @@ impl ProjectPluginSettings {
 
     /// Load no project plugins (`--pure`).
     #[must_use]
-    pub fn disabled() -> Self {
+    pub(crate) fn disabled() -> Self {
         Self {
             enabled: false,
             ..Self::default()
@@ -62,14 +62,14 @@ impl ProjectPluginSettings {
     /// Plugin ids declared in `config.toml` (enabled or not): a project
     /// manifest with one of these ids is skipped.
     #[must_use]
-    pub fn with_configured_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+    pub(crate) fn with_configured_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
         self.configured.extend(ids);
         self
     }
 
     /// Whether project plugins load at all.
     #[must_use]
-    pub fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
 }

@@ -13,7 +13,7 @@ pub(crate) struct StableEnvGuard {
 }
 
 impl StableEnvGuard {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             _lock: ENV_LOCK
                 .read()
@@ -29,7 +29,7 @@ pub(crate) struct EnvGuard {
 }
 
 impl EnvGuard {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             _lock: ENV_LOCK
                 .write()
@@ -59,7 +59,7 @@ impl EnvGuard {
         }
     }
 
-    pub(crate) fn set(&mut self, name: &str, value: impl AsRef<OsStr>) {
+    pub fn set(&mut self, name: &str, value: impl AsRef<OsStr>) {
         self.save(name);
         unsafe { std::env::set_var(name, value) };
     }

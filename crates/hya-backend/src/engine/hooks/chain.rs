@@ -10,7 +10,7 @@ use super::*;
 
 /// Host dispatch for named observations and session-aware custom calls.
 #[async_trait::async_trait]
-pub trait ScopedHook: Send + Sync {
+pub(crate) trait ScopedHook: Send + Sync {
     /// Whether at least one event point is admitted by the binding.
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool;
 
@@ -62,7 +62,7 @@ impl HookEntry {
     /// Restrict the entry to the hook references an agent declares
     /// (`<bundle>/hook/<name>`).
     #[must_use]
-    pub fn scoped(hook: Arc<dyn NativeHook>, references: &[String]) -> Self {
+    pub(crate) fn scoped(hook: Arc<dyn NativeHook>, references: &[String]) -> Self {
         Self {
             admits: Some(Arc::new(
                 references
@@ -102,7 +102,7 @@ impl HookEntry {
     /// Narrow the entry to the names it already admits that `references`
     /// (`<bundle>/hook/<name>`) also admit.
     #[must_use]
-    pub fn restrict(self, references: &[String]) -> Self {
+    pub(crate) fn restrict(self, references: &[String]) -> Self {
         let narrowed = Self::scoped(Arc::clone(&self.hook), references)
             .admits
             .map(|names| match &self.admits {
@@ -117,28 +117,28 @@ impl HookEntry {
 
     /// Select the history visible to a native chat-params hook.
     #[must_use]
-    pub fn with_chat_params_scope(mut self, scope: ChatParamsScope) -> Self {
+    pub(crate) fn with_chat_params_scope(mut self, scope: ChatParamsScope) -> Self {
         self.chat_params_scope = scope;
         self
     }
 
     /// Use host-side dispatch for a process hook that negotiates its own scope.
     #[must_use]
-    pub fn with_chat_params_hook(mut self, hook: Arc<dyn ChatParamsHook>) -> Self {
+    pub(crate) fn with_chat_params_hook(mut self, hook: Arc<dyn ChatParamsHook>) -> Self {
         self.chat_params_hook = Some(hook);
         self
     }
 
     /// Use explicit host registrations for tool dispatch on this entry.
     #[must_use]
-    pub fn with_tool_hooks(mut self, hooks: Arc<[HostToolHook]>) -> Self {
+    pub(crate) fn with_tool_hooks(mut self, hooks: Arc<[HostToolHook]>) -> Self {
         self.tool_hooks = Some(hooks);
         self
     }
 
     /// Use named, scope-aware dispatch for events and custom calls.
     #[must_use]
-    pub fn with_scoped_hook(mut self, hook: Arc<dyn ScopedHook>) -> Self {
+    pub(crate) fn with_scoped_hook(mut self, hook: Arc<dyn ScopedHook>) -> Self {
         self.scoped_hook = Some(hook);
         self
     }
@@ -151,7 +151,7 @@ impl HookEntry {
 
     /// The same entry without event delivery (it reaches the source elsewhere).
     #[must_use]
-    pub fn without_events(mut self) -> Self {
+    pub(crate) fn without_events(mut self) -> Self {
         self.events = false;
         self
     }
@@ -239,7 +239,7 @@ impl HookChain {
 
     /// Concatenate chains in order.
     #[must_use]
-    pub fn concat<'a>(chains: impl IntoIterator<Item = &'a HookChain>) -> Self {
+    pub(crate) fn concat<'a>(chains: impl IntoIterator<Item = &'a HookChain>) -> Self {
         Self::new(
             chains
                 .into_iter()
@@ -249,19 +249,19 @@ impl HookChain {
     }
 
     /// Append an entry.
-    pub fn push(&mut self, entry: HookEntry) {
+    pub(crate) fn push(&mut self, entry: HookEntry) {
         self.entries.push(entry);
     }
 
     /// The entries in dispatch order.
     #[must_use]
-    pub fn entries(&self) -> &[HookEntry] {
+    pub(crate) fn entries(&self) -> &[HookEntry] {
         &self.entries
     }
 
     /// Whether the chain has no entries.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -283,7 +283,7 @@ impl HookChain {
     }
 
     /// Deliver an envelope to every eligible event observer.
-    pub fn dispatch_event(&self, envelope: &Envelope) {
+    pub(crate) fn dispatch_event(&self, envelope: &Envelope) {
         self.enqueue_scoped_events(envelope);
         self.dispatch_legacy_event(envelope);
     }
@@ -314,14 +314,14 @@ impl HookChain {
 
     /// Whether every entry's source can still serve calls.
     #[must_use]
-    pub fn is_healthy(&self) -> bool {
+    pub(crate) fn is_healthy(&self) -> bool {
         self.entries.iter().all(|entry| entry.hook.is_healthy())
     }
 
     /// Identity of the chain's `permission.ask` decisions; `None` unless every
     /// entry admits and pins `permission.ask`.
     #[must_use]
-    pub fn permission_identity(&self) -> Option<[u8; 32]> {
+    pub(crate) fn permission_identity(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let mut bytes = b"hya.hook.permission-chain/v1".to_vec();
         for entry in &self.entries {
@@ -351,7 +351,7 @@ impl HookChain {
     }
 
     /// `permission.approve`: the first decision wins.
-    pub async fn permission_approve(
+    pub(crate) async fn permission_approve(
         &self,
         input: NativePermissionApproveInput,
     ) -> Option<Decision> {
@@ -366,7 +366,10 @@ impl HookChain {
     }
 
     /// `tool.visibility`: hides accumulate, `allow_only` intersects.
-    pub async fn tool_visibility(&self, input: ToolVisibilityInput) -> ToolVisibilityOutcome {
+    pub(crate) async fn tool_visibility(
+        &self,
+        input: ToolVisibilityInput,
+    ) -> ToolVisibilityOutcome {
         let mut remaining = input.candidate_tools.clone();
         let mut hidden: Vec<String> = Vec::new();
         let mut allow_only = false;
@@ -403,7 +406,7 @@ impl HookChain {
 
     /// `command.execute.before`: rewrites the command text until a hook
     /// claims the command.
-    pub async fn command_execute_before(
+    pub(crate) async fn command_execute_before(
         &self,
         mut input: NativeCommandBeforeInput,
     ) -> NativeCommandBeforeOutcome {
@@ -420,7 +423,7 @@ impl HookChain {
     }
 
     /// `experimental.text.complete`: rewrites completed assistant text.
-    pub async fn text_complete(&self, mut input: NativeTextCompleteInput) -> String {
+    pub(crate) async fn text_complete(&self, mut input: NativeTextCompleteInput) -> String {
         for hook in self.matching(HookPoint::TextComplete) {
             match hook.text_complete(input.clone()).await {
                 Ok(text) => input.text = text,
@@ -442,7 +445,10 @@ impl HookChain {
     }
 
     /// `turn.admit`: wait for readiness in order, then admit with accumulated steering.
-    pub async fn turn_admit(&self, input: NativeTurnAdmitInput) -> Result<Vec<String>, HostError> {
+    pub(crate) async fn turn_admit(
+        &self,
+        input: NativeTurnAdmitInput,
+    ) -> Result<Vec<String>, HostError> {
         let mut steering = Vec::new();
         for hook in self.matching(HookPoint::TurnAdmit) {
             match hook.turn_admit(input.clone()).await? {
@@ -465,7 +471,7 @@ impl HookChain {
     }
 
     /// Apply each chat-params hook to the upcoming completion in dispatch order.
-    pub async fn chat_params(
+    pub(crate) async fn chat_params(
         &self,
         context: ChatParamsContext,
         request: &mut hya_provider::CompletionRequest,
@@ -627,7 +633,7 @@ impl HookChain {
     }
 
     /// `tool.execute.after`: rewrites the tool result.
-    pub async fn tool_execute_after(&self, input: NativeToolAfterInput) -> NativeToolResult {
+    pub(crate) async fn tool_execute_after(&self, input: NativeToolAfterInput) -> NativeToolResult {
         match self.dispatch_tool_after(input.clone(), None).await {
             Some(result) => result,
             None => input.result,
@@ -663,7 +669,7 @@ impl HookChain {
     }
 
     /// `model.fallback`: the first named model wins.
-    pub async fn model_fallback(&self, input: NativeModelFallbackInput) -> Option<ModelRef> {
+    pub(crate) async fn model_fallback(&self, input: NativeModelFallbackInput) -> Option<ModelRef> {
         for hook in self.matching(HookPoint::ModelFallback) {
             match hook.model_fallback(input.clone()).await {
                 Ok(Some(model)) => return Some(model),
@@ -675,7 +681,7 @@ impl HookChain {
     }
 
     /// `compaction.before`: a skip stops the chain; the last replacement wins.
-    pub async fn compaction_before(
+    pub(crate) async fn compaction_before(
         &self,
         input: NativeCompactionBeforeInput,
     ) -> NativeCompactionDecision {
@@ -696,7 +702,7 @@ impl HookChain {
     }
 
     /// `compaction.after` observers.
-    pub async fn compaction_after(&self, input: NativeCompactionAfterInput) {
+    pub(crate) async fn compaction_after(&self, input: NativeCompactionAfterInput) {
         for hook in self.matching(HookPoint::CompactionAfter) {
             if let Err(error) = hook.compaction_after(input.clone()).await {
                 warn(hook.as_ref(), "compaction.after", &error);
@@ -705,7 +711,7 @@ impl HookChain {
     }
 
     /// `session.start` observers.
-    pub async fn session_start(&self, session: SessionId) {
+    pub(crate) async fn session_start(&self, session: SessionId) {
         for hook in self.matching(HookPoint::SessionStart) {
             if let Err(error) = hook
                 .session_start(NativeSessionLifecycleInput { session })
@@ -717,7 +723,7 @@ impl HookChain {
     }
 
     /// `session.end` observers.
-    pub async fn session_end(&self, session: SessionId) {
+    pub(crate) async fn session_end(&self, session: SessionId) {
         for hook in self.matching(HookPoint::SessionEnd) {
             if let Err(error) = hook
                 .session_end(NativeSessionLifecycleInput { session })
@@ -729,7 +735,7 @@ impl HookChain {
     }
 
     /// `model.stream.permit`: every entry's guard, held together.
-    pub async fn model_stream_permit(
+    pub(crate) async fn model_stream_permit(
         &self,
         input: NativeStreamPermitInput,
     ) -> Result<Vec<NativeStreamPermit>, HostError> {
@@ -744,7 +750,7 @@ impl HookChain {
 
     /// `turn.stop` observers, awaited in order; `true` when one held back
     /// work of its own.
-    pub async fn turn_stop(&self, input: NativeTurnStopInput) -> bool {
+    pub(crate) async fn turn_stop(&self, input: NativeTurnStopInput) -> bool {
         let mut held = false;
         for hook in self.matching(HookPoint::TurnStop) {
             match hook.turn_stop(input.clone()).await {
@@ -759,7 +765,10 @@ impl HookChain {
     ///
     /// # Errors
     /// The refusing hook's error.
-    pub async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
+    pub(crate) async fn session_close(
+        &self,
+        input: NativeSessionCloseInput,
+    ) -> Result<(), HostError> {
         let hooks: Vec<_> = self.matching(HookPoint::SessionClose).collect();
         for hook in hooks.into_iter().rev() {
             hook.session_close(input.clone()).await?;
@@ -768,7 +777,7 @@ impl HookChain {
     }
 
     /// `run.headless`: every entry's pending-work line, in order.
-    pub async fn headless_run(&self, input: NativeHeadlessRunInput) -> Vec<String> {
+    pub(crate) async fn headless_run(&self, input: NativeHeadlessRunInput) -> Vec<String> {
         let mut lines = Vec::new();
         for hook in self.matching(HookPoint::HeadlessRun) {
             match hook.headless_run(input.clone()).await {
@@ -781,7 +790,7 @@ impl HookChain {
     }
 
     /// `session.restore`: every entry's restore text, in order.
-    pub async fn session_restore(&self, session: SessionId) -> Vec<String> {
+    pub(crate) async fn session_restore(&self, session: SessionId) -> Vec<String> {
         let mut texts = Vec::new();
         for hook in self.matching(HookPoint::SessionRestore) {
             match hook
@@ -801,7 +810,7 @@ impl HookChain {
     ///
     /// # Errors
     /// The first observer's error.
-    pub async fn runtime_restored(&self) -> Result<(), HostError> {
+    pub(crate) async fn runtime_restored(&self) -> Result<(), HostError> {
         let mut first = None;
         for hook in self.matching(HookPoint::RuntimeRestored) {
             if let Err(error) = hook.runtime_restored().await {
@@ -814,18 +823,18 @@ impl HookChain {
 
     /// Whether any entry implements the bundle-declared point `point`.
     #[must_use]
-    pub fn declares(&self, point: &str) -> bool {
+    pub(crate) fn declares(&self, point: &str) -> bool {
         self.entries.iter().any(|entry| entry.declares(point))
     }
 
     /// Dispatch the bundle-declared point `point`: the latest entry that
     /// answers wins; `None` when no entry answered.
-    pub async fn invoke_declared(&self, point: &str, input: Value) -> Option<Value> {
+    pub(crate) async fn invoke_declared(&self, point: &str, input: Value) -> Option<Value> {
         self.invoke_declared_in(None, point, input).await
     }
 
     /// Dispatch a custom point with the caller's optional session.
-    pub async fn invoke_declared_in(
+    pub(crate) async fn invoke_declared_in(
         &self,
         session: Option<SessionId>,
         point: &str,

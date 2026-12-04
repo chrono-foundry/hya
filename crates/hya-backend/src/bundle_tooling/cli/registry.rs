@@ -19,7 +19,7 @@ use crate::bundle_tooling::registry::{
 
 /// Manage named static registries.
 #[derive(Subcommand)]
-pub enum RegistryCommand {
+pub(crate) enum RegistryCommand {
     /// List effective registry names and URLs.
     List {
         /// Emit a JSON array with name and url fields.

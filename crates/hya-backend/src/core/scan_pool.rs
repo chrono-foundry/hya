@@ -52,7 +52,7 @@ impl Queue {
 
 /// Number of workers shared by all scans in this process.
 #[must_use]
-pub fn worker_count() -> usize {
+pub(crate) fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         thread::available_parallelism()
@@ -64,7 +64,7 @@ pub fn worker_count() -> usize {
 /// Run one bounded step of a scan at a time. A pending step goes to the back
 /// of the queue so workers can serve other callers. Dropping the returned
 /// receiver stops the scan at the next step boundary.
-pub fn schedule<T: Send + 'static>(
+pub(crate) fn schedule<T: Send + 'static>(
     mut step: impl FnMut() -> Poll<T> + Send + 'static,
 ) -> oneshot::Receiver<T> {
     static QUEUE: Queue = Queue {

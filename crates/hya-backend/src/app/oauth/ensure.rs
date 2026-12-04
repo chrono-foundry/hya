@@ -23,7 +23,7 @@ pub(super) fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthErro
 
 /// Non-secret facts about one saved credential, for `hya auth list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuthStatus {
+pub(crate) struct OAuthStatus {
     /// Provider id the credential is saved under.
     pub provider: String,
     /// Account id within the provider.
@@ -51,7 +51,7 @@ pub struct OAuthStatus {
 ///
 /// Runs asynchronously so dropping/cancelling the calling stream future
 /// aborts the refresh immediately without blocking a Tokio worker.
-pub async fn ensure_access_token(
+pub(crate) async fn ensure_access_token(
     provider: &str,
     flow: &dyn ProviderAuthFlow,
 ) -> Result<SecretString, OAuthError> {
@@ -61,7 +61,7 @@ pub async fn ensure_access_token(
 }
 
 /// Ensure a valid access token under an explicit data directory.
-pub async fn ensure_access_token_in(
+pub(crate) async fn ensure_access_token_in(
     dir: &Path,
     provider: &str,
     flow: &dyn ProviderAuthFlow,
@@ -107,7 +107,7 @@ pub(crate) async fn ensure_access_token_cached(
 /// Entry point for the 401/403 auth-recovery level: the upstream just rejected
 /// the credential we resolved, so freshness by local clock no longer matters.
 /// Concurrent refreshes of the same provider share one request.
-pub async fn force_refresh_access_token(
+pub(crate) async fn force_refresh_access_token(
     provider: &str,
     stale_access_token: &str,
     flow: &dyn ProviderAuthFlow,
@@ -118,7 +118,7 @@ pub async fn force_refresh_access_token(
 }
 
 /// [`force_refresh_access_token`] under an explicit data directory.
-pub async fn force_refresh_access_token_in(
+pub(crate) async fn force_refresh_access_token_in(
     dir: &Path,
     provider: &str,
     stale_access_token: &str,
@@ -280,7 +280,10 @@ async fn refresh_credential(
 }
 
 /// One row per saved account, for one or all providers under `dir`.
-pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthStatus>, OAuthError> {
+pub(crate) fn oauth_status_in(
+    dir: &Path,
+    provider: Option<&str>,
+) -> Result<Vec<OAuthStatus>, OAuthError> {
     let providers = if let Some(p) = provider {
         vec![p.to_string()]
     } else {

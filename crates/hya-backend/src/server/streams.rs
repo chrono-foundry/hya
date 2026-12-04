@@ -32,7 +32,7 @@ pub enum ShutdownReason {
 impl ShutdownReason {
     /// The wire value (`ServerStopping.reason`).
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -42,7 +42,7 @@ impl ShutdownReason {
 
     /// Parse a wire value; `None` for anything unknown.
     #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "stop" => Some(Self::Stop),
             "restart" => Some(Self::Restart),
@@ -84,7 +84,7 @@ impl StreamShutdown {
 
     /// Whether [`close`](Self::close) was called.
     #[must_use]
-    pub fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.closing.borrow().is_some()
     }
 

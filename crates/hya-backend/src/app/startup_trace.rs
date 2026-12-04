@@ -8,7 +8,7 @@
 
 /// Whether `HYA_STARTUP_TRACE` is `1` or `true` (case-insensitive).
 #[must_use]
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var_os("HYA_STARTUP_TRACE")
         .map(|value| {
             let text = value.to_string_lossy();
@@ -18,7 +18,7 @@ pub fn enabled() -> bool {
 }
 
 /// Emit one startup mark when tracing is enabled.
-pub fn mark(mark: &str, detail: Option<&str>) {
+pub(crate) fn mark(mark: &str, detail: Option<&str>) {
     let file = std::env::var_os("HYA_STARTUP_TRACE_FILE");
     if !enabled() && file.is_none() {
         return;

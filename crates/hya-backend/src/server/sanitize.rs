@@ -6,7 +6,7 @@
 /// or `ESC \`, other `ESC x` pairs), C0 controls other than `\n` and `\t`,
 /// DEL, and C1 controls (U+0080–U+009F).
 #[must_use]
-pub fn display_text(text: &str) -> String {
+pub(crate) fn display_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

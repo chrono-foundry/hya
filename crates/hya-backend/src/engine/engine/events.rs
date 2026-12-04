@@ -225,7 +225,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store failures as [`CoreError::Store`].
-    pub async fn session_exists(&self, session: SessionId) -> Result<bool, CoreError> {
+    pub(crate) async fn session_exists(&self, session: SessionId) -> Result<bool, CoreError> {
         Ok(self.store.session_exists(session).await?)
     }
 
@@ -244,7 +244,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store failures as [`CoreError::Store`].
-    pub async fn read_projection_shared(
+    pub(crate) async fn read_projection_shared(
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, CoreError> {
@@ -435,7 +435,7 @@ impl SessionEngine {
     ///
     /// Host adapters preserve this runtime when entering engine calls from callbacks.
     #[must_use]
-    pub fn in_event_observer_context(&self) -> bool {
+    pub(crate) fn in_event_observer_context(&self) -> bool {
         self.event_observers.in_callback_context()
     }
 

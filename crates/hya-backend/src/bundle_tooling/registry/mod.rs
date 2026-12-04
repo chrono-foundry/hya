@@ -5,16 +5,16 @@ mod config;
 mod mirror;
 mod resolve;
 mod schema;
-pub mod source_build;
+pub(crate) mod source_build;
 
-pub use client::{RegistryClient, VerifiedArchive};
-pub use config::{OFFICIAL_REGISTRY_URL, RegistryConfig, RegistryEntry};
-pub use mirror::mirror_profile;
-pub use resolve::{
+pub(crate) use client::RegistryClient;
+pub(crate) use config::{OFFICIAL_REGISTRY_URL, RegistryConfig, RegistryEntry};
+pub(crate) use mirror::mirror_profile;
+pub(crate) use resolve::{
     ArtifactTarget, BundleSpec, RegistryError, ResolvedBundle, find_bundle, find_profile, resolve,
     select,
 };
-pub use schema::*;
+pub(crate) use schema::*;
 
 fn segment(value: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -64,7 +64,7 @@ pub(crate) use resolve::{SelectedBundle, resolve_selected};
 /// # Errors
 /// No compatible native release exists, a required prerequisite is unsatisfied, or download,
 /// source compilation or verification fails.
-pub async fn stage_native_replacement(
+pub(crate) async fn stage_native_replacement(
     clients: &[RegistryClient],
     installed: &crate::app::bundle_registry::BundleRegistryRecord,
     options: &source_build::BuildOptions<'_>,

@@ -11,7 +11,7 @@ tokio::task_local! {
 }
 
 /// Associate blocking filesystem work with the running tool's reservation.
-pub async fn with_reservation<T>(
+pub(crate) async fn with_reservation<T>(
     tasks: TaskTracker,
     reservation: Arc<dyn Send + Sync>,
     body: impl Future<Output = T>,
@@ -20,7 +20,7 @@ pub async fn with_reservation<T>(
 }
 
 /// Run a blocking filesystem mutation, retaining the scope through worker exit.
-pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+pub(crate) fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
     let guard = MUTATION
         .try_with(|(tasks, reservation)| (tasks.token(), reservation.clone()))
         .ok();

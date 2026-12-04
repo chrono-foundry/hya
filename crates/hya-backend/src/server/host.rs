@@ -41,7 +41,7 @@ use crate::server::Origin;
 use crate::server::v2::V2Error;
 
 /// The loopback names every server accepts.
-pub const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+pub(crate) const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// The Host names a server accepts (loopback plus configured names).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,14 +80,14 @@ impl HostPolicy {
 
     /// The configured names besides loopback, normalized.
     #[must_use]
-    pub fn extra_hosts(&self) -> Vec<String> {
+    pub(crate) fn extra_hosts(&self) -> Vec<String> {
         self.extra.iter().cloned().collect()
     }
 
     /// Whether `authority` (`host`, `host:port`, `[v6]:port`) names an
     /// allowed host.
     #[must_use]
-    pub fn allows(&self, authority: &str) -> bool {
+    pub(crate) fn allows(&self, authority: &str) -> bool {
         let Some(host) = authority_host(authority) else {
             return false;
         };
@@ -255,7 +255,7 @@ pub(crate) async fn guard(policy: Arc<HostPolicy>, request: Request, next: Next)
 /// relay-origin call carrying browser headers, gets a trailers-only
 /// `PERMISSION_DENIED` answer.
 #[derive(Clone, Debug)]
-pub struct GrpcHostLayer {
+pub(crate) struct GrpcHostLayer {
     policy: Arc<HostPolicy>,
 }
 
@@ -282,7 +282,7 @@ impl<S> tower::Layer<S> for GrpcHostLayer {
 
 /// The service of [`GrpcHostLayer`].
 #[derive(Clone, Debug)]
-pub struct GrpcHostGuard<S> {
+pub(crate) struct GrpcHostGuard<S> {
     inner: S,
     policy: Arc<HostPolicy>,
 }

@@ -18,7 +18,7 @@ use super::provider::resolve_providers_filtered;
 /// Existing user-authored model lists remain untouched. OAuth login creates an
 /// empty model field for a new provider so the next startup can discover it;
 /// fetched or guessed ids are never persisted here.
-pub fn upsert_oauth_provider(
+pub(crate) fn upsert_oauth_provider(
     config_path: &Path,
     provider_id: &str,
     kind: &str,
@@ -115,7 +115,7 @@ pub(super) fn provider_file_path(config_path: &Path) -> anyhow::Result<std::path
 ///
 /// # Errors
 /// The base configuration could not be read or parsed.
-pub fn active_models_path() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn active_models_path() -> anyhow::Result<std::path::PathBuf> {
     provider_file_path(&super::file::active_config_path())
 }
 
@@ -352,7 +352,7 @@ pub fn remove_model_entry(
 ///
 /// # Errors
 /// The configuration could not be read, validated, or written.
-pub fn remove_provider_entry(
+pub(crate) fn remove_provider_entry(
     config_path: &Path,
     provider_id: &str,
 ) -> Result<bool, ConfigEditError> {
@@ -375,7 +375,7 @@ pub fn remove_provider_entry(
 ///
 /// # Errors
 /// [`ConfigEditError::Io`] or [`ConfigEditError::Invalid`] for read/parse/write failures.
-pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEditError> {
+pub(crate) fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEditError> {
     let model = model.trim();
     if model.is_empty() {
         return Err(ConfigEditError::Invalid(
@@ -392,7 +392,7 @@ pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEd
 ///
 /// # Errors
 /// The configuration could not be read or parsed.
-pub fn provider_model_references(provider_id: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn provider_model_references(provider_id: &str) -> anyhow::Result<Vec<String>> {
     fn walk(item: &Item, path: &str, prefix: &str, out: &mut Vec<String>) {
         if item
             .as_str()

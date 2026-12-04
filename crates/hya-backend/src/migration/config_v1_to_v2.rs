@@ -18,7 +18,7 @@ use crate::migration::bundle_ids::{remap_bundle_id_list, user_bundle_config_path
 use crate::migration::error::{MigrationError, Result};
 
 /// Target `config.yaml` schema version.
-pub const CONFIG_SCHEMA_VERSION_V2: u64 = 2;
+pub(crate) const CONFIG_SCHEMA_VERSION_V2: u64 = 2;
 
 /// Status of `config.yaml` returned by [`check_config`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

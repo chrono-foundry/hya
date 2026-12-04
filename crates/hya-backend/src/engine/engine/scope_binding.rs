@@ -47,7 +47,7 @@ pub(crate) struct ScopeInvalidations {
 }
 
 impl ScopeInvalidations {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (invalidated, _) = broadcast::channel(64);
         Self {
             invalidated,
@@ -85,7 +85,7 @@ struct AdmittedScopeWork {
 /// A catalog binding and busy lease for host-admitted background work.
 /// Acquire it before publishing work as runnable and retain it until completion.
 #[must_use = "dropping the lease ends the work's scope and busy admission"]
-pub struct SessionScopeWorkLease {
+pub(crate) struct SessionScopeWorkLease {
     binding: TurnBinding,
     session: SessionId,
     work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
@@ -96,13 +96,13 @@ pub struct SessionScopeWorkLease {
 impl SessionScopeWorkLease {
     /// The active catalog binding for the duration of the work.
     #[must_use]
-    pub fn binding(&self) -> &TurnBinding {
+    pub(crate) fn binding(&self) -> &TurnBinding {
         &self.binding
     }
 
     /// Cancellation of admitted background work on this session.
     #[must_use]
-    pub fn cancellation(&self) -> &CancellationToken {
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
         &self.cancel
     }
 }
@@ -175,7 +175,7 @@ impl SessionEngine {
     }
 
     /// Forget scope placement for session trees deleted directly by the host.
-    pub fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
+    pub(crate) fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
         let mut bound = self
             .scope_invalidations
             .bound
@@ -238,7 +238,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup, catalog refresh or binding errors.
-    pub async fn admit_session_scope_work(
+    pub(crate) async fn admit_session_scope_work(
         &self,
         session: SessionId,
     ) -> Result<SessionScopeWorkLease, CoreError> {
@@ -330,7 +330,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store errors, or `CoreError::Invalid` when the session or its workdir is missing.
-    pub async fn catalog_place_for_session(
+    pub(crate) async fn catalog_place_for_session(
         &self,
         session: SessionId,
     ) -> Result<(CatalogScope, PathBuf), CoreError> {
@@ -388,7 +388,11 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns an error when the workdir or any registered root is blocked.
-    pub fn validate_scope_trust(&self, workdir: &Path, roots: &[PathBuf]) -> Result<(), CoreError> {
+    pub(crate) fn validate_scope_trust(
+        &self,
+        workdir: &Path,
+        roots: &[PathBuf],
+    ) -> Result<(), CoreError> {
         if let Some(refresh) = &self.catalog_refresh {
             refresh.validate_scope_trust(workdir, roots)?;
         }
@@ -502,7 +506,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup or catalog binding errors.
-    pub async fn acquire_session_catalog(
+    pub(crate) async fn acquire_session_catalog(
         &self,
         session: SessionId,
     ) -> Result<TurnBinding, CoreError> {
@@ -523,7 +527,7 @@ impl SessionEngine {
     /// # Errors
     /// `CoreError::Invalid("session not found")` for an unknown session,
     /// plus bind and resource-view failures.
-    pub async fn session_skill_catalog(
+    pub(crate) async fn session_skill_catalog(
         &self,
         session: SessionId,
     ) -> Result<Vec<hya_tool::SkillCatalogEntry>, CoreError> {
@@ -580,7 +584,7 @@ impl SessionEngine {
 
     /// Sample the current external and in-process catalog input generations.
     #[doc(hidden)]
-    pub fn catalog_input_generation(&self) -> Option<(u64, u64)> {
+    pub(crate) fn catalog_input_generation(&self) -> Option<(u64, u64)> {
         let files = self
             .catalog_refresh
             .as_ref()
@@ -597,7 +601,7 @@ impl SessionEngine {
     /// # Errors
     /// Returns discovery or runtime binding errors.
     #[doc(hidden)]
-    pub async fn rebind_round_catalog(
+    pub(crate) async fn rebind_round_catalog(
         &self,
         binding: &TurnBinding,
         observed: &mut Option<(u64, u64)>,
@@ -630,7 +634,7 @@ impl SessionEngine {
     }
 
     /// Mark catalog inputs dirty after a successful in-process mutation.
-    pub fn invalidate_catalog_inputs(&self) {
+    pub(crate) fn invalidate_catalog_inputs(&self) {
         if let Some(refresh) = &self.catalog_refresh {
             refresh.invalidate_inputs();
         }
@@ -753,7 +757,7 @@ pub struct BundleRefresh {
 impl SessionEngine {
     /// Tool schemas from the current effective runtime snapshot.
     #[must_use]
-    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
+    pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.runtime.tool_schemas()
     }
 
@@ -765,7 +769,10 @@ impl SessionEngine {
 
     /// Semantic fingerprint for a bound turn (tools + permissions + sources).
     #[must_use]
-    pub fn runtime_semantic_fingerprint_v1(&self, binding: &TurnBinding) -> Option<[u8; 32]> {
+    pub(crate) fn runtime_semantic_fingerprint_v1(
+        &self,
+        binding: &TurnBinding,
+    ) -> Option<[u8; 32]> {
         binding.semantic_fingerprint_v1(binding.scoped_permission().unwrap_or(&self.permission))
     }
 
@@ -931,7 +938,7 @@ impl SessionEngine {
 
     /// The sources the catalog refresh skipped for `scope`
     /// ([`RuntimeCatalogRefresh::diagnostics`]); empty without a refresher.
-    pub async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
+    pub(crate) async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
         match &self.catalog_refresh {
             Some(refresh) => refresh.diagnostics(scope).await,
             None => Vec::new(),

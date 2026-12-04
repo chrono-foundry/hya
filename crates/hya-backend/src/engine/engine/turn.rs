@@ -37,14 +37,17 @@ pub(super) mod messages;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod provider_snapshot_test;
 pub(super) mod rewrite_host;
-pub mod route;
+pub(super) mod route;
 #[cfg(test)]
 mod route_retry_test;
 pub(super) mod tool_gate;
 
-pub use driven::{DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, FencedSidecars};
+pub use driven::DrivenTurn;
+pub(crate) use driven::DrivenTurnAdmission;
+pub use driven::DrivenTurnEnd;
+pub use driven::FencedSidecars;
 pub(super) use hooks::UserCall;
-pub use messages::advertise_tool;
+pub(crate) use messages::advertise_tool;
 use messages::{AttachmentData, attachment_blobs, filtered_tool_schemas};
 pub use route::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 use route::{core_route_failure_class, provider_route_failure_class};
@@ -152,7 +155,7 @@ pub(crate) struct TurnRequestContext<'a> {
 
 impl<'a> TurnRequestContext<'a> {
     /// Build one request-local turn context.
-    pub(crate) fn new(
+    pub fn new(
         cancel: CancellationToken,
         external_dirs: &'a [PathBuf],
         guidance: Option<Arc<str>>,
@@ -520,7 +523,7 @@ impl SessionEngine {
     /// round bindings, including kernel primitives and activation sidecars.
     /// `admitted`: the run's prompt and its claim; without it the turn
     /// queues for its claim and answers no prompt.
-    pub async fn run_headless_lead_turn(
+    pub(crate) async fn run_headless_lead_turn(
         &self,
         session: SessionId,
         agent: &AgentSpec,
@@ -545,7 +548,7 @@ impl SessionEngine {
     }
 
     /// Run a turn with temporary ExternalDirectory allow rules for `external_dirs`.
-    pub async fn run_turn_with_external_dirs(
+    pub(crate) async fn run_turn_with_external_dirs(
         &self,
         session: SessionId,
         agent: &AgentSpec,
@@ -1139,7 +1142,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Projection read or runtime binding failures.
-    pub async fn root_turn_model(
+    pub(crate) async fn root_turn_model(
         &self,
         session: SessionId,
         agent: &AgentSpec,
@@ -1153,7 +1156,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Projection read or runtime binding failures.
-    pub async fn root_turn_model_with_capabilities(
+    pub(crate) async fn root_turn_model_with_capabilities(
         &self,
         session: SessionId,
         agent: &AgentSpec,

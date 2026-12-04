@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Outcome of remapping one v1 bundle ID to its v2 target(s).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BundleIdRemap {
+pub(crate) enum BundleIdRemap {
     /// Legacy ID expanded into one or more canonical v2 built-in bundle IDs.
     Remapped {
         /// Original v1 bundle identifier.
@@ -27,7 +27,7 @@ pub enum BundleIdRemap {
 /// Remap a v1 bundle identifier (bare or `hya/`-prefixed) to its v2 equivalent(s)
 /// per ADR-0039.
 #[must_use]
-pub fn remap_bundle_id(raw: &str) -> BundleIdRemap {
+pub(crate) fn remap_bundle_id(raw: &str) -> BundleIdRemap {
     let trimmed = raw.trim();
     match trimmed {
         "base-tools" | "hya/base-tools" => BundleIdRemap::Remapped {
@@ -95,7 +95,7 @@ pub fn remap_bundle_id(raw: &str) -> BundleIdRemap {
 ///
 /// Returns `(remapped_ids, changed, notes)`.
 #[must_use]
-pub fn remap_bundle_id_list(ids: &[String]) -> (Vec<String>, bool, Vec<String>) {
+pub(crate) fn remap_bundle_id_list(ids: &[String]) -> (Vec<String>, bool, Vec<String>) {
     let mut out = Vec::with_capacity(ids.len());
     let mut seen = BTreeSet::new();
     let mut changed = false;
@@ -133,7 +133,7 @@ pub fn remap_bundle_id_list(ids: &[String]) -> (Vec<String>, bool, Vec<String>) 
 /// Encode a bundle identity into its canonical percent-encoded leaf directory name,
 /// matching `crate::app::bundle_config::bundle_config_location`.
 #[must_use]
-pub fn encode_bundle_leaf(bundle_id: &str) -> String {
+pub(crate) fn encode_bundle_leaf(bundle_id: &str) -> String {
     let special_dot = matches!(bundle_id, "." | "..");
     let mut encoded = String::with_capacity(bundle_id.len());
     for byte in bundle_id.as_bytes() {

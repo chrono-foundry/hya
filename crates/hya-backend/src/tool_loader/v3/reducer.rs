@@ -16,7 +16,7 @@ use super::{Attachment, CallOptions, LoadedV3, V3Client, generation::executor, r
 
 impl LoadedV3 {
     /// Bind this generation's reducer descriptor to the store interface.
-    pub fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
+    pub(crate) fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
         let mut reducers = self.description.registrations.iter().filter_map(|entry| {
             if let Some(Descriptor::Reducer(descriptor)) = &entry.descriptor {
                 Some((entry.handle, descriptor))

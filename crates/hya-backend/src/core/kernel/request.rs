@@ -228,7 +228,7 @@ pub(super) fn sent_parts(message: &MessageProjection) -> &[PartProjection] {
 }
 
 /// Messages beginning at the latest context-compaction marker.
-pub fn compacted_messages(projection: &Projection) -> &[MessageProjection] {
+pub(crate) fn compacted_messages(projection: &Projection) -> &[MessageProjection] {
     let start = projection
         .session
         .messages
@@ -309,7 +309,7 @@ fn is_context_reference(file: &Value, media_type: &str) -> bool {
 }
 
 /// Convert stored parts without changing their provider payloads.
-pub fn map_parts(parts: &[PartProjection]) -> Vec<Part> {
+pub(crate) fn map_parts(parts: &[PartProjection]) -> Vec<Part> {
     parts.iter().map(map_part).collect()
 }
 
@@ -357,7 +357,7 @@ fn map_part(part: &PartProjection) -> Part {
 
 /// A prompt image as recorded on a user message (no bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedAttachment {
+pub(crate) struct RecordedAttachment {
     /// Transcript part id.
     pub part: String,
     /// File name.
@@ -376,7 +376,7 @@ impl RecordedAttachment {
     /// Parse one `UserPromptContextRecorded.files` entry; `None` for entries
     /// that are not prompt images (for example `@file` context).
     #[must_use]
-    pub fn from_entry(entry: &Value) -> Option<Self> {
+    pub(crate) fn from_entry(entry: &Value) -> Option<Self> {
         if entry.get("type").and_then(Value::as_str) != Some("image_attachment") {
             return None;
         }

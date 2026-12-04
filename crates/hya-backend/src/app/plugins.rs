@@ -9,7 +9,7 @@ use hya_plugin::messages::PluginKindWire;
 
 /// The project plugin directory of one Project root: `<root>/.hya/plugins`.
 #[must_use]
-pub fn root_plugins_dir(root: &Path) -> PathBuf {
+pub(crate) fn root_plugins_dir(root: &Path) -> PathBuf {
     root.join(".hya/plugins")
 }
 
@@ -20,7 +20,7 @@ pub fn root_plugins_dir(root: &Path) -> PathBuf {
 /// is on `PATH` (or `BUN`); otherwise they are skipped with a notice.
 /// Project plugins (`<root>/.hya/plugins`) are not part of this set: they load
 /// per Project, see [`crate::app::ProjectScopeRefresh`].
-pub fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
+pub(crate) fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
     resolve_js_specs(specs_from_config(config), find_bun)
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn bundle_sidecar_command() -> Option<Vec<String>> {
 /// Bun executable used to host the TypeScript adapters: env `BUN`, then the
 /// Bun a release ships at `<prefix>/lib/hya/bin/bun`, then `PATH`.
 #[must_use]
-pub fn find_bun() -> Option<PathBuf> {
+pub(crate) fn find_bun() -> Option<PathBuf> {
     resolve_bun(
         non_empty_env_path("BUN"),
         std::env::current_exe().ok().as_deref(),
@@ -109,7 +109,7 @@ pub fn find_bun() -> Option<PathBuf> {
 
 /// Resolve the bundled Claude adapter directory for spawn and install paths.
 #[must_use]
-pub fn claude_adapter_dir() -> PathBuf {
+pub(crate) fn claude_adapter_dir() -> PathBuf {
     let executable = std::env::current_exe().unwrap_or_default();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir

@@ -17,7 +17,7 @@ use hya_tool::permission_batch::{
 
 /// A change to the active temporary grants of one session.
 #[derive(Clone, Debug)]
-pub struct SessionGrantChange {
+pub(crate) struct SessionGrantChange {
     /// Session that issued the grant.
     pub session: SessionId,
     /// Process-local identity.
@@ -30,7 +30,7 @@ pub struct SessionGrantChange {
 
 /// Lifecycle transition of a temporary grant.
 #[derive(Clone, Copy, Debug)]
-pub enum SessionGrantChangeKind {
+pub(crate) enum SessionGrantChangeKind {
     /// A grant was issued.
     Created,
     /// The grant was revoked, expired, or its issuing session was removed.

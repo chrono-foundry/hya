@@ -20,15 +20,15 @@ use sha2::{Digest, Sha256};
 use crate::engine::hooks::{HookChain, NativePermissionApproveInput};
 
 /// Wire name of the built-in mode that sends asks to the user.
-pub const MANUAL: &str = "manual";
+pub(crate) const MANUAL: &str = "manual";
 /// Wire name of the built-in mode that bypasses every permission check.
-pub const YOLO: &str = "yolo";
+pub(crate) const YOLO: &str = "yolo";
 /// `source` of the built-in modes in [`PublishedPermissionMode`].
-pub const BUILTIN_SOURCE: &str = "builtin";
+pub(crate) const BUILTIN_SOURCE: &str = "builtin";
 
 /// A parsed session permission mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionPermissionMode {
+pub(crate) enum SessionPermissionMode {
     /// Asks go to the user (the process policy, with `danger` lowered to
     /// `default`).
     Manual,
@@ -54,7 +54,7 @@ impl SessionPermissionMode {
     /// and the bundle id must itself contain a `/` (bundle ids are
     /// `<publisher>/<name>`). Availability is checked separately.
     #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             MANUAL => Some(Self::Manual),
             YOLO => Some(Self::Yolo),
@@ -77,7 +77,7 @@ impl SessionPermissionMode {
 
     /// Stable wire ID of this mode.
     #[must_use]
-    pub fn as_wire(&self) -> String {
+    pub(crate) fn as_wire(&self) -> String {
         match self {
             Self::Manual => MANUAL.to_string(),
             Self::Yolo => YOLO.to_string(),
@@ -88,7 +88,7 @@ impl SessionPermissionMode {
 
     /// Wire mode corresponding to the policy inherited by the session tree.
     #[must_use]
-    pub fn process_default(process_model: Option<PermissionModel>) -> Self {
+    pub(crate) fn process_default(process_model: Option<PermissionModel>) -> Self {
         match process_model {
             Some(PermissionModel::Danger) => Self::Yolo,
             Some(PermissionModel::Allow | PermissionModel::Strict) | None => Self::Manual,
@@ -125,7 +125,7 @@ pub struct PublishedPermissionMode {
 
 /// The built-in modes, with the compatibility names first.
 #[must_use]
-pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
+pub(crate) fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
     let mut modes = vec![
         PublishedPermissionMode {
             id: MANUAL.to_string(),
@@ -232,7 +232,7 @@ pub(crate) struct ModeApprover {
 }
 
 impl ModeApprover {
-    pub(crate) fn new(
+    pub fn new(
         hooks: Arc<HookChain>,
         root_session: SessionId,
         agent: Option<AgentName>,

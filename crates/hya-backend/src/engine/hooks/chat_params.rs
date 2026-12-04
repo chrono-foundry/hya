@@ -102,7 +102,7 @@ impl<'a> ChatParamsState<'a> {
 
     /// Replace history in the declared scope, retaining any displaced buffers
     /// so the next round can reuse them.
-    pub fn replace_messages(&mut self, scope: ChatParamsScope, replacement: Vec<Message>) {
+    pub(crate) fn replace_messages(&mut self, scope: ChatParamsScope, replacement: Vec<Message>) {
         let messages = &mut self.request.messages;
         match scope {
             ChatParamsScope::ParamsOnly => {}
@@ -123,7 +123,7 @@ impl<'a> ChatParamsState<'a> {
     }
 
     /// Replace the offered tools and retain the original schemas for reuse.
-    pub fn replace_tools(&mut self, replacement: Vec<ToolSchema>) {
+    pub(crate) fn replace_tools(&mut self, replacement: Vec<ToolSchema>) {
         let previous = std::mem::replace(&mut self.request.tools, replacement);
         if self.edits.tools.is_none() {
             self.edits.tools = Some(previous);
@@ -131,12 +131,12 @@ impl<'a> ChatParamsState<'a> {
     }
 
     /// Borrow the request for inspection or scoped serialization.
-    pub fn request(&self) -> &CompletionRequest {
+    pub(crate) fn request(&self) -> &CompletionRequest {
         self.request
     }
 
     /// Mutate scalar fields without displacing the rendered history or schemas.
-    pub fn patch_scalars(&mut self, patch: ChatParamsScalarPatch) {
+    pub(crate) fn patch_scalars(&mut self, patch: ChatParamsScalarPatch) {
         let request = &mut self.request;
         if let Some(model) = patch.model {
             request.model = model;
@@ -154,13 +154,13 @@ impl<'a> ChatParamsState<'a> {
     }
 
     /// Borrow the whole request mutably and invalidate transcript reuse.
-    pub fn request_mut(&mut self) -> &mut CompletionRequest {
+    pub(crate) fn request_mut(&mut self) -> &mut CompletionRequest {
         self.edits.untracked = true;
         self.request
     }
 
     /// Project the allowed fields without serializing unrequested history.
-    pub fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
+    pub(crate) fn project(&self, scope: ChatParamsScope, fields: &[String]) -> Value {
         let mut params = self.scalar_params();
         if (fields.is_empty() || fields.iter().any(|field| field == "messages"))
             && let Some(messages) = scope.messages(&self.request.messages)
@@ -177,7 +177,11 @@ impl<'a> ChatParamsState<'a> {
     }
 
     /// Apply a compact patch through the engine's tracked request state.
-    pub fn apply_patch(&mut self, scope: ChatParamsScope, patch: Value) -> Result<(), HostError> {
+    pub(crate) fn apply_patch(
+        &mut self,
+        scope: ChatParamsScope,
+        patch: Value,
+    ) -> Result<(), HostError> {
         self.apply_native_patch(scope, &Map::new(), patch)
     }
 

@@ -32,7 +32,7 @@ fn owner_to_string(owner: OwnerRunId) -> String {
 }
 
 /// One result's blobs, outcome events, and any events staged with the result.
-pub struct ToolResultBatch {
+pub(crate) struct ToolResultBatch {
     /// Original file contents keyed by hash in the source session.
     pub blobs: Vec<FileBlob>,
     /// Outcome and file events for the source session.

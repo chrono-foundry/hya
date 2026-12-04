@@ -29,7 +29,7 @@ use crate::app::installed_bundle_refresh::{
 
 /// One bundle's CLI contribution.
 #[derive(Clone, Debug)]
-pub struct CliContribution {
+pub(crate) struct CliContribution {
     /// Contributing bundle id.
     pub bundle: String,
     /// The declared command.
@@ -40,7 +40,10 @@ pub struct CliContribution {
 ///
 /// # Errors
 /// The registry fails to load or the runtime selection is invalid.
-pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<CliContribution>> {
+pub(crate) async fn cli_contributions(
+    bare: bool,
+    pure: bool,
+) -> anyhow::Result<Vec<CliContribution>> {
     cli_contributions_for(bare, None, pure).await
 }
 
@@ -53,7 +56,7 @@ pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<Cli
 ///
 /// # Errors
 /// The selection is invalid or the registry fails to load.
-pub async fn cli_contributions_for(
+pub(crate) async fn cli_contributions_for(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
@@ -114,7 +117,7 @@ fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
 /// # Errors
 /// Active bundle resolution, native library loading, endpoint lookup, or the
 /// handler invocation fails.
-pub async fn invoke_read_only_bundle_api(
+pub(crate) async fn invoke_read_only_bundle_api(
     bundle_id: &str,
     api_id: &str,
     body: Value,
@@ -142,7 +145,7 @@ pub async fn invoke_read_only_bundle_api(
 /// Selection parsing, active bundle resolution, native library loading,
 /// endpoint lookup, or the handler invocation fails.
 #[allow(clippy::too_many_arguments)]
-pub async fn invoke_read_only_bundle_api_for(
+pub(crate) async fn invoke_read_only_bundle_api_for(
     bundle_id: &str,
     api_id: &str,
     body: Value,
@@ -171,7 +174,7 @@ pub async fn invoke_read_only_bundle_api_for(
 ///
 /// # Errors
 /// Active bundle resolution, native library loading, or endpoint invocation fails.
-pub async fn invoke_stateless_bundle_api_for(
+pub(crate) async fn invoke_stateless_bundle_api_for(
     bundle_id: &str,
     api_id: &str,
     body: Value,

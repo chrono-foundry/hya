@@ -11,15 +11,17 @@ use hya_provider::ProviderError;
 mod activation;
 mod chain;
 mod tool;
-pub use hya_native_v3_wire::domain::hook_matcher::{HookMatcher, HookMode};
+pub(crate) use hya_native_v3_wire::domain::hook_matcher::{HookMatcher, HookMode};
 pub(crate) use tool::TurnHookGrants;
-pub use tool::{BeforeHookOutcome, HostHook, HostToolHook};
+pub(crate) use tool::{BeforeHookOutcome, HostHook, HostToolHook};
 
 pub(crate) use activation::{
     activation_hook_for, activation_hook_generation, replace_activation_hooks,
     scope_activation_hooks, scope_optional_activation_hooks,
 };
-pub use chain::{HookChain, HookEntry, ScopedHook};
+pub use chain::HookChain;
+pub use chain::HookEntry;
+pub(crate) use chain::ScopedHook;
 pub use hya_tool::host_runtime::{
     HeadlessRunPhase, HookPoint, NativeChatParamsInput, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,

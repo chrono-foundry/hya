@@ -16,7 +16,8 @@ use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 
 pub(crate) mod cache;
 
-pub use cache::{CatalogScopeCacheConfig, ScopePin};
+pub use cache::CatalogScopeCacheConfig;
+pub(crate) use cache::ScopePin;
 
 use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::runtime_registry::RuntimeSource;
@@ -70,7 +71,7 @@ impl CatalogScope {
 
     /// The registered Project roots. Directory and global scopes have none.
     #[must_use]
-    pub fn project_roots(&self) -> &[PathBuf] {
+    pub(crate) fn project_roots(&self) -> &[PathBuf] {
         match self {
             Self::Project { roots, .. } => roots,
             Self::Global | Self::Directory(_) => &[],
@@ -83,7 +84,7 @@ impl CatalogScope {
 ///
 /// # Errors
 /// Returns path resolution errors.
-pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut missing = Vec::new();
     for prefix in absolute.ancestors() {
@@ -111,7 +112,7 @@ pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
 ///
 /// # Errors
 /// Returns database errors or a failure to resolve the working directory.
-pub async fn resolve_project(
+pub(crate) async fn resolve_project(
     store: &hya_store::SessionStore,
     workdir: &Path,
 ) -> Result<Option<hya_store::Project>, crate::core::CoreError> {
@@ -159,7 +160,11 @@ pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -
 
 /// Whether the workdir belongs to a trusted root, preferring the most specific root.
 #[must_use]
-pub fn trusted_workdir(workdir: &Path, roots: &[PathBuf], trusted_roots: &[PathBuf]) -> bool {
+pub(crate) fn trusted_workdir(
+    workdir: &Path,
+    roots: &[PathBuf],
+    trusted_roots: &[PathBuf],
+) -> bool {
     if trusted_roots.is_empty() {
         return false;
     }

@@ -12,7 +12,7 @@ const SKILL_ARGUMENT_HINT: &str = "[request]";
 /// One prompt-template command discovered from an active bundle's `commands`
 /// asset (`commands.yaml` + referenced template files).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BundleCommandTemplate {
+pub(crate) struct BundleCommandTemplate {
     /// Slash command name (without leading `/`).
     pub name: String,
     /// Human-readable description shown in command listings.
@@ -53,7 +53,7 @@ struct BundleCommandEntry {
 /// # Errors
 /// Returns an error if a declared `commands` asset is malformed or references
 /// a missing template asset.
-pub fn commands_from_bundles<'a>(
+pub(crate) fn commands_from_bundles<'a>(
     bundles: impl IntoIterator<Item = &'a hya_bundle::Bundle>,
 ) -> Result<Vec<BundleCommandTemplate>, String> {
     let mut out = Vec::new();

@@ -187,7 +187,7 @@ pub(super) fn sweep_staged(staged: &StagedEvents, sessions: &[SessionId]) {
 /// `bundle_state` (injective `(bundle, scope, key)` + real monotonic CAS),
 /// `bundle_claim`, and indexed child-session reads over [`SessionStore`].
 #[derive(Clone)]
-pub struct StoreHostAdapter {
+pub(crate) struct StoreHostAdapter {
     store: SessionStore,
     runtime_owner: OwnerRunId,
 }
@@ -204,18 +204,18 @@ impl StoreHostAdapter {
 
     /// Underlying [`SessionStore`].
     #[must_use]
-    pub fn store(&self) -> &SessionStore {
+    pub(crate) fn store(&self) -> &SessionStore {
         &self.store
     }
 
     /// Stable process-instance owner id.
     #[must_use]
-    pub fn runtime_owner(&self) -> OwnerRunId {
+    pub(crate) fn runtime_owner(&self) -> OwnerRunId {
         self.runtime_owner
     }
 
     /// Check whether `session` exists without folding its projection.
-    pub async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
+    pub(crate) async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
         self.store
             .session_exists(session)
             .await
@@ -223,7 +223,7 @@ impl StoreHostAdapter {
     }
 
     /// Read a sequence page using SQLite `replay_page`.
-    pub async fn read_events(
+    pub(crate) async fn read_events(
         &self,
         session: SessionId,
         after_seq: Option<EventSeq>,
@@ -245,7 +245,7 @@ impl StoreHostAdapter {
 
     /// Append events to `session`, optionally fenced by `claim` (enforcing
     /// `claim.actor_id == session`).
-    pub async fn append_events(
+    pub(crate) async fn append_events(
         &self,
         session: SessionId,
         claim: Option<ActorClaim>,
@@ -272,7 +272,7 @@ impl StoreHostAdapter {
     }
 
     /// Append a single `Event::Extension` to `session`.
-    pub async fn append_extension_event(
+    pub(crate) async fn append_extension_event(
         &self,
         session: SessionId,
         bundle: &str,
@@ -293,7 +293,10 @@ impl StoreHostAdapter {
     }
 
     /// Read the shared folded projection for `session`.
-    pub async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+    pub(crate) async fn read_projection(
+        &self,
+        session: SessionId,
+    ) -> Result<Arc<Projection>, HostError> {
         self.store
             .read_projection_shared(session)
             .await
@@ -301,7 +304,7 @@ impl StoreHostAdapter {
     }
 
     /// Read folded extension state for `(session, bundle)`.
-    pub async fn read_extension_state(
+    pub(crate) async fn read_extension_state(
         &self,
         session: SessionId,
         bundle: &str,
@@ -311,7 +314,7 @@ impl StoreHostAdapter {
     }
 
     /// Read summary metadata derived from `session`'s projection.
-    pub async fn session_metadata(
+    pub(crate) async fn session_metadata(
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
@@ -335,7 +338,7 @@ impl StoreHostAdapter {
     }
 
     /// List direct children of `parent` via the indexed `session.parent_id` column.
-    pub async fn list_child_sessions(
+    pub(crate) async fn list_child_sessions(
         &self,
         parent: SessionId,
     ) -> Result<Vec<SessionId>, HostError> {
@@ -346,7 +349,7 @@ impl StoreHostAdapter {
     }
 
     /// Find all sessions whose event log contains an `Event::Extension` matching `(bundle, kind)`.
-    pub async fn find_sessions_with_extension(
+    pub(crate) async fn find_sessions_with_extension(
         &self,
         bundle: &str,
         kind: &str,
@@ -358,7 +361,7 @@ impl StoreHostAdapter {
     }
 
     /// Read recent project session and file changes.
-    pub async fn project_changes(
+    pub(crate) async fn project_changes(
         &self,
         project: ProjectId,
         since_ms: i64,
@@ -380,7 +383,10 @@ impl StoreHostAdapter {
 
     /// Commit `batch` atomically after verifying every `(session, event)` tuple
     /// has `event.session() == Some(session)`.
-    pub async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+    pub(crate) async fn append_batch(
+        &self,
+        batch: AppendBatch,
+    ) -> Result<AppendedBatch, HostError> {
         let AppendBatch {
             fence,
             expect,
@@ -427,7 +433,9 @@ impl StoreHostAdapter {
 
     /// Registered project roots and active (non-archived) session working
     /// directories known to the store.
-    pub async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
+    pub(crate) async fn allowed_workspace_roots(
+        &self,
+    ) -> Result<Vec<std::path::PathBuf>, HostError> {
         let mut roots = std::collections::BTreeSet::new();
         let projects = self
             .store
@@ -465,7 +473,7 @@ impl StoreHostAdapter {
     }
 
     /// Read one `bundle_state` entry by injective `(bundle, scope, key)`.
-    pub async fn get_state(
+    pub(crate) async fn get_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -480,7 +488,7 @@ impl StoreHostAdapter {
     }
 
     /// Write one `bundle_state` entry enforcing `expected_version` CAS.
-    pub async fn put_state(
+    pub(crate) async fn put_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -506,7 +514,7 @@ impl StoreHostAdapter {
     }
 
     /// Delete one `bundle_state` entry by injective `(bundle, scope, key)`.
-    pub async fn delete_state(
+    pub(crate) async fn delete_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -519,7 +527,7 @@ impl StoreHostAdapter {
     }
 
     /// List `bundle_state` entries under injective `(bundle, scope)` matching optional `prefix`.
-    pub async fn list_state(
+    pub(crate) async fn list_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -534,7 +542,7 @@ impl StoreHostAdapter {
     }
 
     /// Acquire a fenced lease in `bundle_claim`.
-    pub async fn acquire_claim(
+    pub(crate) async fn acquire_claim(
         &self,
         request: BundleClaimRequest,
     ) -> Result<BundleClaimLease, HostError> {
@@ -554,7 +562,7 @@ impl StoreHostAdapter {
     }
 
     /// Renew an active fenced lease in `bundle_claim`.
-    pub async fn renew_claim(
+    pub(crate) async fn renew_claim(
         &self,
         lease: &BundleClaimLease,
         ttl_millis: u64,
@@ -570,7 +578,7 @@ impl StoreHostAdapter {
     }
 
     /// Release an active fenced lease in `bundle_claim`.
-    pub async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
+    pub(crate) async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
         let claim = lease_to_claim(lease);
         self.store
             .release_bundle_claim(&claim)
@@ -579,7 +587,7 @@ impl StoreHostAdapter {
     }
 
     /// Read the active non-expired claim for `(bundle, resource_key)`, if any.
-    pub async fn read_claim(
+    pub(crate) async fn read_claim(
         &self,
         bundle: &str,
         resource_key: &str,
@@ -593,7 +601,10 @@ impl StoreHostAdapter {
     }
 
     /// List all active non-expired claims owned by `bundle`.
-    pub async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
+    pub(crate) async fn list_claims(
+        &self,
+        bundle: &str,
+    ) -> Result<Vec<BundleClaimLease>, HostError> {
         let rows = self
             .store
             .list_active_bundle_claims_at(bundle, now_millis())

@@ -74,7 +74,7 @@ impl ScopeTier {
 /// A lease preventing idle or capacity eviction of a catalog scope.
 /// Clones share the same lease. The scope becomes idle when its final lease ends.
 #[derive(Clone)]
-pub struct ScopePin {
+pub(crate) struct ScopePin {
     _lease: Arc<ScopeLease>,
 }
 

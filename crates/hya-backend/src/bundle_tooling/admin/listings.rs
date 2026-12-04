@@ -81,7 +81,7 @@ fn listing(
 ///
 /// # Errors
 /// The registry cannot be read.
-pub async fn listings(
+pub(crate) async fn listings(
     project_dir: Option<&Path>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
     let selection = crate::app::builtin_selection_for(false, None).map_err(failure)?;
@@ -93,7 +93,7 @@ pub async fn listings(
 ///
 /// # Errors
 /// The registry cannot be read.
-pub async fn listings_for(
+pub(crate) async fn listings_for(
     project_dir: Option<&Path>,
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
@@ -195,7 +195,7 @@ pub async fn listings_for(
 
 /// The server's [`BundleControl`]: the same operations `hya bundle` runs.
 #[derive(Clone, Debug, Default)]
-pub struct BundleManager {
+pub(crate) struct BundleManager {
     builtin_selection: Option<hya_bundle::BuiltinBundleSelection>,
 }
 
@@ -203,7 +203,7 @@ impl BundleManager {
     /// Construct a manager pinned to an explicit built-in bundle selection
     /// (such as `--bare` on `hya serve --bare`).
     #[must_use]
-    pub fn with_selection(selection: hya_bundle::BuiltinBundleSelection) -> Self {
+    pub(crate) fn with_selection(selection: hya_bundle::BuiltinBundleSelection) -> Self {
         Self {
             builtin_selection: Some(selection),
         }

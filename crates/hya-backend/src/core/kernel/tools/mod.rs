@@ -15,7 +15,7 @@ mod bash;
 mod edit;
 mod grep;
 pub use grep::with_grep_policy;
-pub mod blocking_mutation;
+pub(crate) mod blocking_mutation;
 mod literal_span;
 mod media;
 #[cfg(unix)]
@@ -48,13 +48,13 @@ pub use hya_tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as
 pub const REWRITE: &str = "rewrite";
 
 /// Name of the core `bash` tool owned by `hya-bare` (ADR-0039).
-pub const BASH: &str = "bash";
+pub(crate) const BASH: &str = "bash";
 
 /// Name of the core `skill` tool promoted into `hya-bare` (ADR-0039).
-pub const SKILL: &str = "skill";
+pub(crate) const SKILL: &str = "skill";
 
 /// System-prompt `<tools>` summary line for the core `skill` tool.
-pub const SKILL_PROMPT: &str = "load a skill's instructions";
+pub(crate) const SKILL_PROMPT: &str = "load a skill's instructions";
 
 /// Maximum raw UTF-8 bytes retained in a standard coding tool's model-facing output.
 pub(super) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
@@ -87,7 +87,7 @@ pub fn skill_tool() -> Arc<dyn Tool> {
 
 /// All `hya-bare` core tools: the seven kernel primitives plus `skill`.
 #[must_use]
-pub fn bare_tools() -> Vec<Arc<dyn Tool>> {
+pub(crate) fn bare_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = builtin();
     tools.push(skill_tool());
     tools
@@ -112,7 +112,7 @@ pub fn standard_registry() -> ToolRegistry {
 }
 
 /// Register a standard tool with its permission, aliases, and call effects.
-pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
+pub(crate) fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
     let (permission, effect): (ToolPermission, fn(&Value, &Path) -> ToolCallEffects) =
         match tool.name() {
             "read" => (ToolPermission::ReadOnly, |input, workdir| {

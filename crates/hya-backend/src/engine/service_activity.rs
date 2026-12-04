@@ -11,7 +11,7 @@ use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
 
 /// Session operations of an asynchronous background service.
 #[async_trait::async_trait]
-pub trait PushService: Send + Sync {
+pub(crate) trait PushService: Send + Sync {
     /// Request cooperative cancellation of work owned by this service.
     async fn cancel_session(&self, session: SessionId) -> Result<bool, HostError>;
     /// Acknowledge that all work for the session has stopped.
@@ -90,7 +90,7 @@ impl ServiceActivity {
 }
 
 /// A host-owned busy reference. Dropping the last reference publishes idle.
-pub struct ServiceLease {
+pub(crate) struct ServiceLease {
     activity: Arc<ServiceActivity>,
     bus: EventBus,
     session: SessionId,

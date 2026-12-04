@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use super::{RegistryClient, atomic_json, segment};
 
 /// Built-in endpoint for the first-party registry.
-pub const OFFICIAL_REGISTRY_URL: &str =
+pub(crate) const OFFICIAL_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 
 /// One effective registry configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RegistryEntry {
+pub(crate) struct RegistryEntry {
     /// Local name used for selection and caching.
     pub name: String,
     /// Registry root URL.
@@ -78,7 +78,7 @@ fn default_official() -> RegistryEntry {
 /// Persisted registry overrides. The implicit official registry is resolved on load.
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RegistryConfig {
+pub(crate) struct RegistryConfig {
     #[serde(default)]
     official_disabled: bool,
     #[serde(default)]
@@ -90,7 +90,7 @@ impl RegistryConfig {
     ///
     /// # Errors
     /// The file is unreadable, malformed or contains invalid entries.
-    pub fn load() -> anyhow::Result<Self> {
+    pub(crate) fn load() -> anyhow::Result<Self> {
         let path = config_path();
         let config: Self = match std::fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data)
@@ -111,7 +111,7 @@ impl RegistryConfig {
     }
 
     /// Return effective registries with official first, then in configuration order.
-    pub fn entries(&self) -> Vec<RegistryEntry> {
+    pub(crate) fn entries(&self) -> Vec<RegistryEntry> {
         let mut entries = self.registries.clone();
         if let Some(pos) = entries.iter().position(|r| r.name == "official") {
             let official = entries.remove(pos);
@@ -126,7 +126,7 @@ impl RegistryConfig {
     ///
     /// # Errors
     /// The entry is invalid or the configuration cannot be saved.
-    pub fn upsert(mut self, entry: RegistryEntry) -> anyhow::Result<()> {
+    pub(crate) fn upsert(mut self, entry: RegistryEntry) -> anyhow::Result<()> {
         entry.validate()?;
         if let Some(existing) = self.registries.iter_mut().find(|r| r.name == entry.name) {
             *existing = entry;
@@ -140,7 +140,7 @@ impl RegistryConfig {
     ///
     /// # Errors
     /// The name is unknown or the configuration cannot be saved.
-    pub fn remove(mut self, name: &str) -> anyhow::Result<()> {
+    pub(crate) fn remove(mut self, name: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.entries().iter().any(|r| r.name == name),
             "unknown registry {name:?}"
@@ -156,7 +156,7 @@ impl RegistryConfig {
     ///
     /// # Errors
     /// The selector or an effective registry URL is invalid.
-    pub fn clients(&self, selector: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
+    pub(crate) fn clients(&self, selector: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(url) = selector.filter(|s| s.contains("://")) {
             return Ok(vec![RegistryClient::new(RegistryEntry {
                 name: if url.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {

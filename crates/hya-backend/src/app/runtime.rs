@@ -42,9 +42,6 @@ use crate::app::runtime_mcp_control::RuntimeMcpControl;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeReconciler, SourceId};
 use crate::app::{InstalledBundleRefresh, bundle_registry_path, plugins};
 
-/// Catalog materialization and export validation for Bundle sidecars.
-pub use crate::app::bundle_runtime::sidecar;
-
 /// Agent catalog for a core-only process.
 pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
     catalog_from_prepared(&[])
@@ -61,7 +58,7 @@ fn catalog_from_prepared(
 ///
 /// # Errors
 /// The registry cannot be read or the bundle catalog has conflicting agents.
-pub async fn installed_agent_catalog(
+pub(crate) async fn installed_agent_catalog(
     selection: &hya_bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<AgentCatalog>> {
@@ -100,12 +97,12 @@ pub fn offline_router(model_override: Option<String>) -> (ProviderRouter, String
 }
 
 /// Canonical Harness agent base string (no Environment / AGENTS).
-pub const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
+pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
 
 /// Built-in root-session agent id used when neither an explicit override nor
 /// config `default_agent` selects one. Matches `serve`'s own fallback
 /// (`ServerState.default_agent`, then this same built-in agent).
-pub const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
+pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
 
 /// Agent base for server and interactive TUI sessions.
 ///
@@ -137,7 +134,7 @@ fn caller_workdir() -> PathBuf {
 ///
 /// # Errors
 /// The core catalog fails to initialize.
-pub fn agent_base_for_runtime(
+pub(crate) fn agent_base_for_runtime(
     runtime: &RuntimeConfig,
     reasoning: Option<ReasoningEffort>,
 ) -> anyhow::Result<AgentSpec> {
@@ -153,7 +150,7 @@ pub fn agent_base_for_runtime(
 ///
 /// # Errors
 /// See [`agent_base_for_runtime`].
-pub fn agent_for_runtime(
+pub(crate) fn agent_for_runtime(
     runtime: &RuntimeConfig,
     reasoning: Option<ReasoningEffort>,
 ) -> anyhow::Result<AgentSpec> {
@@ -193,7 +190,7 @@ pub fn agent_with_model_pure(model: &str, reasoning: Option<ReasoningEffort>) ->
 /// Propagates [`SessionEngine::bind_root_runtime`] failures, and returns
 /// `CoreError::Bundle(BundleError::UnknownAgentId)` when the resolved
 /// candidate is not a selectable agent in the bound catalog.
-pub async fn resolve_headless_agent_name(
+pub(crate) async fn resolve_headless_agent_name(
     engine: &SessionEngine,
     workdir: &Path,
     explicit: Option<&str>,
@@ -241,7 +238,7 @@ impl OfflineNotice {
     }
 
     /// Print the notice to stderr so it never corrupts machine-readable stdout.
-    pub fn emit(&self) {
+    pub(crate) fn emit(&self) {
         eprintln!("{}", self.render());
     }
 }
@@ -313,7 +310,7 @@ pub struct RuntimeFlags {
 impl RuntimeConfig {
     /// When `yolo` is true, force [`PermissionModel::Bypass`].
     #[must_use]
-    pub fn with_yolo(mut self, yolo: bool) -> Self {
+    pub(crate) fn with_yolo(mut self, yolo: bool) -> Self {
         if yolo {
             self.permission = self.permission.with_model(PermissionModel::Bypass);
             self.settings.permission_mode_override = Some(PermissionModel::Bypass);
@@ -325,7 +322,7 @@ impl RuntimeConfig {
     ///
     /// # Errors
     /// Returns configuration or permissions file validation errors.
-    pub fn with_active_permissions(mut self) -> anyhow::Result<Self> {
+    pub(crate) fn with_active_permissions(mut self) -> anyhow::Result<Self> {
         let path = config::active_config_path();
         let report = config::load_existing_layers(&path, &[])?;
         let preset = report.settings.file.permission_preset.clone();
@@ -342,7 +339,7 @@ impl RuntimeConfig {
     /// resolved runtime. The provider kinds must already come from the
     /// matching selection.
     #[must_use]
-    pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
+    pub(crate) fn with_flags(mut self, flags: RuntimeFlags) -> Self {
         if flags.bare {
             self.settings
                 .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
@@ -376,7 +373,7 @@ impl RuntimeConfig {
 /// `--bundles` or `HYA_BUILTIN_BUNDLES` specification is invalid, or when
 /// neither override is set and an existing `config.toml` cannot be read or
 /// parsed.
-pub fn builtin_selection_for(
+pub(crate) fn builtin_selection_for(
     bare: bool,
     bundles: Option<&str>,
 ) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
@@ -404,7 +401,7 @@ pub fn builtin_selection_for(
 ///
 /// # Errors
 /// Same as [`builtin_selection_for`].
-pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+pub(crate) fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
     builtin_selection_for(bare, None)
 }
 
@@ -413,7 +410,7 @@ pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundle
 /// `strict` asks before every tool use (the fallback after a configuration
 /// error).
 #[must_use]
-pub fn offline_runtime(
+pub(crate) fn offline_runtime(
     model_override: Option<String>,
     strict: bool,
     kinds: Arc<ProviderKinds>,
@@ -561,7 +558,7 @@ async fn configured_runtime(
 /// A runtime store open failure with its SQLite or ownership error as the source.
 #[derive(Debug, thiserror::Error)]
 #[error("{context}")]
-pub struct RuntimeStoreOpenError {
+pub(crate) struct RuntimeStoreOpenError {
     context: String,
     #[source]
     source: hya_store::StoreError,
@@ -570,7 +567,7 @@ pub struct RuntimeStoreOpenError {
 impl RuntimeStoreOpenError {
     /// Whether another runtime owns the database before SQLite opens.
     #[must_use]
-    pub fn is_owner_busy(&self) -> bool {
+    pub(crate) fn is_owner_busy(&self) -> bool {
         matches!(self.source, hya_store::StoreError::RuntimeOwnerBusy)
     }
 
@@ -581,13 +578,15 @@ impl RuntimeStoreOpenError {
 
 /// Reserve ownership and open a SQLite runtime store. File-open failures and
 /// timeouts are returned to the caller.
-pub async fn open_runtime_store(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
+pub(crate) async fn open_runtime_store(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
     open_runtime_store_with_fallback(db, false).await
 }
 
 /// Reserve ownership before opening a runtime store, falling back to memory on
 /// open timeout or storage fault. Contention remains an error.
-pub async fn open_runtime_store_or_memory(db: &str) -> Result<SessionStore, RuntimeStoreOpenError> {
+pub(crate) async fn open_runtime_store_or_memory(
+    db: &str,
+) -> Result<SessionStore, RuntimeStoreOpenError> {
     let store = open_runtime_store_with_fallback(db, true).await?;
     if let Some((path, reason)) = store.memory_fallback() {
         eprintln!(
@@ -627,7 +626,7 @@ pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {
 
 /// Open a runtime store with memory fallback, returning failures through
 /// `anyhow`. Use [`open_runtime_store_or_memory`] to handle contention directly.
-pub async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
+pub(crate) async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
     open_runtime_store_or_memory(db)
         .await
         .map_err(RuntimeStoreOpenError::into_anyhow)
@@ -674,13 +673,16 @@ impl BuiltSessionEngine {
     /// The driver registered as `name` (`<bundle-id>:<name>`), or `None`
     /// when no enabled bundle exports it.
     #[must_use]
-    pub fn driver(&self, name: &str) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {
+    pub(crate) fn driver(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {
         self.app_host_runtime.driver(name)
     }
 
     /// Shared durable Agent model preference control for backend and server surfaces.
     #[must_use]
-    pub fn agent_model_control(&self) -> PersistentAgentModelControl {
+    pub(crate) fn agent_model_control(&self) -> PersistentAgentModelControl {
         self.agent_model_control.clone()
     }
 
@@ -692,7 +694,7 @@ impl BuiltSessionEngine {
     ///
     /// # Errors
     /// Returns runtime binding, unknown-Agent, or model-control failures.
-    pub async fn effective_root_model(
+    pub(crate) async fn effective_root_model(
         &self,
         agent: &AgentSpec,
         workdir: &Path,
@@ -713,7 +715,7 @@ impl BuiltSessionEngine {
     }
 
     /// Take the interaction-question receiver exactly once.
-    pub fn take_questions(
+    pub(crate) fn take_questions(
         &mut self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>> {
         self.questions.take()
@@ -721,14 +723,14 @@ impl BuiltSessionEngine {
 
     /// MCP control plane handle.
     #[must_use]
-    pub fn mcp_control(&self) -> Arc<dyn crate::server::McpControl> {
+    pub(crate) fn mcp_control(&self) -> Arc<dyn crate::server::McpControl> {
         Arc::clone(&self.mcp_control)
     }
 
     /// Admit every daemon restore, then dispatch `runtime.restored`: a
     /// restore turn owns its root lease before a bundle's recovered work can
     /// wake it.
-    pub async fn resume_interrupted(
+    pub(crate) async fn resume_interrupted(
         &self,
         state: &crate::server::AppState,
     ) -> Result<Vec<SessionId>, CoreError> {
@@ -742,7 +744,7 @@ impl BuiltSessionEngine {
     /// `cause` while every native service stops, all within one
     /// [`DRAIN_DEADLINE`]. The owned future can be passed to a server
     /// shutdown callback. Idempotent; the first cause wins.
-    pub fn drain(
+    pub(crate) fn drain(
         &self,
         cause: FinishCause,
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
@@ -807,7 +809,7 @@ impl BuiltSessionEngine {
 
 /// Dispatch `runtime.restored`, run a body, and always attempt shutdown.
 /// Server embedders admit restore prompts with `resume_interrupted` instead.
-pub async fn with_built_session_engine<T, E, F, Fut>(
+pub(crate) async fn with_built_session_engine<T, E, F, Fut>(
     mut built: BuiltSessionEngine,
     body: F,
 ) -> Result<T, E>
@@ -1538,7 +1540,7 @@ impl ServerRuntime {
     }
 
     /// Attach the host's relay before building a server from this state.
-    pub fn with_relay_host(mut self, relay: crate::server::RelayHost) -> Self {
+    pub(crate) fn with_relay_host(mut self, relay: crate::server::RelayHost) -> Self {
         self.state = self.state.with_relay_host(relay);
         self
     }
@@ -1546,7 +1548,10 @@ impl ServerRuntime {
     /// Attach the host's bundle management (`ListBundles`, `InstallBundle`,
     /// `UninstallBundle`, `SetBundleEnabled`). Without it those routes answer
     /// `BUNDLE_CONTROL_UNAVAILABLE`.
-    pub fn with_bundle_control(mut self, control: Arc<dyn crate::server::BundleControl>) -> Self {
+    pub(crate) fn with_bundle_control(
+        mut self,
+        control: Arc<dyn crate::server::BundleControl>,
+    ) -> Self {
         self.state = self.state.with_bundle_control(control);
         self
     }
@@ -1572,7 +1577,7 @@ impl ServerRuntime {
     }
 
     /// Admit server restores before starting recovered resident episodes.
-    pub async fn resume_interrupted(&self) -> Result<Vec<SessionId>, CoreError> {
+    pub(crate) async fn resume_interrupted(&self) -> Result<Vec<SessionId>, CoreError> {
         self.built.resume_interrupted(&self.state).await
     }
 

@@ -207,7 +207,7 @@ registry_schema!([], [
 
 impl RegistryArtifact {
     /// Native ABI major, with the legacy v1 field supported during deprecation.
-    pub fn major(&self) -> Option<u32> {
+    pub(crate) fn major(&self) -> Option<u32> {
         self.abi_major.or(self.abi_version)
     }
 }

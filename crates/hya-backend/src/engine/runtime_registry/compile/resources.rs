@@ -24,7 +24,7 @@ pub enum AgentToolPlane {
 impl AgentToolPlane {
     /// Short label used in diagnostics and plane-violation errors.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::InternalPublic => "internal-public",
@@ -54,7 +54,7 @@ pub struct AgentResourcePolicy {
 impl AgentResourcePolicy {
     /// Bundle-local tool ids selected for this agent view.
     #[must_use]
-    pub fn selected_bundle_tool_ids(&self) -> &[String] {
+    pub(crate) fn selected_bundle_tool_ids(&self) -> &[String] {
         self.selected_bundle_tool_ids.as_slice()
     }
 
@@ -66,19 +66,19 @@ impl AgentResourcePolicy {
 
     /// Canonical hook ids activated for this agent view.
     #[must_use]
-    pub fn canonical_hook_ids(&self) -> &[String] {
+    pub(crate) fn canonical_hook_ids(&self) -> &[String] {
         self.canonical_hook_ids.as_ref()
     }
 
     /// Harness resource plane this agent is bound to.
     #[must_use]
-    pub fn plane(&self) -> AgentToolPlane {
+    pub(crate) fn plane(&self) -> AgentToolPlane {
         self.plane
     }
 
     /// Owning bundle id, or `None` for a built-in agent.
     #[must_use]
-    pub fn bundle_id(&self) -> Option<&str> {
+    pub(crate) fn bundle_id(&self) -> Option<&str> {
         self.bundle_id.as_deref()
     }
 

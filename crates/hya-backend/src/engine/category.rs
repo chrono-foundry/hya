@@ -56,7 +56,7 @@ pub fn resolve_configured_agent_model(
 ///
 /// The borrowed remembered model only when it is eligible and servable.
 #[must_use]
-pub fn eligible_agent_model_preference<'a>(
+pub(crate) fn eligible_agent_model_preference<'a>(
     definition: &AgentDefinition<'_>,
     preference: Option<&'a ModelRef>,
     is_servable: &dyn Fn(&ModelRef) -> bool,
@@ -163,7 +163,7 @@ impl CategoryRegistry {
     /// Return each category's exact ordered model candidates in canonical key
     /// order.
     #[must_use]
-    pub fn resolution_candidates(&self) -> Vec<(String, Vec<ModelRef>)> {
+    pub(crate) fn resolution_candidates(&self) -> Vec<(String, Vec<ModelRef>)> {
         let mut entries = self
             .entries
             .iter()

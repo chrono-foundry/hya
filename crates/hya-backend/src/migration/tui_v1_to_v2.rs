@@ -24,10 +24,10 @@ use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
 use crate::migration::error::{MigrationError, Result};
 
 /// Target `tui.toml` schema version.
-pub const TUI_TOML_VERSION_V2: i64 = 2;
+pub(crate) const TUI_TOML_VERSION_V2: i64 = 2;
 
 /// Target `paneLayout` structural version (n-ary split tree with dynamic extension panes).
-pub const PANE_LAYOUT_VERSION_V4: u64 = 4;
+pub(crate) const PANE_LAYOUT_VERSION_V4: u64 = 4;
 
 /// Dynamic v2 extension panel key for the legacy `subagents` pane.
 pub const PANEL_SUBAGENTS: &str = "hya/multi-agent#subagents";
@@ -70,7 +70,7 @@ pub struct TuiCheckReport {
 impl TuiCheckReport {
     /// Whether either `tui.toml` or `tui.json` requires migration.
     #[must_use]
-    pub fn needs_migration(&self) -> bool {
+    pub(crate) fn needs_migration(&self) -> bool {
         self.tui_toml_status == TuiCheckStatus::NeedsMigration
             || self.tui_json_status == TuiCheckStatus::NeedsMigration
     }
@@ -87,7 +87,7 @@ pub struct TuiMigrationReport {
 
 /// The v1-to-v2 `tui.toml`/`tui.json` rewrites the config v3 plan builds on.
 #[derive(Clone, Debug)]
-pub struct TuiMigrationPlan {
+pub(crate) struct TuiMigrationPlan {
     /// Path to `tui.toml`.
     pub tui_toml_path: PathBuf,
     /// New `tui.toml` contents when migration is needed.
@@ -102,7 +102,7 @@ pub struct TuiMigrationPlan {
 
 /// Map a legacy hardcoded domain pane kind to its v2 dynamic bundle panel key.
 #[must_use]
-pub fn legacy_pane_kind_to_panel(kind: &str) -> Option<&'static str> {
+pub(crate) fn legacy_pane_kind_to_panel(kind: &str) -> Option<&'static str> {
     match kind {
         "subagents" => Some(PANEL_SUBAGENTS),
         "subagent-viewer" => Some(PANEL_SUBAGENT_VIEWER),
@@ -112,7 +112,7 @@ pub fn legacy_pane_kind_to_panel(kind: &str) -> Option<&'static str> {
 }
 
 /// Inspect `tui.toml` and `tui.json` without writing any file.
-pub fn check_tui(tui_toml_path: &Path, tui_json_path: &Path) -> Result<TuiCheckReport> {
+pub(crate) fn check_tui(tui_toml_path: &Path, tui_json_path: &Path) -> Result<TuiCheckReport> {
     let (tui_toml_status, tui_toml_reasons) = inspect_tui_toml(tui_toml_path)?;
     let (tui_json_status, tui_json_reasons) = inspect_tui_json(tui_json_path)?;
     Ok(TuiCheckReport {
@@ -126,7 +126,10 @@ pub fn check_tui(tui_toml_path: &Path, tui_json_path: &Path) -> Result<TuiCheckR
 }
 
 /// Plan `tui.toml` and `tui.json` migrations in memory without writing to disk.
-pub fn plan_tui_migration(tui_toml_path: &Path, tui_json_path: &Path) -> Result<TuiMigrationPlan> {
+pub(crate) fn plan_tui_migration(
+    tui_toml_path: &Path,
+    tui_json_path: &Path,
+) -> Result<TuiMigrationPlan> {
     let mut notes = Vec::new();
     let new_tui_toml = build_migrated_tui_toml(tui_toml_path, &mut notes)?;
     let new_tui_json = build_migrated_tui_json(tui_json_path, &mut notes)?;

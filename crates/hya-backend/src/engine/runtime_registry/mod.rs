@@ -30,13 +30,20 @@ mod fingerprint;
 mod prompt;
 mod sources;
 
+pub use compile::AgentResourcePolicy;
+pub use compile::AgentToolPlane;
 use compile::BindingPlace;
-pub use compile::{AgentResourcePolicy, AgentToolPlane, TurnBinding};
+pub use compile::TurnBinding;
 pub(crate) use compile::{BoundAgentHook, CompiledResourceView};
-pub use sources::{
-    RuntimeCandidate, RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
-    RuntimeSourceManifest, RuntimeSourceOwner, RuntimeSourceSkill, SourceSchema,
-};
+pub use sources::RuntimeCandidate;
+pub use sources::RuntimeSource;
+pub use sources::RuntimeSourceExport;
+pub use sources::RuntimeSourceId;
+pub use sources::RuntimeSourceKind;
+pub use sources::RuntimeSourceManifest;
+pub use sources::RuntimeSourceOwner;
+pub use sources::RuntimeSourceSkill;
+pub use sources::SourceSchema;
 
 /// Complete user-file model configuration captured by a runtime binding.
 ///
@@ -321,7 +328,7 @@ impl RuntimeRegistry {
     /// Supply static bundle-discovered skills merged after native filesystem
     /// skill discovery (and used alone in `--pure` mode).
     #[must_use]
-    pub fn with_bundle_skills(mut self, bundle_skills: Vec<SkillCatalogEntry>) -> Self {
+    pub(crate) fn with_bundle_skills(mut self, bundle_skills: Vec<SkillCatalogEntry>) -> Self {
         let skills: Arc<[SkillCatalogEntry]> = Arc::from(bundle_skills);
         let for_discover = Arc::clone(&skills);
         self.discover_skills = Arc::new(move |workdir, roots| {
@@ -333,7 +340,11 @@ impl RuntimeRegistry {
 
     /// Discover skills and diagnostics for an unbound catalog listing.
     #[must_use]
-    pub fn discover_skills(&self, workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
+    pub(crate) fn discover_skills(
+        &self,
+        workdir: Option<&Path>,
+        roots: &[PathBuf],
+    ) -> SkillDiscovery {
         (self.discover_skills)(workdir, roots)
     }
 
@@ -414,7 +425,7 @@ impl RuntimeRegistry {
 
     /// Stop and join current and retired source connections retained by bindings.
     /// Call after composition intake and resident activations have stopped.
-    pub async fn shutdown_sources(&self) {
+    pub(crate) async fn shutdown_sources(&self) {
         let owners = self
             .source_owners
             .lock()
@@ -465,7 +476,7 @@ impl RuntimeRegistry {
     /// # Errors
     ///
     /// See [`Self::bind_scoped`].
-    pub fn bind_scoped_with_skills(
+    pub(crate) fn bind_scoped_with_skills(
         &self,
         scope: &CatalogScope,
         workdir: &Path,
@@ -697,7 +708,7 @@ impl RuntimeRegistry {
     /// # Errors
     ///
     /// Same as [`Self::publish_scope`].
-    pub fn publish_scope_inheriting_base(
+    pub(crate) fn publish_scope_inheriting_base(
         &self,
         key: ScopeKey,
         overlay: ScopeOverlay,
@@ -792,7 +803,7 @@ impl RuntimeRegistry {
     /// Keep a scope resident for scoped background work or across refresh and
     /// binding. Global work has no scope overlay to protect.
     #[must_use]
-    pub fn pin_catalog_scope(&self, key: ScopeKey) -> Option<ScopePin> {
+    pub(crate) fn pin_catalog_scope(&self, key: ScopeKey) -> Option<ScopePin> {
         if key == ScopeKey::Global {
             return None;
         }
@@ -864,7 +875,7 @@ impl RuntimeRegistry {
 
     /// The published `agents.<id>.reasoning` map.
     #[must_use]
-    pub fn agent_effort_configuration(&self) -> Arc<BTreeMap<String, ReasoningEffort>> {
+    pub(crate) fn agent_effort_configuration(&self) -> Arc<BTreeMap<String, ReasoningEffort>> {
         Arc::clone(&self.agent_effort_configuration.borrow())
     }
 
@@ -946,7 +957,7 @@ impl RuntimeRegistry {
 
     #[must_use]
     /// Model-facing tool schemas from this snapshot or view.
-    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
+    pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.active().tools.schemas()
     }
 
@@ -964,7 +975,7 @@ impl RuntimeRegistry {
 
     /// Replace the native URI schemes (scheme → model-facing description)
     /// that bindings made from now on see.
-    pub fn set_uri_schemes(&self, schemes: BTreeMap<String, String>) {
+    pub(crate) fn set_uri_schemes(&self, schemes: BTreeMap<String, String>) {
         *self
             .uri_schemes
             .write()
@@ -989,7 +1000,7 @@ impl RuntimeRegistry {
     }
 
     /// Publish a checked native API source for the bundle's active scopes.
-    pub fn register_native_api_source(
+    pub(crate) fn register_native_api_source(
         &self,
         bundle_id: &str,
         apis: crate::engine::bundle_apis::SourceApis,
@@ -1005,20 +1016,25 @@ impl RuntimeRegistry {
     /// `None` when the bundle is not in the published catalog or declares no
     /// endpoints. The returned handle retains that generation's process.
     #[must_use]
-    pub fn bundle_apis(&self, bundle_id: &str) -> Option<crate::engine::bundle_apis::SourceApis> {
+    pub(crate) fn bundle_apis(
+        &self,
+        bundle_id: &str,
+    ) -> Option<crate::engine::bundle_apis::SourceApis> {
         snapshot_bundle_apis(&self.active(), bundle_id)
     }
 
     /// Every published bundle's declared endpoints, sorted by bundle id.
     #[must_use]
-    pub fn published_bundle_apis(&self) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
+    pub(crate) fn published_bundle_apis(
+        &self,
+    ) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
         snapshot_published_bundle_apis(&self.active())
     }
 
     /// Every published bundle's declared session permission modes, sorted
     /// by bundle id then mode id.
     #[must_use]
-    pub fn published_permission_modes(
+    pub(crate) fn published_permission_modes(
         &self,
     ) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
         let active = self.active();
@@ -1066,7 +1082,7 @@ impl RuntimeRegistry {
     /// Last publication across the base and every scope, including partial
     /// refreshes whose other sources failed.
     #[must_use]
-    pub fn publication_generation(&self) -> ConfigGeneration {
+    pub(crate) fn publication_generation(&self) -> ConfigGeneration {
         *self
             .publication
             .lock()
@@ -1075,14 +1091,14 @@ impl RuntimeRegistry {
 
     /// Agent catalog of the last base publication.
     #[must_use]
-    pub fn base_catalog(&self) -> Arc<AgentCatalog> {
+    pub(crate) fn base_catalog(&self) -> Arc<AgentCatalog> {
         Arc::clone(&self.active().catalog)
     }
 
     /// Bundle sources of the last base publication, for composing Project
     /// catalogs without preparing unrelated running sources again.
     #[must_use]
-    pub fn published_bundle_sources(&self) -> Vec<RuntimeSource> {
+    pub(crate) fn published_bundle_sources(&self) -> Vec<RuntimeSource> {
         self.active()
             .sources
             .values()
@@ -1094,7 +1110,7 @@ impl RuntimeRegistry {
     /// Current user-global config plugin hooks. Idle sessions never retain
     /// these dispatchers; a config removal releases them at publication.
     #[must_use]
-    pub fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
+    pub(crate) fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
         self.global_plugin_chain()
             .map_or_else(Vec::new, |hooks| hooks.entries().to_vec())
     }
@@ -1130,7 +1146,7 @@ impl RuntimeRegistry {
     /// source id with the active provider last. See
     /// [`TurnBinding::scheme_chain`] for the binding-level accessor.
     #[must_use]
-    pub fn scheme_chain(&self, scheme: &str) -> Vec<(String, String)> {
+    pub(crate) fn scheme_chain(&self, scheme: &str) -> Vec<(String, String)> {
         self.active()
             .sources
             .values()

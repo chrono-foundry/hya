@@ -14,7 +14,6 @@ mod claude;
 pub(crate) mod install;
 mod inventory;
 mod registry;
-pub use registry::RegistryCommand;
 mod schema;
 mod smoke;
 mod strict;
@@ -23,12 +22,12 @@ mod verify;
 use install::{InstallInput, install_dispatch, remove};
 use inventory::{info, info_file, list, search};
 use schema::schema;
-pub use verify::conformance as verify_conformance;
+pub(crate) use verify::conformance as verify_conformance;
 use verify::{pack, verify};
 
 /// Target scope for mutating or verifying a bundle (`user` or `project`).
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WriteScope {
+pub(crate) enum WriteScope {
     /// User scope: the installed-bundle registry (default).
     #[default]
     User,
@@ -38,7 +37,7 @@ pub enum WriteScope {
 
 /// Filter scope for read-only bundle inspection (`all`, `builtin`, `user`, `project`).
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ReadScope {
+pub(crate) enum ReadScope {
     /// Every scope (default).
     #[default]
     All,
@@ -106,7 +105,7 @@ impl ReadScope {
 
 /// `hya bundle` subcommands.
 #[derive(Subcommand)]
-pub enum BundleCommand {
+pub(crate) enum BundleCommand {
     /// Install a bundle package or a Claude Code plugin source. Asks for
     /// confirmation unless `-y` is given.
     Install {
@@ -315,7 +314,7 @@ pub enum BundleCommand {
 
 /// The backend serving a database, as the `hya` entry discovers it.
 #[derive(Clone, Debug)]
-pub struct RunningBackend {
+pub(crate) struct RunningBackend {
     /// Base URL a local client connects to.
     pub url: String,
     /// Server process id.
@@ -323,7 +322,8 @@ pub struct RunningBackend {
 }
 
 /// Find the running backend of a database (`db`), if one answers.
-pub type FindBackend = dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
+pub(crate) type FindBackend =
+    dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
 
 /// Run one `hya bundle` subcommand.
 ///
@@ -333,7 +333,7 @@ pub type FindBackend = dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBa
 ///
 /// # Errors
 /// The subcommand fails; the message says why.
-pub async fn run(
+pub(crate) async fn run(
     command: BundleCommand,
     db: String,
     find_backend: &FindBackend,
@@ -346,7 +346,7 @@ pub async fn run(
 ///
 /// # Errors
 /// Propagates bundle command errors.
-pub async fn run_with_selection(
+pub(crate) async fn run_with_selection(
     command: BundleCommand,
     db: String,
     find_backend: &FindBackend,

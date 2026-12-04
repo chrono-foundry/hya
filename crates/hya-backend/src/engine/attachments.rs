@@ -18,21 +18,22 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 /// Largest single attachment, in bytes (10 MiB).
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Largest total of one turn's attachments, in bytes (20 MiB).
-pub const MAX_TURN_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_TURN_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// Image types a prompt may attach (what every image-capable provider route
 /// encodes).
-pub const IMAGE_MIME_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub(crate) const IMAGE_MIME_TYPES: &[&str] =
+    &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// `type` of a prompt image entry in `UserPromptContextRecorded.files`.
 const ENTRY_TYPE: &str = "image_attachment";
 
 /// One image attached to a prompt turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PromptAttachment {
+pub(crate) struct PromptAttachment {
     /// File name shown in the transcript and sent to the model.
     pub name: String,
     /// MIME type; empty to detect it from the bytes.
@@ -45,7 +46,7 @@ pub struct PromptAttachment {
 
 /// Why prompt attachments were refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum AttachmentError {
+pub(crate) enum AttachmentError {
     /// The attachment has no name.
     #[error("attachment {index} has no name")]
     MissingName {
@@ -106,7 +107,7 @@ pub enum AttachmentError {
 
 /// The image type of `bytes` from its signature, if it is a supported image.
 #[must_use]
-pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -125,7 +126,7 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// # Errors
 /// The first [`AttachmentError`] found; nothing should be admitted then.
-pub fn validate_prompt_attachments(
+pub(crate) fn validate_prompt_attachments(
     attachments: &mut [PromptAttachment],
 ) -> Result<(), AttachmentError> {
     let mut total = 0usize;
@@ -182,7 +183,7 @@ pub fn validate_prompt_attachments(
 
 /// Lowercase hex sha256 of `bytes` (the blob key).
 #[must_use]
-pub fn blob_hash(bytes: &[u8]) -> String {
+pub(crate) fn blob_hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -191,7 +192,7 @@ pub fn blob_hash(bytes: &[u8]) -> String {
 
 /// `data:` URL of an image.
 #[must_use]
-pub fn data_url(mime: &str, bytes: &[u8]) -> String {
+pub(crate) fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -220,7 +221,7 @@ use crate::core::kernel::request::RecordedAttachment;
 
 /// The prompt images recorded in a message's `files`, in order.
 #[must_use]
-pub fn recorded_attachments(files: &[Value]) -> Vec<RecordedAttachment> {
+pub(crate) fn recorded_attachments(files: &[Value]) -> Vec<RecordedAttachment> {
     files
         .iter()
         .filter_map(RecordedAttachment::from_entry)

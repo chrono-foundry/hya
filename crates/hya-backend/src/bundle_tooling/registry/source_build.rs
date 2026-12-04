@@ -22,7 +22,7 @@ const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 
 /// User consent and SDK selection for one native build.
-pub struct BuildOptions<'a> {
+pub(crate) struct BuildOptions<'a> {
     /// Expected host target and ABI.
     pub target: &'a ArtifactTarget,
     /// Exact host compiler identity.
@@ -39,7 +39,7 @@ pub struct BuildOptions<'a> {
 ///
 /// # Errors
 /// The URL, ref, or optional subdirectory is malformed.
-pub fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
+pub(crate) fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
     let mut url = Url::parse(
         spec.strip_prefix("git:")
             .context("expected git:<url>#<ref>")?,
@@ -74,7 +74,7 @@ pub fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
 ///
 /// # Errors
 /// Consent, SDK acquisition, toolchain or ABI verification, Git, build, or packaging fails.
-pub async fn build(
+pub(crate) async fn build(
     recipe: &RegistrySourceRecipe,
     registries: &[RegistryClient],
     options: &BuildOptions<'_>,

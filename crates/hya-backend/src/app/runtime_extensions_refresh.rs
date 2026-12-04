@@ -15,7 +15,7 @@ pub(crate) struct RuntimeExtensionsRefresh {
 }
 
 impl RuntimeExtensionsRefresh {
-    pub(crate) fn new(
+    pub fn new(
         catalogs: crate::app::ProjectScopeRefresh,
         reconciler: Arc<RuntimeReconciler>,
         pure: bool,

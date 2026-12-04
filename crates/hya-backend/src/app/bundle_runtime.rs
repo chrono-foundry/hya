@@ -21,7 +21,7 @@ use self::source::{bundle_schema_claims, prepared_bundle_skill_exports};
 use crate::app::bundle_config::BundleConfigLocation;
 use crate::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
 
-pub mod sidecar;
+pub(crate) mod sidecar;
 pub(crate) mod source;
 
 #[derive(Clone)]

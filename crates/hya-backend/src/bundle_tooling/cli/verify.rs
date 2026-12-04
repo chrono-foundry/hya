@@ -65,7 +65,7 @@ pub(super) fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
 /// # Errors
 /// Returns the worker diagnostic on invalid libraries, protocol violations or timeout.
 /// The worker entry must run outside a Tokio runtime.
-pub fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
+pub(crate) fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use crate::tool_loader::conformance;

@@ -27,7 +27,7 @@ static NEXT_CHECK_DIR: AtomicU64 = AtomicU64::new(0);
 ///
 /// # Errors
 /// The file name lacks it.
-pub fn validate_package_path(package: &Path) -> Result<(), BundleControlError> {
+pub(crate) fn validate_package_path(package: &Path) -> Result<(), BundleControlError> {
     let ok = package
         .file_name()
         .and_then(|filename| filename.to_str())
@@ -46,7 +46,9 @@ pub fn validate_package_path(package: &Path) -> Result<(), BundleControlError> {
 ///
 /// # Errors
 /// The package cannot be read, staged, or decoded.
-pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
+pub(crate) fn inspect_package(
+    package: &Path,
+) -> Result<PublicPackageInspection, BundleControlError> {
     let registry_path = crate::app::bundle_registry_path();
     let staging_root = registry_path
         .parent()
@@ -75,7 +77,9 @@ pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, Bundle
 ///
 /// # Errors
 /// Any of those checks fails.
-pub fn inspect_installable(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
+pub(crate) fn inspect_installable(
+    package: &Path,
+) -> Result<PublicPackageInspection, BundleControlError> {
     hya_bundle::prepare::install_source_preparer();
     validate_package_path(package)?;
     inspect_package(package)
@@ -83,7 +87,7 @@ pub fn inspect_installable(package: &Path) -> Result<PublicPackageInspection, Bu
 
 /// What a package's declared self-check did.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SelfCheck {
+pub(crate) enum SelfCheck {
     /// The manifest declares none.
     None,
     /// The command (as shown) exited successfully.
@@ -191,7 +195,7 @@ async fn read_bounded_tail(
 /// # Errors
 /// The package holds more than one bundle, its ABI v3 requirements are unsatisfied, or
 /// its declared check fails, times out, or cannot run.
-pub async fn run_self_check(
+pub(crate) async fn run_self_check(
     public: &PublicPackageInspection,
 ) -> Result<SelfCheck, BundleControlError> {
     run_install_check(public)
@@ -231,7 +235,10 @@ pub(crate) async fn run_install_check(
 ///
 /// # Errors
 /// The check fails, times out, or cannot run.
-pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, BundleControlError> {
+pub(crate) async fn run_check(
+    root: &Path,
+    bundle: &Bundle,
+) -> Result<SelfCheck, BundleControlError> {
     let Some(check) = bundle.check() else {
         return Ok(SelfCheck::None);
     };
@@ -303,12 +310,12 @@ pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, Bundle
 /// Built-in agent ids an installed bundle must not claim: the compiled-in
 /// `hya-bare`. Other agent id clashes fail at catalog composition.
 #[must_use]
-pub fn reserved_agent_ids() -> Vec<&'static str> {
+pub(crate) fn reserved_agent_ids() -> Vec<&'static str> {
     vec![crate::engine::BARE_AGENT_ID]
 }
 
 /// Verify a detached Sigstore proof against the exact archive that was inspected.
-pub fn verify_install_provenance(
+pub(crate) fn verify_install_provenance(
     package: &Path,
     sidecar: &Path,
     public: &PublicPackageInspection,
@@ -337,7 +344,7 @@ pub fn verify_install_provenance(
 
 /// The registry candidate of an inspected package.
 #[must_use]
-pub fn install_candidate(public: &PublicPackageInspection) -> BundleInstallCandidate {
+pub(crate) fn install_candidate(public: &PublicPackageInspection) -> BundleInstallCandidate {
     BundleInstallCandidate {
         source_digest: public.source_digest,
         prepared_digest: public.prepared.digest().to_owned(),

@@ -25,7 +25,7 @@ use crate::engine::{AgentResourcePolicy, AgentSpec, TurnBinding};
 
 /// Async admission callback executed under the session's turn lease and after
 /// any fenced sidecar reaches readiness, right before the turn loop runs.
-pub type DrivenTurnAdmission = Box<
+pub(crate) type DrivenTurnAdmission = Box<
     dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<MessageId>, CoreError>> + Send>>
         + Send,
 >;
@@ -228,7 +228,7 @@ impl FencedSidecars {
     ///
     /// # Errors
     /// Propagates the sidecar handle's shutdown failure after logging it.
-    pub async fn release_checked(&self, claim: &ActorClaim) -> Result<(), CoreError> {
+    pub(crate) async fn release_checked(&self, claim: &ActorClaim) -> Result<(), CoreError> {
         enum Action {
             Wait(tokio::sync::futures::OwnedNotified),
             Shutdown(FencedSidecar),
@@ -277,12 +277,12 @@ impl FencedSidecars {
     }
 
     /// Stop the sidecar `claim` started, if it is still kept (logging any error).
-    pub async fn release(&self, claim: &ActorClaim) {
+    pub(crate) async fn release(&self, claim: &ActorClaim) {
         let _ = self.release_checked(claim).await;
     }
 
     /// Stop the sidecar for a closed session, including any in-flight startup.
-    pub async fn close_session(&self, session: SessionId) {
+    pub(crate) async fn close_session(&self, session: SessionId) {
         let claim = match self.lock().get(&session) {
             Some(SidecarSlot::Starting { claim, .. }) => Some(*claim),
             Some(SidecarSlot::Ready(kept)) => Some(kept.claim),
@@ -321,7 +321,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Fence, store, sidecar start, admission, and turn failures.
-    pub async fn run_driven_turn_with_admission(
+    pub(crate) async fn run_driven_turn_with_admission(
         &self,
         session: SessionId,
         turn: DrivenTurn,

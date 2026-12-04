@@ -32,7 +32,7 @@ struct State {
 }
 
 impl Control {
-    pub(crate) fn new(policy: StreamGovernorPolicy, host_override: bool) -> Self {
+    pub fn new(policy: StreamGovernorPolicy, host_override: bool) -> Self {
         Self {
             host_override,
             state: Mutex::new(State {

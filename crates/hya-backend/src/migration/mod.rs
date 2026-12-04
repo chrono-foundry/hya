@@ -73,7 +73,7 @@ pub struct MigrationTargets {
 impl MigrationTargets {
     /// Resolve default target paths from standard XDG / `HYA_*` / `HOME` environment variables.
     #[must_use]
-    pub fn resolve_defaults() -> Self {
+    pub(crate) fn resolve_defaults() -> Self {
         let config_dir = default_config_dir();
         let state_dir = default_state_dir();
         let data_dir = default_data_dir();

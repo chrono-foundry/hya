@@ -140,7 +140,7 @@ impl StreamScope {
 }
 
 /// A converted frame with one lazy encoding per wire format.
-pub struct SharedFrame {
+pub(crate) struct SharedFrame {
     pub(super) frame: pb::StreamFrame,
     sse: OnceLock<SseEvent>,
     protobuf: OnceLock<Bytes>,

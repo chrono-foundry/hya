@@ -11,13 +11,13 @@
 use futures::future::BoxFuture;
 
 /// Stable code: the application did not install a provider control.
-pub const PROVIDER_CONTROL_UNAVAILABLE: &str = "PROVIDER_CONTROL_UNAVAILABLE";
+pub(crate) const PROVIDER_CONTROL_UNAVAILABLE: &str = "PROVIDER_CONTROL_UNAVAILABLE";
 /// Stable code: malformed id, kind, base URL, key, or model metadata.
-pub const PROVIDER_INVALID_REQUEST: &str = "PROVIDER_INVALID_REQUEST";
+pub(crate) const PROVIDER_INVALID_REQUEST: &str = "PROVIDER_INVALID_REQUEST";
 /// Stable code: the provider (or model entry) is not in `config.yaml`.
 pub const PROVIDER_NOT_FOUND: &str = "PROVIDER_NOT_FOUND";
 /// Stable code: config, credential, cache, or rebuild failure.
-pub const PROVIDER_CONTROL_FAILURE: &str = "PROVIDER_CONTROL_FAILURE";
+pub(crate) const PROVIDER_CONTROL_FAILURE: &str = "PROVIDER_CONTROL_FAILURE";
 
 /// Where one provider's credential comes from (never the secret itself).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +35,7 @@ pub enum ProviderKeySource {
 impl ProviderKeySource {
     /// Wire label: `saved`, `oauth`, `config`, or `none`.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Saved => "saved",
             Self::Oauth => "oauth",

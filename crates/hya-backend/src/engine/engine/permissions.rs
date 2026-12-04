@@ -37,7 +37,7 @@ pub(super) struct SessionPermissions {
 
 /// A model step's pending checks. The bridge acknowledges once the prompt
 /// heads are visible to legacy interaction clients.
-pub struct StepApprovalBatch {
+pub(crate) struct StepApprovalBatch {
     /// Concrete checks with group identities.
     pub asks: Vec<GroupedAsk>,
     /// Cancels when the step or its owning turn ends.
@@ -481,7 +481,7 @@ impl ModeRevisions {
 
 impl SessionEngine {
     /// Read the root mode revision, or return `None` while a mode write is pending.
-    pub fn permission_mode_revision(&self, root: SessionId) -> Option<u64> {
+    pub(crate) fn permission_mode_revision(&self, root: SessionId) -> Option<u64> {
         self.permission_mode_revisions
             .for_root(root)
             .try_lock()
@@ -490,7 +490,7 @@ impl SessionEngine {
     }
 
     /// Apply a decision synchronously if the mode revision still matches.
-    pub fn with_permission_mode_revision(
+    pub(crate) fn with_permission_mode_revision(
         &self,
         root: SessionId,
         revision: u64,
@@ -506,7 +506,9 @@ impl SessionEngine {
 
     /// The mode inherited from the process-wide permission plane.
     #[must_use]
-    pub fn default_permission_mode(&self) -> crate::engine::permission_mode::SessionPermissionMode {
+    pub(crate) fn default_permission_mode(
+        &self,
+    ) -> crate::engine::permission_mode::SessionPermissionMode {
         crate::engine::permission_mode::SessionPermissionMode::process_default(
             self.permission.invocation_model(),
         )
@@ -540,7 +542,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lineage store errors or failures to bind the inherited scope.
-    pub async fn permission_mode_for_binding(
+    pub(crate) async fn permission_mode_for_binding(
         &self,
         session: SessionId,
         binding: Option<&TurnBinding>,
@@ -576,7 +578,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store or session binding failures.
-    pub async fn reevaluate_permission_ask(
+    pub(crate) async fn reevaluate_permission_ask(
         &self,
         session: SessionId,
         action: hya_tool::Action,
@@ -826,7 +828,7 @@ impl SessionEngine {
     }
 
     /// Install the host bridge for a server that owns legacy interaction views.
-    pub fn attach_step_approvals(&self) -> mpsc::UnboundedReceiver<StepApprovalBatch> {
+    pub(crate) fn attach_step_approvals(&self) -> mpsc::UnboundedReceiver<StepApprovalBatch> {
         let (send, receive) = mpsc::unbounded_channel();
         *self
             .session_permissions
@@ -876,7 +878,7 @@ impl SessionEngine {
 
     /// Issue and record a grant against a bound session. A Call grant requires
     /// a call id. Step and Turn grants require a live scope.
-    pub async fn issue_scoped_grant(
+    pub(crate) async fn issue_scoped_grant(
         &self,
         session: SessionId,
         mut grant: ScopedGrant,
@@ -964,7 +966,7 @@ impl SessionEngine {
     }
 
     /// Revoke one grant issued by this session.
-    pub async fn revoke_scoped_grant(
+    pub(crate) async fn revoke_scoped_grant(
         &self,
         session: SessionId,
         id: GrantId,
@@ -973,7 +975,7 @@ impl SessionEngine {
     }
 
     /// Revoke an active step, turn, or session grant issued by this session.
-    pub async fn revoke_session_grant(
+    pub(crate) async fn revoke_session_grant(
         &self,
         session: SessionId,
         id: GrantId,
@@ -1075,7 +1077,7 @@ impl SessionEngine {
     }
 
     /// List active step, turn, and session grants issued by this session.
-    pub async fn list_session_grants(
+    pub(crate) async fn list_session_grants(
         &self,
         session: SessionId,
     ) -> Result<Vec<(GrantId, ScopedGrant)>, CoreError> {
@@ -1084,7 +1086,7 @@ impl SessionEngine {
     }
 
     /// Subscribe to temporary grant changes.
-    pub fn subscribe_session_grants(
+    pub(crate) fn subscribe_session_grants(
         &self,
     ) -> tokio::sync::broadcast::Receiver<super::SessionGrantChange> {
         self.session_permissions.grants.subscribe()

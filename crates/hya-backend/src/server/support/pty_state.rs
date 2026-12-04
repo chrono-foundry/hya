@@ -83,7 +83,7 @@ pub(crate) struct PtyAttachment {
 }
 
 impl PtyState {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 

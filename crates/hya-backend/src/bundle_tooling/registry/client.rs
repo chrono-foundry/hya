@@ -26,7 +26,7 @@ const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Static registry connection with per-command discovery and advisory reuse.
 #[derive(Clone, Debug)]
-pub struct RegistryClient {
+pub(crate) struct RegistryClient {
     root: Url,
     name: String,
     http: reqwest::Client,
@@ -43,7 +43,7 @@ pub(super) struct Advisories {
 }
 
 /// Fetched archive whose digest and available provenance have been verified.
-pub struct VerifiedArchive {
+pub(crate) struct VerifiedArchive {
     /// Exact archive contents.
     pub bytes: Vec<u8>,
     /// Detached Sigstore JSON when published.
@@ -101,7 +101,7 @@ impl RegistryClient {
     }
 
     /// Name used to select the registry.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
@@ -243,7 +243,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The document cannot be read or uses an unsupported protocol.
-    pub async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
+    pub(crate) async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
         self.discovery
             .get_or_try_init(|| async {
                 if let Some(discovery) = self
@@ -276,7 +276,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The index cannot be read, decoded or cached.
-    pub async fn index(&self) -> anyhow::Result<RegistryIndex> {
+    pub(crate) async fn index(&self) -> anyhow::Result<RegistryIndex> {
         let discovery = self.discovery().await?;
         let protocol = discovery.protocol_version;
         let url = self.url(&discovery.index_url)?;
@@ -335,7 +335,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The ID, document, or schema is invalid, or the request fails.
-    pub async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
+    pub(crate) async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
         let (publisher, name) = qualified_id(id)?;
         let discovery = self.discovery().await?;
         let protocol = discovery.protocol_version;
@@ -361,7 +361,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The name or document is invalid, or the request fails.
-    pub async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
+    pub(crate) async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
         segment(name)?;
         let discovery = self.discovery().await?;
         let protocol = discovery.protocol_version;
@@ -488,7 +488,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The advisory data is invalid or the artifact is yanked.
-    pub async fn check_artifact(
+    pub(crate) async fn check_artifact(
         &self,
         id: &str,
         artifact: &RegistryArtifact,
@@ -508,7 +508,7 @@ impl RegistryClient {
     ///
     /// # Errors
     /// The download fails, is yanked, or fails integrity or provenance checks.
-    pub async fn download(
+    pub(crate) async fn download(
         &self,
         id: &str,
         trust_tier: &str,

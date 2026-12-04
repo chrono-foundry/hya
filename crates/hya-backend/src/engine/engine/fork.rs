@@ -8,7 +8,7 @@ use crate::core::error::CoreError;
 
 /// Where a fork cuts the source transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForkAt {
+pub(crate) enum ForkAt {
     /// Copy every visible message (the head).
     Head,
     /// Copy the messages strictly before this visible user message.
@@ -19,7 +19,7 @@ pub enum ForkAt {
 
 /// Why a fork cut was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ForkError {
+pub(crate) enum ForkError {
     /// The cut message is not in the source's visible transcript.
     #[error("message not found: {0}")]
     MessageNotFound(MessageId),
@@ -35,7 +35,7 @@ pub enum ForkError {
 ///
 /// # Errors
 /// [`ForkError`] when `ForkAt::Message` names no visible user message.
-pub fn fork_cut(
+pub(crate) fn fork_cut(
     envs: &[Envelope],
     projection: &Projection,
     at: ForkAt,
@@ -74,7 +74,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Propagates store append failures.
-    pub async fn record_session_forked(
+    pub(crate) async fn record_session_forked(
         &self,
         target: SessionId,
         source: SessionId,

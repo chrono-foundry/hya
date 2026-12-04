@@ -49,19 +49,19 @@ impl ParsedConfig {
 
     /// The file's installed bundle selection (`bundles.builtin`).
     #[must_use]
-    pub fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
+    pub(crate) fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
         &self.file.bundles.builtin
     }
 
     /// The configured `default_model`, if set.
     #[must_use]
-    pub fn default_model(&self) -> Option<&str> {
+    pub(crate) fn default_model(&self) -> Option<&str> {
         self.file.default_model.as_deref()
     }
 
     /// Number of declared providers in the active models catalog.
     #[must_use]
-    pub fn provider_count(&self) -> usize {
+    pub(crate) fn provider_count(&self) -> usize {
         self.models.providers.len()
     }
 }
@@ -101,7 +101,7 @@ enum CacheAction {
 
 /// Outcome of one remote model-list fetch for a provider.
 #[derive(Clone, Debug)]
-pub struct DiscoveryResult {
+pub(crate) struct DiscoveryResult {
     auth: ProviderAuthState,
     result: ProviderCatalogResult,
     cache: CacheAction,
@@ -111,7 +111,7 @@ pub struct DiscoveryResult {
 impl DiscoveryResult {
     /// Whether the list was fetched and parsed (possibly empty).
     #[must_use]
-    pub fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         matches!(
             self.result,
             ProviderCatalogResult::Models | ProviderCatalogResult::Empty
@@ -121,7 +121,7 @@ impl DiscoveryResult {
     /// Stable wire label: `models`, `empty`, `auth_required`,
     /// `auth_rejected`, `unavailable`, `invalid`, or `unsupported`.
     #[must_use]
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match (self.auth, self.result) {
             (ProviderAuthState::AuthRequired, _) => "auth_required",
             (ProviderAuthState::AuthRejected, _) => "auth_rejected",
@@ -137,13 +137,13 @@ impl DiscoveryResult {
 
     /// Bounded, non-secret failure description.
     #[must_use]
-    pub fn error_message(&self) -> Option<&str> {
+    pub(crate) fn error_message(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
     /// Number of remote models fetched.
     #[must_use]
-    pub fn model_count(&self) -> usize {
+    pub(crate) fn model_count(&self) -> usize {
         match &self.cache {
             CacheAction::Replace(rows) => rows.len(),
             CacheAction::Keep => 0,
@@ -152,7 +152,7 @@ impl DiscoveryResult {
 
     /// Ids of the fetched models, in endpoint order (empty unless fetched).
     #[must_use]
-    pub fn model_ids(&self) -> Vec<&str> {
+    pub(crate) fn model_ids(&self) -> Vec<&str> {
         match &self.cache {
             CacheAction::Replace(rows) => rows.iter().map(|row| row.id.as_str()).collect(),
             CacheAction::Keep => Vec::new(),
@@ -315,7 +315,7 @@ async fn apply_discovery(
 /// # Errors
 /// [`ConfigEditError::Invalid`] for a `kind` label `kinds` does not have or
 /// a bad base URL.
-pub async fn probe_provider(
+pub(crate) async fn probe_provider(
     provider_id: &str,
     kind: &str,
     base_url: &str,
@@ -357,7 +357,7 @@ pub async fn probe_provider(
 /// The error for a provider `kind` label that `kinds` does not have: the
 /// registered labels and the provider bundles that did not load, with why.
 #[must_use]
-pub fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
+pub(crate) fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
     if kind == "openai-codex" {
         return crate::app::oauth::legacy_codex_hint("<provider>");
     }
@@ -370,7 +370,7 @@ pub fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
 
 /// Persist a [`probe_provider`] result as `provider_id`'s model cache rows
 /// (a failed fetch leaves the cache untouched).
-pub async fn store_discovery(provider_id: &str, discovery: &DiscoveryResult) {
+pub(crate) async fn store_discovery(provider_id: &str, discovery: &DiscoveryResult) {
     apply_discovery(provider_id, Vec::new(), discovery).await;
 }
 
@@ -908,7 +908,7 @@ fn splice_catalog(
 ///
 /// # Errors
 /// Returns route-build failures.
-pub async fn refresh_pending_catalogs(
+pub(crate) async fn refresh_pending_catalogs(
     pending: Vec<PendingCatalogDiscovery>,
     current: &ProviderCatalogSnapshot,
     current_router: &ProviderRouter,
@@ -951,7 +951,7 @@ pub async fn refresh_pending_catalogs(
 
 /// When a live provider rebuild fetches the remote model list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DiscoverMode {
+pub(crate) enum DiscoverMode {
     /// Force both registry sync and provider discovery on explicit refresh.
     Always,
     /// Fetch the provider model list after upsert and honor the registry TTL.
@@ -963,7 +963,7 @@ pub enum DiscoverMode {
 }
 
 /// Result of rebuilding providers from the current `config.toml`.
-pub struct ProviderRebuild {
+pub(crate) struct ProviderRebuild {
     /// Router with the rebuilt routes spliced in.
     pub router: ProviderRouter,
     /// Catalog with the rebuilt rows and statuses spliced in.
@@ -981,7 +981,7 @@ pub struct ProviderRebuild {
 ///
 /// # Errors
 /// Returns config read/parse/validation or route-build failures.
-pub async fn rebuild_providers(
+pub(crate) async fn rebuild_providers(
     ids: Option<&BTreeSet<String>>,
     mode: DiscoverMode,
     current: &ProviderCatalogSnapshot,

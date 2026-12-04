@@ -9,7 +9,7 @@ use tokio_util::task::TaskTracker;
 /// retain the owner and await [`Self::shutdown`] to join the services.
 #[must_use]
 #[derive(Default)]
-pub struct RuntimeTaskOwner {
+pub(crate) struct RuntimeTaskOwner {
     /// Shutdown signal shared by the owned services.
     pub stop: CancellationToken,
     /// Services and admitted children that shutdown must join.
@@ -25,7 +25,7 @@ impl RuntimeTaskOwner {
     }
 
     /// Cancel intake and wait for every tracked service and handler to exit.
-    pub fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+    pub(crate) fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let stop = self.stop.clone();
         let tasks = self.tasks.clone();
         async move {

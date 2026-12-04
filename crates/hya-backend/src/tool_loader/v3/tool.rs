@@ -22,7 +22,7 @@ use super::control::{self, Scope};
 use super::host_services::{HOST_MESSAGE_BYTES, body};
 use super::rpc::next_call_id;
 pub(super) mod batch;
-pub use batch::ToolBatchMetrics;
+pub(crate) use batch::ToolBatchMetrics;
 
 use super::{Attachment, CallOptions, EventStager, LoadedV3, V3Client};
 
@@ -63,7 +63,7 @@ struct NativeTool {
 }
 
 /// Encode the existing actor claim for a call scoped to this bundle.
-pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
+pub(crate) fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
     let actor = claim.actor_id.to_string();
     w::SessionFence {
         session: actor.clone(),
@@ -77,7 +77,7 @@ pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
 
 /// Register v3 tools using the same manifest-owned permissions, names, effects,
 /// overrides and aliases as in-process native tools.
-pub fn register_v3_tools(
+pub(crate) fn register_v3_tools(
     registry: &ToolRegistry,
     bundle: &Bundle,
     loaded: &LoadedV3,

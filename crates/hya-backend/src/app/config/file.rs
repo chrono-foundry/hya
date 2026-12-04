@@ -14,12 +14,12 @@ use serde::Deserialize;
 use super::provider::ProviderRetryFile;
 
 /// Supported `config.toml` schema version.
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+pub(crate) const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Bundle loading configuration (`bundles:` block in `config.toml` v3).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct BundlesConfig {
+pub(crate) struct BundlesConfig {
     /// Installed bundle profile and selective enable/disable lists.
     pub builtin: BuiltinBundleSelection,
     /// Inline config tables, keyed by canonical bundle identity.
@@ -188,7 +188,7 @@ impl EngineSettings {
 
     /// Permission preset selected by the effective profile.
     #[must_use]
-    pub fn permission_preset(&self) -> Option<&str> {
+    pub(crate) fn permission_preset(&self) -> Option<&str> {
         self.file.permission_preset.as_deref()
     }
 
@@ -214,7 +214,7 @@ impl EngineSettings {
 
     /// Active built-in bundle selection from `bundles.builtin`.
     #[must_use]
-    pub fn builtin_bundles(&self) -> &BuiltinBundleSelection {
+    pub(crate) fn builtin_bundles(&self) -> &BuiltinBundleSelection {
         &self.file.bundles.builtin
     }
 
@@ -318,7 +318,7 @@ struct CodeToolConfig {
 /// Jev classifier settings for `models.classify` in Code Mode.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CodeJudgeConfig {
+pub(crate) struct CodeJudgeConfig {
     /// Jev request URL. Defaults to `https://api.typesafe.ai/v1/systemone`.
     pub endpoint: Option<String>,
     /// Jev model identifier. Defaults to `jev-1.14.0`.
@@ -369,7 +369,7 @@ impl CodeJudgeConfig {
 /// that runs a JavaScript program calling the agent's other tools.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CodeMode {
+pub(crate) enum CodeMode {
     /// The tool is not loaded.
     #[default]
     Normal,
@@ -381,14 +381,14 @@ pub enum CodeMode {
 
 impl CodeMode {
     /// The tool's name in a built-in agent's view.
-    pub const TOOL: &'static str = hya_code_mode::TOOL_NAME;
+    pub(crate) const TOOL: &'static str = hya_code_mode::TOOL_NAME;
 }
 
 /// `tools.code.mode` of the active config file, for surfaces that run
 /// without a composed runtime (bundle listings). An unreadable or invalid
 /// file reads as [`CodeMode::Normal`]; starting a runtime reports it.
 #[must_use]
-pub fn configured_code_mode() -> CodeMode {
+pub(crate) fn configured_code_mode() -> CodeMode {
     EngineSettings::load_at(&active_config_path())
         .map(|settings| settings.code_mode())
         .unwrap_or_default()
@@ -401,7 +401,7 @@ pub fn configured_code_mode() -> CodeMode {
 /// # Errors
 /// Returns an error when an existing `config.toml` cannot be read or fails
 /// TOML or schema validation.
-pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
+pub(crate) fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
     configured_builtin_bundles_at(&active_config_path())
 }
 
@@ -430,14 +430,14 @@ profile = \"full\"
 static CLI_CONFIG: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Set the process-wide base config path selected by the CLI.
-pub fn set_cli_config_path(path: PathBuf) {
+pub(crate) fn set_cli_config_path(path: PathBuf) {
     if let Ok(mut slot) = CLI_CONFIG.write() {
         *slot = Some(path);
     }
 }
 
 /// Clear the process-wide CLI base config override (for refined flag scans).
-pub fn clear_cli_config_path() {
+pub(crate) fn clear_cli_config_path() {
     if let Ok(mut slot) = CLI_CONFIG.write() {
         *slot = None;
     }
@@ -445,7 +445,7 @@ pub fn clear_cli_config_path() {
 
 /// Explicit config selection, from CLI first and then `HYA_CONFIG`.
 #[must_use]
-pub fn selected_config_path() -> Option<PathBuf> {
+pub(crate) fn selected_config_path() -> Option<PathBuf> {
     CLI_CONFIG
         .read()
         .ok()
@@ -488,7 +488,7 @@ pub(crate) fn read_existing_config_at(path: &Path) -> anyhow::Result<Option<File
 
 /// Result of creating a brand-new default `config.toml` on first run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedConfig {
+pub(crate) struct CreatedConfig {
     /// Absolute (or resolved) path of the file that was written.
     pub path: PathBuf,
 }
@@ -506,7 +506,7 @@ pub fn active_config_path() -> PathBuf {
 
 /// Path to use when creating a base configuration, honoring an explicit selection.
 #[must_use]
-pub fn expected_config_path() -> PathBuf {
+pub(crate) fn expected_config_path() -> PathBuf {
     active_config_path()
 }
 
@@ -520,7 +520,7 @@ fn default_config_path() -> PathBuf {
 ///
 /// Returns `Ok(Some(...))` only for the first creation. Existing configs are
 /// left untouched, including empty files or files without providers.
-pub fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
+pub(crate) fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
     if config_path().is_some() {
         return Ok(None);
     }
@@ -531,7 +531,7 @@ pub fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
 /// Write the default config YAML at `path` when it does not already exist.
 ///
 /// Returns `Ok(true)` if the file was created, `Ok(false)` if it already existed.
-pub fn ensure_config_file_at(path: &Path) -> anyhow::Result<bool> {
+pub(crate) fn ensure_config_file_at(path: &Path) -> anyhow::Result<bool> {
     check_legacy_config(path)?;
     let _lock = crate::app::agent_model_config::lock_for(path)?;
     if path.try_exists()? {
@@ -543,7 +543,7 @@ pub fn ensure_config_file_at(path: &Path) -> anyhow::Result<bool> {
 
 /// Ensure a default Hya config exists; when `interactive`, print a starter
 /// notice. Runtime startup never probes or opens foreign product configs.
-pub fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
+pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     let Some(created) = ensure_config_file().context("create default hya config")? else {
         return Ok(());
     };
@@ -639,7 +639,7 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
 /// otherwise the raised [`crate::engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
 /// 100+ concurrently-streaming subagents from lagging subscribers into a resync.
 #[must_use]
-pub fn resolve_event_bus_capacity() -> usize {
+pub(crate) fn resolve_event_bus_capacity() -> usize {
     if let Ok(v) = std::env::var("HYA_EVENT_BUS_CAPACITY")
         && let Ok(parsed) = v.trim().parse::<usize>()
         && parsed > 0
@@ -749,7 +749,7 @@ pub(crate) fn configured_plugins(path: &Path) -> anyhow::Result<BTreeMap<String,
 
 /// IDs of plugins with a launch declaration in base config.
 #[must_use]
-pub fn load_configured_plugin_ids() -> Vec<String> {
+pub(crate) fn load_configured_plugin_ids() -> Vec<String> {
     configured_plugins(&active_config_path())
         .unwrap_or_default()
         .into_iter()

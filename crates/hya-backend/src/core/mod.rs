@@ -5,12 +5,12 @@
 //! The full-mode session engine runs on this kernel from `crate::engine`.
 
 /// Shared error type for the kernel and the engine built on it.
-pub mod error;
+pub(crate) mod error;
 /// Minimal execution kernel.
 pub mod kernel;
 
-pub mod line_window;
-pub mod output_cap;
-pub mod scan_pool;
+pub(crate) mod line_window;
+pub(crate) mod output_cap;
+pub(crate) mod scan_pool;
 
 pub use error::CoreError;

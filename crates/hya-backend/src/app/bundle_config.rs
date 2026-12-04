@@ -7,17 +7,17 @@ use anyhow::{Context as _, bail};
 use sha2::{Digest as _, Sha256};
 
 /// Environment variable naming the absolute bundle configuration directory.
-pub const HYA_BUNDLE_CONFIG_DIR: &str = "HYA_BUNDLE_CONFIG_DIR";
+pub(crate) const HYA_BUNDLE_CONFIG_DIR: &str = "HYA_BUNDLE_CONFIG_DIR";
 /// Environment variable naming the absolute bundle configuration file.
-pub const HYA_BUNDLE_CONFIG_FILE: &str = "HYA_BUNDLE_CONFIG_FILE";
+pub(crate) const HYA_BUNDLE_CONFIG_FILE: &str = "HYA_BUNDLE_CONFIG_FILE";
 /// File name of every bundle configuration file.
-pub const BUNDLE_CONFIG_FILE_NAME: &str = "config.toml";
+pub(crate) const BUNDLE_CONFIG_FILE_NAME: &str = "config.toml";
 /// Directory beside the Hya `config.toml` holding user-scope bundle configs.
-pub const USER_BUNDLE_CONFIG_DIR_NAME: &str = "bundles";
+pub(crate) const USER_BUNDLE_CONFIG_DIR_NAME: &str = "bundles";
 
 /// Where one bundle's configuration is resolved from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BundleConfigScope<'a> {
+pub(crate) enum BundleConfigScope<'a> {
     /// User-installed bundles.
     User,
     /// A project bundle rooted at its source directory under `.hya/bundles`.
@@ -28,7 +28,7 @@ pub enum BundleConfigScope<'a> {
 ///
 /// The file need not exist; absence means an empty configuration.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct BundleConfigLocation {
+pub(crate) struct BundleConfigLocation {
     dir: PathBuf,
     file: PathBuf,
     base: PathBuf,
@@ -42,19 +42,19 @@ pub struct BundleConfigLocation {
 impl BundleConfigLocation {
     /// Absolute configuration directory.
     #[must_use]
-    pub fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Absolute `config.toml` path inside [`Self::dir`].
     #[must_use]
-    pub fn file(&self) -> &Path {
+    pub(crate) fn file(&self) -> &Path {
         &self.file
     }
 
     /// `HYA_BUNDLE_CONFIG_DIR` / `HYA_BUNDLE_CONFIG_FILE` for executable code.
     #[must_use]
-    pub fn env(&self) -> BTreeMap<String, String> {
+    pub(crate) fn env(&self) -> BTreeMap<String, String> {
         BTreeMap::from([
             (
                 HYA_BUNDLE_CONFIG_DIR.to_string(),
@@ -133,7 +133,7 @@ impl BundleConfigLocation {
 
     /// Digest of the external and inline config layers used by a process.
     #[must_use]
-    pub fn content_digest(&self) -> Option<[u8; 32]> {
+    pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
         let (external, inline) = self.layers().ok()?;
         if external.is_none() && inline.is_none() {
             return None;
@@ -153,7 +153,7 @@ impl BundleConfigLocation {
 ///
 /// Returns an error when the bundle id is empty or a path cannot be made
 /// absolute.
-pub fn bundle_config_location(
+pub(crate) fn bundle_config_location(
     config_file: &Path,
     bundle_id: &str,
     scope: BundleConfigScope<'_>,
@@ -181,7 +181,7 @@ pub fn bundle_config_location(
 
 /// `<hya config dir>/bundles`: parent of every user-scope bundle config dir.
 #[must_use]
-pub fn user_bundle_config_root(config_file: &Path) -> PathBuf {
+pub(crate) fn user_bundle_config_root(config_file: &Path) -> PathBuf {
     config_file
         .parent()
         .unwrap_or_else(|| Path::new(""))
@@ -197,7 +197,7 @@ pub fn user_bundle_config_root(config_file: &Path) -> PathBuf {
 /// id, so an id present in the project map resolves to its project source
 /// directory and every other id resolves to the user scope.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct BundleConfigResolver {
+pub(crate) struct BundleConfigResolver {
     config_file: PathBuf,
     project: BTreeMap<String, PathBuf>,
     inline: Option<BTreeMap<String, toml::Table>>,
@@ -221,13 +221,13 @@ impl BundleConfigResolver {
 
     /// Active Hya `config.toml` path this resolver is rooted at.
     #[must_use]
-    pub fn config_file(&self) -> &Path {
+    pub(crate) fn config_file(&self) -> &Path {
         &self.config_file
     }
 
     /// Project-scoped bundle ids and their source directories.
     #[must_use]
-    pub fn project_dirs(&self) -> &BTreeMap<String, PathBuf> {
+    pub(crate) fn project_dirs(&self) -> &BTreeMap<String, PathBuf> {
         &self.project
     }
 
@@ -241,7 +241,7 @@ impl BundleConfigResolver {
     /// # Errors
     ///
     /// See [`bundle_config_location`].
-    pub fn location(&self, bundle_id: &str) -> anyhow::Result<BundleConfigLocation> {
+    pub(crate) fn location(&self, bundle_id: &str) -> anyhow::Result<BundleConfigLocation> {
         let scope = self
             .project
             .get(bundle_id)
@@ -261,7 +261,7 @@ impl BundleConfigResolver {
 /// or one of its lock/temporary siblings. Such paths are never part of a
 /// project bundle's sources, closure, or content fingerprint.
 #[must_use]
-pub fn is_bundle_config_entry(relative: &str) -> bool {
+pub(crate) fn is_bundle_config_entry(relative: &str) -> bool {
     relative == BUNDLE_CONFIG_FILE_NAME
         || relative
             .strip_prefix('.')

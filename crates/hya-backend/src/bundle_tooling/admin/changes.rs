@@ -16,7 +16,7 @@ use super::{existing_registry, open_registry, project_error, store_error};
 use crate::bundle_tooling::PublicPackageInspection;
 
 /// Where an install writes.
-pub enum InstallTarget<'a> {
+pub(crate) enum InstallTarget<'a> {
     /// The user registry.
     User(&'a BundleRegistry),
     /// A `.hya/bundles` directory.
@@ -25,7 +25,7 @@ pub enum InstallTarget<'a> {
 
 /// What an install did.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Installed {
+pub(crate) struct Installed {
     /// What changed.
     pub action: BundleInstallAction,
     /// The registry generation (user installs).
@@ -38,7 +38,7 @@ pub struct Installed {
 ///
 /// # Errors
 /// The install conflicts or the registry/project write fails.
-pub async fn install(
+pub(crate) async fn install(
     public: PublicPackageInspection,
     policy: NamespaceInstallPolicy,
     target: InstallTarget<'_>,
@@ -51,7 +51,7 @@ pub async fn install(
 /// # Errors
 /// The install conflicts, the proof is not valid for this target or package,
 /// or the registry/project write fails.
-pub async fn install_with_provenance(
+pub(crate) async fn install_with_provenance(
     public: PublicPackageInspection,
     policy: NamespaceInstallPolicy,
     target: InstallTarget<'_>,
@@ -107,7 +107,7 @@ pub async fn install_with_provenance(
 
 /// What a removal deleted.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Removed {
+pub(crate) enum Removed {
     /// A registry row; the new registry generation.
     User {
         /// Registry generation after the removal.
@@ -124,7 +124,7 @@ pub enum Removed {
 ///
 /// # Errors
 /// The id is absent or removal fails.
-pub async fn remove(
+pub(crate) async fn remove(
     bundle_id: &str,
     project_dir: Option<&Path>,
 ) -> Result<Removed, BundleControlError> {
@@ -163,7 +163,7 @@ pub async fn remove(
 ///
 /// # Errors
 /// It is not installed in `dir`.
-pub fn project_bundle(
+pub(crate) fn project_bundle(
     dir: &Path,
     bundle_id: &str,
 ) -> Result<crate::bundle_tooling::project_install::ProjectBundle, BundleControlError> {
@@ -174,7 +174,7 @@ pub fn project_bundle(
 ///
 /// # Errors
 /// The registry write fails.
-pub async fn set_enabled(bundle_id: &str, enabled: bool) -> Result<(), BundleControlError> {
+pub(crate) async fn set_enabled(bundle_id: &str, enabled: bool) -> Result<(), BundleControlError> {
     open_registry()
         .await?
         .set_bundle_enabled(bundle_id, enabled)

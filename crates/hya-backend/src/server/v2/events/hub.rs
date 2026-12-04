@@ -40,7 +40,7 @@ pub(crate) struct FrameHub {
 }
 
 impl FrameHub {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.next_power_of_two(),
             worker_hash: RandomState::new(),

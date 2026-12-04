@@ -9,13 +9,14 @@
 //! runtime crate depends on this one: only the `hya` entry (`hya-backend`) and
 //! repository tooling do.
 
-pub mod admin;
-pub mod cli;
+pub(crate) mod admin;
+pub(crate) mod cli;
 mod package;
 pub mod project_install;
-pub mod registry;
+pub(crate) mod registry;
 
-pub use package::{
-    PublicPackageInspection, StagedPackage, cleanup_orphaned_staging, stage_package,
-    write_public_package,
-};
+pub use package::PublicPackageInspection;
+pub use package::StagedPackage;
+pub use package::cleanup_orphaned_staging;
+pub use package::stage_package;
+pub use package::write_public_package;

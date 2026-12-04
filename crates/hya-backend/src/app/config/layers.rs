@@ -38,7 +38,7 @@ pub enum ConfigSource {
 
 /// Value origins keyed by TOML key segments (bundle IDs and dotted keys stay intact).
 /// A concatenated array records sources in ascending precedence order.
-pub type LayerProvenance = BTreeMap<Vec<String>, Vec<ConfigSource>>;
+pub(crate) type LayerProvenance = BTreeMap<Vec<String>, Vec<ConfigSource>>;
 
 /// Merged settings and their origins, before credential interpolation.
 #[derive(Debug)]
@@ -552,7 +552,7 @@ impl EffectiveConfigReport {
     }
 
     /// Check effective permission rules and MCP declarations without starting services.
-    pub fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
         let run = || -> anyhow::Result<()> {
             let path = super::permissions_file::path_for_config(config_file)?;
             let store = super::PermissionsStore::with_preset(
@@ -567,7 +567,7 @@ impl EffectiveConfigReport {
     }
 
     /// Apply CLI settings and record their origin in the display report.
-    pub fn apply_cli(
+    pub(crate) fn apply_cli(
         &mut self,
         model: Option<String>,
         bare: bool,

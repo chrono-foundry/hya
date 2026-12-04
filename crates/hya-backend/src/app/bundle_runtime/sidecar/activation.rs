@@ -12,7 +12,7 @@ use hya_plugin::config::PluginSpec;
 use hya_plugin::{HostInfo, PluginHost, PreparedPlugin};
 
 /// Capabilities selected from a completed activation handshake.
-pub struct ActivationBindings {
+pub(crate) struct ActivationBindings {
     /// Tools exposed to the activated agent.
     pub tools: Arc<[ResolvedTool]>,
     /// Hooks exposed to the activated agent.
@@ -21,7 +21,7 @@ pub struct ActivationBindings {
 
 /// Initialize one private activation, validate its selected exports, and retain its process owner.
 /// The application supplies launch configuration and capability selection from its bound catalog.
-pub async fn start_activation_sidecar(
+pub(crate) async fn start_activation_sidecar(
     start: SidecarStart,
     command: &[String],
     staging_root: &Path,

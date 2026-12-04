@@ -115,7 +115,7 @@ fn profiles_dir(config_file: &Path) -> PathBuf {
 }
 
 /// Resolve a validated profile name relative to the base configuration.
-pub fn profile_path(config_file: &Path, name: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn profile_path(config_file: &Path, name: &str) -> anyhow::Result<PathBuf> {
     ensure!(
         !name.is_empty()
             && !name.starts_with('.')

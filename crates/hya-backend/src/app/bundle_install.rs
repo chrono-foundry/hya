@@ -47,7 +47,7 @@ pub enum BundleInstallAction {
 /// the legacy replace-always behavior). Shared with project-scope installs so
 /// both scopes apply one rule.
 #[must_use]
-pub fn is_downgrade(incoming: &str, installed: &str) -> bool {
+pub(crate) fn is_downgrade(incoming: &str, installed: &str) -> bool {
     match (
         semver::Version::parse(incoming),
         semver::Version::parse(installed),
@@ -59,7 +59,7 @@ pub fn is_downgrade(incoming: &str, installed: &str) -> bool {
 
 /// Where an install lands, which decides the rules [`plan_install`] applies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InstallScope {
+pub(crate) enum InstallScope {
     /// The user registry: the merged catalog must validate, and a
     /// same-version content change requires an explicit native ABI upgrade.
     User,
@@ -73,7 +73,7 @@ pub enum InstallScope {
 ///
 /// # Errors
 /// [`BundleRegistryError::BundleAgentIdReserved`] for the first such agent.
-pub fn check_reserved_agents(
+pub(crate) fn check_reserved_agents(
     incoming: &Bundle,
     reserved_agent_ids: &[&str],
 ) -> Result<(), BundleRegistryError> {
@@ -93,7 +93,7 @@ pub fn check_reserved_agents(
 /// # Errors
 /// A downgrade, namespace conflict, or same-version content conflict the
 /// policy refuses, or (user scope) a merged catalog that does not validate.
-pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
+pub(crate) fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     installed: impl Iterator<Item = (&'a Bundle, &'a D)> + Clone,
     incoming: &Bundle,
     incoming_digest: &D,
@@ -185,7 +185,7 @@ pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
 }
 
 /// The declared native ABI major, including retired majors in installed records.
-pub fn native_abi_major(bundle: &Bundle) -> Option<u32> {
+pub(crate) fn native_abi_major(bundle: &Bundle) -> Option<u32> {
     bundle
         .runtime()
         .filter(|runtime| runtime.kind == PreparedRuntimeKind::Native)
@@ -197,7 +197,7 @@ pub fn native_abi_major(bundle: &Bundle) -> Option<u32> {
 ///
 /// # Errors
 /// The resulting catalog does not validate.
-pub fn validate_install_catalog<'a>(
+pub(crate) fn validate_install_catalog<'a>(
     installed: impl Iterator<Item = &'a Bundle>,
     replaced_id: Option<&str>,
     displaced: &[String],

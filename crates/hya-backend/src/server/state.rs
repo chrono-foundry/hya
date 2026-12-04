@@ -103,7 +103,7 @@ impl AppState {
 
     /// End live streams and fence server admission before draining composition.
     /// Interaction bridges remain available until [`Self::shutdown`] joins them.
-    pub fn begin_shutdown(&self) {
+    pub(crate) fn begin_shutdown(&self) {
         self.streams.close(crate::server::ShutdownReason::Stop);
         self.runs.begin_drain();
     }
@@ -198,7 +198,7 @@ impl AppState {
 
     /// Number of resync frames emitted to SSE and gRPC clients after lag.
     #[must_use]
-    pub fn gap_fill_requests(&self) -> u64 {
+    pub(crate) fn gap_fill_requests(&self) -> u64 {
         self.server
             .get()
             .map_or(0, |state| state.frames.gap_fill_requests())
@@ -232,7 +232,7 @@ impl AppState {
 
     /// The Host allowlist of routers built from this state.
     #[must_use]
-    pub fn allowed_hosts(&self) -> HostPolicy {
+    pub(crate) fn allowed_hosts(&self) -> HostPolicy {
         self.hosts.as_ref().clone()
     }
 
@@ -249,7 +249,7 @@ impl AppState {
     /// The relay host connector shared by every router built from this
     /// state.
     #[must_use]
-    pub fn relay_host(&self) -> RelayHost {
+    pub(crate) fn relay_host(&self) -> RelayHost {
         self.relay.clone()
     }
 
@@ -265,7 +265,7 @@ impl AppState {
 
     /// Publish a Project-list change: the v2 global event stream (SSE and
     /// gRPC) delivers it as a live `projectsUpdated` frame.
-    pub fn notify_projects_updated(&self) {
+    pub(crate) fn notify_projects_updated(&self) {
         let _ = self.projects_updates.send(());
     }
 
@@ -279,14 +279,14 @@ impl AppState {
 
     /// `--pure`: skip optional project reference guidance.
     #[must_use]
-    pub fn with_pure_guidance(mut self, pure: bool) -> Self {
+    pub(crate) fn with_pure_guidance(mut self, pure: bool) -> Self {
         self.pure_guidance = pure;
         self.reconfigured()
     }
 
     /// Supply prompt-template commands discovered from active bundles.
     #[must_use]
-    pub fn with_bundle_commands(
+    pub(crate) fn with_bundle_commands(
         mut self,
         commands: Vec<crate::server::BundleCommandTemplate>,
     ) -> Self {
@@ -296,7 +296,7 @@ impl AppState {
 
     /// Set the agent selected by default when a workdir does not configure one.
     #[must_use]
-    pub fn with_default_agent(mut self, agent: Option<String>) -> Self {
+    pub(crate) fn with_default_agent(mut self, agent: Option<String>) -> Self {
         self.default_agent = agent;
         self.reconfigured()
     }
@@ -455,7 +455,7 @@ impl ServerState {
         self.engine.store().with_interactive_reads(operation).await
     }
 
-    pub(crate) fn new(app: AppState) -> (Self, mpsc::UnboundedReceiver<BusyUpdate>) {
+    pub fn new(app: AppState) -> (Self, mpsc::UnboundedReceiver<BusyUpdate>) {
         let (busy_updates, updates) = mpsc::unbounded_channel();
         let state = Self {
             #[cfg(test)]

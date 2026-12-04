@@ -13,21 +13,21 @@ use std::path::PathBuf;
 use futures::future::BoxFuture;
 
 /// Stable code: the application did not install a bundle control.
-pub const BUNDLE_CONTROL_UNAVAILABLE: &str = "BUNDLE_CONTROL_UNAVAILABLE";
+pub(crate) const BUNDLE_CONTROL_UNAVAILABLE: &str = "BUNDLE_CONTROL_UNAVAILABLE";
 /// Stable code: malformed path or package, or a package that fails validation or its self-check.
-pub const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
+pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
 /// Stable code: no bundle with that id in the named scope.
-pub const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
+pub(crate) const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
 /// Legacy code for immutable bundles.
-pub const BUNDLE_IMMUTABLE: &str = "BUNDLE_IMMUTABLE";
+pub(crate) const BUNDLE_IMMUTABLE: &str = "BUNDLE_IMMUTABLE";
 /// Stable code: the install conflicts with an installed bundle (namespace, downgrade, content); `overwrite` replaces it.
-pub const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
+pub(crate) const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
 /// Stable code: registry or filesystem failure.
-pub const BUNDLE_CONTROL_FAILURE: &str = "BUNDLE_CONTROL_FAILURE";
+pub(crate) const BUNDLE_CONTROL_FAILURE: &str = "BUNDLE_CONTROL_FAILURE";
 
 /// What one bundle contributes, by id.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BundleListingComponents {
+pub(crate) struct BundleListingComponents {
     /// Agent ids.
     pub agents: Vec<String>,
     /// Skill ids.

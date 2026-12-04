@@ -151,12 +151,12 @@ impl SessionEngine {
     /// Cancel `session`'s in-flight turn with `cause: user_cancel`. `false`
     /// when it had no active turn. [`stop_user_turn`](Self::stop_user_turn)
     /// also runs the `turn.stop` hooks and cancels the turns below it.
-    pub fn cancel_user_turn(&self, session: SessionId) -> bool {
+    pub(crate) fn cancel_user_turn(&self, session: SessionId) -> bool {
         self.cancel_turn(session, FinishCause::UserCancel)
     }
 
     /// Signal an active turn only if its current assistant message matches.
-    pub fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
+    pub(crate) fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
         self.turn_gate
             .cancel_matching(session, FinishCause::UserCancel, Some(message))
     }
@@ -169,7 +169,7 @@ impl SessionEngine {
 
     /// Capture active leases now and return the deferred stop work for those leases.
     /// The caller signals the root separately before polling the returned future.
-    pub fn finish_user_stop(
+    pub(crate) fn finish_user_stop(
         self: &Arc<Self>,
         session: SessionId,
     ) -> impl Future<Output = ()> + Send + 'static {
@@ -237,7 +237,7 @@ impl SessionEngine {
     }
 
     /// The `run.headless` pending-work lines for `session` at `phase`.
-    pub async fn headless_run_lines(
+    pub(crate) async fn headless_run_lines(
         &self,
         session: SessionId,
         phase: crate::engine::hooks::HeadlessRunPhase,
@@ -256,7 +256,7 @@ impl SessionEngine {
     /// `deadline`) for it to close its own message; a turn still running at
     /// the deadline has its open messages closed here, as a drain would.
     /// `false` when the session had no active turn.
-    pub async fn stop_turn(
+    pub(crate) async fn stop_turn(
         &self,
         session: SessionId,
         cause: FinishCause,
@@ -288,7 +288,7 @@ impl SessionEngine {
 
     /// Wait for a session's turn owner to leave, without synthesizing terminal
     /// events or treating a still-running writer as settled.
-    pub async fn wait_turn_idle(&self, session: SessionId, deadline: Duration) -> bool {
+    pub(crate) async fn wait_turn_idle(&self, session: SessionId, deadline: Duration) -> bool {
         self.turn_gate
             .wait_released(session, tokio::time::Instant::now() + deadline)
             .await
@@ -309,7 +309,7 @@ impl SessionEngine {
 
     /// The cause of the drain [`begin_drain`](Self::begin_drain) started, if any.
     #[must_use]
-    pub fn drain_cause(&self) -> Option<FinishCause> {
+    pub(crate) fn drain_cause(&self) -> Option<FinishCause> {
         self.turn_gate.draining()
     }
 
@@ -320,7 +320,11 @@ impl SessionEngine {
     /// cause }`, open tool parts errored),
     /// and waits up to `deadline` for them to end. A turn still running at the
     /// deadline has its open messages closed here instead.
-    pub async fn drain_turns(&self, cause: FinishCause, deadline: Duration) -> TurnDrainReport {
+    pub(crate) async fn drain_turns(
+        &self,
+        cause: FinishCause,
+        deadline: Duration,
+    ) -> TurnDrainReport {
         let cancelled = self.turn_gate.begin_drain(cause);
         let until = tokio::time::Instant::now() + deadline;
         let mut report = TurnDrainReport {

@@ -34,7 +34,7 @@ const QUOTE_CHARS: usize = 200;
 ///
 /// # Errors
 /// Returns an error if prompt admission, a deadline notice, or the turn fails.
-pub async fn run_headless_lead(
+pub(crate) async fn run_headless_lead(
     engine: &SessionEngine,
     session: SessionId,
     agent: &AgentSpec,

@@ -102,12 +102,16 @@ pub enum MigrationError {
 }
 
 /// Convenience result alias for `hya-migration`.
-pub type Result<T> = std::result::Result<T, MigrationError>;
+pub(crate) type Result<T> = std::result::Result<T, MigrationError>;
 
 impl MigrationError {
     /// Construct an [`MigrationError::Io`] error.
     #[must_use]
-    pub fn io(path: impl Into<PathBuf>, context: &'static str, source: std::io::Error) -> Self {
+    pub(crate) fn io(
+        path: impl Into<PathBuf>,
+        context: &'static str,
+        source: std::io::Error,
+    ) -> Self {
         Self::Io {
             path: path.into(),
             context,

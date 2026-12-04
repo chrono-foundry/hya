@@ -26,7 +26,7 @@ tokio::task_local! {
 
 /// Let the Bash supervisor retain a workspace reservation and let the host
 /// wait for an acknowledged process-group stop even if its caller is dropped.
-pub async fn with_shell_job_context<T>(
+pub(crate) async fn with_shell_job_context<T>(
     jobs: TaskTracker,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
     execution: impl Future<Output = T>,
@@ -37,7 +37,10 @@ pub async fn with_shell_job_context<T>(
 }
 
 /// Track this command separately so abandoned capture waits for its writes to stop.
-pub async fn track_capture_job<T>(jobs: TaskTracker, execution: impl Future<Output = T>) -> T {
+pub(crate) async fn track_capture_job<T>(
+    jobs: TaskTracker,
+    execution: impl Future<Output = T>,
+) -> T {
     CAPTURE_JOBS.scope(jobs, execution).await
 }
 
@@ -288,7 +291,7 @@ impl Drop for BudgetGroup {
 }
 
 /// Send SIGKILL to a shell's process group. Returns false once the group is absent.
-pub fn kill_group(pgid: u32) -> io::Result<bool> {
+pub(crate) fn kill_group(pgid: u32) -> io::Result<bool> {
     signal_group(pgid, libc::SIGKILL)
 }
 
@@ -333,7 +336,7 @@ fn leader_exited(pgid: u32) -> io::Result<bool> {
 
 /// Terminate a group on a blocking worker while its leader still reserves its PGID.
 /// A descendant can fork concurrently with SIGKILL.
-pub fn finish_group_termination(pgid: u32) -> io::Result<()> {
+pub(crate) fn finish_group_termination(pgid: u32) -> io::Result<()> {
     terminate_group(pgid, true)
 }
 

@@ -17,21 +17,26 @@ impl TurnBinding {
     /// (its scope's view: a Project binding sees the Project's bundles).
     /// `None` when the bundle is not in the catalog or declares no endpoints.
     #[must_use]
-    pub fn bundle_apis(&self, bundle_id: &str) -> Option<crate::engine::bundle_apis::SourceApis> {
+    pub(crate) fn bundle_apis(
+        &self,
+        bundle_id: &str,
+    ) -> Option<crate::engine::bundle_apis::SourceApis> {
         snapshot_bundle_apis(&self.snapshot, bundle_id)
     }
 
     /// Every bundle's declared endpoints in this binding's generation,
     /// sorted by bundle id.
     #[must_use]
-    pub fn published_bundle_apis(&self) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
+    pub(crate) fn published_bundle_apis(
+        &self,
+    ) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
         snapshot_published_bundle_apis(&self.snapshot)
     }
 
     /// Every bundle's declared session permission modes in this binding's
     /// generation, sorted by bundle id then mode id.
     #[must_use]
-    pub fn published_permission_modes(
+    pub(crate) fn published_permission_modes(
         &self,
     ) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
         published_permission_modes(&self.snapshot)
@@ -41,7 +46,7 @@ impl TurnBinding {
     /// session permission mode `mode` in this generation; `None` when the
     /// bundle is gone, no longer declares the mode, or has no process.
     #[must_use]
-    pub fn permission_mode_hooks(
+    pub(crate) fn permission_mode_hooks(
         &self,
         bundle_id: &str,
         mode: &str,
@@ -69,7 +74,10 @@ impl TurnBinding {
 
     /// Borrow the registered hook entries for an explicitly selected bundle.
     #[must_use]
-    pub fn bundle_hook_entries(&self, bundle_id: &str) -> &[crate::engine::hooks::HookEntry] {
+    pub(crate) fn bundle_hook_entries(
+        &self,
+        bundle_id: &str,
+    ) -> &[crate::engine::hooks::HookEntry] {
         if !self
             .snapshot
             .catalog
@@ -102,7 +110,7 @@ impl TurnBinding {
     }
 
     /// Restrict a private process's complete exports to this agent's hook view.
-    pub fn sidecar_hook_view(
+    pub(crate) fn sidecar_hook_view(
         &self,
         stable_agent_id: &str,
         hook: Arc<dyn crate::engine::hooks::NativeHook>,
@@ -184,7 +192,7 @@ impl TurnBinding {
 
     /// User-global hooks retained by this immutable turn binding.
     #[must_use]
-    pub fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
+    pub(crate) fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
         self.snapshot
             .sources
             .values()

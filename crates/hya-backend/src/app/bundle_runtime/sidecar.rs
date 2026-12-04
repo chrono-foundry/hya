@@ -14,9 +14,9 @@ use hya_tool::{ResolvedTool, ToolPermission};
 
 mod activation;
 pub(crate) mod environment;
-pub use activation::{ActivationBindings, start_activation_sidecar};
+pub(crate) use activation::{ActivationBindings, start_activation_sidecar};
 /// Materialize the selected captured bundle extension closure into an activation directory.
-pub fn materialize_bundle_sidecar_resources(
+pub(crate) fn materialize_bundle_sidecar_resources(
     binding: &TurnBinding,
     stable_agent_id: &str,
     activation_dir: &Path,
@@ -211,7 +211,7 @@ fn validate_materialized_resource_path(source_path: &str) -> Result<(), CoreErro
 }
 
 /// Validate the complete module tool declaration and bind the selected agent view.
-pub fn bind_bundle_sidecar_tools(
+pub(crate) fn bind_bundle_sidecar_tools(
     binding: &TurnBinding,
     stable_agent_id: &str,
     plugin: &PreparedPlugin,
@@ -357,7 +357,7 @@ fn declared_bundle_sidecar_hooks(
 }
 
 /// Require the complete selected-module hook declaration before publishing its view.
-pub fn validate_bundle_sidecar_hooks(
+pub(crate) fn validate_bundle_sidecar_hooks(
     binding: &TurnBinding,
     stable_agent_id: &str,
     registrations: &[HookRegistration],

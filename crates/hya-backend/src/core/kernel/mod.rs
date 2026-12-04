@@ -4,7 +4,7 @@
 //! Each round reads a [`View`] of the session projection to build its request.
 
 /// File snapshots and lightweight workspace observations.
-pub mod file_snapshot;
+pub(crate) mod file_snapshot;
 /// The kernel's minimal system prompt.
 pub mod prompt;
 /// Projection-to-request conversion.
@@ -15,7 +15,7 @@ pub mod round;
 pub mod tools;
 mod view;
 mod workspace;
-pub use workspace::{ToolFileCheckpoint, WorkspaceWatches};
+pub(crate) use workspace::{ToolFileCheckpoint, WorkspaceWatches};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,8 +40,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::error::CoreError;
 use rewrite::Initiator;
-pub use rewrite::{before_round, before_round_cached, rewrite_now};
-pub use round::{CompleteText, DeadlineCut, Failure, Round, ToolCall};
+pub use rewrite::before_round;
+pub(crate) use rewrite::before_round_cached;
+pub(crate) use rewrite::rewrite_now;
+pub use round::CompleteText;
+pub use round::DeadlineCut;
+pub(crate) use round::Failure;
+pub(crate) use round::Round;
+pub use round::ToolCall;
 pub use view::View;
 
 /// Agent name the kernel renders assistant messages with in requests.
@@ -56,7 +62,7 @@ pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before thi
 Then give your final answer.";
 
 /// Whether a logged message is the shared completion check.
-pub fn is_completion_check(text: &str) -> bool {
+pub(crate) fn is_completion_check(text: &str) -> bool {
     // The opening line identifies logged checks across changes to the instructions.
     text.lines().next() == COMPLETION_CHECK.lines().next()
 }
@@ -64,10 +70,10 @@ pub fn is_completion_check(text: &str) -> bool {
 /// The message a bare run receives after a round with neither answer text nor
 /// a tool call (docs/kernel.md). `{n}` is the round's output-token count; that
 /// sentence is left out when the round reported no usage.
-pub const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: it gave no answer and made no tool call, so nothing was done in it. It ended after {n} output tokens. One turn's output is limited, so think in shorter turns. Continue from what you worked out: make the next tool call now, or give your final answer. Write results you will need later to a file or the todo list instead of holding them in thought.";
+pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: it gave no answer and made no tool call, so nothing was done in it. It ended after {n} output tokens. One turn's output is limited, so think in shorter turns. Continue from what you worked out: make the next tool call now, or give your final answer. Write results you will need later to a file or the todo list instead of holding them in thought.";
 
 /// Empty turns in a row that get [`EMPTY_TURN`]; the next one ends the run.
-pub const EMPTY_TURN_NOTICES: usize = 2;
+pub(crate) const EMPTY_TURN_NOTICES: usize = 2;
 
 /// Whether a logged message is a thinking-only continuation.
 pub fn is_empty_turn_notice(text: &str) -> bool {
@@ -75,7 +81,7 @@ pub fn is_empty_turn_notice(text: &str) -> bool {
 }
 
 /// Format the shared continuation notice with the usage reported for the step.
-pub fn empty_turn_notice(output_tokens: Option<u64>) -> String {
+pub(crate) fn empty_turn_notice(output_tokens: Option<u64>) -> String {
     match output_tokens {
         Some(n) => EMPTY_TURN.replace("{n}", &n.to_string()),
         None => EMPTY_TURN.replace(" It ended after {n} output tokens.", ""),
@@ -97,7 +103,7 @@ fn is_reasoning_dropped_notice(text: &str) -> bool {
 }
 
 /// Keep the premise and latest conclusion of a reasoning-only step.
-pub fn format_reasoning_excerpt(reasoning: &str) -> String {
+pub(crate) fn format_reasoning_excerpt(reasoning: &str) -> String {
     const HEAD_CHARS: usize = 2_400;
     const TAIL_CHARS: usize = 4_000;
     let count = reasoning.chars().count();
@@ -113,7 +119,7 @@ pub fn format_reasoning_excerpt(reasoning: &str) -> String {
 }
 
 /// Carry completed reasoning into the next request, including on routes that omit its replay.
-pub fn empty_turn_events(
+pub(crate) fn empty_turn_events(
     session: SessionId,
     parts: &[PartProjection],
     tokens: Option<u64>,
@@ -233,7 +239,7 @@ pub trait Emit: Send + Sync {
 
 /// Executes one tool call and appends its `ToolResult` or `ToolError`.
 #[async_trait]
-pub trait ToolGate: Send {
+pub(crate) trait ToolGate: Send {
     /// Open the scope covering all delegated batches of one tool step.
     fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
 
@@ -287,7 +293,7 @@ pub trait ToolGate: Send {
 /// each round, each round's request and stream, whether a failed round is
 /// retried, and when the run stops.
 #[async_trait]
-pub trait Harness: ToolGate {
+pub(crate) trait Harness: ToolGate {
     /// Rewrite the Context before the round `projection` would send, if
     /// needed; `true` when the log changed.
     async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError>;
@@ -343,7 +349,7 @@ pub const ROUND_RETRY_WAITS: [Duration; 8] = [
 
 /// The run a round belongs to. As a [`SessionLog`] it reads the store and
 /// appends through the run's [`Emit`].
-pub struct Scope<'a> {
+pub(crate) struct Scope<'a> {
     /// Runtime-owned workspace observers shared across turns.
     pub watches: &'a WorkspaceWatches,
     /// Session event log.
@@ -477,7 +483,7 @@ async fn execute_calls(
 ///
 /// Returns the last round's finish (`Stop` when the harness is done), or
 /// `Cancelled`. The caller finishes the assistant message.
-pub async fn drive(
+pub(crate) async fn drive(
     scope: &Scope<'_>,
     harness: &mut dyn Harness,
     cancel: &CancellationToken,

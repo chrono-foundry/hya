@@ -9,7 +9,7 @@ use hya_tool::MAX_CODING_ATTACHMENT_BYTES;
 
 /// Identify a supported image by its file signature and return its MIME type.
 #[must_use]
-pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -25,7 +25,7 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 /// Largest image file whose one-entry attachment array fits the tool-result budget.
 #[must_use]
-pub fn max_image_attachment_bytes(mime: &str) -> usize {
+pub(super) fn max_image_attachment_bytes(mime: &str) -> usize {
     let empty = json!([{"type": "file", "mime": mime, "url": format!("data:{mime};base64,")}]);
     let base64 = MAX_CODING_ATTACHMENT_BYTES.saturating_sub(empty.to_string().len());
     // Padded base64 uses four bytes for every three bytes of file data.
@@ -39,7 +39,7 @@ const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 /// Fully decode `bytes` (the first frame of an animation) as the image type
 /// `mime` that [`sniff_image_mime`] returned, so a malformed file is never
 /// attached. The error is the decoder's message.
-pub fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
     fn pixels(size: Option<usize>) -> Result<usize, String> {
         match size {
             Some(size) if size <= MAX_DECODED_IMAGE_BYTES => Ok(size),

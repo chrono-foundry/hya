@@ -77,7 +77,7 @@ pub(crate) enum PermissionReply {
 
 impl PermissionRequests {
     #[must_use]
-    pub(crate) fn new(store: SessionStore) -> Self {
+    pub fn new(store: SessionStore) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             inner: Arc::default(),

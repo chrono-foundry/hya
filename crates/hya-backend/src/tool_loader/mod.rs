@@ -5,19 +5,39 @@ mod minimal_host;
 mod tool_descriptors;
 mod v3;
 
-pub use minimal_host::{MinimalHostRuntime, noop_host_runtime};
-pub use tool_descriptors::tool_effect_selector;
+pub(crate) use minimal_host::noop_host_runtime;
+pub(crate) use tool_descriptors::tool_effect_selector;
+pub use v3::ABI_V3_REVISIONS;
+pub use v3::ABI_VERSION_V3;
+#[cfg(unix)]
+pub use v3::Attachment;
+pub(crate) use v3::Call;
+pub(crate) use v3::CallOptions;
+pub(crate) use v3::Conduit;
+pub(crate) use v3::EventStager;
+pub(crate) use v3::HOST_MESSAGE_BYTES;
+pub(crate) use v3::HostRpc;
+pub(crate) use v3::Incoming;
+pub(crate) use v3::LoadedV3;
+pub(crate) use v3::Payload;
+pub(crate) use v3::PreparedApi;
+pub(crate) use v3::PreparedApiReply;
+pub(crate) use v3::Reply;
+pub(crate) use v3::Slab;
+pub(crate) use v3::V3Client;
+pub(crate) use v3::V3LoadError;
+pub(crate) use v3::check_bundle_v3_compatibility;
 #[cfg(unix)]
 pub use v3::conformance;
-pub use v3::{
-    ABI_V3_REVISIONS, ABI_VERSION_V3, LoadedV3, V3Failure, V3LoadError,
-    check_bundle_v3_compatibility, is_v3_bundle, load_bundle_v3,
-};
-#[cfg(unix)]
-pub use v3::{
-    Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,
-    HOST_MESSAGE_BYTES, HostDispatch, HostRpc, Incoming, Payload, PreparedApi, PreparedApiReply,
-    Reply, ShutdownReport, Slab, ToolBatchMetrics, V3Client, decode_v3_event, decode_v3_message,
-    encode_v3_message, load_bundle_v3_with_host, register_v3_tools, reserve_v3_scope_token,
-    runtime_host_rpc, runtime_host_rpc_with_events, wire_actor_claim, wire_model_ref,
-};
+pub(crate) use v3::decode_v3_event;
+pub use v3::decode_v3_message;
+pub(crate) use v3::encode_v3_message;
+pub(crate) use v3::is_v3_bundle;
+pub(crate) use v3::load_bundle_v3;
+pub(crate) use v3::load_bundle_v3_with_host;
+pub(crate) use v3::register_v3_tools;
+pub(crate) use v3::reserve_v3_scope_token;
+pub(crate) use v3::runtime_host_rpc;
+pub(crate) use v3::runtime_host_rpc_with_events;
+pub(crate) use v3::wire_actor_claim;
+pub(crate) use v3::wire_model_ref;

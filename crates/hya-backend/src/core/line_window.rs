@@ -7,10 +7,10 @@ use memchr::memchr_iter;
 use tokio_util::sync::CancellationToken;
 
 /// Buffer size for regular-file scans.
-pub const BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const BUFFER_BYTES: usize = 64 * 1024;
 
 /// A prefix of the requested LF-delimited line range, with the full line count.
-pub struct LineWindow {
+pub(crate) struct LineWindow {
     /// Retained UTF-8, including any original line separators.
     pub text: String,
     /// Exact line count, including a final unterminated line.
@@ -23,7 +23,7 @@ pub struct LineWindow {
 ///
 /// # Errors
 /// Returns a read error, invalid UTF-8, or `Interrupted` on cancellation.
-pub fn read_line_window(
+pub(crate) fn read_line_window(
     reader: &mut impl BufRead,
     lines: Range<usize>,
     max_bytes: usize,

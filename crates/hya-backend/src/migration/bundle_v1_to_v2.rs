@@ -26,7 +26,7 @@ use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
 use crate::migration::error::{MigrationError, Result};
 
 /// Target `hyabundle` manifest schema version.
-pub const BUNDLE_SCHEMA_VERSION_V2: u64 = 2;
+pub(crate) const BUNDLE_SCHEMA_VERSION_V2: u64 = 2;
 
 /// Reserved kernel tool names that v2 forbids bundles from declaring or aliasing.
 const RESERVED_KERNEL_TOOLS: [&str; 2] = ["todo", "rewrite"];
@@ -125,7 +125,7 @@ pub struct BundlesCheckReport {
 impl BundlesCheckReport {
     /// Whether any bundle manifest or the registry requires migration.
     #[must_use]
-    pub fn needs_migration(&self) -> bool {
+    pub(crate) fn needs_migration(&self) -> bool {
         self.registry.status == RegistryCheckStatus::NeedsMigration
             || self
                 .manifests
@@ -136,7 +136,7 @@ impl BundlesCheckReport {
 
 /// Planned bundle manifest rewrite.
 #[derive(Clone, Debug)]
-pub struct PlannedManifestWrite {
+pub(crate) struct PlannedManifestWrite {
     /// Path to `bundle.yaml` or `bundle.hya.md`.
     pub manifest_path: PathBuf,
     /// Upgraded file text.
@@ -147,7 +147,7 @@ pub struct PlannedManifestWrite {
 
 /// Full plan for upgrading user bundle manifests and `registry.sqlite3`.
 #[derive(Clone, Debug)]
-pub struct BundlesMigrationPlan {
+pub(crate) struct BundlesMigrationPlan {
     /// Path to `registry.sqlite3`.
     pub registry_path: PathBuf,
     /// Whether `registry.sqlite3` needs migration.
@@ -163,7 +163,7 @@ pub struct BundlesMigrationPlan {
 impl BundlesMigrationPlan {
     /// Whether any manifest, legacy file removal, or registry migration is planned.
     #[must_use]
-    pub fn needs_migration(&self) -> bool {
+    pub(crate) fn needs_migration(&self) -> bool {
         self.migrate_registry
             || !self.manifest_writes.is_empty()
             || !self.files_to_remove.is_empty()
@@ -171,7 +171,7 @@ impl BundlesMigrationPlan {
 
     /// All files that will be modified or removed by this plan.
     #[must_use]
-    pub fn backup_targets(&self) -> Vec<BackupTarget> {
+    pub(crate) fn backup_targets(&self) -> Vec<BackupTarget> {
         let mut out = Vec::new();
         if self.migrate_registry && self.registry_path.is_file() {
             out.push(BackupTarget {
@@ -218,7 +218,7 @@ pub struct BundlesMigrationReport {
 ///
 /// Each root may be a `.hya/bundles` directory containing child bundle dirs, or
 /// directly a bundle directory containing `bundle.yaml` / `bundle.hya.md`.
-pub fn discover_bundle_manifests(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+pub(crate) fn discover_bundle_manifests(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for root in roots {
@@ -278,7 +278,7 @@ fn collect_manifests_in_dir(
 }
 
 /// Inspect `registry.sqlite3` and all bundle manifests under `bundle_dirs` read-only.
-pub async fn check_bundles(
+pub(crate) async fn check_bundles(
     registry_path: &Path,
     bundle_dirs: &[PathBuf],
 ) -> Result<BundlesCheckReport> {
@@ -296,7 +296,7 @@ pub async fn check_bundles(
 }
 
 /// Build the in-memory migration plan for `registry.sqlite3` and user manifests.
-pub async fn plan_bundles_migration(
+pub(crate) async fn plan_bundles_migration(
     registry_path: &Path,
     bundle_dirs: &[PathBuf],
 ) -> Result<BundlesMigrationPlan> {
@@ -329,7 +329,7 @@ pub async fn plan_bundles_migration(
 
 /// Apply a precomputed [`BundlesMigrationPlan`], atomically updating manifests
 /// and `registry.sqlite3`, and validating upgraded directories with `hya-bundle`.
-pub async fn apply_bundles_plan(
+pub(crate) async fn apply_bundles_plan(
     plan: &BundlesMigrationPlan,
     dry_run: bool,
 ) -> Result<BundlesMigrationReport> {

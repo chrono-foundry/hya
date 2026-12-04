@@ -3,7 +3,7 @@ use hya_provider::ReasoningEffort;
 
 /// Origin of an effective reasoning effort selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EffortSource {
+pub(crate) enum EffortSource {
     /// Explicit `#variant` model suffix.
     Suffix,
     /// The Agent's own default effort (see [`AgentEffortSource`]).
@@ -20,7 +20,7 @@ pub enum EffortSource {
 
 /// Effective effort and the layer that supplied it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EffectiveEffort {
+pub(crate) struct EffectiveEffort {
     /// Typed effort, or `None` when the request omits effort.
     pub effort: Option<ReasoningEffort>,
     /// Precedence layer that supplied `effort`.
@@ -41,7 +41,7 @@ pub enum AgentEffortSource {
 /// Pick an Agent's default effort: runtime preference > configuration >
 /// authored policy. `None` when the Agent has no effort of its own.
 #[must_use]
-pub fn agent_effort(
+pub(crate) fn agent_effort(
     preference: Option<ReasoningEffort>,
     configured: Option<ReasoningEffort>,
     authored: Option<ReasoningEffort>,
@@ -58,7 +58,7 @@ pub fn agent_effort(
 /// `variants` contains the advertised labels for the base model. An invalid
 /// selected effort is omitted and logged rather than falling through.
 #[must_use]
-pub fn resolve_effort(
+pub(crate) fn resolve_effort(
     model: &ModelRef,
     agent: Option<ReasoningEffort>,
     preference: Option<ReasoningEffort>,

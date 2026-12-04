@@ -14,7 +14,7 @@ pub(crate) struct PermissionsManager {
 }
 
 impl PermissionsManager {
-    pub(crate) fn new(engine: Arc<SessionEngine>, refresh: Arc<RuntimeExtensionsRefresh>) -> Self {
+    pub fn new(engine: Arc<SessionEngine>, refresh: Arc<RuntimeExtensionsRefresh>) -> Self {
         Self { engine, refresh }
     }
 

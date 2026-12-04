@@ -69,7 +69,7 @@ fn edit_error(error: ConfigEditError) -> ProviderControlError {
 }
 
 /// How a provider upsert changes its separately saved credential.
-pub enum SavedProviderKey<'a> {
+pub(crate) enum SavedProviderKey<'a> {
     /// Leave the current credential in place.
     Keep,
     /// Save this API key, replacing any saved credential.
@@ -86,7 +86,7 @@ pub enum SavedProviderKey<'a> {
 /// # Errors
 /// Returns config edit or credential file failures. If a credential update
 /// fails, the earlier config edit has already been written.
-pub async fn persist_provider_upsert(
+pub(crate) async fn persist_provider_upsert(
     config_path: &Path,
     id: &str,
     kind: &str,
@@ -148,7 +148,7 @@ impl ProviderManager {
     ///
     /// # Errors
     /// Returns route-build failures.
-    pub async fn refresh_pending(
+    pub(crate) async fn refresh_pending(
         &self,
         pending: Vec<PendingCatalogDiscovery>,
     ) -> anyhow::Result<bool> {

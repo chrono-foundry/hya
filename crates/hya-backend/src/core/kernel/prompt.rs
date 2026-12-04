@@ -55,7 +55,7 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// kernel tools. `file_operations` replaces the default file-operations rule;
 /// without it, the rule reflects whichever of `grep` and `bash` are offered.
 #[must_use]
-pub fn compose(
+pub(crate) fn compose(
     cwd: &Path,
     offered: impl Fn(&str) -> bool,
     extra: &[(&str, &str)],

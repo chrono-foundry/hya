@@ -18,20 +18,19 @@ mod changes;
 mod check;
 mod listings;
 
-pub use changes::{
-    InstallTarget, Installed, Removed, install, install_with_provenance, project_bundle, remove,
-    set_enabled,
+pub(crate) use changes::{
+    InstallTarget, Removed, install_with_provenance, project_bundle, remove, set_enabled,
 };
-pub use check::{
+pub(crate) use check::{
     SelfCheck, inspect_installable, inspect_package, install_candidate, reserved_agent_ids,
     run_check, run_self_check, validate_package_path, verify_install_provenance,
 };
-pub use listings::{BundleManager, listings, listings_for};
+pub(crate) use listings::{BundleManager, listings, listings_for};
 
 /// `ListBundles` scope labels.
-pub const SCOPE_USER: &str = "user";
+pub(crate) const SCOPE_USER: &str = "user";
 /// Project bundles (`<directory>/.hya/bundles`).
-pub const SCOPE_PROJECT: &str = "project";
+pub(crate) const SCOPE_PROJECT: &str = "project";
 
 fn invalid(message: impl Into<String>) -> BundleControlError {
     BundleControlError::new(BUNDLE_INVALID_REQUEST, message)
@@ -43,7 +42,7 @@ fn failure(message: impl std::fmt::Display) -> BundleControlError {
 
 /// A registry or project failure, with the policy failures `overwrite` resolves explained.
 #[must_use]
-pub fn store_error(error: BundleRegistryError) -> BundleControlError {
+pub(crate) fn store_error(error: BundleRegistryError) -> BundleControlError {
     match error {
         BundleRegistryError::NamespaceConflict {
             namespace,
@@ -86,7 +85,7 @@ pub fn store_error(error: BundleRegistryError) -> BundleControlError {
 
 /// A project bundle failure (see [`store_error`]).
 #[must_use]
-pub fn project_error(error: ProjectBundleError) -> BundleControlError {
+pub(crate) fn project_error(error: ProjectBundleError) -> BundleControlError {
     match error {
         ProjectBundleError::Registry(error) => store_error(error),
         ProjectBundleError::Bundle(error) => invalid(error.to_string()),
@@ -101,7 +100,7 @@ pub fn project_error(error: ProjectBundleError) -> BundleControlError {
 ///
 /// # Errors
 /// The registry directory cannot be created or the database opened.
-pub async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
+pub(crate) async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
     let path = crate::app::bundle_registry_path();
     let parent = path
         .parent()
@@ -119,7 +118,7 @@ pub async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
 ///
 /// # Errors
 /// The registry exists but cannot be opened.
-pub async fn existing_registry() -> Result<Option<BundleRegistry>, BundleControlError> {
+pub(crate) async fn existing_registry() -> Result<Option<BundleRegistry>, BundleControlError> {
     let path = crate::app::bundle_registry_path();
     let exists = path.try_exists().map_err(|error| {
         failure(format!(

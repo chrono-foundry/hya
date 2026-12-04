@@ -61,7 +61,7 @@ pub async fn before_round(
 
 /// Reduce context using the rendered messages of `cx.projection` and the
 /// turn's memoized part estimates. Re-render if an extension changes the log.
-pub async fn before_round_cached(
+pub(crate) async fn before_round_cached(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
     transcript: &super::request::RenderedTranscriptCache,
@@ -132,7 +132,7 @@ async fn before_round_impl(
 ///
 /// A reduction on request has no threshold: the pressure carries `0`, which
 /// is how the log marks a manual reduction.
-pub async fn rewrite_now(
+pub(crate) async fn rewrite_now(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {

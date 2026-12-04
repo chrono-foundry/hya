@@ -70,12 +70,12 @@ impl TurnBinding {
     /// Roots authorized for discovery of repository skills and prompt templates.
     /// Absent when the runtime host did not configure Project trust.
     #[must_use]
-    pub fn trusted_skill_roots(&self) -> Option<&[PathBuf]> {
+    pub(crate) fn trusted_skill_roots(&self) -> Option<&[PathBuf]> {
         self.place.trusted_skill_roots.as_deref()
     }
 
     /// Policy published for this workspace, when the runtime manages scoped permissions.
-    pub fn scoped_permission(&self) -> Option<&PermissionPlane> {
+    pub(crate) fn scoped_permission(&self) -> Option<&PermissionPlane> {
         self.place.permission.as_ref()
     }
 
@@ -189,7 +189,7 @@ impl TurnBinding {
     }
 
     /// A project-owned Agent's configured effort, including explicit absence.
-    pub fn project_agent_effort(&self, agent_id: &str) -> Option<Option<ReasoningEffort>> {
+    pub(crate) fn project_agent_effort(&self, agent_id: &str) -> Option<Option<ReasoningEffort>> {
         let definition = self.agent_catalog().resolve(agent_id)?;
         let bundle = definition.origin.bundle_id()?;
         self.project_bundle_dirs().contains_key(bundle).then(|| {
@@ -265,7 +265,7 @@ impl TurnBinding {
     }
 
     /// Authorise a directed agent run (`AgentCatalog::resolve_agent_run`) with the model overlay.
-    pub fn resolve_agent_run(
+    pub(crate) fn resolve_agent_run(
         &self,
         caller: &str,
         requested: &str,
@@ -301,7 +301,7 @@ impl TurnBinding {
     }
 
     /// Handoff policy declared by `stable_id`; `hya-bare` uses the default.
-    pub fn handoff_policy(&self, stable_id: &str) -> Result<HandoffPolicy, BundleError> {
+    pub(crate) fn handoff_policy(&self, stable_id: &str) -> Result<HandoffPolicy, BundleError> {
         let definition = self.snapshot.catalog.require(stable_id)?;
         match definition.origin.bundle_id() {
             None => Ok(HandoffPolicy::default()),
@@ -346,7 +346,7 @@ impl TurnBinding {
 
     #[must_use]
     /// Build a skill plane over this view's skill snapshot.
-    pub fn skill_plane(&self) -> SkillPlane {
+    pub(crate) fn skill_plane(&self) -> SkillPlane {
         let skills = self
             .snapshot
             .skills

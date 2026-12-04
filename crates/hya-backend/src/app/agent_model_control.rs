@@ -52,20 +52,20 @@ impl AgentModelIdentity {
 
     /// Borrow the provider route id.
     #[must_use]
-    pub fn provider(&self) -> &str {
+    pub(crate) fn provider(&self) -> &str {
         &self.provider_id
     }
 
     /// Borrow the provider-local model id.
     #[must_use]
-    pub fn model(&self) -> &str {
+    pub(crate) fn model(&self) -> &str {
         &self.model_id
     }
 
     /// Build the canonical `provider/model` reference without reparsing the
     /// provider-local model id.
     #[must_use]
-    pub fn model_ref(&self) -> ModelRef {
+    pub(crate) fn model_ref(&self) -> ModelRef {
         ModelRef::new(format!("{}/{}", self.provider_id, self.model_id))
     }
 }
@@ -174,7 +174,7 @@ impl PersistentAgentModelControl {
     /// new root Session defaults and the same effective state reported to the
     /// server/TUI. Durable preference eligibility remains unchanged.
     #[must_use]
-    pub fn with_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
+    pub(crate) fn with_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
         self.categories = categories;
         self
     }
@@ -341,7 +341,7 @@ impl PersistentAgentModelControl {
     }
 
     /// List server-persisted per-model effort preferences.
-    pub async fn list_model_effort_preferences(
+    pub(crate) async fn list_model_effort_preferences(
         &self,
     ) -> Result<Vec<hya_store::ModelEffortPreference>, AgentModelControlError> {
         Ok(self.store.list_model_effort_preferences().await?)
@@ -349,7 +349,7 @@ impl PersistentAgentModelControl {
 
     /// Set or clear one per-model effort preference and publish the next
     /// request's preference snapshot through the normal runtime path.
-    pub async fn set_model_effort_preference(
+    pub(crate) async fn set_model_effort_preference(
         &self,
         provider_id: &str,
         model_id: &str,
@@ -390,7 +390,7 @@ impl PersistentAgentModelControl {
     ///
     /// [`AgentModelControlError::InvalidRequest`] for an unknown label;
     /// [`AgentModelControlError::Store`] for a durable mutation failure.
-    pub async fn set_agent_effort(
+    pub(crate) async fn set_agent_effort(
         &self,
         agent_id: &str,
         effort: Option<&str>,

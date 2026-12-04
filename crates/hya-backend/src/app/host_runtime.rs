@@ -66,7 +66,7 @@ pub(crate) struct AppHostRuntime {
 
 impl AppHostRuntime {
     /// Construct a host runtime for native bundles before [`SessionEngine`] is built.
-    pub(crate) fn new(
+    pub fn new(
         store: SessionStore,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,

@@ -244,7 +244,7 @@ pub(crate) struct Asks {
 }
 
 impl Asks {
-    pub(crate) fn new(root: String) -> Self {
+    pub fn new(root: String) -> Self {
         let mut in_tree = HashMap::new();
         in_tree.insert(root.clone(), true);
         Self {

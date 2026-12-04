@@ -42,7 +42,7 @@ pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
 pub(crate) struct EchoOff(Option<libc::termios>);
 
 impl EchoOff {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         // SAFETY: `termios` is plain data; `tcgetattr`/`tcsetattr` only read
         // and write it for fd 0, which is open (it is our stdin).
         unsafe {

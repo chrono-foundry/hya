@@ -29,7 +29,7 @@ pub struct ExplicitModelRoute {
 impl ExplicitModelRoute {
     /// Return the candidate selected at admission time.
     #[must_use]
-    pub fn selected(&self) -> Option<&ExplicitModelRouteCandidate> {
+    pub(crate) fn selected(&self) -> Option<&ExplicitModelRouteCandidate> {
         self.candidates.get(self.selected_index)
     }
 }
@@ -61,13 +61,13 @@ impl ExplicitTurnRoute {
 
     /// Borrow the underlying immutable candidate route.
     #[must_use]
-    pub fn route(&self) -> &ExplicitModelRoute {
+    pub(crate) fn route(&self) -> &ExplicitModelRoute {
         &self.route
     }
 
     /// Return all finalized [`TurnRouteOutcome`] records collected so far.
     #[must_use]
-    pub fn outcomes(&self) -> Vec<TurnRouteOutcome> {
+    pub(crate) fn outcomes(&self) -> Vec<TurnRouteOutcome> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

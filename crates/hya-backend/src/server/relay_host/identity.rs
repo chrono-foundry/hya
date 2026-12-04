@@ -31,7 +31,7 @@ const VERSION: u32 = 1;
 
 /// The relay identity of one backend.
 #[derive(Clone)]
-pub struct RelayIdentity {
+pub(crate) struct RelayIdentity {
     signing: SigningKey,
     noise: StaticKeypair,
     psk: Psk,
@@ -48,7 +48,7 @@ impl std::fmt::Debug for RelayIdentity {
 /// A failure loading, creating, or saving an identity. Messages name the
 /// file, never key material.
 #[derive(Debug)]
-pub enum IdentityError {
+pub(crate) enum IdentityError {
     /// Reading or writing the file failed.
     Io(String),
     /// The file is not a valid identity.
@@ -82,7 +82,7 @@ impl RelayIdentity {
     ///
     /// # Errors
     /// The OS random source failed.
-    pub fn generate() -> Result<Self, IdentityError> {
+    pub(crate) fn generate() -> Result<Self, IdentityError> {
         let signing = SigningKey::from_bytes(&*random32()?);
         let noise = StaticKeypair::from_secret(*random32()?)
             .map_err(|error| IdentityError::Random(error.to_string()))?;
@@ -96,32 +96,32 @@ impl RelayIdentity {
 
     /// The room this identity owns: `base32(sha256(ed25519_pub))[..26]`.
     #[must_use]
-    pub fn room_id(&self) -> RoomId {
+    pub(crate) fn room_id(&self) -> RoomId {
         RoomId::from_ed25519(self.signing.verifying_key().as_bytes())
     }
 
     /// The Ed25519 key that signs room registrations.
     #[must_use]
-    pub fn signing_key(&self) -> &SigningKey {
+    pub(crate) fn signing_key(&self) -> &SigningKey {
         &self.signing
     }
 
     /// The Noise static keypair.
     #[must_use]
-    pub fn noise(&self) -> &StaticKeypair {
+    pub(crate) fn noise(&self) -> &StaticKeypair {
         &self.noise
     }
 
     /// The link's pre-shared key.
     #[must_use]
-    pub fn psk(&self) -> &Psk {
+    pub(crate) fn psk(&self) -> &Psk {
         &self.psk
     }
 
     /// `sha256` of the room's open token (derived from the PSK): what the
     /// host registers with the proxy.
     #[must_use]
-    pub fn open_token_hash(&self) -> [u8; 32] {
+    pub(crate) fn open_token_hash(&self) -> [u8; 32] {
         OpenToken::derive(&self.psk, &self.room_id()).hash()
     }
 
@@ -129,7 +129,7 @@ impl RelayIdentity {
     ///
     /// # Errors
     /// The OS random source failed.
-    pub fn rotated(&self) -> Result<Self, IdentityError> {
+    pub(crate) fn rotated(&self) -> Result<Self, IdentityError> {
         Ok(Self {
             signing: self.signing.clone(),
             noise: self.noise.clone(),
@@ -143,7 +143,7 @@ impl RelayIdentity {
     /// # Errors
     /// The file is unreadable, malformed, readable by group or others, or
     /// cannot be created.
-    pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
+    pub(crate) fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
         match Self::load(path)? {
             Some(identity) => Ok(identity),
             None => {
@@ -165,7 +165,7 @@ impl RelayIdentity {
     ///
     /// # Errors
     /// As [`RelayIdentity::load_or_create`].
-    pub fn load(path: &Path) -> Result<Option<Self>, IdentityError> {
+    pub(crate) fn load(path: &Path) -> Result<Option<Self>, IdentityError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             // A FIFO must not block the open; it is refused below anyway.
@@ -220,7 +220,7 @@ impl RelayIdentity {
     ///
     /// # Errors
     /// The file cannot be written.
-    pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
+    pub(crate) fn save(&self, path: &Path) -> Result<(), IdentityError> {
         let file = IdentityFile {
             version: VERSION,
             ed25519: URL_SAFE_NO_PAD.encode(self.signing.to_bytes()),

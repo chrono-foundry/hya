@@ -64,7 +64,7 @@ fn is_grpc<B>(request: &Request<B>) -> bool {
 
 impl Server {
     /// The HTTP router (without the gRPC services).
-    pub fn router(&self) -> Router {
+    pub(crate) fn router(&self) -> Router {
         self.router.clone()
     }
     /// Answer one request: gRPC to the table-driven [`V2Grpc`] service,

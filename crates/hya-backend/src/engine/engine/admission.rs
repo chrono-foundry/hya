@@ -131,7 +131,10 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`CoreError::Invalid`] with a hook's refusal; store failures.
-    pub async fn ensure_external_turn_allowed(&self, session: SessionId) -> Result<(), CoreError> {
+    pub(crate) async fn ensure_external_turn_allowed(
+        &self,
+        session: SessionId,
+    ) -> Result<(), CoreError> {
         let (root, depth) = self.session_lineage(session).await?;
         if depth == 0 {
             return Ok(());
@@ -206,7 +209,7 @@ impl SessionEngine {
     }
 
     /// Append a completed assistant message for a user-visible control-plane result.
-    pub async fn inject_assistant_message(
+    pub(crate) async fn inject_assistant_message(
         &self,
         session: SessionId,
         content: String,
@@ -264,7 +267,7 @@ impl SessionEngine {
     }
 
     /// Admit a user prompt with a caller-supplied message id.
-    pub async fn admit_user_prompt_with_id(
+    pub(crate) async fn admit_user_prompt_with_id(
         &self,
         session: SessionId,
         message: MessageId,
@@ -283,7 +286,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// An unknown session or a binding failure.
-    pub async fn user_text_for(
+    pub(crate) async fn user_text_for(
         &self,
         session: SessionId,
         text: String,
@@ -342,7 +345,7 @@ impl SessionEngine {
     /// [`CoreError::Invalid`] when the attachments fail
     /// [`crate::engine::attachments::validate_prompt_attachments`] (callers validate
     /// first to map the error); store failures.
-    pub async fn admit_user_prompt_with_attachments(
+    pub(crate) async fn admit_user_prompt_with_attachments(
         &self,
         session: SessionId,
         message: MessageId,
@@ -508,7 +511,7 @@ impl SessionEngine {
     }
 
     /// Admit a command-triggered prompt with a fixed message id.
-    pub async fn admit_command_prompt_with_id(
+    pub(crate) async fn admit_command_prompt_with_id(
         &self,
         session: SessionId,
         message: MessageId,

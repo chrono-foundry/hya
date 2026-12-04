@@ -21,7 +21,7 @@ use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
 
 /// Host-owned authority for staging an extension event and its commit receipt.
-pub type EventStager = dyn Fn(
+pub(crate) type EventStager = dyn Fn(
         hya_native_v3_wire::domain::Event,
         Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), hya_tool::host_runtime::HostError>
@@ -30,7 +30,7 @@ pub type EventStager = dyn Fn(
 
 /// The application fields in a v3 call header.
 #[derive(Clone, Copy, Debug)]
-pub struct CallOptions {
+pub(crate) struct CallOptions {
     /// Numeric interface ID.
     pub interface_id: u32,
     /// Numeric method ID within the interface.
@@ -121,7 +121,7 @@ impl From<Reply> for Result<Payload, CallError> {
 
 /// A stream delivery with its charge in item credits.
 #[derive(Debug)]
-pub struct Frame {
+pub(crate) struct Frame {
     /// ID of the originating call.
     pub call_id: u64,
     /// Number of credits consumed.
@@ -132,7 +132,7 @@ pub struct Frame {
 
 impl Frame {
     /// Decode a received counted stream batch using the call encoding.
-    pub fn decode<M: WireMessage>(
+    pub(crate) fn decode<M: WireMessage>(
         self,
         encoding: u32,
     ) -> Result<FrameBatch<M, super::Attachment>, CallError> {
@@ -147,12 +147,12 @@ impl Frame {
 
 /// Runs on the host executor after FFI admission. Implementations must await
 /// their call-local work before returning the terminal reply.
-pub type HostDispatch =
+pub(crate) type HostDispatch =
     dyn Fn(Incoming, Payload) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync;
 
 /// Host interfaces available for negotiation and their application dispatcher.
 #[derive(Clone, Default)]
-pub struct HostRpc {
+pub(crate) struct HostRpc {
     /// Fully qualified interface name, wire ID, and offered revision.
     pub interfaces: Vec<(&'static str, u32, u32)>,
     /// Handler for granted interfaces.
@@ -222,7 +222,7 @@ struct InboundCall {
 
 /// Application view of a reverse call. Clones may share a stream producer.
 #[derive(Clone)]
-pub struct Incoming {
+pub(crate) struct Incoming {
     /// Call header options.
     pub options: CallOptions,
     inner: Arc<InboundCall>,
@@ -260,7 +260,7 @@ impl InboundCall {
 
 impl Incoming {
     /// Call ID chosen by the bundle.
-    pub fn call_id(&self) -> u64 {
+    pub(crate) fn call_id(&self) -> u64 {
         self.inner.id
     }
 
@@ -351,7 +351,7 @@ impl Incoming {
 
     /// Export an object for a successful terminal reply. An unsuccessful
     /// call reclaims the handle. Frame payloads cannot publish these handles.
-    pub fn export_handle(&self, object: HostObject) -> Option<HandleIdentity> {
+    pub(crate) fn export_handle(&self, object: HostObject) -> Option<HandleIdentity> {
         let mut state = lock(&self.inner.state);
         if state.cancelled || state.terminal {
             return None;
@@ -362,13 +362,13 @@ impl Incoming {
     }
 
     /// Resolve a host-owned object. A live Arc stays valid across peer release.
-    pub fn host_handle(&self, id: ffi::Handle) -> Option<HostObject> {
+    pub(crate) fn host_handle(&self, id: ffi::Handle) -> Option<HostObject> {
         self.inner.handles.get(id)
     }
 
     /// Wait for advisory cancellation. The handler is responsible for ending
     /// its work and returning so the request and callback can be released.
-    pub async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         loop {
             let changed = self.inner.changed.notified();
             let res = {
@@ -383,7 +383,7 @@ impl Incoming {
     }
 
     /// Encode and send a batch after the caller grants its item credits.
-    pub async fn send_typed_frame<M: WireMessage>(
+    pub(crate) async fn send_typed_frame<M: WireMessage>(
         &self,
         batch: FrameBatch<M, super::Attachment>,
     ) -> Result<(), CallError> {
@@ -394,7 +394,7 @@ impl Incoming {
 
     /// Wait for enough item credits, then deliver one frame batch. Errors are
     /// C status codes. A rejected batch never invokes the callback.
-    pub async fn send_frame(
+    pub(crate) async fn send_frame(
         &self,
         item_count: u64,
         payload: Payload,
@@ -771,7 +771,7 @@ unsafe impl Sync for Outbound {}
 
 /// A started invocation. Dropping the waiter leaves request storage with the
 /// terminal callback. Use the client to signal cancellation.
-pub struct Call {
+pub(crate) struct Call {
     id: u64,
     result: oneshot::Receiver<Reply>,
     owner: Arc<Outbound>,
@@ -779,24 +779,27 @@ pub struct Call {
 
 impl Call {
     /// ID used by grant and cancel.
-    pub fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
     /// Await the terminal reply.
-    pub async fn wait(mut self) -> Reply {
+    pub(crate) async fn wait(mut self) -> Reply {
         self.wait_ref().await
     }
 
     /// Wait without consuming the handle. The waiter may be dropped before
     /// completion so the caller can signal cancellation and resume waiting.
-    pub async fn wait_ref(&mut self) -> Reply {
+    pub(crate) async fn wait_ref(&mut self) -> Reply {
         (&mut self.result)
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
     }
     /// Signal cancellation and wait for the peer to release call-local work.
-    pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
+    pub(crate) async fn wait_cancellable(
+        self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Reply {
         let owner = self.owner.clone();
         let id = self.id;
         let wait = self.wait();
@@ -841,7 +844,7 @@ pub(super) fn next_call_id() -> Option<u64> {
 }
 
 /// Reserve a unique context token from the same allocator used by RPC calls.
-pub fn reserve_v3_scope_token() -> Option<u64> {
+pub(crate) fn reserve_v3_scope_token() -> Option<u64> {
     next_call_id()
 }
 

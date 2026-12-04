@@ -9,7 +9,7 @@ use std::{fmt, fs, io};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use hya_provider::OAuthCredential;
+pub(crate) use hya_provider::OAuthCredential;
 
 /// Saved credential for one provider ID.
 ///
@@ -29,7 +29,7 @@ pub enum AuthCredential {
 
 /// A saved OAuth registration with no bearer, refresh, or ID token.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct SignedOutAccount {
+pub(crate) struct SignedOutAccount {
     /// Type of the flow that issued the registration.
     pub oauth_type: String,
     /// Issued OAuth client id to reuse on sign-in.
@@ -67,7 +67,7 @@ impl fmt::Debug for AuthCredential {
 ///
 /// # Errors
 /// Returns [`std::io::ErrorKind::InvalidInput`] when `provider` is unsafe.
-pub fn validate_provider_id(provider: &str) -> std::io::Result<()> {
+pub(crate) fn validate_provider_id(provider: &str) -> std::io::Result<()> {
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -96,7 +96,7 @@ pub fn validate_provider_id(provider: &str) -> std::io::Result<()> {
 impl AuthCredential {
     /// Whether this account currently holds credentials.
     #[must_use]
-    pub fn signed_in(&self) -> bool {
+    pub(crate) fn signed_in(&self) -> bool {
         !matches!(self, Self::SignedOut(_))
     }
 
@@ -946,7 +946,7 @@ impl CredentialStore for JsonFileCredentialStore {
 
 impl JsonFileCredentialStore {
     /// A provider's accounts in id order; empty for an unknown provider.
-    pub fn accounts(&self, provider: &str) -> io::Result<Vec<SavedAccount>> {
+    pub(crate) fn accounts(&self, provider: &str) -> io::Result<Vec<SavedAccount>> {
         validate_provider_id(provider)?;
         let Some(saved) = self.read()?.remove(provider) else {
             return Ok(Vec::new());
@@ -966,7 +966,11 @@ impl JsonFileCredentialStore {
 
     /// Remove one account. When it was active, the lowest signed-in id becomes
     /// active. Returns the removed credential, or `None` for an unknown account.
-    pub fn remove_account(&self, provider: &str, id: u32) -> io::Result<Option<AuthCredential>> {
+    pub(crate) fn remove_account(
+        &self,
+        provider: &str,
+        id: u32,
+    ) -> io::Result<Option<AuthCredential>> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
         let mut entries = self.read_locked()?;
@@ -984,7 +988,11 @@ impl JsonFileCredentialStore {
     }
 
     /// Reserve an account for logout so new requests cannot use it during revocation.
-    pub fn begin_logout(&self, provider: &str, id: u32) -> io::Result<Option<AccountLogout<'_>>> {
+    pub(crate) fn begin_logout(
+        &self,
+        provider: &str,
+        id: u32,
+    ) -> io::Result<Option<AccountLogout<'_>>> {
         validate_provider_id(provider)?;
         let _write = self.lock()?;
         let Some(stored) = self
@@ -1024,7 +1032,7 @@ impl JsonFileCredentialStore {
 
     /// Replace account `id` with a new login of it and make it active.
     /// Returns `false` for an unknown account.
-    pub fn replace_account(
+    pub(crate) fn replace_account(
         &self,
         provider: &str,
         id: u32,
@@ -1045,7 +1053,7 @@ impl JsonFileCredentialStore {
     }
 
     /// Make an account the active one. Returns `false` for an unknown account.
-    pub fn activate(&self, provider: &str, id: u32) -> io::Result<bool> {
+    pub(crate) fn activate(&self, provider: &str, id: u32) -> io::Result<bool> {
         validate_provider_id(provider)?;
         let _lock = self.lock()?;
         let mut entries = self.read_locked()?;
@@ -1074,7 +1082,7 @@ impl JsonFileCredentialStore {
 }
 
 /// An account reserved for logout until this guard is dropped.
-pub struct AccountLogout<'a> {
+pub(crate) struct AccountLogout<'a> {
     store: &'a JsonFileCredentialStore,
     provider: String,
     id: u32,
@@ -1084,12 +1092,12 @@ pub struct AccountLogout<'a> {
 
 impl AccountLogout<'_> {
     /// Credential to revoke before clearing the local tokens.
-    pub fn credential(&self) -> &AuthCredential {
+    pub(crate) fn credential(&self) -> &AuthCredential {
         &self.credential
     }
 
     /// Finish logout, keeping the issued registration unless asked to forget it.
-    pub fn finish(self, forget: bool) -> io::Result<()> {
+    pub(crate) fn finish(self, forget: bool) -> io::Result<()> {
         if !forget && !self.credential.signed_in() {
             return Err(io::Error::other(format!(
                 "`{}` account {} is already signed out; use `hya auth logout {} {} --forget` to remove it",
@@ -1150,17 +1158,17 @@ impl AccountLogout<'_> {
 }
 
 /// Resolve the Hya data directory that contains the credential store.
-pub fn auth_dir() -> Option<PathBuf> {
+pub(crate) fn auth_dir() -> Option<PathBuf> {
     hya_version::paths::data_dir()
 }
 
 /// Resolve the default credential file under the Hya data directory.
-pub fn auth_file_path() -> Option<PathBuf> {
+pub(crate) fn auth_file_path() -> Option<PathBuf> {
     auth_dir().as_deref().map(auth_file_in)
 }
 
 /// Resolve the credential file under an explicit data directory.
-pub fn auth_file_in(dir: &Path) -> PathBuf {
+pub(crate) fn auth_file_in(dir: &Path) -> PathBuf {
     dir.join("auth.json")
 }
 
@@ -1168,19 +1176,19 @@ pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
 
 /// Open the credential store at the default data path.
-pub fn default_store() -> io::Result<JsonFileCredentialStore> {
+pub(crate) fn default_store() -> io::Result<JsonFileCredentialStore> {
     auth_file_path()
         .map(JsonFileCredentialStore::new)
         .ok_or_else(|| io::Error::other(MISSING_DATA_DIR))
 }
 
 /// Save a plain API token for `provider` in the given data directory.
-pub fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
+pub(crate) fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
     save_credential_in(dir, provider, &api_credential(token))
 }
 
 /// Save a full credential for `provider` in the given data directory.
-pub fn save_credential_in(
+pub(crate) fn save_credential_in(
     dir: &Path,
     provider: &str,
     credential: &AuthCredential,
@@ -1189,12 +1197,12 @@ pub fn save_credential_in(
 }
 
 /// List provider IDs with saved credentials in the given data directory.
-pub fn list_tokens_in(dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn list_tokens_in(dir: &Path) -> io::Result<Vec<String>> {
     JsonFileCredentialStore::new(auth_file_in(dir)).list()
 }
 
 /// Remove the credential for `provider` from the given data directory.
-pub fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
+pub(crate) fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
     JsonFileCredentialStore::new(auth_file_in(dir)).remove(provider)
 }
 
@@ -1206,7 +1214,7 @@ pub fn load_token_in(dir: &Path, provider: &str) -> io::Result<Option<String>> {
 }
 
 /// Load the full credential for `provider` from the given data directory.
-pub fn load_credential_in(dir: &Path, provider: &str) -> io::Result<Option<AuthCredential>> {
+pub(crate) fn load_credential_in(dir: &Path, provider: &str) -> io::Result<Option<AuthCredential>> {
     JsonFileCredentialStore::new(auth_file_in(dir)).load(provider)
 }
 
@@ -1217,17 +1225,17 @@ fn api_credential(token: &str) -> AuthCredential {
 }
 
 /// Save a plain API token for `provider` in the default store.
-pub fn save_token(provider: &str, token: &str) -> io::Result<u32> {
+pub(crate) fn save_token(provider: &str, token: &str) -> io::Result<u32> {
     save_credential(provider, &api_credential(token))
 }
 
 /// Save a full credential for `provider` in the default store.
-pub fn save_credential(provider: &str, credential: &AuthCredential) -> io::Result<u32> {
+pub(crate) fn save_credential(provider: &str, credential: &AuthCredential) -> io::Result<u32> {
     default_store()?.save(provider, credential)
 }
 
 /// List provider IDs with saved credentials in the default store.
-pub fn list_tokens() -> io::Result<Vec<String>> {
+pub(crate) fn list_tokens() -> io::Result<Vec<String>> {
     default_store()?.list()
 }
 
@@ -1237,7 +1245,7 @@ pub fn accounts_in(dir: &Path, provider: &str) -> io::Result<Vec<SavedAccount>> 
 }
 
 /// Remove every saved account of `provider` from the default store.
-pub fn remove_token(provider: &str) -> io::Result<bool> {
+pub(crate) fn remove_token(provider: &str) -> io::Result<bool> {
     default_store()?.remove(provider)
 }
 

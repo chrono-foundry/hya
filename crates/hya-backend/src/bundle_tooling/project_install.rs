@@ -35,13 +35,13 @@ impl ProjectBundle {
 
     /// Prepared single-bundle catalog.
     #[must_use]
-    pub fn prepared(&self) -> &PreparedCatalog {
+    pub(crate) fn prepared(&self) -> &PreparedCatalog {
         &self.prepared
     }
 
     /// The prepared bundle.
     #[must_use]
-    pub fn bundle(&self) -> &Bundle {
+    pub(crate) fn bundle(&self) -> &Bundle {
         &self.bundle
     }
 
@@ -53,7 +53,7 @@ impl ProjectBundle {
 
     /// Bundle identity version.
     #[must_use]
-    pub fn version(&self) -> &str {
+    pub(crate) fn version(&self) -> &str {
         &self.bundle.identity().version
     }
 }
@@ -95,7 +95,7 @@ pub struct UnreadableProjectBundle {
 ///
 /// # Errors
 /// Propagates [`list_project_bundle_dirs`] failures (I/O error or top-level symlink).
-pub fn try_project_bundles(
+pub(crate) fn try_project_bundles(
     dir: &Path,
 ) -> Result<Vec<Result<ProjectBundle, UnreadableProjectBundle>>, ProjectBundleError> {
     let bundle_dirs = list_project_bundle_dirs(dir)?;
@@ -139,7 +139,7 @@ pub fn project_bundles(dir: &Path) -> Vec<Result<ProjectBundle, UnreadableProjec
 /// `acme__tools`). Bundle ids never contain `__` ambiguity that matters here:
 /// an occupied name is refused rather than merged.
 #[must_use]
-pub fn project_bundle_dir_name(bundle_id: &str) -> String {
+pub(crate) fn project_bundle_dir_name(bundle_id: &str) -> String {
     bundle_id.replace('/', "__")
 }
 
@@ -427,7 +427,7 @@ fn io_with_rollback_detail(
 /// # Errors
 /// [`BundleRegistryError::BundleNotFound`] when no valid project bundle has that id,
 /// or a filesystem error reading `dir`.
-pub fn find_project_bundle(
+pub(crate) fn find_project_bundle(
     dir: &Path,
     bundle_id: &str,
 ) -> Result<ProjectBundle, ProjectBundleError> {

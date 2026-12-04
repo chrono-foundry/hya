@@ -264,7 +264,7 @@ fn namespaces_section(namespaces: &BTreeMap<String, Option<String>>) -> String {
 ///
 /// Hashline `write` and `edit` are advertised to every model; `apply_patch`
 /// only to a GPT-family model. Its hidden `patch` alias dispatches for all.
-pub fn advertise_tool(name: &str, model: &ModelRef) -> bool {
+pub(crate) fn advertise_tool(name: &str, model: &ModelRef) -> bool {
     name != "apply_patch" || gpt_family(model)
 }
 

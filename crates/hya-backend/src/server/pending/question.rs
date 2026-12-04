@@ -51,7 +51,7 @@ pub(crate) struct QuestionOption {
 
 impl QuestionRequests {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             inner: Arc::default(),

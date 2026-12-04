@@ -15,7 +15,7 @@ use toml_edit::{Array, DocumentMut, Item, TableLike};
 pub use hya_tool::{ProjectTrust, ProjectTrustStatus};
 
 /// Header for a new user permissions file.
-pub const DEFAULT_PERMISSIONS_TOML: &str =
+pub(crate) const DEFAULT_PERMISSIONS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/permissions.json\nschema_version = 1\n";
 
 const PERMISSIONS_CONFIG_ENV: &str = "HYA_PERMISSIONS_CONFIG";
@@ -74,7 +74,7 @@ pub struct PermissionsFile {
 /// Rules and overrides for one named permission preset.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PermissionPresetConfig {
+pub(crate) struct PermissionPresetConfig {
     /// Override the global fallback mode.
     #[serde(deserialize_with = "optional_mode")]
     pub default_mode: Option<PermissionModel>,
@@ -184,7 +184,7 @@ impl PermissionsFile {
 }
 
 /// Resolve the user permissions path relative to the layer that declared it.
-pub fn permissions_path_from_report(
+pub(crate) fn permissions_path_from_report(
     config_path: &Path,
     report: &super::EffectiveConfigReport,
 ) -> PathBuf {
@@ -199,7 +199,7 @@ pub fn permissions_path_from_report(
 }
 
 /// Resolve the permissions file for the active user config and profile.
-pub fn active_permissions_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn active_permissions_path() -> anyhow::Result<PathBuf> {
     path_for_config(&super::active_config_path())
 }
 
@@ -214,7 +214,7 @@ pub(crate) fn path_for_config(config_path: &Path) -> anyhow::Result<PathBuf> {
 static CLI_TRUST: RwLock<ProjectTrustStatus> = RwLock::new(None);
 
 /// Set the in-memory Project trust override for this invocation.
-pub fn set_cli_trust_override(trust: ProjectTrustStatus) {
+pub(crate) fn set_cli_trust_override(trust: ProjectTrustStatus) {
     *CLI_TRUST
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = trust;
@@ -278,7 +278,7 @@ fn read(path: &Path) -> anyhow::Result<(Option<fs::Metadata>, String)> {
 
 /// A read-only trust decision and the names of present repository artifacts.
 #[derive(Debug)]
-pub struct ProjectTrustSnapshot {
+pub(crate) struct ProjectTrustSnapshot {
     /// Canonical Project directory.
     pub canonical_path: PathBuf,
     /// Absent when no decision was recorded.
@@ -288,7 +288,7 @@ pub struct ProjectTrustSnapshot {
 }
 
 /// Inspect trust and probe artifact paths without reading repository files.
-pub fn inspect_project_trust(
+pub(crate) fn inspect_project_trust(
     config_path: &Path,
     project_dir: &Path,
 ) -> anyhow::Result<ProjectTrustSnapshot> {
@@ -343,7 +343,7 @@ pub(crate) fn inspect_trust_snapshot(
 
 /// Trust decisions relevant to a multi-root Project binding.
 #[derive(Debug, Default)]
-pub struct RootsTrust {
+pub(crate) struct RootsTrust {
     /// At least one root is explicitly blocked.
     pub has_blocked: bool,
     /// Roots that may contribute repository resources, in Project order.
@@ -353,12 +353,12 @@ pub struct RootsTrust {
 }
 
 /// Evaluate each root independently against recorded user trust.
-pub fn effective_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
+pub(crate) fn effective_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
     roots_trust(file, roots, None)
 }
 
 /// Evaluate root trust with the invocation override, preserving recorded blocks.
-pub fn runtime_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
+pub(crate) fn runtime_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
     roots_trust(file, roots, cli_trust_override())
 }
 
@@ -438,7 +438,7 @@ fn compile(mut spec: PermissionRuleSpec) -> anyhow::Result<PermissionPolicy> {
 }
 
 /// Compile global, selected preset, and matching Project rules into one policy.
-pub fn compile_effective_policy(
+pub(crate) fn compile_effective_policy(
     file: &PermissionsFile,
     preset: Option<&str>,
     project_roots: &[PathBuf],
@@ -622,7 +622,7 @@ impl PermissionsStore {
     }
 
     /// Publish changed, valid contents. Invalid changes retain the previous snapshot.
-    pub fn reload_if_changed(&self) -> anyhow::Result<bool> {
+    pub(crate) fn reload_if_changed(&self) -> anyhow::Result<bool> {
         let mut state = self
             .state
             .lock()
@@ -647,7 +647,7 @@ impl PermissionsStore {
 
 /// Rule precedence bucket in the permissions file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleBucket {
+pub(crate) enum RuleBucket {
     /// Explicit denial.
     Deny,
     /// Require approval.
@@ -658,7 +658,7 @@ pub enum RuleBucket {
 
 impl RuleBucket {
     /// TOML key of this bucket.
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Deny => "deny",
             Self::Ask => "ask",
@@ -671,7 +671,7 @@ const BUCKETS: [RuleBucket; 3] = [RuleBucket::Deny, RuleBucket::Ask, RuleBucket:
 
 /// Scope in which a rule is stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PermissionRuleScope {
+pub(crate) enum PermissionRuleScope {
     /// User-wide rule.
     Global,
     /// Rule for a canonical Project root.
@@ -680,7 +680,7 @@ pub enum PermissionRuleScope {
 
 /// A durable rule and its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredPermissionRule {
+pub(crate) struct StoredPermissionRule {
     /// Stable identifier derived from scope, bucket, and rule text.
     pub id: String,
     /// Rule's source scope.
@@ -694,7 +694,7 @@ pub struct StoredPermissionRule {
 
 impl StoredPermissionRule {
     /// Remove precisely this listed rule.
-    pub fn remove(&self, config_path: &Path) -> anyhow::Result<bool> {
+    pub(crate) fn remove(&self, config_path: &Path) -> anyhow::Result<bool> {
         let dir = match &self.scope {
             PermissionRuleScope::Global => None,
             PermissionRuleScope::Project(dir) => Some(dir.as_path()),
@@ -802,7 +802,7 @@ pub fn set_project_trust(
 }
 
 /// Add a rule to a bucket, returning false if it was already present.
-pub fn add_permission_rule(
+pub(crate) fn add_permission_rule(
     config_path: &Path,
     project_dir: Option<&Path>,
     bucket: RuleBucket,
@@ -884,7 +884,7 @@ fn remembered_matches(value: &toml_edit::Value, rule: &str, action: Option<&Acti
 }
 
 /// Remove all exact matches in the selected bucket or all buckets of a scope.
-pub fn remove_permission_rule(
+pub(crate) fn remove_permission_rule(
     config_path: &Path,
     project_dir: Option<&Path>,
     bucket: Option<RuleBucket>,
@@ -941,7 +941,9 @@ fn edit_permission_rule(
 }
 
 /// List global and Project rules in deterministic order.
-pub fn list_permission_rules(config_path: &Path) -> anyhow::Result<Vec<StoredPermissionRule>> {
+pub(crate) fn list_permission_rules(
+    config_path: &Path,
+) -> anyhow::Result<Vec<StoredPermissionRule>> {
     let file = parse(&read(&path_for_config(config_path)?)?.1)?;
     let mut rules = Vec::new();
     let mut append =
@@ -987,7 +989,7 @@ pub fn list_permission_rules(config_path: &Path) -> anyhow::Result<Vec<StoredPer
 }
 
 /// Set the fallback mode for the user or one Project root.
-pub fn set_default_permission_mode(
+pub(crate) fn set_default_permission_mode(
     config_path: &Path,
     project_dir: Option<&Path>,
     mode: PermissionModel,
@@ -1007,7 +1009,9 @@ pub fn set_default_permission_mode(
 }
 
 /// List recorded trust decisions in canonical path order.
-pub fn list_project_trusts(config_path: &Path) -> anyhow::Result<Vec<(PathBuf, ProjectTrust)>> {
+pub(crate) fn list_project_trusts(
+    config_path: &Path,
+) -> anyhow::Result<Vec<(PathBuf, ProjectTrust)>> {
     let file = parse(&read(&path_for_config(config_path)?)?.1)?;
     Ok(file
         .projects

@@ -38,7 +38,7 @@ pub struct CachedModel {
 impl CachedModel {
     /// Build a cache row from one discovered remote model.
     #[must_use]
-    pub fn from_discovered(model: &DiscoveredModel, fetched_at_ms: i64) -> Self {
+    pub(crate) fn from_discovered(model: &DiscoveredModel, fetched_at_ms: i64) -> Self {
         Self {
             id: model.id.trim().to_string(),
             display_name: model
@@ -71,7 +71,7 @@ impl CachedModel {
 
 /// Current time in unix milliseconds.
 #[must_use]
-pub fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -91,7 +91,7 @@ fn write_json(path: &Path, json: &str) -> anyhow::Result<()> {
 }
 
 /// Read the last successful provider catalogs from the Hya cache root.
-pub async fn read_all_or_empty() -> BTreeMap<String, Vec<CachedModel>> {
+pub(crate) async fn read_all_or_empty() -> BTreeMap<String, Vec<CachedModel>> {
     let mut catalogs = BTreeMap::new();
     let Some(root) = hya_version::paths::cache_dir() else {
         return catalogs;

@@ -79,7 +79,7 @@ struct RememberedSelectors {
 }
 
 impl RuntimePermissions {
-    pub(crate) fn new(
+    pub fn new(
         store: Arc<PermissionsStore>,
         preset: Option<String>,
         mode_override: Option<PermissionModel>,
@@ -249,7 +249,7 @@ impl ProjectScopeRefresh {
 
     /// Configure which project plugin declarations can load.
     #[must_use]
-    pub fn with_project_plugins(mut self, settings: ProjectPluginSettings) -> Self {
+    pub(crate) fn with_project_plugins(mut self, settings: ProjectPluginSettings) -> Self {
         self.plugins = settings;
         self
     }
@@ -324,7 +324,7 @@ impl ProjectScopeRefresh {
 
     /// The process-wide installed-bundle refresh.
     #[must_use]
-    pub fn installed(&self) -> &Arc<InstalledBundleRefresh> {
+    pub(crate) fn installed(&self) -> &Arc<InstalledBundleRefresh> {
         &self.installed
     }
 

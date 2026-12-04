@@ -26,23 +26,28 @@ mod rpc;
 #[cfg(unix)]
 mod tool;
 #[cfg(unix)]
-pub use tool::{ToolBatchMetrics, register_v3_tools, wire_actor_claim};
+pub(crate) use tool::{register_v3_tools, wire_actor_claim};
 
 #[cfg(unix)]
-pub use conduit::{Conduit, ConduitItem};
+pub(crate) use conduit::{Conduit, ConduitItem};
 #[cfg(unix)]
-pub use generation::{CountedCall, ShutdownReport, V3Client};
+pub(crate) use generation::V3Client;
+pub(crate) use host_services::HOST_MESSAGE_BYTES;
+pub(crate) use host_services::PreparedApi;
+pub(crate) use host_services::PreparedApiReply;
+pub(crate) use host_services::decode_v3_event;
 #[cfg(unix)]
-pub use host_services::{
-    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, decode_v3_event, decode_v3_message,
-    encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
-};
+pub use host_services::decode_v3_message;
+pub(crate) use host_services::encode_v3_message;
+pub(crate) use host_services::runtime_host_rpc;
+pub(crate) use host_services::runtime_host_rpc_with_events;
+pub(crate) use host_services::wire_model_ref;
+pub(crate) use payload::Payload;
 #[cfg(unix)]
-pub use payload::{Attachment, Payload, Slab};
+pub use payload::{Attachment, Slab};
 #[cfg(unix)]
-pub use rpc::{
-    Call, CallOptions, EventStager, Frame, HostDispatch, HostRpc, Incoming, Reply,
-    reserve_v3_scope_token,
+pub(crate) use rpc::{
+    Call, CallOptions, EventStager, HostDispatch, HostRpc, Incoming, Reply, reserve_v3_scope_token,
 };
 
 /// The native ABI major used by the C loader.
@@ -56,7 +61,7 @@ pub const ABI_V3_REVISIONS: &[(&str, u32, u32)] = if cfg!(unix) {
 };
 
 /// Check manifest ABI requirements without opening a native library.
-pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError> {
+pub(crate) fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError> {
     let Some(runtime) = bundle
         .runtime()
         .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
@@ -95,7 +100,7 @@ pub fn check_bundle_v3_compatibility(bundle: &Bundle) -> Result<(), V3LoadError>
 }
 
 /// A successfully negotiated bundle generation.
-pub struct LoadedV3 {
+pub(crate) struct LoadedV3 {
     /// The bundle's manifest, including descriptors and concurrency metadata.
     pub description: DescribeResponse,
     /// Preferred encoding for host calls after bootstrap.
@@ -113,7 +118,7 @@ pub struct LoadedV3 {
 #[cfg(unix)]
 impl LoadedV3 {
     /// Whether the bundle negotiated a reverse interface.
-    pub fn granted(&self, id: u32) -> bool {
+    pub(crate) fn granted(&self, id: u32) -> bool {
         self.grants.iter().any(|grant| grant.interface_id == id)
     }
 }
@@ -131,7 +136,7 @@ impl std::fmt::Debug for LoadedV3 {
 /// A v3 library failed to load or negotiate with this host.
 #[derive(Debug, Error)]
 #[error("load {bundle} (ABI v3): {failure}")]
-pub struct V3LoadError {
+pub(crate) struct V3LoadError {
     /// The bundle's prepared identity.
     pub bundle: String,
     /// The specific handshake or loading failure.
@@ -141,7 +146,7 @@ pub struct V3LoadError {
 
 /// Structured reasons a v3 library cannot activate.
 #[derive(Debug, Error)]
-pub enum V3Failure {
+pub(crate) enum V3Failure {
     /// A declared host interface cannot be satisfied.
     #[error(transparent)]
     Interface(#[from] hya_bundle::MissingNativeV3Interface),
@@ -220,7 +225,7 @@ pub enum V3Failure {
 
 impl V3Failure {
     /// Whether negotiation explicitly rejected the host's capabilities.
-    pub fn rejects_host(&self) -> bool {
+    pub(crate) fn rejects_host(&self) -> bool {
         matches!(
             self,
             Self::RequiredInterface { .. }
@@ -234,7 +239,7 @@ impl V3Failure {
 }
 
 /// Whether a prepared bundle selects the v3 loader.
-pub fn is_v3_bundle(bundle: &Bundle) -> bool {
+pub(crate) fn is_v3_bundle(bundle: &Bundle) -> bool {
     bundle.runtime().is_some_and(|runtime| {
         runtime.kind == PreparedRuntimeKind::Native && runtime.abi_version == Some(ABI_VERSION_V3)
     })
@@ -248,7 +253,7 @@ pub fn is_v3_bundle(bundle: &Bundle) -> bool {
 /// # Errors
 /// The library is missing or incompatible, its digest differs, or the
 /// bootstrap exchange is invalid.
-pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
+pub(crate) fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
     #[cfg(unix)]
     return load_bundle_v3_with_host(
         bundle,
@@ -270,7 +275,10 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
 /// # Errors
 /// Loading or handshake negotiation fails, or a required interface is absent.
 #[cfg(unix)]
-pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV3, V3LoadError> {
+pub(crate) fn load_bundle_v3_with_host(
+    bundle: &Bundle,
+    rpc: HostRpc,
+) -> Result<LoadedV3, V3LoadError> {
     check_bundle_v3_compatibility(bundle)?;
     let identity = bundle.identity();
     let load = || {

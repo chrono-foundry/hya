@@ -83,24 +83,24 @@ impl ProviderKinds {
 
     /// Protocol facts for a registered kind or alias.
     #[must_use]
-    pub fn protocol(&self, label: &str) -> Option<&Arc<dyn Protocol>> {
+    pub(crate) fn protocol(&self, label: &str) -> Option<&Arc<dyn Protocol>> {
         self.kinds.protocol(self.canonical(label))
     }
 
     /// Async wire codec of a negotiated v3 kind.
     #[must_use]
-    pub fn host_codec(&self, label: &str) -> Option<&Arc<dyn HostProtocol>> {
+    pub(crate) fn host_codec(&self, label: &str) -> Option<&Arc<dyn HostProtocol>> {
         self.codecs.get(self.canonical(label))
     }
 
     /// Whether the kind or alias has a registered OAuth flow.
     #[must_use]
-    pub fn supports_oauth(&self, label: &str) -> bool {
+    pub(crate) fn supports_oauth(&self, label: &str) -> bool {
         self.kinds.supports_oauth(self.canonical(label))
     }
 
     /// Every accepted kind or alias, sorted by label.
-    pub fn labels(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn labels(&self) -> impl Iterator<Item = &str> {
         let mut labels = self
             .kinds
             .labels()
@@ -124,7 +124,7 @@ fn conflict(source: &str, label: &str, existing: &str) -> KindConflict {
 ///
 /// # Errors
 /// The registry cannot be read, a provider bundle fails to load, or kinds collide.
-pub async fn load(
+pub(crate) async fn load(
     selection: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
@@ -153,7 +153,7 @@ pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
 /// # Errors
 /// Same as [`load`], or `config.toml` / `HYA_BUILTIN_BUNDLES` cannot be read or
 /// parsed when `!bare`.
-pub async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<ProviderKinds>> {
+pub(crate) async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<ProviderKinds>> {
     load_for_selection(bare, None, pure).await
 }
 
@@ -162,7 +162,7 @@ pub async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<Provid
 ///
 /// # Errors
 /// Same as [`load`], or the bundle selection cannot be resolved or parsed.
-pub async fn load_for_selection(
+pub(crate) async fn load_for_selection(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,

@@ -265,7 +265,7 @@ impl Drop for StagingDbCopy {
 }
 
 /// Inspect `sessions.db` without modifying any file on disk.
-pub async fn check_db(path: &Path) -> Result<DbCheckReport> {
+pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
     if !path.is_file() {
         return Ok(DbCheckReport {
             path: path.to_path_buf(),

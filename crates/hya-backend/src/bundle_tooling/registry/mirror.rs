@@ -15,7 +15,7 @@ use super::{
 ///
 /// # Errors
 /// Profile resolution, verification, or publication fails.
-pub async fn mirror_profile(
+pub(crate) async fn mirror_profile(
     clients: &[RegistryClient],
     profile_name: &str,
     target: &ArtifactTarget,

@@ -20,12 +20,13 @@ mod layers;
 mod models_file;
 mod profile;
 
-pub mod permissions_file;
+pub(crate) mod permissions_file;
 pub use permissions_file::*;
 mod provider;
 pub mod schema;
-pub use models_file::{models_path_from_report, validate_models_file};
-pub use profile::profile_path;
+pub use models_file::models_path_from_report;
+pub use models_file::validate_models_file;
+pub(crate) use profile::profile_path;
 pub use schema::validate_tui_file;
 
 /// Validate the base file in isolation to preserve source locations in diagnostics.
@@ -34,31 +35,53 @@ pub fn validate_base_config(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub use catalog::{
-    DiscoverMode, DiscoveryResult, ParsedConfig, PendingCatalogDiscovery, ProviderRebuild, parse,
-    probe_provider, rebuild_providers, refresh_pending_catalogs, resolve, store_discovery,
-    unknown_kind,
-};
-pub use edit::{
-    ConfigEditError, ModelEntryOverride, ProviderDeclaration, active_models_path,
-    provider_declarations, provider_model_references, remove_model_entry, remove_provider_entry,
-    set_default_model, set_model_entry, upsert_oauth_provider, upsert_provider_entry,
-};
-pub use file::{
-    BundlesConfig, CONFIG_SCHEMA_VERSION, CodeJudgeConfig, CodeMode, CreatedConfig, EngineSettings,
-    active_config_path, clear_cli_config_path, configured_builtin_bundles, configured_code_mode,
-    ensure_config_file, ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
-    load_configured_plugin_ids, resolve_event_bus_capacity, selected_config_path,
-    set_cli_config_path,
-};
-pub(crate) use file::{format_toml_error, parse_plugin_config};
-pub use layers::{ConfigSource, EffectiveConfigReport, LayerProvenance, load_effective_config};
+pub(crate) use catalog::DiscoverMode;
+pub(crate) use catalog::DiscoveryResult;
+pub use catalog::ParsedConfig;
+pub use catalog::PendingCatalogDiscovery;
+pub use catalog::parse;
+pub(crate) use catalog::probe_provider;
+pub(crate) use catalog::rebuild_providers;
+pub(crate) use catalog::refresh_pending_catalogs;
+pub use catalog::resolve;
+pub(crate) use catalog::store_discovery;
+pub(crate) use catalog::unknown_kind;
+pub use edit::ConfigEditError;
+pub use edit::ModelEntryOverride;
+pub use edit::ProviderDeclaration;
+pub(crate) use edit::active_models_path;
+pub use edit::provider_declarations;
+pub(crate) use edit::provider_model_references;
+pub use edit::remove_model_entry;
+pub(crate) use edit::remove_provider_entry;
+pub(crate) use edit::set_default_model;
+pub use edit::set_model_entry;
+pub(crate) use edit::upsert_oauth_provider;
+pub use edit::upsert_provider_entry;
+pub(crate) use file::CONFIG_SCHEMA_VERSION;
+pub(crate) use file::CodeJudgeConfig;
+pub(crate) use file::CodeMode;
+pub use file::EngineSettings;
+pub use file::active_config_path;
+pub(crate) use file::clear_cli_config_path;
+pub(crate) use file::configured_builtin_bundles;
+pub(crate) use file::expected_config_path;
+pub(crate) use file::first_run_config_bootstrap;
+pub(crate) use file::format_toml_error;
+pub(crate) use file::parse_plugin_config;
+pub(crate) use file::resolve_event_bus_capacity;
+pub(crate) use file::selected_config_path;
+pub(crate) use file::set_cli_config_path;
+pub use layers::ConfigSource;
+pub use layers::EffectiveConfigReport;
+pub use layers::load_effective_config;
 pub(crate) use layers::{load_existing_layers, load_layers};
+pub use profile::show_profile;
 pub use profile::{
     ProfileConfig, ProfileDetail, ProfileSummary, clear_cli_profile, cli_profile, list_profiles,
-    set_cli_profile, show_profile,
+    set_cli_profile,
 };
-pub use provider::validate_base_url;
+pub(crate) use provider::validate_base_url;
 pub(crate) use provider::{resolve_secret, unavailable_bundles as unavailable_provider_bundles};
 
 /// Fully loaded Hya config: provider routes, one immutable catalog snapshot,

@@ -24,7 +24,7 @@ impl Origin {
     /// The origin recorded in a request's extensions ([`Origin::Local`]
     /// when none is).
     #[must_use]
-    pub fn of(extensions: &Extensions) -> Self {
+    pub(crate) fn of(extensions: &Extensions) -> Self {
         extensions.get::<Origin>().copied().unwrap_or(Origin::Local)
     }
 }

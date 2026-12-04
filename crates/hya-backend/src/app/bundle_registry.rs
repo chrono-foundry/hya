@@ -9,10 +9,15 @@ use hya_bundle::TrustTier;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
 use sha2::{Digest, Sha256};
 
-pub use crate::app::bundle_install::{
-    BundleInstallAction, BundleInstallPlan, InstallScope, NamespaceInstallPolicy,
-    check_reserved_agents, is_downgrade, native_abi_major, plan_install, validate_install_catalog,
-};
+pub use crate::app::bundle_install::BundleInstallAction;
+pub use crate::app::bundle_install::BundleInstallPlan;
+pub(crate) use crate::app::bundle_install::InstallScope;
+pub use crate::app::bundle_install::NamespaceInstallPolicy;
+pub(crate) use crate::app::bundle_install::check_reserved_agents;
+pub(crate) use crate::app::bundle_install::is_downgrade;
+pub(crate) use crate::app::bundle_install::native_abi_major;
+pub(crate) use crate::app::bundle_install::plan_install;
+pub(crate) use crate::app::bundle_install::validate_install_catalog;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 
@@ -184,7 +189,7 @@ pub struct BundleRegistryRecord {
 impl BundleRegistryRecord {
     /// Authenticate the stored archive and bind its signed prepared payload to this row.
     #[must_use]
-    pub fn verify_stored_trust(
+    pub(crate) fn verify_stored_trust(
         &self,
         trusted_root: &TrustedRoot,
         policy: &OfficialPolicy,
@@ -213,14 +218,14 @@ impl BundleRegistryRecord {
 }
 
 /// Load the root used for offline install and registry verification.
-pub fn load_bundle_trusted_root() -> Result<TrustedRoot, crate::bundle_trust::TrustError> {
+pub(crate) fn load_bundle_trusted_root() -> Result<TrustedRoot, crate::bundle_trust::TrustError> {
     let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
     crate::bundle_trust::load_trusted_root(cache.as_deref())
 }
 
 /// Exact archive bytes and proof verified under the official bundle policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BundleInstallProvenance {
+pub(crate) struct BundleInstallProvenance {
     archive: Vec<u8>,
     archive_sha256: [u8; 32],
     sigstore_bundle_json: String,
@@ -229,7 +234,7 @@ pub struct BundleInstallProvenance {
 
 impl BundleInstallProvenance {
     /// Verify a detached proof against the exact archive, using the configured Sigstore root.
-    pub fn verify(archive: Vec<u8>, sigstore_bundle_json: String) -> anyhow::Result<Self> {
+    pub(crate) fn verify(archive: Vec<u8>, sigstore_bundle_json: String) -> anyhow::Result<Self> {
         anyhow::ensure!(
             archive.len() <= hya_bundle::PUBLIC_PACKAGE_MAX_BYTES,
             "signed bundle exceeds the archive size limit"
@@ -252,13 +257,13 @@ impl BundleInstallProvenance {
 
     /// Authenticated archive digest.
     #[must_use]
-    pub fn archive_sha256(&self) -> [u8; 32] {
+    pub(crate) fn archive_sha256(&self) -> [u8; 32] {
         self.archive_sha256
     }
 
     /// Tier assigned by the official bundle policy.
     #[must_use]
-    pub fn trust_tier(&self) -> TrustTier {
+    pub(crate) fn trust_tier(&self) -> TrustTier {
         self.trust_tier
     }
 }
@@ -343,7 +348,7 @@ pub enum BundleUninstallOutcome {
 }
 
 /// Native replacements validated and written in a transaction before prefix activation.
-pub struct StagedNativeAbi {
+pub(crate) struct StagedNativeAbi {
     transaction: Transaction<'static, Sqlite>,
     rollback: NativeAbiRollback,
 }
@@ -353,7 +358,7 @@ impl StagedNativeAbi {
     ///
     /// # Errors
     /// The SQLite commit fails.
-    pub async fn commit(self) -> Result<NativeAbiRollback, BundleRegistryError> {
+    pub(crate) async fn commit(self) -> Result<NativeAbiRollback, BundleRegistryError> {
         self.transaction.commit().await?;
         Ok(self.rollback)
     }
@@ -361,7 +366,7 @@ impl StagedNativeAbi {
 
 /// Previous values of the native rows changed by an ABI update.
 #[must_use]
-pub struct NativeAbiRollback {
+pub(crate) struct NativeAbiRollback {
     generation: u64,
     previous: Vec<BundleRegistryRecord>,
 }
@@ -371,7 +376,10 @@ impl NativeAbiRollback {
     ///
     /// # Errors
     /// The registry changed since activation or the database cannot be written.
-    pub async fn restore(self, registry: &BundleRegistry) -> Result<(), BundleRegistryError> {
+    pub(crate) async fn restore(
+        self,
+        registry: &BundleRegistry,
+    ) -> Result<(), BundleRegistryError> {
         let mut transaction = registry.pool.begin_with("BEGIN IMMEDIATE").await?;
         let generation: i64 = sqlx::query_scalar(
             "SELECT generation FROM bundle_registry_generation WHERE singleton = 1",
@@ -499,7 +507,7 @@ impl BundleRegistry {
     ///
     /// # Errors
     /// The registry cannot be opened or read.
-    pub async fn enabled_catalogs(
+    pub(crate) async fn enabled_catalogs(
         path: &std::path::Path,
     ) -> Result<Vec<hya_bundle::PreparedCatalog>, BundleRegistryError> {
         let (catalogs, disabled) = Self::installed_catalogs(path).await?;
@@ -515,7 +523,7 @@ impl BundleRegistry {
     ///
     /// # Errors
     /// The registry cannot be opened or read.
-    pub async fn installed_catalogs(
+    pub(crate) async fn installed_catalogs(
         path: &std::path::Path,
     ) -> Result<
         (
@@ -591,7 +599,7 @@ impl BundleRegistry {
     /// Reinstalling the same archive with new provenance updates the existing
     /// row and advances the generation. An unsigned reinstall of identical
     /// content preserves the existing provenance.
-    pub async fn install_with_provenance(
+    pub(crate) async fn install_with_provenance(
         &self,
         reserved_agent_ids: &[&str],
         policy: NamespaceInstallPolicy,
@@ -668,7 +676,7 @@ impl BundleRegistry {
     /// # Errors
     /// The registry changed during staging, an archive or resulting catalog is invalid,
     /// or the transaction fails.
-    pub async fn stage_native_for_abi(
+    pub(crate) async fn stage_native_for_abi(
         &self,
         expected_generation: u64,
         reserved_agent_ids: &[&str],
@@ -997,7 +1005,7 @@ fn unreadable_record(record: BundleRegistryRecord, error: &str) -> UnreadableBun
 
 /// Stable spelling used for a trust tier in the registry and CLI.
 #[must_use]
-pub const fn trust_tier_label(tier: TrustTier) -> &'static str {
+pub(crate) const fn trust_tier_label(tier: TrustTier) -> &'static str {
     match tier {
         TrustTier::Official => "official",
         TrustTier::Verified => "verified",

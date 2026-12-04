@@ -146,7 +146,7 @@ impl<T: Serialize> IntoResponse for Json<T> {
 
 /// One failed v2 call rendered as `{"error": {"code", "message"}}` with the
 /// canonical HTTP status from the stable error table.
-pub struct ApiError {
+pub(crate) struct ApiError {
     pub(crate) code: Code,
     pub(crate) message: String,
 }
@@ -181,7 +181,7 @@ impl ApiError {
     }
 
     /// Build an error from a stable code and message.
-    pub(crate) fn new(code: Code, message: impl Into<String>) -> Self {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -223,7 +223,7 @@ impl ApiError {
 
     /// gRPC trailing metadata header carrying the stable `hya_api::error::Code`
     /// wire identifier (e.g. `session_busy`, `failed_precondition`).
-    pub const GRPC_ERROR_CODE_HEADER: &str = "x-hya-error-code";
+    pub(crate) const GRPC_ERROR_CODE_HEADER: &str = "x-hya-error-code";
 
     /// Build a gRPC [`tonic::Status`] from a stable wire [`Code`] and diagnostic
     /// message, attaching [`Self::GRPC_ERROR_CODE_HEADER`] in trailing metadata

@@ -69,7 +69,7 @@ impl FileIdentity {
 }
 
 impl FileChanges {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let generation = Arc::new(AtomicU64::new(0));
         let unreliable = Arc::new(AtomicBool::new(false));
         let targets = Arc::new(RwLock::new(Targets::new()));

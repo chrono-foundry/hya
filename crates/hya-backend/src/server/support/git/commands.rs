@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 
 /// Format a non-zero `git` exit status with trimmed stderr (falling back to stdout).
 #[must_use]
-pub fn format_error(args: &[&str], output: &Output) -> String {
+pub(super) fn format_error(args: &[&str], output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
     if !detail.is_empty() {
@@ -25,7 +25,7 @@ pub fn format_error(args: &[&str], output: &Output) -> String {
 /// # Errors
 /// Returns an error string when `git` cannot be spawned, exits non-zero, or
 /// writes invalid UTF-8 to stdout.
-pub fn run_sync(workdir: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn run_sync(workdir: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(workdir)
@@ -40,7 +40,7 @@ pub fn run_sync(workdir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Run `git -C <workdir> <args...>` synchronously and return trimmed non-empty stdout.
 #[must_use]
-pub fn output_trimmed_sync(workdir: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn output_trimmed_sync(workdir: &Path, args: &[&str]) -> Option<String> {
     let text = run_sync(workdir, args).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -48,7 +48,7 @@ pub fn output_trimmed_sync(workdir: &Path, args: &[&str]) -> Option<String> {
 
 /// Whether `workdir` is inside a Git working tree (synchronous check).
 #[must_use]
-pub fn is_inside_work_tree_sync(workdir: &Path) -> bool {
+pub(super) fn is_inside_work_tree_sync(workdir: &Path) -> bool {
     workdir.exists()
         && output_trimmed_sync(workdir, &["rev-parse", "--is-inside-work-tree"]).as_deref()
             == Some("true")
@@ -59,7 +59,7 @@ pub fn is_inside_work_tree_sync(workdir: &Path) -> bool {
 /// # Errors
 /// Returns an error string when spawning, writing stdin, or waiting fails, or
 /// when `git` exits non-zero.
-pub fn run_sync_with_stdin(
+pub(super) fn run_sync_with_stdin(
     workdir: &Path,
     args: &[&str],
     stdin_bytes: &[u8],

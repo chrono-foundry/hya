@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// Process-local environment facts rendered into the Harness prompt layer.
 /// The working directory is the kernel prompt's `<cwd>`.
-pub struct PromptEnv {
+pub(crate) struct PromptEnv {
     /// OS/platform label for the Environment block.
     pub platform: String,
     /// Calendar date string (`YYYY-MM-DD`).
@@ -11,7 +11,7 @@ pub struct PromptEnv {
 
 /// UTC calendar date `YYYY-MM-DD` for Environment prompt material.
 #[must_use]
-pub fn today() -> String {
+pub(crate) fn today() -> String {
     let now = time::OffsetDateTime::now_utc();
     format!(
         "{:04}-{:02}-{:02}",
@@ -28,7 +28,7 @@ pub fn today() -> String {
 /// unreadable files are skipped. This is the sole discovery implementation;
 /// callers re-export rather than reimplement walk order.
 #[must_use]
-pub fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
+pub(crate) fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
     context_chain(workdir)
         .into_iter()
         .filter_map(|path| {
@@ -40,7 +40,7 @@ pub fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
 
 /// One `AGENTS.md` that [`discover_context_files`] reads, as frontends list it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContextFileEntry {
+pub(crate) struct ContextFileEntry {
     /// Absolute path.
     pub path: PathBuf,
     /// `project` (in `workdir` itself), `parent` (an ancestor), or `user`
@@ -53,7 +53,7 @@ pub struct ContextFileEntry {
 /// The files [`discover_context_files`] reads for `workdir`, with their scope
 /// and size, parent-first, without reading their contents.
 #[must_use]
-pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
+pub(crate) fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
     let start = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -100,7 +100,7 @@ fn context_chain(workdir: &Path) -> Vec<PathBuf> {
 /// Separators match historical Harness composition (`## Environment`, then
 /// `## Project context: {name}` per discovered file).
 #[must_use]
-pub fn render_environment_and_context(
+pub(crate) fn render_environment_and_context(
     env: &PromptEnv,
     context_files: &[(String, String)],
 ) -> String {

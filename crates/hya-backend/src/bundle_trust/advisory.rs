@@ -17,7 +17,7 @@ pub struct AdvisoryList {
 
 /// One yanked artifact identified by bundle ID and SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdvisoryEntry {
+pub(crate) struct AdvisoryEntry {
     /// Qualified bundle identifier.
     pub bundle_id: String,
     /// Version attached to the advisory.
@@ -58,7 +58,7 @@ pub fn verify_advisories(
 
 impl AdvisoryList {
     /// Parse the signed generation timestamp for freshness and ordering checks.
-    pub fn generated_at(&self) -> Result<DateTime<FixedOffset>, TrustError> {
+    pub(crate) fn generated_at(&self) -> Result<DateTime<FixedOffset>, TrustError> {
         Ok(DateTime::parse_from_rfc3339(&self.generated_at)?)
     }
 

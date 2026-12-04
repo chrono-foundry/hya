@@ -208,7 +208,7 @@ pub(crate) fn retain_satisfied(
 /// Installed bundle registry under the Hya data root, with a cwd-relative
 /// fallback when the root cannot be resolved.
 #[must_use]
-pub fn bundle_registry_path() -> PathBuf {
+pub(crate) fn bundle_registry_path() -> PathBuf {
     hya_version::paths::data_dir()
         .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
         .join("bundles/registry.sqlite3")
@@ -593,14 +593,20 @@ impl InstalledBundleRefresh {
     /// Back bundle process capabilities (`session.usage`, for tool calls and
     /// bundle API requests) with these read-only host services.
     #[must_use]
-    pub fn with_host_reads(mut self, reads: Arc<dyn crate::engine::HostSessionReads>) -> Self {
+    pub(crate) fn with_host_reads(
+        mut self,
+        reads: Arc<dyn crate::engine::HostSessionReads>,
+    ) -> Self {
         self.host_reads = Some(reads);
         self
     }
 
     /// Filter installed bundles according to `config.toml` `bundles.builtin`.
     #[must_use]
-    pub fn with_builtin_selection(mut self, selection: hya_bundle::BuiltinBundleSelection) -> Self {
+    pub(crate) fn with_builtin_selection(
+        mut self,
+        selection: hya_bundle::BuiltinBundleSelection,
+    ) -> Self {
         self.builtin_selection = selection;
         self
     }
@@ -674,7 +680,10 @@ impl InstalledBundleRefresh {
     ///
     /// Returns `Ok(true)` if the runtime registry was updated, `Ok(false)` when
     /// nothing changed.
-    pub async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
+    pub(crate) async fn refresh_if_changed(
+        &self,
+        runtime: &RuntimeRegistry,
+    ) -> Result<bool, CoreError> {
         self.refresh(runtime, false).await
     }
 

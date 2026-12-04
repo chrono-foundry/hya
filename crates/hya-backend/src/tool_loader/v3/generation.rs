@@ -344,7 +344,7 @@ unsafe extern "C" fn release_handles(ctx: *mut c_void, ids: *const ffi::Handle, 
 }
 
 /// Started typed call using the counted C invocation slots.
-pub struct CountedCall<O> {
+pub(crate) struct CountedCall<O> {
     call: Call,
     encoding: u32,
     client: V3Client,
@@ -353,7 +353,7 @@ pub struct CountedCall<O> {
 
 impl<O: WireMessage> CountedCall<O> {
     /// Grant additional item credits to this call.
-    pub fn grant(&self, credits: u64) -> Result<(), CallError> {
+    pub(crate) fn grant(&self, credits: u64) -> Result<(), CallError> {
         match self.client.grant(self.call.id(), credits) {
             ffi::STATUS_OK => Ok(()),
             code => Err(code.into()),
@@ -361,19 +361,19 @@ impl<O: WireMessage> CountedCall<O> {
     }
 
     /// Signal advisory cancellation for this call.
-    pub fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.client.cancel(self.call.id());
     }
 
     /// Wait for all frame callbacks and decode the terminal reply.
-    pub async fn wait(self) -> Result<Packet<O, Attachment>, CallError> {
+    pub(crate) async fn wait(self) -> Result<Packet<O, Attachment>, CallError> {
         Result::<Payload, CallError>::from(self.call.wait().await)?.decode(self.encoding)
     }
 }
 
 /// A cloneable caller bound to a negotiated generation.
 #[derive(Clone)]
-pub struct V3Client {
+pub(crate) struct V3Client {
     generation: u64,
     encodings: Vec<u32>,
     services: Arc<[u64]>,
@@ -383,7 +383,7 @@ pub struct V3Client {
 
 impl V3Client {
     /// Snapshot counters for the tool conduit transport in this generation.
-    pub fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
+    pub(crate) fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
         self.outbound.tool_metrics.snapshot()
     }
 
@@ -391,13 +391,13 @@ impl V3Client {
     ///
     /// # Errors
     /// Returns `CLOSED` if the ID is unavailable or `ALREADY_EXISTS` if already taken.
-    pub fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
+    pub(crate) fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
         self.outbound.conduits.take(id)
     }
 
     /// Call a generated bundle method on this generation.
     /// The method supplies the interface and method IDs in `options`.
-    pub async fn call<I: WireMessage, O: WireMessage>(
+    pub(crate) async fn call<I: WireMessage, O: WireMessage>(
         &self,
         method: Method<I, O>,
         options: CallOptions,
@@ -423,7 +423,7 @@ impl V3Client {
 
     /// Start a typed invocation with zero item credits. Frame callbacks run in
     /// order on the blocking pool before the typed terminal reply is ready.
-    pub fn invoke_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
+    pub(crate) fn invoke_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
         &self,
         method: Method<I, O>,
         options: CallOptions,
@@ -450,7 +450,7 @@ impl V3Client {
 
     /// Start an invocation. Stream handlers run in order on the host's
     /// blocking pool, and can grant credit or start another call.
-    pub fn invoke(
+    pub(crate) fn invoke(
         &self,
         options: CallOptions,
         payload: Payload,
@@ -464,7 +464,7 @@ impl V3Client {
 
     /// Start a call with a host-minted token for this session's run notices.
     /// Replaces `options.context_token` and revokes it at terminal completion.
-    pub fn invoke_for_session(
+    pub(crate) fn invoke_for_session(
         &self,
         session: SessionId,
         options: CallOptions,
@@ -480,7 +480,7 @@ impl V3Client {
 
     /// Start a tool after-hook with authority to stage extension events in its
     /// pending result transaction. The C token expires with this call.
-    pub fn invoke_for_staged_session(
+    pub(crate) fn invoke_for_staged_session(
         &self,
         session: SessionId,
         options: CallOptions,
@@ -495,7 +495,7 @@ impl V3Client {
     }
 
     /// Record whether an application-managed service needs Stop during loader teardown.
-    pub fn record_service_running(&self, handle: u64, running: bool) {
+    pub(crate) fn record_service_running(&self, handle: u64, running: bool) {
         let mut managed = lock(&self.managed_services);
         let Some(services) = managed.as_mut() else {
             unreachable!("application must opt into managing service lifecycle");
@@ -508,7 +508,7 @@ impl V3Client {
     }
 
     /// Build a staged request with the same token supplied in its call header.
-    pub fn invoke_with_staging_token(
+    pub(crate) fn invoke_with_staging_token(
         &self,
         session: SessionId,
         options: CallOptions,
@@ -523,17 +523,17 @@ impl V3Client {
     }
 
     /// Signal advisory cancellation without freeing request state.
-    pub fn cancel(&self, call_id: u64) {
+    pub(crate) fn cancel(&self, call_id: u64) {
         self.outbound.cancel(call_id);
     }
 
     /// Add available item credits to one live stream.
-    pub fn grant(&self, call_id: u64, credits: u64) -> ffi::StatusCode {
+    pub(crate) fn grant(&self, call_id: u64, credits: u64) -> ffi::StatusCode {
         self.outbound.grant(call_id, credits)
     }
 
     /// Form the stable registry key for a bundle-exported handle.
-    pub fn identity(&self, handle_id: ffi::Handle) -> HandleIdentity {
+    pub(crate) fn identity(&self, handle_id: ffi::Handle) -> HandleIdentity {
         HandleIdentity {
             bundle_generation: self.generation,
             handle_id,
@@ -542,7 +542,7 @@ impl V3Client {
 
     /// Release one handle (`&[handle]`) or a batch in its owning generation.
     /// Registered service handles are held until lifecycle teardown.
-    pub fn release_handles(&self, handles: &[HandleIdentity]) -> ffi::StatusCode {
+    pub(crate) fn release_handles(&self, handles: &[HandleIdentity]) -> ffi::StatusCode {
         if handles
             .iter()
             .any(|key| key.bundle_generation != self.generation)
@@ -562,7 +562,7 @@ impl V3Client {
 
 /// Result of stopping one native generation.
 #[derive(Clone, Debug, Default)]
-pub struct ShutdownReport {
+pub(crate) struct ShutdownReport {
     /// Service handles whose Stop RPC failed and the returned statuses.
     pub service_errors: Vec<(HandleIdentity, ffi::StatusCode)>,
     /// Status returned by the optional native finish function.
@@ -736,20 +736,20 @@ impl Lifecycle {
 
 impl LoadedV3 {
     /// Obtain a client for this generation. Calls are refused after shutdown starts.
-    pub fn client(&self) -> V3Client {
+    pub(crate) fn client(&self) -> V3Client {
         self.lifecycle.client.clone()
     }
 
     /// Delegate service lifecycle to the application (also used by read-only
     /// hosts that negotiate exports without ever starting services).
-    pub fn manage_services_externally(&self) {
+    pub(crate) fn manage_services_externally(&self) {
         *lock(&self.lifecycle.client.managed_services) = Some(HashSet::new());
     }
 
     /// Stop admission, cancel and drain both directions, stop exported services,
     /// and release generation-owned resources. Concurrent callers share the
     /// same drain. Dropping the waiter does not interrupt shutdown.
-    pub async fn shutdown(&self) -> ShutdownReport {
+    pub(crate) async fn shutdown(&self) -> ShutdownReport {
         let mut result = self.lifecycle.result.subscribe();
         self.lifecycle.start();
         // The lifecycle retains the sender while shutdown holds &self.

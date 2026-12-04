@@ -15,10 +15,10 @@ use sqlx::Connection as _;
 use crate::migration::error::{MigrationError, Result};
 
 /// Schema version of the backup manifest file (`manifest.json`).
-pub const BACKUP_MANIFEST_VERSION: u32 = 1;
+pub(crate) const BACKUP_MANIFEST_VERSION: u32 = 1;
 
 /// Filename of the SHA-256 manifest inside a backup directory.
-pub const BACKUP_MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const BACKUP_MANIFEST_FILE: &str = "manifest.json";
 
 /// SQLite 3 database file header magic bytes.
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -131,7 +131,7 @@ pub fn file_sha256(path: &Path) -> Result<(String, u64)> {
 }
 
 /// Generate a unique sibling temp file path inside `target`'s parent directory.
-pub fn unique_temp_path(target: &Path, tag: &str) -> Result<PathBuf> {
+pub(crate) fn unique_temp_path(target: &Path, tag: &str) -> Result<PathBuf> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let name = target
         .file_name()
@@ -168,14 +168,18 @@ fn set_file_mode(_path: &Path, _mode: u32, _context: &'static str) -> Result<()>
 
 /// Write `bytes` atomically to `target` using a synced temp file in the same directory,
 /// preserving `target`'s existing Unix permission mode when `target` already exists.
-pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     let existing_mode = file_mode(target);
     atomic_write_bytes_with_mode(target, bytes, existing_mode)
 }
 
 /// Write `bytes` atomically to `target`, explicitly setting Unix permission bits
 /// to `mode` when supplied (bypassing process umask via `set_permissions`).
-pub fn atomic_write_bytes_with_mode(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+pub(crate) fn atomic_write_bytes_with_mode(
+    target: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<()> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -218,7 +222,7 @@ pub fn atomic_write_bytes_with_mode(target: &Path, bytes: &[u8], mode: Option<u3
 
 /// Atomically swap an already-populated temp file (`temp_path`, in `target`'s parent dir)
 /// onto `target`, preserving `target`'s existing Unix mode when present and fsyncing.
-pub fn atomic_swap_file(temp_path: &Path, target: &Path) -> Result<()> {
+pub(crate) fn atomic_swap_file(temp_path: &Path, target: &Path) -> Result<()> {
     if let Some(existing_mode) = file_mode(target) {
         set_file_mode(temp_path, existing_mode, "preserve target permissions")?;
     }
@@ -243,7 +247,7 @@ pub(crate) fn sync_parent_dir(path: &Path) {
 
 /// Return the SQLite WAL and SHM sidecar paths for a database file path.
 #[must_use]
-pub fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
+pub(crate) fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
     let mut wal = db_path.as_os_str().to_os_string();
     wal.push("-wal");
     let mut shm = db_path.as_os_str().to_os_string();
@@ -252,7 +256,7 @@ pub fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
 }
 
 /// Remove any `-wal` and `-shm` sidecar files next to `db_path`.
-pub fn remove_sqlite_sidecars(db_path: &Path) -> Result<()> {
+pub(crate) fn remove_sqlite_sidecars(db_path: &Path) -> Result<()> {
     for sidecar in sqlite_sidecar_paths(db_path) {
         if sidecar.exists() {
             fs::remove_file(&sidecar)

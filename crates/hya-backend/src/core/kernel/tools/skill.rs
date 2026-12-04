@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const FILE_SAMPLE_LIMIT: usize = 10;
 
 /// Core tool that loads the full body of a discovered or bundled skill by name.
-pub struct SkillTool;
+pub(super) struct SkillTool;
 
 #[derive(Deserialize)]
 struct SkillInput {

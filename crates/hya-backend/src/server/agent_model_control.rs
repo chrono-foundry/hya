@@ -10,7 +10,7 @@ use hya_native_v3_wire::domain::ModelRef;
 use serde::{Deserialize, Serialize};
 
 /// Stable code returned when the application did not install the control.
-pub const AGENT_MODEL_CONTROL_UNAVAILABLE: &str = "AGENT_MODEL_CONTROL_UNAVAILABLE";
+pub(crate) const AGENT_MODEL_CONTROL_UNAVAILABLE: &str = "AGENT_MODEL_CONTROL_UNAVAILABLE";
 /// Stable code returned when a requested Agent is not in the bound catalog.
 pub const AGENT_MODEL_UNKNOWN_AGENT: &str = "AGENT_MODEL_UNKNOWN_AGENT";
 /// Stable code returned when an Agent has explicit model configuration.
@@ -20,7 +20,7 @@ pub const AGENT_MODEL_UNAVAILABLE: &str = "AGENT_MODEL_UNAVAILABLE";
 /// Stable code returned for durable store or runtime control failures.
 pub const AGENT_MODEL_CONTROL_FAILURE: &str = "AGENT_MODEL_CONTROL_FAILURE";
 /// Stable code returned for malformed route input.
-pub const AGENT_MODEL_INVALID_REQUEST: &str = "AGENT_MODEL_INVALID_REQUEST";
+pub(crate) const AGENT_MODEL_INVALID_REQUEST: &str = "AGENT_MODEL_INVALID_REQUEST";
 
 /// Stable provider/model identity used by Agent model preference routes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

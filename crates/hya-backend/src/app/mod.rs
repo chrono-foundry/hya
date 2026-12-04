@@ -9,18 +9,18 @@
 /// Configuration-file model defaults for built-in and installed-bundle Agents.
 pub mod agent_model_config;
 /// Durable per-Agent model preference control owned by the application layer.
-pub mod agent_model_control;
+pub(crate) mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
 mod bundle_cli;
 /// Per-bundle `config.toml` location, environment contract, and scope resolver.
-pub mod bundle_config;
+pub(crate) mod bundle_config;
 mod bundle_install;
 /// SQLite registry and install types for user bundles.
 pub mod bundle_registry;
 mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
-pub mod code_mode;
+pub(crate) mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
 mod file_changes;
@@ -33,19 +33,19 @@ pub mod model_cache;
 #[cfg(unix)]
 mod native_v3;
 /// Interactive OAuth login and access-token refresh.
-pub mod oauth;
+pub(crate) mod oauth;
 /// Headless permission auto-reject responder for non-interactive runs.
-pub mod permission;
+pub(crate) mod permission;
 /// Live provider management behind the v1 provider routes.
 mod permissions_control;
 /// Adapt plugin process handles to the engine runtime.
 pub mod plugin_adapter;
 /// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
-pub mod plugins;
+pub(crate) mod plugins;
 pub mod project_bundles;
-pub mod project_plugins;
+pub(crate) mod project_plugins;
 mod project_scope;
-pub mod provider_control;
+pub(crate) mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
 /// Runtime assembly: store, engine, native bundles, and [`HyaRuntime`].
@@ -55,33 +55,50 @@ mod runtime_mcp_control;
 mod runtime_mcp_source;
 mod runtime_reconcile;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya serve` startup.
-pub mod startup_trace;
+pub(crate) mod startup_trace;
 #[cfg(test)]
 mod test_env;
 
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
-pub use bundle_cli::{
-    CliContribution, cli_contributions, cli_contributions_for, invoke_read_only_bundle_api,
-    invoke_read_only_bundle_api_for, invoke_stateless_bundle_api_for,
-};
-pub use headless::prepare_driver;
-pub use headless_run::run_headless_lead;
+pub(crate) use bundle_cli::CliContribution;
+pub(crate) use bundle_cli::cli_contributions_for;
+pub(crate) use bundle_cli::invoke_read_only_bundle_api_for;
+pub(crate) use bundle_cli::invoke_stateless_bundle_api_for;
+pub(crate) use headless::prepare_driver;
+pub(crate) use headless_run::run_headless_lead;
 pub use hya_tool::InvocationPolicy;
-pub use installed_bundle_refresh::{InstalledBundleRefresh, bundle_registry_path};
+pub use installed_bundle_refresh::InstalledBundleRefresh;
+pub(crate) use installed_bundle_refresh::bundle_registry_path;
 pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
-pub use runtime::{
-    BUILTIN_DEFAULT_AGENT_ID, BuiltSessionEngine, HARNESS_AGENT_BASE, HyaRuntime, OfflineNotice,
-    RuntimeConfig, RuntimeFlags, RuntimeOptions, RuntimeStoreOpenError, ServerEngine,
-    ServerRuntime, agent_base_for_runtime, agent_base_with_model, agent_for_runtime,
-    agent_with_model, agent_with_model_pure, bare_tool_registry, build_session_engine,
-    build_session_engine_pure, build_session_engine_without_project_plugins, builtin_agent_catalog,
-    builtin_selection, builtin_selection_for, host_info, installed_agent_catalog, offline_router,
-    offline_runtime, open_runtime_store, open_runtime_store_or_memory, open_store,
-    open_store_or_memory, resolve_headless_agent_name, resolve_runtime, with_built_session_engine,
-};
+pub use runtime::BuiltSessionEngine;
+pub use runtime::HyaRuntime;
+pub use runtime::OfflineNotice;
+pub use runtime::RuntimeConfig;
+pub use runtime::RuntimeFlags;
+pub use runtime::RuntimeOptions;
+pub(crate) use runtime::RuntimeStoreOpenError;
+pub use runtime::ServerEngine;
+pub use runtime::ServerRuntime;
+pub use runtime::agent_base_with_model;
+pub(crate) use runtime::agent_for_runtime;
+pub use runtime::agent_with_model;
+pub use runtime::agent_with_model_pure;
+pub use runtime::build_session_engine;
+pub use runtime::build_session_engine_pure;
+pub use runtime::build_session_engine_without_project_plugins;
+pub(crate) use runtime::builtin_selection_for;
+pub(crate) use runtime::installed_agent_catalog;
+pub use runtime::offline_router;
+pub(crate) use runtime::offline_runtime;
+pub(crate) use runtime::open_runtime_store;
+pub(crate) use runtime::open_runtime_store_or_memory;
+pub use runtime::open_store;
+pub(crate) use runtime::resolve_headless_agent_name;
+pub use runtime::resolve_runtime;
+pub use runtime::{bare_tool_registry, builtin_agent_catalog, host_info};
 
 #[cfg(test)]
 mod read_in_code_tests;

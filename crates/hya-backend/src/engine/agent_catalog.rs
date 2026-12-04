@@ -30,7 +30,7 @@ pub enum AgentOrigin<'a> {
 impl AgentOrigin<'_> {
     /// Whether this agent is compiled in.
     #[must_use]
-    pub const fn is_builtin(&self) -> bool {
+    pub(crate) const fn is_builtin(&self) -> bool {
         matches!(self, Self::Builtin)
     }
 
@@ -70,7 +70,7 @@ pub struct AgentDefinition<'a> {
 impl AgentDefinition<'_> {
     /// Compat/TUI selector mode for this agent's role.
     #[must_use]
-    pub const fn selector_mode(&self) -> &'static str {
+    pub(crate) const fn selector_mode(&self) -> &'static str {
         self.role.selector_mode()
     }
 }
@@ -169,7 +169,7 @@ impl AgentCatalog {
     }
 
     /// Resolve or fail with [`BundleError::UnknownAgentId`].
-    pub fn require(&self, reference: &str) -> Result<AgentDefinition<'_>, BundleError> {
+    pub(crate) fn require(&self, reference: &str) -> Result<AgentDefinition<'_>, BundleError> {
         self.resolve(reference)
             .ok_or_else(|| BundleError::UnknownAgentId {
                 agent_id: reference.to_string(),

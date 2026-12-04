@@ -132,7 +132,7 @@ pub(crate) fn load_project_bundle_dirs(
 
 /// The project bundle directory of one Project root: `<root>/.hya/bundles`.
 #[must_use]
-pub fn root_bundles_dir(root: &Path) -> PathBuf {
+pub(crate) fn root_bundles_dir(root: &Path) -> PathBuf {
     root.join(".hya/bundles")
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn bundle_manifests_are_local(dir: &Path) -> bool {
 /// changes.
 /// # Errors
 /// An invalid or unreadable source rejects the replacement catalog.
-pub fn load_project_bundles_for_roots(
+pub(crate) fn load_project_bundles_for_roots(
     roots: &[PathBuf],
 ) -> Result<(Vec<PreparedCatalog>, u64), ProjectBundleError> {
     let (loaded, fingerprint) = load_project_bundle_dirs_for_roots(roots)?;
@@ -436,7 +436,7 @@ pub enum ProjectBundleError {
 impl ProjectBundleError {
     /// A failed filesystem operation on `path`.
     #[must_use]
-    pub fn io(path: &Path, error: &std::io::Error) -> Self {
+    pub(crate) fn io(path: &Path, error: &std::io::Error) -> Self {
         Self::Io {
             path: path.to_path_buf(),
             detail: error.to_string(),

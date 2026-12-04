@@ -13,7 +13,7 @@ pub(crate) struct GlobalState {
 
 impl GlobalState {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             config: Arc::new(RwLock::new(json!({}))),
         }
