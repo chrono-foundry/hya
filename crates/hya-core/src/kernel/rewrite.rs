@@ -274,6 +274,21 @@ enum MarkerSummary<'a> {
     CarriedForward(&'a str),
 }
 
+async fn summarize_plan(cx: &RewriteCtx<'_>, plan: &RewritePlan<'_>) -> Option<String> {
+    let models = cx.models?;
+    let user_prompt = format_summarizer_user_prompt(plan);
+    match models
+        .summarize_window(cx.model, SUMMARIZER_SYSTEM_PROMPT, &user_prompt)
+        .await
+    {
+        Ok(Some(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Ok(None) | Err(_) => None,
+    }
+}
+
 /// The kernel's own Rewrite of `projection` before the next step: the
 /// marker's estimated tokens, or `None` when nothing was removable.
 async fn commit(
@@ -315,37 +330,24 @@ async fn commit(
             plan = full;
         }
     }
-    let fresh_summary = if let Some(models) = cx.models {
-        let user_prompt = format_summarizer_user_prompt(&plan);
-        match models
-            .summarize_window(cx.model, SUMMARIZER_SYSTEM_PROMPT, &user_prompt)
-            .await
-        {
-            Ok(Some(text)) => {
-                let trimmed = text.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            }
-            Ok(None) | Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let marker_summary = match (&fresh_summary, &prior_summary) {
-        (Some(fresh), _) => Some(MarkerSummary::Fresh(fresh.as_str())),
-        (None, Some(prior)) => Some(MarkerSummary::CarriedForward(prior.as_str())),
-        (None, None) => None,
-    };
+    let mut fresh_summary = summarize_plan(cx, &plan).await;
     let mut tracked_files = collect_tracked_files(projection, &plan);
     // If the newly generated summary pushed a kept tail into hard admission
-    // territory, drop the tail so the next round can still be admitted.
+    // territory, switch to a full cut and regenerate the handoff against the
+    // full plan so the folded tail step is not discarded unsummarized.
     if !plan.kept_tail_parts.is_empty()
         && let Some(window) = cx.window.filter(|window| window.max_context > 0)
     {
+        let candidate_summary = match (&fresh_summary, &prior_summary) {
+            (Some(fresh), _) => Some(MarkerSummary::Fresh(fresh.as_str())),
+            (None, Some(prior)) => Some(MarkerSummary::CarriedForward(prior.as_str())),
+            (None, None) => None,
+        };
         let candidate = render_marker_for_plan(
             projection,
             Initiator::Harness,
             &plan,
-            marker_summary,
+            candidate_summary,
             Some(&tracked_files),
         );
         let projected = estimate_post_compaction_tokens(cx, &plan, candidate, window);
@@ -356,8 +358,16 @@ async fn commit(
         {
             plan = full;
             tracked_files = collect_tracked_files(projection, &plan);
+            if let Some(regenerated) = summarize_plan(cx, &plan).await {
+                fresh_summary = Some(regenerated);
+            }
         }
     }
+    let marker_summary = match (&fresh_summary, &prior_summary) {
+        (Some(fresh), _) => Some(MarkerSummary::Fresh(fresh.as_str())),
+        (None, Some(prior)) => Some(MarkerSummary::CarriedForward(prior.as_str())),
+        (None, None) => None,
+    };
     let (events, _) = build_rewrite_events(
         projection,
         cx.session,
@@ -747,26 +757,24 @@ fn marker_text(
 fn extract_prior_summary(marker: &MessageProjection) -> Option<String> {
     let raw = collect_text(&marker.parts);
     let body = without_marker_criteria(&raw);
-    let section_end = [
-        "\n\n<modified-files>\n",
-        "\n\n<read-files>\n",
-        "\n\nUser messages from the compacted part, verbatim:",
+    let start = body.find("<summary>\n")?;
+    let after = &body[start + "<summary>\n".len()..];
+    // Match the exact closing delimiter `marker_text` writes before any
+    // following marker section (or end-of-body after `without_marker_criteria`),
+    // so quoting `<modified-files>`, `<read-files>`, or `</summary>` inside the
+    // summary text itself cannot truncate or erase the handoff.
+    let end = [
+        "\n</summary>\n\n<modified-files>\n",
+        "\n</summary>\n\n<read-files>\n",
+        "\n</summary>\n\nUser messages from the compacted part, verbatim:",
     ]
     .iter()
-    .filter_map(|boundary| body.find(boundary))
+    .filter_map(|delim| after.find(delim))
     .min()
-    .unwrap_or(body.len());
-    let summary_section = &body[..section_end];
-    if let Some(start) = summary_section.find("<summary>\n") {
-        let after = &summary_section[start + "<summary>\n".len()..];
-        if let Some(end) = after.rfind("\n</summary>") {
-            let trimmed = after[..end].trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    .or_else(|| after.strip_suffix("\n</summary>").map(str::len))
+    .or_else(|| after.rfind("\n</summary>"))?;
+    let trimmed = after[..end].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn truncate_middle(text: &str, max_chars: usize) -> String {
@@ -2331,6 +2339,203 @@ mod tests {
         assert!(
             prev_len < super::MAX_PRIOR_SUMMARY_CHARS + 200,
             "previous summary must be bounded (got {prev_len} chars)"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_summary_full_cut_fallback_regenerates_summary_with_folded_tail() {
+        let session = SessionId::new();
+        let model = ModelRef::new("fake/model");
+        let transcript = SimpleTranscript(model.clone());
+        let window = Some(ModelWindow {
+            max_context: 1_000,
+            usage_reporting: true,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        });
+
+        let u1 = MessageId::new();
+        let u1p = PartId::new();
+        let a1 = MessageId::new();
+        let t0 = PartId::new();
+        let c0 = hya_proto::ToolCallId::new();
+        let t1 = PartId::new();
+        let c1 = hya_proto::ToolCallId::new();
+        let log = MemLog::from_events(vec![
+            Event::MessageStarted {
+                session,
+                message: u1,
+                role: Role::User,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message: u1,
+                part: u1p,
+            },
+            Event::TextDelta {
+                session,
+                message: u1,
+                part: u1p,
+                delta: "run checks".into(),
+            },
+            Event::MessageFinished {
+                session,
+                message: u1,
+                role: Role::User,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: a1,
+                role: Role::Assistant,
+                agent: None,
+                model: Some(model.clone()),
+            },
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 0,
+                view: None,
+            },
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: t0,
+                call: c0,
+                name: "bash".into(),
+                input: serde_json::json!({"command": "echo step0"}),
+                provider_data: None,
+            },
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: t0,
+                call: c0,
+                output: serde_json::json!("step0_out"),
+                time_ms: 1,
+                authorization: None,
+            },
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 1,
+                view: None,
+            },
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: t1,
+                call: c1,
+                name: "bash".into(),
+                input: serde_json::json!({"command": "echo step1"}),
+                provider_data: None,
+            },
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: t1,
+                call: c1,
+                output: serde_json::json!("TAIL_RESULT_MUST_BE_SUMMARIZED"),
+                time_ms: 1,
+                authorization: None,
+            },
+            Event::UsageRecorded {
+                session,
+                message: Some(a1),
+                step: Some(1),
+                model: model.clone(),
+                purpose: UsagePurpose::Turn,
+                tokens: TokenUsage {
+                    input: 850,
+                    output: 20,
+                    ..TokenUsage::default()
+                },
+            },
+        ]);
+
+        // 1st summary (~1,200 tokens) pushes kept tail + marker past `max_context = 1_000`.
+        // Fallback must switch to full cut AND regenerate against the full plan.
+        let oversized_summary = "VERY_LONG_SUMMARY_WORD ".repeat(250);
+        let models = MockModelHost::with_replies(vec![
+            Ok(Some(oversized_summary)),
+            Ok(Some(
+                "## Verified findings & evidence\nIncludes TAIL_RESULT_MUST_BE_SUMMARIZED".into(),
+            )),
+        ]);
+        let proj = log.snapshot();
+        let changed = before_round(
+            RewriteCtx {
+                session,
+                message: a1,
+                model: &model,
+                projection: &proj,
+                window,
+                overhead_tokens: 0,
+                pressure: None,
+                workdir: Path::new("."),
+                token_accounting: TokenAccountingMode::Auto,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&models),
+                hooks: None,
+                todo_offered: false,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+
+        let seen = models.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "must regenerate summary against full plan");
+        assert!(
+            !seen[0].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
+            "initial plan kept the tail out of folded history"
+        );
+        assert!(
+            seen[1].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
+            "regenerated summary prompt must include the newly folded tail"
+        );
+        drop(seen);
+
+        let after = log.snapshot();
+        let visible = super::compacted_messages(&after);
+        let a1_after = visible.iter().find(|m| m.id == a1).unwrap();
+        assert_eq!(a1_after.folded_parts, a1_after.parts.len());
+        let marker_text = super::collect_text(&visible[0].parts);
+        assert!(marker_text.contains("Includes TAIL_RESULT_MUST_BE_SUMMARIZED"));
+    }
+
+    #[test]
+    fn extract_prior_summary_survives_quoted_section_labels() {
+        let quoted_summary = "Summary quoting markers:\n\n<modified-files>\nquoted.rs\n</modified-files>\n\n<read-files>\nquoted_read.rs\n</read-files>\n\nAlso quotes:\n</summary>\nEnd of handoff.";
+        let files = super::TrackedFiles {
+            modified: vec!["real_mod.rs".into()],
+            modified_extra: 0,
+            read: vec!["real_read.rs".into()],
+            read_extra: 0,
+        };
+        let rendered = super::marker_text(
+            super::Initiator::Harness,
+            Some(super::MarkerSummary::Fresh(quoted_summary)),
+            Some(&files),
+            &["user prompt".into()],
+            &[],
+        );
+        let log = MemLog::from_events(super::system_message_events(
+            SessionId::new(),
+            MessageId::new(),
+            rendered,
+        ));
+        let proj = log.snapshot();
+        let marker = &proj.session.messages[0];
+        assert_eq!(
+            super::extract_prior_summary(marker).as_deref(),
+            Some(quoted_summary)
         );
     }
 }
