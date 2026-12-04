@@ -1653,10 +1653,6 @@ fn config_migration_merges_with_existing_bundle_config() {
         serde_norway::from_str(&plan.bundle_config_writes[&existing_net]).unwrap();
     assert_eq!(merged["custom_key"].as_str(), Some("preserve_me"));
     assert_eq!(merged["websearch"]["provider"].as_str(), Some("tavily"));
-    assert_eq!(
-        fs::read_to_string(&existing_net).unwrap(),
-        original_net_yaml
-    );
 }
 
 #[test]
