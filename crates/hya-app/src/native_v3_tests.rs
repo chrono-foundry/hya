@@ -76,7 +76,7 @@ agents:
 }
 
 struct Fixture {
-    loaded: LoadedV3,
+    loaded: Arc<LoadedV3>,
     host: Arc<AppHostRuntime>,
     engine: Arc<SessionEngine>,
     _dir: tempfile::TempDir,
@@ -2649,7 +2649,8 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
             .with_governor(policy, host_override),
         );
         host.governor().attach(&f.engine).unwrap();
-        let (peer, registrations, _) = super::load_generation(bundle, &host, true).unwrap();
+        let (peer, registrations, _) = super::load_generation(bundle, &host, true, None).unwrap();
+        let peer = &peer.loaded;
         assert!(peer.granted(stream_governor::ID));
         super::governor::start_governor_services(&peer)
             .await
@@ -2688,7 +2689,8 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
         ));
         drop(permits);
         assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
-        let (newer, registrations, _) = super::load_generation(bundle, &host, true).unwrap();
+        let (newer, registrations, _) = super::load_generation(bundle, &host, true, None).unwrap();
+        let newer = &newer.loaded;
         let mut replacement = request.clone();
         replacement.tiers[1].capacity = 1;
         replacement.tiers[1].reserved = 1;
@@ -3123,7 +3125,7 @@ async fn tool_batch_fixture(
     prepared: &PreparedCatalog,
     inputs: Vec<Value>,
 ) -> anyhow::Result<(
-    LoadedV3,
+    Arc<LoadedV3>,
     Arc<SessionEngine>,
     AgentSpec,
     SessionId,

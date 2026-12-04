@@ -220,6 +220,7 @@ pub(crate) struct SourceCache {
 
 #[derive(Default)]
 struct SourceCacheState {
+    startup_provider_kinds: Option<Arc<crate::provider_kinds::ProviderKinds>>,
     entries: HashMap<SourceKey, (CachedBundleSource, usize)>,
     base: BTreeSet<SourceKey>,
     scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
@@ -468,6 +469,12 @@ pub(crate) async fn compose(
         let source = match cache.get(&key) {
             Some(source) => source,
             None => {
+                #[cfg(unix)]
+                let preload = cache
+                    .lock()
+                    .startup_provider_kinds
+                    .as_ref()
+                    .and_then(|kinds| kinds.preloaded(bundle, official));
                 let prepared = crate::bundle_runtime::prepare_source(
                     bundle,
                     crate::bundle_runtime::BundleRuntimeParts {
@@ -478,6 +485,8 @@ pub(crate) async fn compose(
                         reads: reads.cloned(),
                         host_runtime,
                         official,
+                        #[cfg(unix)]
+                        preload,
                     },
                     &config,
                 )
@@ -548,9 +557,36 @@ impl InstalledBundleRefresh {
         }
     }
 
+    pub(crate) fn with_startup_provider_kinds(
+        self,
+        kinds: Option<Arc<crate::provider_kinds::ProviderKinds>>,
+    ) -> Self {
+        self.sources.lock().startup_provider_kinds = kinds;
+        self
+    }
+
     pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
         self.io_tasks = Some(tasks);
         self
+    }
+
+    pub(crate) fn provider_bundles(
+        &self,
+    ) -> BTreeMap<String, Arc<crate::provider_kinds::BundleKinds>> {
+        #[cfg(unix)]
+        {
+            let cache = self.sources.lock();
+            cache
+                .base
+                .iter()
+                .filter_map(|key| {
+                    let providers = cache.entries[key].0.native.as_ref()?.providers.clone()?;
+                    Some((key.0.clone(), providers))
+                })
+                .collect()
+        }
+        #[cfg(not(unix))]
+        BTreeMap::new()
     }
 
     pub(crate) fn io_tasks(&self) -> Option<tokio_util::task::TaskTracker> {
@@ -970,6 +1006,7 @@ impl InstalledBundleRefresh {
                 unreadable_errors: errors.clone(),
             });
         }
+        self.sources.lock().startup_provider_kinds.take();
         self.initialized.store(true, Ordering::Release);
         // Advance even when rows were skipped, so the warning is reported once
         // per generation instead of on every root binding.
@@ -1100,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_publishes_a_provider_only_bundle_requiring_oauth_host() {
+    async fn refresh_rejects_a_provider_without_a_loadable_generation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.sqlite3");
         let refresh = InstalledBundleRefresh::new(path.clone())
@@ -1128,8 +1165,6 @@ runtime:
     - { interface_id: 203, min_revision: 2 }
 "#,
                 ),
-                // Provider activation belongs to the provider loader, and this test
-                // exercises only publication into the runtime source catalog.
                 hya_bundle::SourceFile::new("libprovider.so", b"provider-loader-fixture"),
             ],
         ))
@@ -1147,13 +1182,14 @@ runtime:
             )
             .await
             .unwrap();
-        assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
-        let source = runtime
-            .published_bundle_sources()
-            .into_iter()
-            .find(|source| source.id().configured_id() == id)
-            .unwrap();
-        assert!(source.is_stateful());
+        let error = refresh.refresh_if_changed(&runtime).await.unwrap_err();
+        assert!(matches!(error, CoreError::BundleRefresh(ref errors) if errors[0].0 == id));
+        assert!(
+            runtime
+                .published_bundle_sources()
+                .iter()
+                .all(|source| source.id().configured_id() != id)
+        );
     }
 
     fn catalog(id: &str, body: &str) -> PreparedCatalog {

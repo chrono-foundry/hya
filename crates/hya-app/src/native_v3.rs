@@ -40,19 +40,82 @@ pub(crate) fn load_read_only(
     Ok(loaded)
 }
 
+pub(crate) struct Negotiated {
+    pub(crate) loaded: Arc<LoadedV3>,
+    pub(crate) kinds: Vec<crate::provider_kinds::NativeKind>,
+    runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+}
+
+impl Negotiated {
+    pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
+        use hya_native_v3_wire::dispatch::{host, provider::oauth_host};
+        use hya_tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
+        let runtime = Arc::new(std::sync::OnceLock::<HostRpc>::new());
+        let dispatch_runtime = Arc::clone(&runtime);
+        let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+        interfaces.push((
+            "hya.native.v3.host.RewriteHost",
+            host::rewrite_host::ID,
+            host::rewrite_host::REVISION,
+        ));
+        if official {
+            interfaces.push((
+                "hya.native.v3.host.StreamGovernor",
+                host::stream_governor::ID,
+                host::stream_governor::REVISION,
+            ));
+        }
+        let oauth = Arc::new(model_provider::Flows::default());
+        let mut oauth_rpc = declares_providers(bundle)
+            .then(|| oauth.offer())
+            .unwrap_or_default();
+        interfaces.append(&mut oauth_rpc.interfaces);
+        let rpc = HostRpc {
+            interfaces,
+            dispatch: Some(Arc::new(move |call, packet| {
+                let dispatch = if call.options.interface_id == oauth_host::ID {
+                    oauth_rpc.dispatch.clone()
+                } else {
+                    dispatch_runtime.get().and_then(|rpc| rpc.dispatch.clone())
+                };
+                match dispatch {
+                    Some(dispatch) => dispatch(call, packet),
+                    None => Box::pin(async {
+                        Reply::new(hya_native_v3_wire::ffi::STATUS_UNAVAILABLE, vec![])
+                    }),
+                }
+            })),
+        };
+        let loaded = Arc::new(hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?);
+        loaded.manage_services_externally();
+        let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
+        Ok(Self {
+            loaded,
+            kinds,
+            runtime,
+        })
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
-) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
-    load_generation(bundle, host, false)
+) -> anyhow::Result<(Arc<LoadedV3>, Registrations, Vec<Arc<Service>>)> {
+    let (loaded, registrations, services) = load_generation(bundle, host, false, None)?;
+    Ok((Arc::clone(&loaded.loaded), registrations, services))
 }
 
 pub(crate) fn load_generation(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
     official: bool,
-) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
+    preload: Option<Arc<Negotiated>>,
+) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
+    let generation = match preload {
+        Some(generation) => generation,
+        None => Arc::new(Negotiated::load(bundle, official)?),
+    };
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
@@ -71,11 +134,14 @@ pub(crate) fn load_generation(
     } else {
         (rpc, None)
     };
-    let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
-    loaded.manage_services_externally();
-    let (mut registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
+    let (mut registrations, services) =
+        exports::exports(bundle, &generation.loaded, &leases, &rewrites)?;
+    generation
+        .runtime
+        .set(rpc)
+        .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
     registrations.governor = governor;
-    Ok((loaded, registrations, services))
+    Ok((generation, registrations, services))
 }
 
 /// Whether a negotiated native instance uses a process-wide capability.

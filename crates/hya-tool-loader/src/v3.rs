@@ -36,8 +36,9 @@ pub use conduit::{Conduit, ConduitItem};
 pub use generation::{CountedCall, ShutdownReport, V3Client};
 #[cfg(unix)]
 pub use host_services::{
-    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, decode_v3_event, decode_v3_message,
-    encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
+    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES, decode_v3_event,
+    decode_v3_message, encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events,
+    wire_model_ref,
 };
 #[cfg(unix)]
 pub use payload::{Attachment, Payload, Slab};

@@ -525,6 +525,7 @@ pub async fn resolve_runtime(
         }
         runtime.settings.set_builtin_bundles(selection);
     }
+    runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
     Ok(runtime.with_flags(flags))
 }
 
@@ -973,7 +974,8 @@ async fn build_session_engine_with_mcp_defer(
     tool_config: (InvocationPolicy, config::EngineSettings),
     options: EngineBuildOptions,
 ) -> anyhow::Result<BuiltSessionEngine> {
-    let (invocation_policy, settings) = tool_config;
+    let (invocation_policy, mut settings) = tool_config;
+    let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = match settings.file.projection_cache_budget_bytes {
         Some(bytes) => store.with_projection_cache_budget(bytes),
         None => store,
@@ -1101,7 +1103,8 @@ async fn build_session_engine_with_mcp_defer(
         .with_config_file(settings.resolved_config_file())
         .with_io_tasks(lifecycle.io_tasks.clone())
         .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
-        .with_host_runtime(app_host_runtime.clone());
+        .with_host_runtime(app_host_runtime.clone())
+        .with_startup_provider_kinds(startup_provider_kinds);
     let installed_refresh = Arc::new(installed_refresh);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
         crate::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))

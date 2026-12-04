@@ -74,8 +74,9 @@ impl RuntimeExtensionsRefresh {
         if let Some(providers) = self.providers.get().and_then(Weak::upgrade)
             && (revision != applied.base_revision || explicit && !applied.errors.is_empty())
         {
-            let catalog = runtime.base_catalog();
-            applied.errors = providers.reload_installed(catalog.bundles()).await?;
+            applied.errors = providers
+                .reload_installed(self.catalogs.installed().provider_bundles())
+                .await?;
             applied.base_revision = revision;
         } else if !explicit {
             return catalogs;

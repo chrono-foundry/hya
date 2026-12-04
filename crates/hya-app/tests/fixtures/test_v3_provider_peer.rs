@@ -15,8 +15,8 @@ use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
     dispatch::{
         self,
-        bundle::{post_write, rewriter},
-        host::rewrite_host,
+        bundle::{post_write, rewriter, service},
+        host::{bundle_storage, rewrite_host},
         provider::{oauth, oauth_host, protocol},
     },
     ffi::*,
@@ -119,10 +119,10 @@ impl State {
                     bundle_version: "1.0.0".into(),
                     encodings: vec![ENCODING_PROTOBUF as i32],
                     concurrency: hs::Concurrency::Concurrent as i32,
-                    optional: vec![
+                    requires: vec![
                         hs::InterfaceRequirement {
-                            interface: "hya.native.v3.host.RewriteHost".into(),
-                            min_revision: rewrite_host::REVISION,
+                            interface: "hya.native.v3.host.BundleStorage".into(),
+                            min_revision: bundle_storage::REVISION,
                             min_host_release: None,
                         },
                         hs::InterfaceRequirement {
@@ -131,6 +131,11 @@ impl State {
                             min_host_release: None,
                         },
                     ],
+                    optional: vec![hs::InterfaceRequirement {
+                        interface: "hya.native.v3.host.RewriteHost".into(),
+                        min_revision: rewrite_host::REVISION,
+                        min_host_release: None,
+                    }],
                     registrations: vec![
                         hs::Registration {
                             interface_id: protocol::ID,
@@ -169,6 +174,7 @@ impl State {
                     exports: [
                         ("Rewriter", rewriter::ID, 3),
                         ("PostWrite", post_write::ID, 4),
+                        ("Service", service::ID, 5),
                     ]
                     .into_iter()
                     .map(|(name, interface_id, handle)| hs::Export {
@@ -193,6 +199,31 @@ impl State {
             ),
             (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_NEGOTIATE) => {
                 Response::ok(Vec::new())
+            }
+            (service::ID, method) if method == service::START.id.method => {
+                let packet = Packet::<_, AttachmentData>::new(h::StateKey {
+                    bundle: ID.into(),
+                    key: "ready".into(),
+                    scope: "bundle".into(),
+                    ..Default::default()
+                })
+                .encode(encoding)
+                .unwrap();
+                let reply = req
+                    .call_host_encoded(
+                        bundle_storage::ID,
+                        bundle_storage::GET_STATE.id.method,
+                        packet,
+                    )
+                    .await;
+                if reply.code == STATUS_OK {
+                    response(encoding, w::Empty {})
+                } else {
+                    reply
+                }
+            }
+            (service::ID, method) if method == service::STOP.id.method => {
+                response(encoding, w::Empty {})
             }
             (protocol::ID, method) if method == protocol::ENCODE.id.method => {
                 let packet = req

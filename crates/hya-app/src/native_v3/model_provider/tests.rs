@@ -58,11 +58,13 @@ identity: {{ id: test/provider-peer, version: 1.0.0, publisher: {publisher} }}
 runtime:
   kind: native
   abi_version: 3
+  required_interfaces:
+    - {{ interface_id: 2, min_revision: 1 }}
+    - {{ interface_id: 203, min_revision: 2 }}
   optional_interfaces:
     - {{ interface_id: 12, min_revision: 2 }}
-    - {{ interface_id: 203, min_revision: 2 }}
   library: native/libprovider-peer.so
-  capabilities: [providers, rewriters, tools]
+  capabilities: [providers, rewriters, tools, services]
 "#
     );
     hya_bundle_prepare::prepare_package(BundleSource::new(
@@ -85,9 +87,11 @@ fn bundle() -> &'static Bundle {
 }
 
 fn kinds() -> ProviderKinds {
-    let (kinds, errors) = ProviderKinds::core().reload_installed([bundle()]);
-    assert!(errors.is_empty(), "{errors:?}");
-    kinds.unwrap()
+    ProviderKinds::from_bundles(BTreeMap::from([(
+        bundle().identity().id.clone(),
+        Arc::new(crate::provider_kinds::BundleKinds::load(bundle(), false).unwrap()),
+    )]))
+    .unwrap()
 }
 
 #[tokio::test]
@@ -211,27 +215,19 @@ models = ["fixture"]
     );
     assert!(!providers.reload_catalog().await.unwrap());
 
-    let upgraded = prepare_peer("fixture-upgrade", peer_library());
-    assert_ne!(catalog().digest(), upgraded.digest());
-    let upgraded = hya_bundle::BundleCatalog::from_verified_catalogs(&[&upgraded]).unwrap();
+    let native = refresh
+        .catalogs
+        .installed()
+        .native_generation(&bundle().identity().id)
+        .unwrap();
+    let generation = &native.providers.as_ref().unwrap().generation;
+    assert!(Arc::ptr_eq(&native.loaded, &generation.loaded));
     assert!(
-        providers
-            .reload_installed(&upgraded)
-            .await
-            .unwrap()
-            .is_empty()
+        native
+            .loaded
+            .granted(hya_native_v3_wire::dispatch::host::bundle_storage::ID)
     );
-    let second = current();
-    assert!(!Arc::ptr_eq(&first, &second));
-    assert!(second.resolve(&model).is_some());
-
-    let broken = prepare_peer("fixture-broken", b"invalid native library".to_vec());
-    let broken = hya_bundle::BundleCatalog::from_verified_catalogs(&[&broken]).unwrap();
-    let errors = providers.reload_installed(&broken).await.unwrap();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].0, "test/provider-peer");
-    assert!(Arc::ptr_eq(&second, &current()));
-    assert!(oauth_available());
+    assert_eq!(native.services.len(), 1);
 
     registry
         .set_bundle_enabled("test/provider-peer", false)

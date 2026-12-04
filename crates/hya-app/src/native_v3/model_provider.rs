@@ -29,15 +29,15 @@ use super::{Peer, rpc_error, scope_token};
 
 mod oauth;
 
-pub(crate) fn load(bundle: &Bundle) -> anyhow::Result<Vec<NativeKind>> {
+pub(super) use oauth::Flows;
+
+pub(super) fn registrations(
+    bundle: &Bundle,
+    loaded: &Arc<LoadedV3>,
+    oauth: &Arc<Flows>,
+) -> anyhow::Result<Vec<NativeKind>> {
     use w::handshake::registration::Descriptor;
-    let oauth = Arc::new(oauth::Flows::default());
-    let loaded = Arc::new(hya_tool_loader::load_bundle_v3_with_host(
-        bundle,
-        oauth.offer(),
-    )?);
-    loaded.manage_services_externally();
-    let peer = Peer::new(&loaded);
+    let peer = Peer::new(loaded);
     let mut flows = std::collections::HashMap::new();
     for registration in &loaded.description.registrations {
         if let Some(Descriptor::Oauth(facts)) = &registration.descriptor {

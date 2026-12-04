@@ -2252,6 +2252,8 @@ for line in sys.stdin:
             reads: None,
             host_runtime: None,
             official: false,
+            #[cfg(unix)]
+            preload: None,
         },
         &crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )

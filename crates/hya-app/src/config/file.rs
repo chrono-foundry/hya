@@ -178,6 +178,7 @@ impl AdmissionFile {
 /// Immutable on-disk startup settings shared with the engine builder.
 #[derive(Debug, Default)]
 pub struct EngineSettings {
+    pub(crate) startup_provider_kinds: Option<std::sync::Arc<crate::provider_kinds::ProviderKinds>>,
     pub(crate) file: FileConfig,
     pub(super) config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<std::sync::Arc<super::PermissionsStore>>,

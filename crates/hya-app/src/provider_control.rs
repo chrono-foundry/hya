@@ -10,7 +10,7 @@
 //! concurrent rebuilds never lose each other's routes.
 
 use crate::provider_kinds::ProviderKinds;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -145,20 +145,21 @@ impl ProviderManager {
     /// Refresh the kinds and routes together under the provider mutation lock.
     pub(crate) async fn reload_installed(
         &self,
-        bundles: &hya_bundle::BundleCatalog,
+        bundles: BTreeMap<String, Arc<crate::provider_kinds::BundleKinds>>,
     ) -> Result<Vec<(String, String)>, CoreError> {
         let _guard = self.lock.lock().await;
-        let (next, errors) = self
-            .kinds
-            .load()
-            .reload_installed(bundles.bundles().iter().map(Arc::as_ref));
+        let next = self.kinds.load().replacement(bundles);
+        let next = match next {
+            Ok(next) => next,
+            Err(error) => return Ok(vec![(error.bundle.clone(), error.to_string())]),
+        };
         if let Some(next) = next {
             self.rebuild_catalog(&next).await.map_err(|error| {
                 CoreError::Invalid(format!("rebuild provider routes: {error:#}"))
             })?;
             self.kinds.store(Arc::new(next));
         }
-        Ok(errors)
+        Ok(Vec::new())
     }
 
     async fn rebuild_catalog(&self, kinds: &ProviderKinds) -> anyhow::Result<bool> {

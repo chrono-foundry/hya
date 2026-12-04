@@ -72,6 +72,32 @@ struct Services {
     events: Option<Arc<EventSource>>,
 }
 
+macro_rules! runtime_interfaces {
+    ($consumer:ident) => {
+        $consumer! {
+        SessionStore => session_store,
+        BundleStorage => bundle_storage,
+        TurnRunner => turn_runner,
+        ModelCaller => model_caller,
+        EventBus => event_bus,
+        CatalogReader => catalog_reader,
+        ExtensionRegistry => extension_registry,
+        ToolHost => tool_host,
+        BusyLeases => busy_leases,
+        }
+    };
+}
+
+/// The runtime reverse interfaces offered before a session host is attached.
+pub const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
+    macro_rules! descriptors {
+        ($($name:ident => $module:ident),+ $(,)?) => {
+            &[$((concat!("hya.native.v3.host.", stringify!($name)), $module::ID, $module::REVISION)),+]
+        };
+    }
+    runtime_interfaces!(descriptors)
+};
+
 /// Offer the runtime and tool interfaces to a bundle. Build one dispatcher per
 /// generation to bind requests to that generation's authenticated identity.
 pub fn runtime_host_rpc(
@@ -100,7 +126,7 @@ pub fn runtime_host_rpc_with_events(
     macro_rules! route {
         ($($name:ident => $module:ident),+ $(,)?) => {
             HostRpc {
-                interfaces: vec![$((concat!("hya.native.v3.host.", stringify!($name)), $module::ID, $module::REVISION)),+],
+                interfaces: RUNTIME_HOST_INTERFACES.to_vec(),
                 dispatch: Some(Arc::new(move |call, packet| {
                     let services = Arc::clone(&services);
                     Box::pin(async move {
@@ -122,17 +148,7 @@ pub fn runtime_host_rpc_with_events(
             }
         };
     }
-    route! {
-        SessionStore => session_store,
-        BundleStorage => bundle_storage,
-        TurnRunner => turn_runner,
-        ModelCaller => model_caller,
-        EventBus => event_bus,
-        CatalogReader => catalog_reader,
-        ExtensionRegistry => extension_registry,
-        ToolHost => tool_host,
-        BusyLeases => busy_leases,
-    }
+    runtime_interfaces!(route)
 }
 
 // Inspection can negotiate lease support before a service runtime is attached.

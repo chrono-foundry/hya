@@ -33,7 +33,8 @@ pub(crate) struct CachedBundleSource {
 
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
-    pub(crate) loaded: hya_tool_loader::LoadedV3,
+    pub(crate) loaded: Arc<hya_tool_loader::LoadedV3>,
+    pub(crate) providers: Option<Arc<crate::provider_kinds::BundleKinds>>,
     pub(crate) services: Vec<Arc<crate::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn hya_store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::native_v3::governor::Instance>>,
@@ -388,6 +389,8 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
+    #[cfg(unix)]
+    pub(crate) preload: Option<Arc<crate::native_v3::Negotiated>>,
 }
 
 /// Publishable endpoint declarations: parsed path templates plus the JSON
@@ -448,6 +451,8 @@ pub(crate) async fn prepare_source(
         reads,
         host_runtime,
         official,
+        #[cfg(unix)]
+        preload,
     } = parts;
     let bundle_config = config.location();
     let id = &bundle.identity().id;
@@ -507,9 +512,6 @@ pub(crate) async fn prepare_source(
     if let Some(runtime) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
         hya_bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
     }
-    let provider_only = bundle.runtime().is_some_and(|runtime| {
-        runtime.capabilities == [hya_bundle::PreparedNativeCapability::Providers]
-    });
     let declares_providers = bundle.runtime().is_some_and(|runtime| {
         runtime
             .capabilities
@@ -517,13 +519,19 @@ pub(crate) async fn prepare_source(
     });
     #[cfg(unix)]
     let (native, registrations, native_hooks, native_apis, stateful) =
-        if hya_tool_loader::is_v3_bundle(bundle) && !provider_only {
+        if hya_tool_loader::is_v3_bundle(bundle) {
             let host = host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
-            let (loaded, mut registrations, services) =
-                crate::native_v3::load_generation(bundle, host, official)
+            let (generation, mut registrations, services) =
+                crate::native_v3::load_generation(bundle, host, official, preload)
                     .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let loaded = Arc::clone(&generation.loaded);
+            let providers = declares_providers.then(|| {
+                Arc::new(crate::provider_kinds::BundleKinds::negotiated(
+                    bundle, official, generation,
+                ))
+            });
             let stateful = crate::native_v3::is_stateful(bundle, &loaded);
             let tools =
                 hya_tool_loader::prepare_v3_tools(bundle, &loaded).map_err(CoreError::Invalid)?;
@@ -540,6 +548,7 @@ pub(crate) async fn prepare_source(
             (
                 Some(Arc::new(NativeGeneration {
                     loaded,
+                    providers,
                     services,
                     reducer,
                     governor,
@@ -563,7 +572,7 @@ pub(crate) async fn prepare_source(
     #[cfg(not(unix))]
     let stateful = {
         let _ = host_runtime;
-        if hya_tool_loader::is_v3_bundle(bundle) && !provider_only {
+        if hya_tool_loader::is_v3_bundle(bundle) {
             hya_tool_loader::load_bundle_v3(bundle)
                 .map_err(|error| CoreError::Invalid(error.to_string()))?;
         }
@@ -955,6 +964,8 @@ for line in sys.stdin:
                 reads: None,
                 host_runtime: None,
                 official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -1093,6 +1104,8 @@ for line in sys.stdin:
                 reads: None,
                 host_runtime: None,
                 official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -1169,6 +1182,8 @@ for line in sys.stdin:
                 reads: None,
                 host_runtime: None,
                 official: false,
+                #[cfg(unix)]
+                preload: None,
             },
             &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
         )
