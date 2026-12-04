@@ -100,8 +100,8 @@ struct TimestampVisitor;
 impl Visitor<'_> for TimestampVisitor {
     type Value = Timestamp;
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a date string")
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a date string")
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<Timestamp, E> {
@@ -193,8 +193,8 @@ struct KindVisitor(&'static str);
 impl<'de> Visitor<'de> for KindVisitor {
     type Value = value::Kind;
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<value::Kind, E> {
