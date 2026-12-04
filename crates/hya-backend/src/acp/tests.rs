@@ -99,7 +99,7 @@ impl TabDaemon {
             .route("/v2/sessions", post(|State(st): State<Arc<Self>>| async move {
                 Json(pb::CreateSessionResponse { session: Some(lock(&st.info).clone()) })
             }))
-            .route("/v2/sessions/:id", get(|State(st): State<Arc<Self>>| async move {
+            .route("/v2/sessions/{id}", get(|State(st): State<Arc<Self>>| async move {
                 Json(lock(&st.info).clone())
             }).patch(|State(st): State<Arc<Self>>, Json(request): Json<pb::UpdateSessionRequest>| async move {
                 st.writes.send(request.clone()).unwrap();
@@ -108,7 +108,7 @@ impl TabDaemon {
                 info.model = Some(model(id, variant));
                 Json(info.clone())
             }))
-            .route("/v2/sessions/:id/events", get(|State(st): State<Arc<Self>>, Query(query): Query<HashMap<String, String>>| async move {
+            .route("/v2/sessions/{id}/events", get(|State(st): State<Arc<Self>>, Query(query): Query<HashMap<String, String>>| async move {
                 let since = query["sinceSeq"].parse::<u64>().unwrap();
                 let events: Vec<_> = lock(&st.events).iter().filter(|event| event.seq > since).cloned().collect();
                 Json(pb::ListEventsResponse {
@@ -117,7 +117,7 @@ impl TabDaemon {
                     ..Default::default()
                 })
             }))
-            .route("/v2/sessions/:id/events/stream", get(|State(st): State<Arc<Self>>, Query(query): Query<HashMap<String, String>>| async move {
+            .route("/v2/sessions/{id}/events/stream", get(|State(st): State<Arc<Self>>, Query(query): Query<HashMap<String, String>>| async move {
                 let (tx, rx) = mpsc::unbounded_channel();
                 st.streams.send((query["sinceSeq"].parse().unwrap(), tx)).unwrap();
                 Sse::new(UnboundedReceiverStream::new(rx).map(|frame| {
@@ -319,7 +319,7 @@ async fn fork_validates_cwd_before_forking_and_deletes_a_failed_copy() {
     let (called, mut calls) = mpsc::unbounded_channel();
     let app = Router::new()
         .route(
-            "/v2/sessions/:id/fork",
+            "/v2/sessions/{id}/fork",
             post({
                 let called = called.clone();
                 move |RoutePath(id): RoutePath<String>| async move {
@@ -335,7 +335,7 @@ async fn fork_validates_cwd_before_forking_and_deletes_a_failed_copy() {
             }),
         )
         .route(
-            "/v2/sessions/:id",
+            "/v2/sessions/{id}",
             get(|| async {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -461,7 +461,7 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
             }),
         )
         .route(
-            "/v2/sessions/:id/messages",
+            "/v2/sessions/{id}/messages",
             get(move || {
                 let (replay, resume) = oneshot::channel();
                 reached.send(replay).unwrap();
@@ -485,7 +485,7 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
             }),
         )
         .route(
-            "/v2/sessions/:id/todo",
+            "/v2/sessions/{id}/todo",
             get(move || {
                 let fail = fail_todo.swap(false, Ordering::Relaxed);
                 async move {
@@ -593,7 +593,7 @@ async fn refused_delete_keeps_the_open_session_and_active_turn() {
         writes,
     });
     let app = TabDaemon::app(daemon).route(
-        "/v2/sessions/:id",
+        "/v2/sessions/{id}",
         axum::routing::delete(|| async {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -655,7 +655,7 @@ async fn acp_answers_individual_and_grouped_approvals_once_per_id() {
     });
     let router = TabDaemon::app(daemon)
         .route(
-            "/v2/sessions/:id/turns",
+            "/v2/sessions/{id}/turns",
             post(|| async {
                 Json(pb::CreateTurnResponse {
                     turn: Some(pb::TurnInfo {
@@ -666,7 +666,7 @@ async fn acp_answers_individual_and_grouped_approvals_once_per_id() {
             }),
         )
         .route(
-            "/v2/sessions/:id/turns/:turn/wait",
+            "/v2/sessions/{id}/turns/{turn}/wait",
             post({
                 let completed = completed.clone();
                 move || {
@@ -691,7 +691,7 @@ async fn acp_answers_individual_and_grouped_approvals_once_per_id() {
             get(|| async { Json(pb::ListInteractionsResponse::default()) }),
         )
         .route(
-            "/v2/interactions/:id/respond",
+            "/v2/interactions/{id}/respond",
             post(
                 move |RoutePath(id): RoutePath<String>,
                       Json(reply): Json<pb::RespondInteractionRequest>| {

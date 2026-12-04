@@ -35,8 +35,8 @@ pub(crate) use hub::{FrameHub, spawn_frame_hub};
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
-        .route("/v2/sessions/:id/events", get(list_events))
-        .route("/v2/sessions/:id/events/stream", get(stream_session))
+        .route("/v2/sessions/{id}/events", get(list_events))
+        .route("/v2/sessions/{id}/events/stream", get(stream_session))
         .route("/v2/events/stream", get(stream_global))
 }
 
@@ -471,7 +471,7 @@ pub(crate) mod fanout_tests {
     }
 
     async fn grpc_body(
-        routes: &tonic::service::Routes,
+        routes: &crate::V2Grpc,
         method: &str,
         request: &impl prost::Message,
     ) -> Body {
@@ -519,7 +519,7 @@ pub(crate) mod fanout_tests {
                     .await
                     .unwrap();
                 let router = crate::router(app.clone());
-                let routes = crate::V2Grpc::new(app.clone()).routes();
+                let routes = crate::V2Grpc::new(app.clone());
                 // Observe the very same frame without requesting either encoding.
                 let mut probe = Box::pin(frame_stream(
                     st.clone(),
@@ -723,7 +723,7 @@ pub(crate) mod fanout_tests {
     #[tokio::test]
     async fn subscriber_excludes_notices_queued_before_grpc_subscription() {
         let app = state().await;
-        let grpc = crate::V2Grpc::new(app.clone()).routes();
+        let grpc = crate::V2Grpc::new(app.clone());
         let st = app.server_state();
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"before-subscribe"}}))

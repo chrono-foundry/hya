@@ -60,7 +60,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 hya-bundle-prepare = { workspace = true }
-hya-api = { workspace = true }
+hya-api = { workspace = true, features = ["client"] }
 hya-provider-test-support = { workspace = true }
 libsqlite3-sys = { version = "=0.30.1", default-features = false }
 tonic = { workspace = true }

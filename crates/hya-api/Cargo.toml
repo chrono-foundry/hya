@@ -10,6 +10,10 @@ version-reference = "hya"
 [lints]
 workspace = true
 
+[features]
+# The generated tonic clients (`hya_api::v2::*_client`).
+client = []
+
 [dependencies]
 base64 = { workspace = true }
 pbjson = { workspace = true }

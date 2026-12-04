@@ -21,19 +21,19 @@ pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
-            "/v2/sessions/:id",
+            "/v2/sessions/{id}",
             get(get_session)
                 .patch(axum::routing::patch(update_session))
                 .delete(delete_session),
         )
-        .route("/v2/sessions/:id/fork", post(fork_session))
-        .route("/v2/sessions/:id/compact", post(compact_session))
-        .route("/v2/sessions/:id/summarize", post(summarize_session))
+        .route("/v2/sessions/{id}/fork", post(fork_session))
+        .route("/v2/sessions/{id}/compact", post(compact_session))
+        .route("/v2/sessions/{id}/summarize", post(summarize_session))
         .route(
-            "/v2/sessions/:id/refresh-context",
+            "/v2/sessions/{id}/refresh-context",
             post(refresh_session_context),
         )
-        .route("/v2/sessions/:id/revert", post(revert_session))
+        .route("/v2/sessions/{id}/revert", post(revert_session))
 }
 
 pub(crate) fn parse_session(id: &str) -> Result<SessionId, V2Error> {

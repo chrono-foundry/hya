@@ -35,7 +35,7 @@ hya-updater = { workspace = true }
 hya-relay = { workspace = true }
 tokio-stream = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
 tokio-util = { workspace = true }
 libc = { workspace = true }
 axum = { workspace = true }
@@ -49,6 +49,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+hya-api = { workspace = true, features = ["client"] }
 sqlx = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 sevenz-rust2 = { workspace = true, features = ["compress"] }

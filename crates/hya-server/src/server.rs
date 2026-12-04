@@ -4,7 +4,7 @@
 //! Each connection is served by hyper's auto builder (HTTP/1.1 with
 //! upgrades for the PTY WebSocket, or HTTP/2 — `h2c` with prior knowledge
 //! on a plain TCP port). A request whose `content-type` starts with
-//! `application/grpc` goes to the tonic services behind [`GrpcHostLayer`];
+//! `application/grpc` goes to the gRPC binding behind [`GrpcHostLayer`];
 //! everything else goes to the axum router, whose own guard applies the
 //! same admission rules. The same service runs on the TCP listener, on any
 //! extra listener (`HYA_GRPC_BIND`), and on every relay stream
@@ -39,10 +39,9 @@ use crate::{AppState, V2Grpc};
 #[must_use]
 pub fn build(app: AppState) -> Server {
     let hosts = app.allowed_hosts();
-    let grpc = V2Grpc::new(app.clone());
     Server {
         router: crate::router(app.clone()),
-        grpc: Some(GrpcHostLayer::new(hosts).layer(grpc.routes())),
+        grpc: Some(GrpcHostLayer::new(hosts).layer(V2Grpc::new(app.clone()))),
         app: Some(app),
     }
 }
@@ -52,7 +51,7 @@ pub fn build(app: AppState) -> Server {
 #[derive(Clone)]
 pub struct Server {
     router: Router,
-    grpc: Option<GrpcHostGuard<tonic::service::Routes>>,
+    grpc: Option<GrpcHostGuard<V2Grpc>>,
     app: Option<AppState>,
 }
 
@@ -135,16 +134,14 @@ impl Server {
     /// wait for the open connections to finish their requests (like
     /// `axum::serve(..).with_graceful_shutdown(..)`).
     ///
-    /// Every request carries its peer address (`ConnectInfo<SocketAddr>`,
-    /// and tonic's `TcpConnectInfo` for gRPC), which the loopback-only
-    /// rpcs check. End the live event streams (`StreamShutdown::close`)
+    /// Every request carries its peer address (`ConnectInfo<SocketAddr>`),
+    /// which the loopback-only rpcs check. End the live event streams (`StreamShutdown::close`)
     /// inside `shutdown`, or the graceful shutdown waits for their clients.
     pub async fn serve(
         &self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) {
-        let local = listener.local_addr().ok();
         let graceful = CancellationToken::new();
         let connections = TaskTracker::new();
         tokio::pin!(shutdown);
@@ -159,7 +156,7 @@ impl Server {
                         let graceful = graceful.clone();
                         connections.spawn(async move {
                             server
-                                .serve_connection(tcp, peer_extensions(local, remote), graceful)
+                                .serve_connection(tcp, peer_extensions(remote), graceful)
                                 .await;
                         });
                     }
@@ -180,12 +177,8 @@ impl Server {
 }
 
 /// The per-request extensions of a TCP connection from `remote`.
-fn peer_extensions(local: Option<SocketAddr>, remote: SocketAddr) -> Extensions {
+fn peer_extensions(remote: SocketAddr) -> Extensions {
     let mut extensions = Extensions::new();
     extensions.insert(ConnectInfo(remote));
-    extensions.insert(tonic::transport::server::TcpConnectInfo {
-        local_addr: local,
-        remote_addr: Some(remote),
-    });
     extensions
 }

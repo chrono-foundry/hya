@@ -28,16 +28,16 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/projects/resolve", get(resolve_project))
         .route("/v2/projects/ensure", post(ensure_project))
         .route(
-            "/v2/projects/:project",
+            "/v2/projects/{project}",
             get(get_project)
                 .patch(update_project)
                 .delete(delete_project),
         )
         .route(
-            "/v2/projects/:project/directories",
+            "/v2/projects/{project}/directories",
             get(list_project_directories),
         )
-        .route("/v2/projects/:project/init-git", post(init_project_git))
+        .route("/v2/projects/{project}/init-git", post(init_project_git))
         .route("/v2/vcs", get(get_vcs_status))
         .route("/v2/vcs/diff", get(get_vcs_diff))
         .route("/v2/vcs/apply", post(apply_patch))

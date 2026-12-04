@@ -220,11 +220,11 @@ async fn turn_lifecycle_busy_cancel_and_replay() {
 async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     use hya_api::v2::{
         InvokeGlobalBundleApiRequest, InvokeSessionBundleApiRequest,
-        bundle_api_server::BundleApi as _,
+        bundle_api_client::BundleApiClient,
     };
 
     let state = hello_state().await;
-    let grpc = hya_server::V2Grpc::new(state);
+    let mut grpc = BundleApiClient::new(hya_server::V2Grpc::new(state));
 
     let global_req = || InvokeGlobalBundleApiRequest {
         body_json: None,

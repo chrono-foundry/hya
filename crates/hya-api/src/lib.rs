@@ -3,8 +3,9 @@
 //! This crate is the single source of truth binding shared by the HTTP
 //! (axum, JSON+SSE) and gRPC (tonic) transports. It contains:
 //!
-//! - [`v2`] — generated Rust types, clients, and servers for the `hya.v2`
-//!   protobuf services, plus canonical protojson serde implementations.
+//! - [`v2`] — generated Rust types and (with the `client` feature) tonic
+//!   clients for the `hya.v2` protobuf services, plus canonical protojson
+//!   serde implementations.
 //!   Regenerate with `cargo run -p xtask -- gen-api`; the output is committed so
 //!   normal builds never need `protoc`.
 //! - [`error`] — the stable error-code table mapped to HTTP statuses and

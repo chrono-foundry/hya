@@ -3198,7 +3198,7 @@ mod native_v3 {
             body::{Body, to_bytes},
             http::Request,
         };
-        use hya_api::v2::{self as pb, bundle_api_server::BundleApi as _};
+        use hya_api::v2::{self as pb, bundle_api_client::BundleApiClient};
         use tower::ServiceExt as _;
 
         let home = tempdir();
@@ -3335,7 +3335,7 @@ mod native_v3 {
             .await?;
         let state = hya_server::AppState::new(engine.clone(), Arc::new(agent));
         let router = hya_server::router(state.clone());
-        let grpc = hya_server::V2Grpc::new(state.clone());
+        let mut grpc = BundleApiClient::new(hya_server::V2Grpc::new(state.clone()));
         let http = |method: &'static str, path: String, body: Vec<u8>| {
             let router = router.clone();
             async move {
