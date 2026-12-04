@@ -26,7 +26,9 @@ use tower::ServiceExt;
 async fn stop_while_a_run_is_reserved_waits_for_it_and_nothing_is_admitted() {
     let (store, provider, engine, agent, session) = fixture().await;
     let barrier = Arc::new(Barrier::new(2));
-    let state = AppState::new(engine, agent).with_turn_spawn_barrier(session, barrier.clone());
+    let state = AppState::builder(engine, agent)
+        .with_turn_spawn_barrier(session, barrier.clone())
+        .build();
     let app = router(state.clone());
     let request = tokio::spawn(post_prompt(app.clone(), session));
     barrier.wait().await;
@@ -77,7 +79,9 @@ async fn stop_while_a_run_is_reserved_waits_for_it_and_nothing_is_admitted() {
 async fn stop_returns_at_its_deadline_and_a_late_run_admits_nothing() {
     let (store, _, engine, agent, session) = fixture().await;
     let barrier = Arc::new(Barrier::new(2));
-    let state = AppState::new(engine, agent).with_turn_spawn_barrier(session, barrier.clone());
+    let state = AppState::builder(engine, agent)
+        .with_turn_spawn_barrier(session, barrier.clone())
+        .build();
     let app = router(state.clone());
     let request = tokio::spawn(post_prompt(app.clone(), session));
     barrier.wait().await;
@@ -99,7 +103,9 @@ async fn stop_returns_at_its_deadline_and_a_late_run_admits_nothing() {
 async fn a_dropped_handler_leaves_no_unanswered_prompt() {
     let (store, _, engine, agent, session) = fixture().await;
     let barrier = Arc::new(Barrier::new(2));
-    let state = AppState::new(engine, agent).with_turn_spawn_barrier(session, barrier.clone());
+    let state = AppState::builder(engine, agent)
+        .with_turn_spawn_barrier(session, barrier.clone())
+        .build();
     let request = tokio::spawn(post_prompt(router(state), session));
     // The handler holds its reservation here; the client goes away.
     barrier.wait().await;
@@ -117,8 +123,9 @@ async fn stop_before_a_restore_injects_keeps_the_original_interruption() {
     let (store, provider, engine, agent, session) = fixture().await;
     let original = seed_interruption(&store, session).await;
     let barrier = Arc::new(Barrier::new(2));
-    let state = AppState::new(engine.clone(), agent.clone())
-        .with_turn_spawn_barrier(session, barrier.clone());
+    let state = AppState::builder(engine.clone(), agent.clone())
+        .with_turn_spawn_barrier(session, barrier.clone())
+        .build();
     let restore = tokio::spawn({
         let state = state.clone();
         async move { state.resume_interrupted_turns().await }
@@ -132,14 +139,15 @@ async fn stop_before_a_restore_injects_keeps_the_original_interruption() {
     let rows = store.list_pending_resumes().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].message, original);
-    let next = AppState::new(
+    let next = AppState::builder(
         Arc::new(next_engine(
             &store,
             provider.clone(),
             engine.runtime_owner(),
         )),
         agent,
-    );
+    )
+    .build();
     assert_eq!(next.resume_interrupted_turns().await, vec![session]);
     entered(&provider.entered).await;
     assert_eq!(restore_count(&store, session).await, 1);
@@ -151,8 +159,9 @@ async fn cancel_before_spawn_keeps_user_cause_and_a_drain_before_the_claim_admit
     for shutdown in [false, true] {
         let (store, _, engine, agent, session) = fixture().await;
         let barrier = Arc::new(Barrier::new(2));
-        let state =
-            AppState::new(engine.clone(), agent).with_turn_spawn_barrier(session, barrier.clone());
+        let state = AppState::builder(engine.clone(), agent)
+            .with_turn_spawn_barrier(session, barrier.clone())
+            .build();
         let app = router(state);
         let request = tokio::spawn(post_prompt(app.clone(), session));
         barrier.wait().await;
@@ -294,8 +303,9 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         .await
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
-    let state =
-        AppState::new(engine.clone(), agent.clone()).with_turn_spawn_barrier(busy, barrier.clone());
+    let state = AppState::builder(engine.clone(), agent.clone())
+        .with_turn_spawn_barrier(busy, barrier.clone())
+        .build();
     let app = router(state.clone());
     // A real client run owns admission while both restore rows are still pending.
     let busy_request = tokio::spawn(post_prompt(app.clone(), busy));

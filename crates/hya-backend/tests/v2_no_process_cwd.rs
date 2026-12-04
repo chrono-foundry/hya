@@ -96,16 +96,19 @@ async fn nothing_reads_the_server_process_working_directory() {
         perm,
         EventBus::default(),
     );
-    let app = router(AppState::new(
-        Arc::new(engine),
-        Arc::new(AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            system_prompt: "x".to_string(),
-            workdir: PathBuf::from("."),
-            reasoning: None,
-        }),
-    ));
+    let app = router(
+        AppState::builder(
+            Arc::new(engine),
+            Arc::new(AgentSpec {
+                name: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                system_prompt: "x".to_string(),
+                workdir: PathBuf::from("."),
+                reasoning: None,
+            }),
+        )
+        .build(),
+    );
 
     // An unscoped listing is global: the cwd's project commands are absent.
     let (status, commands) = send(app.clone(), Method::GET, "/v2/commands", Value::Null).await;

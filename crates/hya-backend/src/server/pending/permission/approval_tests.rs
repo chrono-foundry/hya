@@ -94,6 +94,21 @@ async fn approval_fixture(
     AgentSpec,
     SessionId,
 ) {
+    let (app, engine, agent, session) = approval_builder(rounds, plane, asks, block).await;
+    (app.build(), engine, agent, session)
+}
+
+async fn approval_builder(
+    rounds: Vec<Vec<FakeStep>>,
+    plane: PermissionPlane,
+    asks: mpsc::UnboundedReceiver<AskRequest>,
+    block: Option<Arc<Notify>>,
+) -> (
+    crate::server::AppStateBuilder,
+    Arc<SessionEngine>,
+    AgentSpec,
+    SessionId,
+) {
     let engine = approval_engine(
         SessionStore::connect_memory().await.unwrap(),
         rounds,
@@ -118,7 +133,7 @@ async fn approval_fixture(
         })
         .await
         .unwrap();
-    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
+    let app = crate::server::AppState::builder(engine.clone(), Arc::new(agent.clone()))
         .with_permission_requests(asks);
     (app, engine, agent, session)
 }
@@ -906,8 +921,8 @@ async fn ordinary_skill_approval_is_listed_and_revoked_through_permission_contro
         vec![skill()],
     ];
     let (app, engine, agent, session) =
-        approval_fixture(calls, plane, asks, Some(barrier.clone())).await;
-    let app = app.with_permissions_control(control);
+        approval_builder(calls, plane, asks, Some(barrier.clone())).await;
+    let app = app.with_permissions_control(control).build();
     let router = crate::server::router(app.clone());
     let st = app.server_state();
     let mut requests = st.permission_requests.subscribe();
@@ -1209,8 +1224,9 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
             None,
         );
         let (agent, session) = audit_session(&engine, dir.path()).await;
-        let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
-            .with_permission_requests(asks);
+        let app = crate::server::AppState::builder(engine.clone(), Arc::new(agent.clone()))
+            .with_permission_requests(asks)
+            .build();
         let mut prompts = app.server_state().permission_requests.subscribe();
         let replies = async {
             let first = next_ask(&mut prompts).await;
@@ -1263,8 +1279,9 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
         plane,
         None,
     );
-    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
-        .with_permission_requests(asks);
+    let app = crate::server::AppState::builder(engine.clone(), Arc::new(agent.clone()))
+        .with_permission_requests(asks)
+        .build();
     let mut prompts = app.server_state().permission_requests.subscribe();
     let grants = engine.list_session_grants(session).await.unwrap();
     assert_eq!(grants.len(), 2);
@@ -1331,8 +1348,9 @@ async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
         None,
     );
     let (agent, session) = audit_session(&engine, dir.path()).await;
-    let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
-        .with_permission_requests(asks);
+    let app = crate::server::AppState::builder(engine.clone(), Arc::new(agent.clone()))
+        .with_permission_requests(asks)
+        .build();
     let mut prompts = app.server_state().permission_requests.subscribe();
     let mut events = engine.bus().subscribe();
     let cancel = CancellationToken::new();
@@ -1558,8 +1576,9 @@ async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
                 None,
             );
             let (agent, session) = audit_session(&engine, dir.path()).await;
-            let app = crate::server::AppState::new(engine.clone(), Arc::new(agent.clone()))
-                .with_permission_requests(asks);
+            let app = crate::server::AppState::builder(engine.clone(), Arc::new(agent.clone()))
+                .with_permission_requests(asks)
+                .build();
             let mut prompts = app.server_state().permission_requests.subscribe();
             let approve = async {
                 let group = next_ask(&mut prompts).await;

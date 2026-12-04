@@ -180,7 +180,7 @@ async fn app_with_kinds(
         permission,
         EventBus::default(),
     ));
-    let state = hya_backend::server::AppState::new(
+    let state = hya_backend::server::AppState::builder(
         Arc::clone(&engine),
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -192,7 +192,8 @@ async fn app_with_kinds(
     )
     .with_provider_control(Arc::new(hya_backend::app::ProviderManager::new(
         engine, kinds,
-    )));
+    )))
+    .build();
     (hya_backend::server::router(state.clone()), state)
 }
 
@@ -666,7 +667,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
     let mut runtime = hya_backend::app::ServerEngine::build(store, config)
         .await
         .unwrap()
-        .assemble(hya_backend::server::HostPolicy::loopback())
+        .assemble(|state| state)
         .unwrap();
     let mut notices = runtime.app_state().subscribe_catalog_updates();
     let router = hya_backend::server::router(runtime.app_state().clone());

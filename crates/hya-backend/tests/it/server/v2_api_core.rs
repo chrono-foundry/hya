@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hya_backend::server::{AppState, router};
+use hya_backend::server::{AppStateBuilder, router};
 use hya_native_v3_wire::domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use crate::server::harness::{
 };
 use crate::server::support;
 
-async fn hello_state() -> AppState {
+async fn hello_state() -> AppStateBuilder {
     state_with_provider(FakeProvider::scripted_turns(vec![vec![
         FakeStep::Text("hello from the agent".into()),
         FakeStep::Finish(FinishReason::Stop),
@@ -30,7 +30,7 @@ async fn hello_state() -> AppState {
 
 #[tokio::test]
 async fn process_config_catalog_and_logs_answer() {
-    let app = router(hello_state().await);
+    let app = router(hello_state().await.build());
     assert_eq!(ok_get(&app, "/v2/health").await["ok"], json!(true));
     let _ = ok_get(&app, "/v2/location").await;
     assert!(ok_get(&app, "/v2/config").await["values"].is_object());
@@ -63,7 +63,7 @@ async fn process_config_catalog_and_logs_answer() {
 
 #[tokio::test]
 async fn session_crud_defaults_and_error_model() {
-    let app = router(hello_state().await);
+    let app = router(hello_state().await.build());
     let workdir = std::env::temp_dir().to_string_lossy().into_owned();
 
     // Empty agent falls back to the bound catalog's default agent, empty model
@@ -167,7 +167,7 @@ async fn session_crud_defaults_and_error_model() {
 
 #[tokio::test]
 async fn turn_lifecycle_busy_cancel_and_replay() {
-    let state = hello_state().await;
+    let state = hello_state().await.build();
     let engine = Arc::clone(&state.engine);
     let app = router(state);
     let session = create_session(&app, &std::env::temp_dir()).await;
@@ -253,7 +253,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
         bundle_api_client::BundleApiClient,
     };
 
-    let state = hello_state().await;
+    let state = hello_state().await.build();
     let mut grpc = BundleApiClient::new(hya_backend::server::V2Grpc::new(state));
 
     let global_req = || InvokeGlobalBundleApiRequest {
@@ -373,7 +373,7 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
             ("failed".into(), hya_plugin::mcp::McpServerConfig::default()),
         ]))
         .await;
-    let state = hello_state().await.with_mcp_control(mcp_control);
+    let state = hello_state().await.with_mcp_control(mcp_control).build();
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
     let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
     let agent_catalog =
@@ -495,7 +495,7 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
 
 #[tokio::test]
 async fn pagination_preserves_contents_and_cursors() {
-    let app = router(hello_state().await);
+    let app = router(hello_state().await.build());
     let mut session = String::new();
     for _ in 0..5 {
         session = create_session(&app, &std::env::temp_dir()).await;
@@ -597,7 +597,7 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
     use hya_backend::engine::AgentCatalog;
     use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
 
-    let state = hello_state().await;
+    let state = hello_state().await.build();
     let engine = Arc::clone(&state.engine);
     let runtime = engine.runtime_registry();
     let base = runtime.base_catalog();

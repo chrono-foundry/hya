@@ -22,7 +22,7 @@ async fn state() -> crate::server::AppState {
         permission,
         EventBus::default(),
     );
-    crate::server::AppState::new(
+    crate::server::AppState::builder(
         Arc::new(engine),
         Arc::new(AgentSpec {
             name: AgentName::new("test"),
@@ -32,6 +32,7 @@ async fn state() -> crate::server::AppState {
             reasoning: None,
         }),
     )
+    .build()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

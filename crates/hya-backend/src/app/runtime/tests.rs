@@ -3384,7 +3384,7 @@ mod native_v3 {
                 kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await?;
-        let state = crate::server::AppState::new(engine.clone(), Arc::new(agent));
+        let state = crate::server::AppState::builder(engine.clone(), Arc::new(agent)).build();
         let router = crate::server::router(state.clone());
         let mut grpc = BundleApiClient::new(crate::server::V2Grpc::new(state.clone()));
         let http = |method: &'static str, path: String, body: Vec<u8>| {
@@ -3753,7 +3753,7 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
             ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)));
         ServerEngine::build(SessionStore::connect_memory().await?, runtime)
             .await?
-            .assemble(crate::server::HostPolicy::loopback())
+            .assemble(|state| state)
     };
     let write = |content| {
         vec![

@@ -1197,8 +1197,9 @@ mod shutdown_order_tests {
                 })
                 .await
                 .unwrap();
-            let app =
-                crate::server::AppState::new(engine.clone(), agent).with_permission_requests(asks);
+            let app = crate::server::AppState::builder(engine.clone(), agent)
+                .with_permission_requests(asks)
+                .build();
             let router = crate::server::router(app.clone());
             let st = app.server_state();
             // Hold the bridge at its pending-map await, with the ask reply still

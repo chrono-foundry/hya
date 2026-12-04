@@ -67,6 +67,7 @@ pub(crate) use sanitize::display_text;
 pub use server::Server;
 pub use server::build;
 pub use state::AppState;
+pub use state::AppStateBuilder;
 pub(crate) use state::ServerState;
 pub use streams::ShutdownReason;
 pub use streams::StreamShutdown;
@@ -90,8 +91,8 @@ pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
 ///
 /// Every router, gRPC binding ([`V2Grpc::new`]), and combined [`Server`]
 /// ([`build`]) made from one `AppState` (or its clones) shares one server
-/// state, whose background drivers start once. To serve HTTP and gRPC on
-/// one listener use [`build`].
+/// state and its background drivers. To serve HTTP and gRPC on one listener
+/// use [`build`].
 pub fn router(state: AppState) -> Router {
     let handlers = state.handlers.clone();
     let hosts = state.hosts.clone();
@@ -107,7 +108,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Start the frame hub, busy tracker, ephemeral reaper, and catalog-scope relay.
-/// HTTP and gRPC share one of each through [`AppState::server_state`].
+/// HTTP and gRPC share one of each through their [`AppState`].
 pub(crate) fn spawn_background_drivers(
     state: &ServerState,
     busy_updates: tokio::sync::mpsc::UnboundedReceiver<session_list::BusyUpdate>,

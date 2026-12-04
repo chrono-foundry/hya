@@ -21,18 +21,21 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::server::harness::{
-    GatedProvider, assert_bad, assert_err, create_session_id, enc, get_json, grpc_channel,
-    grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, post, put, serve_server,
-    state_with_provider, wait_not_busy,
+    GatedProvider, assert_bad, assert_err, create_session_id, enc, engine_on, get_json,
+    grpc_channel, grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, post, put, serve_server,
+    state_of, state_with_provider, wait_not_busy,
 };
 use crate::server::support;
 
-async fn parity_state() -> AppState {
-    let steps = vec![vec![
+fn parity_provider() -> FakeProvider {
+    FakeProvider::scripted_turns(vec![vec![
         FakeStep::Text("grpc parity hello".into()),
         FakeStep::Finish(FinishReason::Stop),
-    ]];
-    state_with_provider(FakeProvider::scripted_turns(steps)).await
+    ]])
+}
+
+async fn parity_state() -> AppState {
+    state_with_provider(parity_provider()).await.build()
 }
 
 fn normalize(value: &Value) -> Value {
@@ -451,8 +454,11 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::pty_client::PtyClient;
     use pb::session_client::SessionClient;
 
-    let state = parity_state().await;
-    let engine = state.engine.clone();
+    let (engine, _) = engine_on(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        parity_provider(),
+        hya_tool::PermissionRules::default(),
+    );
     let owner = hya_store::OwnerRunId::new();
     engine.store().claim_runtime_owner(owner).unwrap();
     let agent_models = hya_backend::app::PersistentAgentModelControl::load(
@@ -463,7 +469,9 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     )
     .await
     .unwrap();
-    let state = state.with_agent_model_control(agent_models);
+    let state = state_of(engine, std::env::temp_dir())
+        .with_agent_model_control(agent_models)
+        .build();
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let dir = std::env::current_dir()
@@ -755,7 +763,8 @@ async fn one_server_and_extra_listener_share_http_grpc_state() {
     let gate = Arc::new(Semaphore::new(0));
     let state = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
         .await
-        .with_scratch_root(support::tempdir("one-server-scratch"));
+        .with_scratch_root(support::tempdir("one-server-scratch"))
+        .build();
     let server = build(state);
     let (main, _m) = serve_server(&server, std::future::pending()).await;
     let (extra, _e) = serve_server(&server, std::future::pending()).await;
@@ -891,7 +900,8 @@ async fn one_state_runs_the_background_drivers_once() {
     let gate = Arc::new(Semaphore::new(0));
     let app = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
         .await
-        .with_scratch_root(support::tempdir("one-drivers-scratch"));
+        .with_scratch_root(support::tempdir("one-drivers-scratch"))
+        .build();
     let (_r1, _g, server, _r2) = (
         router(app.clone()),
         V2Grpc::new(app.clone()),

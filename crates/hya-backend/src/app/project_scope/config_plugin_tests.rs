@@ -595,10 +595,11 @@ async fn http_refresh_reports_partial_publication_and_retries() -> anyhow::Resul
     h.script("good", true)?;
     h.config(&["bad", "good"])?;
     let (_, model) = crate::app::runtime::offline_router(None);
-    let state = crate::server::AppState::new(
+    let state = crate::server::AppState::builder(
         Arc::new(h.engine.clone()),
         Arc::new(crate::app::runtime::agent_with_model(&model, None)),
-    );
+    )
+    .build();
     let mut notices = state.subscribe_catalog_updates();
     let app = crate::server::router(state);
     let req = || {

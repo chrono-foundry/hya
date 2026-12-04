@@ -37,16 +37,19 @@ async fn serve() -> String {
         perm,
         EventBus::default(),
     );
-    let app = router(AppState::new(
-        Arc::new(engine),
-        Arc::new(AgentSpec {
-            name: AgentName::new("hya-main"),
-            model: ModelRef::new("fake"),
-            system_prompt: "x".to_string(),
-            workdir: std::env::temp_dir(),
-            reasoning: None,
-        }),
-    ));
+    let app = router(
+        AppState::builder(
+            Arc::new(engine),
+            Arc::new(AgentSpec {
+                name: AgentName::new("hya-main"),
+                model: ModelRef::new("fake"),
+                system_prompt: "x".to_string(),
+                workdir: std::env::temp_dir(),
+                reasoning: None,
+            }),
+        )
+        .build(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {

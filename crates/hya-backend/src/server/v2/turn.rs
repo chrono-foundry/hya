@@ -791,7 +791,7 @@ mod admission_tests {
             .store()
             .claim_runtime_owner(engine.runtime_owner())
             .unwrap();
-        let app = crate::server::AppState::new(engine.clone(), agent.clone());
+        let app = crate::server::AppState::builder(engine.clone(), agent.clone()).build();
         let st = ServerState::clone(&app);
         let session = engine
             .create(CreateSession {
@@ -868,7 +868,7 @@ mod admission_tests {
             .await
             .unwrap();
         let stop_hook = Arc::new(SlowStop(tokio::sync::Notify::new()));
-        let (app, st, agent, first) = fixture_with_store(store, Some(stop_hook.clone())).await;
+        let (_, st, agent, first) = fixture_with_store(store, Some(stop_hook.clone())).await;
         let engine = st.engine.clone();
         let mut policy = crate::engine::StreamGovernorPolicy::default();
         policy.depths[0].steps = 1;
@@ -884,7 +884,9 @@ mod admission_tests {
             )),
         );
         let (plane, requests) = PermissionPlane::new(PermissionRules::default());
-        let app = app.with_permission_requests(requests);
+        let app = crate::server::AppState::builder(engine.clone(), agent.clone())
+            .with_permission_requests(requests)
+            .build();
         let state = app.server_state();
         let http = crate::server::router(app.clone());
         let grpc = crate::server::V2Grpc::new(app.clone());
@@ -1168,6 +1170,8 @@ mod admission_tests {
             let run = st.start_run(root).unwrap();
             let prompt = MessageId::new();
             run.admitted(prompt);
+            // The server's own background drivers run until shutdown.
+            let drivers = st.tasks.len();
             let reply = cancel_turn(
                 State(st.clone()),
                 AxumPath((root.to_string(), prompt.to_string())),
@@ -1195,8 +1199,9 @@ mod admission_tests {
                 tokio::task::yield_now().await;
             }
             hook.resume.notify_one();
-            st.tasks.close();
-            st.tasks.wait().await;
+            while st.tasks.len() != drivers {
+                tokio::task::yield_now().await;
+            }
             assert_eq!(engine.stream_governor_metrics()[1].streams.active, 1);
             assert!(!replacement.is_finished());
             caller.cancel();

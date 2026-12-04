@@ -2085,16 +2085,19 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
         .await
         .unwrap();
 
-    let app = crate::server::router(crate::server::AppState::new(
-        fixture.engine.clone(),
-        Arc::new(AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: fixture._dir.path().into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        }),
-    ));
+    let app = crate::server::router(
+        crate::server::AppState::builder(
+            fixture.engine.clone(),
+            Arc::new(AgentSpec {
+                name: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                workdir: fixture._dir.path().into(),
+                system_prompt: String::new(),
+                reasoning: None,
+            }),
+        )
+        .build(),
+    );
     let get = || async {
         let reply = app
             .clone()

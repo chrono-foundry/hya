@@ -62,7 +62,8 @@ async fn host_guard_enforces_allowlist_over_http_and_grpc() {
     let loopback = build(
         base_state()
             .await
-            .with_allowed_hosts(HostPolicy::loopback()),
+            .with_allowed_hosts(HostPolicy::loopback())
+            .build(),
     );
     let (addr, _t1) = serve_server(&loopback, std::future::pending()).await;
     for host in [
@@ -105,7 +106,8 @@ async fn host_guard_enforces_allowlist_over_http_and_grpc() {
     let app = router(
         base_state()
             .await
-            .with_allowed_hosts(HostPolicy::loopback()),
+            .with_allowed_hosts(HostPolicy::loopback())
+            .build(),
     );
     assert_eq!(
         app.clone()
@@ -135,7 +137,8 @@ async fn host_guard_enforces_allowlist_over_http_and_grpc() {
     let configured = build(
         base_state()
             .await
-            .with_allowed_hosts(HostPolicy::with_hosts(["hya.example.lan"]).unwrap()),
+            .with_allowed_hosts(HostPolicy::with_hosts(["hya.example.lan"]).unwrap())
+            .build(),
     );
     let (cfg_addr, _t2) = serve_server(&configured, std::future::pending()).await;
     assert_eq!(
@@ -240,7 +243,7 @@ impl Drop for Backend {
 
 async fn backend(config: RelayHostConfig) -> Backend {
     let relay = RelayHost::new(config);
-    let state = base_state().await.with_relay_host(relay.clone());
+    let state = base_state().await.with_relay_host(relay.clone()).build();
     let server = build(state.clone());
     relay.set_service(server.clone());
     let (addr, _task) = serve_server(&server, std::future::pending()).await;

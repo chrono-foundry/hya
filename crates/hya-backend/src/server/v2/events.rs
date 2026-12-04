@@ -417,6 +417,10 @@ pub(crate) mod fanout_tests {
     }
 
     pub(crate) fn state_with_store(store: hya_store::SessionStore) -> crate::server::AppState {
+        builder_with_store(store).build()
+    }
+
+    fn builder_with_store(store: hya_store::SessionStore) -> crate::server::AppStateBuilder {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
             hya_tool::ToolRegistry::default().snapshot(),
@@ -430,7 +434,7 @@ pub(crate) mod fanout_tests {
             permission,
             EventBus::new(16),
         );
-        crate::server::AppState::new(
+        crate::server::AppState::builder(
             Arc::new(engine),
             Arc::new(AgentSpec {
                 name: AgentName::new("test"),
@@ -1048,13 +1052,13 @@ pub(crate) mod fanout_tests {
 
     #[tokio::test]
     async fn shutdown_joins_server_services_and_reaper_children() {
-        let app = state().await;
-        let engine = Arc::downgrade(&app.engine);
         let (permission, asks) = PermissionPlane::new(PermissionRules::default());
         let (questions, receiver) = hya_tool::InteractionPlane::new();
-        let app = app
+        let app = builder_with_store(hya_store::SessionStore::connect_memory().await.unwrap())
             .with_permission_requests(asks)
-            .with_question_requests(receiver);
+            .with_question_requests(receiver)
+            .build();
+        let engine = Arc::downgrade(&app.engine);
         let router = crate::server::router(app.clone());
         let st = app.server_state();
         let service_tasks = 8 + hub::ENGINE_WORKERS;

@@ -18,7 +18,7 @@ use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
-use hya_backend::server::{AppState, V2Grpc, build, router};
+use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_native_v3_wire::domain::FinishReason;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -39,7 +39,7 @@ const SCOPED_BUNDLE: &str = "hya/server-tests-scoped";
 const HEADER_REFUSAL: &str =
     "the x-hya-directory header is no longer supported; set the request's directory field";
 
-async fn project_state(gate: Arc<Semaphore>) -> AppState {
+async fn project_state(gate: Arc<Semaphore>) -> AppStateBuilder {
     state_with_provider(GatedProvider::new(gate))
         .await
         .with_scratch_root(support::tempdir("project-scratch"))
@@ -74,7 +74,7 @@ async fn listed_session_ids(app: &axum::Router, query: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn project_crud_and_error_codes_over_http_and_grpc() {
-    let state = project_state(Arc::new(Semaphore::new(0))).await;
+    let state = project_state(Arc::new(Semaphore::new(0))).await.build();
     let app = router(state.clone());
 
     let created = create_project(&app, " app ", &["/work/app", "/work/app-docs/"]).await;
@@ -270,7 +270,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
 
 #[tokio::test]
 async fn project_resolve_ensure_current_and_init_git() {
-    let app = router(project_state(Arc::new(Semaphore::new(0))).await);
+    let app = router(project_state(Arc::new(Semaphore::new(0))).await.build());
     let outer = create_project(&app, "outer", &["/w"]).await;
     let inner = create_project(&app, "inner", &["/w/inner", "/other"]).await;
 
@@ -383,7 +383,7 @@ async fn project_resolve_ensure_current_and_init_git() {
 #[tokio::test]
 async fn session_count_and_busy_follow_the_projects_sessions() {
     let gate = Arc::new(Semaphore::new(0));
-    let app = router(project_state(Arc::clone(&gate)).await);
+    let app = router(project_state(Arc::clone(&gate)).await.build());
     let id = id_str(
         &create_project(&app, "live", &[&std::env::temp_dir().to_string_lossy()]).await["id"],
     );
@@ -449,7 +449,8 @@ async fn temporary_session_scratch_dir_and_validation() {
     let app = router(
         state_with_provider(FakeProvider::scripted(vec![]))
             .await
-            .with_scratch_root(scratch.clone()),
+            .with_scratch_root(scratch.clone())
+            .build(),
     );
     let session = create_session_with(&app, json!({"kind": "SESSION_KIND_TEMPORARY"}))
         .await
@@ -493,7 +494,7 @@ async fn temporary_session_scratch_dir_and_validation() {
 
 #[tokio::test]
 async fn project_session_placement_inheritance_filtering_and_validation() {
-    let app = router(project_state(Arc::new(Semaphore::new(0))).await);
+    let app = router(project_state(Arc::new(Semaphore::new(0))).await.build());
     let id = id_str(&create_project(&app, "multi", &["/multi/a", "/multi/b"]).await["id"]);
 
     let s1 = create_session_with(
@@ -645,7 +646,7 @@ async fn nonexistent_cwd_state() -> AppState {
         provider,
         PermissionRules::default(),
     );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir")
+    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
 }
 
 async fn send_scoped(
@@ -996,7 +997,7 @@ async fn catalog_state() -> AppState {
         )
         .with_catalog_refresh(Arc::new(ProjectBundleRefresh)),
     );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir")
+    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
 }
 
 struct CatalogFixture {
@@ -1477,7 +1478,8 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
                 permission: pb::RulePermission::Deny,
                 rule: "Read(.env)".into(),
             }]),
-        }));
+        }))
+        .build();
     let app = router(state.clone());
     let path = "/v2/projects/trust";
     let channel = grpc_channel(state).await;

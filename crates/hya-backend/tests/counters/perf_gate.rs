@@ -181,7 +181,8 @@ async fn measure(dir: &Path) -> anyhow::Result<BTreeMap<&'static str, u64>> {
     );
     // The HTTP watch can read the projection concurrently with the turn.
     let (engine, agent, session) = fixture(dir, "wire.db").await?;
-    let state = hya_backend::server::AppState::new(engine.clone(), Arc::new(agent.clone()));
+    let state =
+        hya_backend::server::AppState::builder(engine.clone(), Arc::new(agent.clone())).build();
     let (server, response) = subscribe(state.clone(), session).await?;
     turn(&engine, &agent, session).await?;
     let log = engine.store().replay(session).await?;

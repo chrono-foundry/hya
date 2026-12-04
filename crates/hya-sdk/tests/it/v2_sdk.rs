@@ -36,7 +36,7 @@ async fn state() -> AppState {
         perm,
         EventBus::default(),
     );
-    AppState::new(
+    AppState::builder(
         Arc::new(engine),
         Arc::new(AgentSpec {
             name: AgentName::new("hya-main"),
@@ -46,6 +46,7 @@ async fn state() -> AppState {
             reasoning: None,
         }),
     )
+    .build()
 }
 
 /// Minimal runtime for the in-process engine: the builtin agent catalog.

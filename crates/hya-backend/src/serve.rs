@@ -452,12 +452,6 @@ async fn prepare_server_with_store(
         None
     };
     crate::app::startup_trace::mark("engine_built", None);
-    let runtime = engine.assemble(hosts.clone())?.with_bundle_control(
-        crate::bundle_tooling::admin::BundleManager::with_selection(selection),
-    );
-    if yolo {
-        eprintln!("hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)");
-    }
     // The relay host connector: its identity lives next to the database;
     // the discovery file records the relay it joins (never the link).
     let relay = crate::server::RelayHost::new(serve_relay::host_config(db, relay_flags));
@@ -470,7 +464,17 @@ async fn prepare_server_with_store(
             }
         }));
     }
-    let mut runtime = runtime.with_relay_host(relay.clone());
+    let mut runtime = engine.assemble(|state| {
+        state
+            .with_allowed_hosts(hosts.clone())
+            .with_relay_host(relay.clone())
+            .with_bundle_control(crate::bundle_tooling::admin::BundleManager::with_selection(
+                selection,
+            ))
+    })?;
+    if yolo {
+        eprintln!("hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)");
+    }
     // Remembered grants must be loaded before any restore runs tools.
     if let Err(error) = runtime.app_state().restore_saved_permissions().await {
         eprintln!("hya: failed to restore saved permission grants ({error})");

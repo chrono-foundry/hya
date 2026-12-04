@@ -1203,8 +1203,13 @@ impl ServerEngine {
         })
     }
 
-    /// Claim the interaction receivers and attach the application control services.
-    pub fn assemble(mut self, hosts: crate::server::HostPolicy) -> anyhow::Result<ServerRuntime> {
+    /// Claim the interaction receivers, attach the application control
+    /// services, let `configure` add the host's settings (allowed hosts,
+    /// relay, bundle control), and start the server state.
+    pub fn assemble(
+        mut self,
+        configure: impl FnOnce(crate::server::AppStateBuilder) -> crate::server::AppStateBuilder,
+    ) -> anyhow::Result<ServerRuntime> {
         let asks = self.built.take_asks().context("asks receiver missing")?;
         let questions = self
             .built
@@ -1216,7 +1221,7 @@ impl ServerEngine {
             engine.clone(),
             self.built.catalog_refresh.clone(),
         );
-        let state = crate::server::AppState::new(engine, self.agent)
+        let state = crate::server::AppState::builder(engine, self.agent)
             .with_permissions_control(Arc::new(permissions))
             .with_provider_control(provider_manager.clone())
             .with_question_requests(questions)
@@ -1224,8 +1229,8 @@ impl ServerEngine {
             .with_agent_model_control(self.built.agent_model_control())
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
-            .with_allowed_hosts(hosts)
             .with_permission_requests(asks);
+        let state = configure(state).build();
         Ok(ServerRuntime {
             built: self.built,
             state,
@@ -1236,8 +1241,6 @@ impl ServerEngine {
 }
 
 /// Full application runtime shared by the daemon and in-process servers.
-/// Assembled without bundle control; the host attaches one with
-/// [`ServerRuntime::with_bundle_control`].
 #[must_use]
 pub struct ServerRuntime {
     built: BuiltSessionEngine,
@@ -1250,23 +1253,6 @@ impl ServerRuntime {
     /// State shared by the server's HTTP and gRPC bindings.
     pub fn app_state(&self) -> &crate::server::AppState {
         &self.state
-    }
-
-    /// Attach the host's relay before building a server from this state.
-    pub(crate) fn with_relay_host(mut self, relay: crate::server::RelayHost) -> Self {
-        self.state = self.state.with_relay_host(relay);
-        self
-    }
-
-    /// Attach the host's bundle management (`ListBundles`, `InstallBundle`,
-    /// `UninstallBundle`, `SetBundleEnabled`). Without it those routes answer
-    /// `unavailable`.
-    pub(crate) fn with_bundle_control(
-        mut self,
-        control: crate::bundle_tooling::admin::BundleManager,
-    ) -> Self {
-        self.state = self.state.with_bundle_control(control);
-        self
     }
 
     /// Start deferred provider discovery once, under the live control's mutation lock.

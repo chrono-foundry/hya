@@ -120,7 +120,7 @@ async fn provider_state() -> AppState {
             None,
         )),
     );
-    AppState::new(
+    AppState::builder(
         engine,
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -130,6 +130,7 @@ async fn provider_state() -> AppState {
             reasoning: None,
         }),
     )
+    .build()
 }
 
 /// Catalog reads, validation, and the model probe; the mutations against a
@@ -389,7 +390,11 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
         .with_configuration(AgentModelConfigFiles::new(config.to_path_buf()))
         .await
         .unwrap();
-    router(state_of(engine, std::env::temp_dir()).with_agent_model_control(control))
+    router(
+        state_of(engine, std::env::temp_dir())
+            .with_agent_model_control(control)
+            .build(),
+    )
 }
 
 #[tokio::test]
@@ -512,7 +517,11 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal",
     );
-    let bare = router(state_with_provider(FakeProvider::scripted(vec![])).await);
+    let bare = router(
+        state_with_provider(FakeProvider::scripted(vec![]))
+            .await
+            .build(),
+    );
     assert_err(
         get_json(&bare, "/v2/agent-models").await,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -585,7 +594,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         )
         .with_global_reasoning(Some(ReasoningEffort::High)),
     );
-    let app = router(state_of(Arc::clone(&engine), dir.clone()));
+    let app = router(state_of(Arc::clone(&engine), dir.clone()).build());
     let session = id_str(
         &ok_post(
             &app,
@@ -704,16 +713,19 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         perm,
         EventBus::default(),
     ));
-    let app = router(AppState::new(
-        engine,
-        Arc::new(AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("fake/alpha"),
-            system_prompt: "x".into(),
-            workdir: std::env::temp_dir(),
-            reasoning: None,
-        }),
-    ));
+    let app = router(
+        AppState::builder(
+            engine,
+            Arc::new(AgentSpec {
+                name: AgentName::new("build"),
+                model: ModelRef::new("fake/alpha"),
+                system_prompt: "x".into(),
+                workdir: std::env::temp_dir(),
+                reasoning: None,
+            }),
+        )
+        .build(),
+    );
 
     let session = id_str(
         &ok_post(

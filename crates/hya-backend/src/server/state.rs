@@ -20,15 +20,23 @@ use crate::server::{pending, runs};
 #[cfg(test)]
 mod restart_tests;
 
-/// The public handle of one server: its state plus the owner of its
-/// background services. Every router, gRPC binding, and [`crate::server::Server`]
-/// built from one `AppState` (or a clone) shares its [`ServerState`], whose
-/// background drivers start once, on first use. Dereferences to the state.
+/// The public handle of one running server: its state plus the owner of its
+/// background services, which [`AppStateBuilder::build`] started. Every
+/// router, gRPC binding, and [`crate::server::Server`] built from one
+/// `AppState` (or a clone) shares its [`ServerState`]. Dereferences to the
+/// state.
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) handlers: Arc<ServerHandlers>,
-    /// Taken by the first router or binding, which starts the drivers.
-    drivers: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<BusyUpdate>>>>,
+    state: ServerState,
+}
+
+/// The configuration of a server not yet running. The `with_*` setters exist
+/// only here, so the background drivers always see the final configuration.
+#[must_use]
+pub struct AppStateBuilder {
+    handlers: Arc<ServerHandlers>,
+    busy_updates: mpsc::UnboundedReceiver<BusyUpdate>,
     state: ServerState,
 }
 
@@ -100,23 +108,11 @@ impl AppState {
         report
     }
 
-    /// Pause a reserved run before its turn task spawns (nothing admitted
-    /// yet), for lifecycle regression tests.
-    #[cfg(test)]
-    pub(crate) fn with_turn_spawn_barrier(
-        mut self,
-        session: hya_native_v3_wire::domain::SessionId,
-        barrier: Arc<tokio::sync::Barrier>,
-    ) -> Self {
-        self.state.turn_spawn_barrier = Some((session, barrier));
-        self
-    }
-
-    /// Create state with empty pending queues and no application controls.
-    #[must_use]
-    pub fn new(engine: Arc<SessionEngine>, agent: Arc<AgentSpec>) -> Self {
+    /// Configure a server with empty pending queues and no application
+    /// controls.
+    pub fn builder(engine: Arc<SessionEngine>, agent: Arc<AgentSpec>) -> AppStateBuilder {
         let handlers = Arc::<ServerHandlers>::default();
-        let (busy_updates, updates) = mpsc::unbounded_channel();
+        let (busy_tx, busy_updates) = mpsc::unbounded_channel();
         let store = engine.store().clone();
         let state = ServerState {
             #[cfg(test)]
@@ -146,7 +142,7 @@ impl AppState {
             streams: StreamShutdown::default(),
             pure_guidance: false,
             session_list: SessionListHub::default(),
-            busy_updates,
+            busy_updates: busy_tx,
             relay: RelayHost::default(),
             hosts: Arc::new(HostPolicy::loopback()),
             ephemeral_grace: crate::server::EphemeralGrace::default(),
@@ -154,24 +150,15 @@ impl AppState {
             engine,
             agent,
         };
-        Self {
+        AppStateBuilder {
             handlers,
-            drivers: Arc::new(std::sync::Mutex::new(Some(updates))),
+            busy_updates,
             state,
         }
     }
 
-    /// The server state, with its background drivers started on first use.
-    /// Configure the state (`with_*`) before building a router or binding.
+    /// A handle on the running server state for a router or binding.
     pub(crate) fn server_state(&self) -> ServerState {
-        let updates = self
-            .drivers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(updates) = updates {
-            crate::server::spawn_background_drivers(&self.state, updates);
-        }
         self.state.clone()
     }
 
@@ -180,72 +167,6 @@ impl AppState {
     #[must_use]
     pub(crate) fn gap_fill_requests(&self) -> u64 {
         self.frames.gap_fill_requests()
-    }
-
-    /// The Host names the router accepts besides loopback (`--allow-host`,
-    /// a non-wildcard bind host; docs/protocol/README.md "Allowed Host
-    /// names"). The default accepts only `localhost`, `127.0.0.1`, and
-    /// `[::1]`.
-    #[must_use]
-    pub fn with_allowed_hosts(mut self, hosts: HostPolicy) -> Self {
-        self.state.hosts = Arc::new(hosts);
-        self
-    }
-
-    /// Install the relay host connector (ADR-0025) the `RelayControl` rpcs
-    /// drive. The default is a disconnected connector with an ephemeral
-    /// identity; the backend installs one with the database's identity
-    /// file.
-    #[must_use]
-    pub fn with_relay_host(mut self, relay: RelayHost) -> Self {
-        self.state.relay = relay;
-        self
-    }
-
-    /// Directory under which temporary sessions get their scratch
-    /// directory (`<root>/<session id>`, ADR-0024). Defaults to
-    /// `$XDG_CACHE_HOME/hya/scratch` (fallback `$HOME/.cache/hya/scratch`);
-    /// without either variable temporary sessions are `unavailable`.
-    #[must_use]
-    pub fn with_scratch_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.state.scratch_root = Some(root.into());
-        self
-    }
-
-    /// How long the server waits before it drops an unused ephemeral
-    /// session (tests shorten it).
-    #[must_use]
-    pub fn with_ephemeral_grace(mut self, grace: crate::server::EphemeralGrace) -> Self {
-        self.state.ephemeral_grace = grace;
-        self
-    }
-
-    /// `--pure`: skip optional project reference guidance.
-    #[must_use]
-    pub(crate) fn with_pure_guidance(mut self, pure: bool) -> Self {
-        self.state.pure_guidance = pure;
-        self
-    }
-
-    /// Set the agent selected by default when a workdir does not configure one.
-    #[must_use]
-    pub(crate) fn with_default_agent(mut self, agent: Option<String>) -> Self {
-        self.state.default_agent = agent;
-        self
-    }
-
-    /// Attach the permission-ask receiver and start the pending-request bridge.
-    #[must_use]
-    pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
-        self.state.permission_requests = pending::PermissionRequests::spawn(
-            rx,
-            self.engine.store().clone(),
-            Some(self.engine.clone()),
-            &self.handlers,
-        );
-        self.permission_requests
-            .set_permissions_control(self.permissions_control.is_some());
-        self
     }
 
     /// Reload saved "allow always" grants from the store into the engine's
@@ -264,60 +185,6 @@ impl AppState {
             .await
     }
 
-    /// Attach the user-question receiver and start the pending-question bridge.
-    #[must_use]
-    pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
-        self.state.question_requests = pending::QuestionRequests::spawn(rx, &self.handlers);
-        self
-    }
-
-    /// Install the app-owned MCP control handle for v2 MCP routes.
-    #[must_use]
-    pub fn with_mcp_control(mut self, control: Arc<dyn McpControl>) -> Self {
-        self.state.mcp_control = control;
-        self
-    }
-
-    /// Install the app-owned Agent model preference control for TUI routes.
-    #[must_use]
-    pub fn with_agent_model_control(
-        mut self,
-        control: crate::app::PersistentAgentModelControl,
-    ) -> Self {
-        self.state.agent_model_control = Some(control);
-        self
-    }
-
-    /// Attach the app-owned user permissions store.
-    #[must_use]
-    pub fn with_permissions_control(
-        mut self,
-        control: Arc<dyn crate::server::PermissionsControl>,
-    ) -> Self {
-        self.state.permissions_control = Some(control);
-        self.permission_requests.set_permissions_control(true);
-        self
-    }
-
-    /// Install the app-owned provider control (keys, provider upsert, model
-    /// refresh, config model overrides) for the provider routes.
-    #[must_use]
-    pub fn with_provider_control(mut self, control: Arc<crate::app::ProviderManager>) -> Self {
-        self.state.provider_control = Some(control);
-        self
-    }
-
-    /// Install the app-owned bundle control (list, install, uninstall,
-    /// enable, disable) for the bundle management routes.
-    #[must_use]
-    pub(crate) fn with_bundle_control(
-        mut self,
-        control: crate::bundle_tooling::admin::BundleManager,
-    ) -> Self {
-        self.state.bundle_control = Some(control);
-        self
-    }
-
     /// Subscribe to provider-catalog refresh notifications.
     #[must_use]
     pub fn subscribe_catalog_updates(&self) -> broadcast::Receiver<Value> {
@@ -331,6 +198,140 @@ impl AppState {
     #[must_use]
     pub fn streams(&self) -> StreamShutdown {
         self.streams.clone()
+    }
+}
+
+impl AppStateBuilder {
+    /// Start the frame hub, busy tracker, ephemeral reaper, and catalog-scope
+    /// relay on the final configuration. Call inside a Tokio runtime.
+    pub fn build(self) -> AppState {
+        crate::server::spawn_background_drivers(&self.state, self.busy_updates);
+        AppState {
+            handlers: self.handlers,
+            state: self.state,
+        }
+    }
+
+    /// Pause a reserved run before its turn task spawns (nothing admitted
+    /// yet), for lifecycle regression tests.
+    #[cfg(test)]
+    pub(crate) fn with_turn_spawn_barrier(
+        mut self,
+        session: hya_native_v3_wire::domain::SessionId,
+        barrier: Arc<tokio::sync::Barrier>,
+    ) -> Self {
+        self.state.turn_spawn_barrier = Some((session, barrier));
+        self
+    }
+
+    /// The Host names the router accepts besides loopback (`--allow-host`,
+    /// a non-wildcard bind host; docs/protocol/README.md "Allowed Host
+    /// names"). The default accepts only `localhost`, `127.0.0.1`, and
+    /// `[::1]`.
+    pub fn with_allowed_hosts(mut self, hosts: HostPolicy) -> Self {
+        self.state.hosts = Arc::new(hosts);
+        self
+    }
+
+    /// Install the relay host connector (ADR-0025) the `RelayControl` rpcs
+    /// drive. The default is a disconnected connector with an ephemeral
+    /// identity; the backend installs one with the database's identity
+    /// file.
+    pub fn with_relay_host(mut self, relay: RelayHost) -> Self {
+        self.state.relay = relay;
+        self
+    }
+
+    /// Directory under which temporary sessions get their scratch
+    /// directory (`<root>/<session id>`, ADR-0024). Defaults to
+    /// `$XDG_CACHE_HOME/hya/scratch` (fallback `$HOME/.cache/hya/scratch`);
+    /// without either variable temporary sessions are `unavailable`.
+    pub fn with_scratch_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.state.scratch_root = Some(root.into());
+        self
+    }
+
+    /// How long the server waits before it drops an unused ephemeral
+    /// session (tests shorten it).
+    pub fn with_ephemeral_grace(mut self, grace: crate::server::EphemeralGrace) -> Self {
+        self.state.ephemeral_grace = grace;
+        self
+    }
+
+    /// `--pure`: skip optional project reference guidance.
+    pub(crate) fn with_pure_guidance(mut self, pure: bool) -> Self {
+        self.state.pure_guidance = pure;
+        self
+    }
+
+    /// Set the agent selected by default when a workdir does not configure one.
+    pub(crate) fn with_default_agent(mut self, agent: Option<String>) -> Self {
+        self.state.default_agent = agent;
+        self
+    }
+
+    /// Attach the permission-ask receiver and start the pending-request bridge.
+    pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
+        let state = &mut self.state;
+        state.permission_requests = pending::PermissionRequests::spawn(
+            rx,
+            state.engine.store().clone(),
+            Some(state.engine.clone()),
+            &self.handlers,
+        );
+        state
+            .permission_requests
+            .set_permissions_control(state.permissions_control.is_some());
+        self
+    }
+
+    /// Attach the user-question receiver and start the pending-question bridge.
+    pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
+        self.state.question_requests = pending::QuestionRequests::spawn(rx, &self.handlers);
+        self
+    }
+
+    /// Install the app-owned MCP control handle for v2 MCP routes.
+    pub fn with_mcp_control(mut self, control: Arc<dyn McpControl>) -> Self {
+        self.state.mcp_control = control;
+        self
+    }
+
+    /// Install the app-owned Agent model preference control for TUI routes.
+    pub fn with_agent_model_control(
+        mut self,
+        control: crate::app::PersistentAgentModelControl,
+    ) -> Self {
+        self.state.agent_model_control = Some(control);
+        self
+    }
+
+    /// Attach the app-owned user permissions store.
+    pub fn with_permissions_control(
+        mut self,
+        control: Arc<dyn crate::server::PermissionsControl>,
+    ) -> Self {
+        self.state.permissions_control = Some(control);
+        self.state.permission_requests.set_permissions_control(true);
+        self
+    }
+
+    /// Install the app-owned provider control (keys, provider upsert, model
+    /// refresh, config model overrides) for the provider routes.
+    pub fn with_provider_control(mut self, control: Arc<crate::app::ProviderManager>) -> Self {
+        self.state.provider_control = Some(control);
+        self
+    }
+
+    /// Install the app-owned bundle control (list, install, uninstall,
+    /// enable, disable) for the bundle management routes. Without it those
+    /// routes answer `unavailable`.
+    pub(crate) fn with_bundle_control(
+        mut self,
+        control: crate::bundle_tooling::admin::BundleManager,
+    ) -> Self {
+        self.state.bundle_control = Some(control);
+        self
     }
 }
 

@@ -125,7 +125,7 @@ async fn bundle_api_state() -> AppState {
         perm,
         EventBus::default(),
     ));
-    state_of(engine, std::env::temp_dir())
+    state_of(engine, std::env::temp_dir()).build()
 }
 
 struct RawReply {
@@ -503,7 +503,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
         perm,
         EventBus::default(),
     ));
-    let state = state_of(engine, std::env::temp_dir());
+    let state = state_of(engine, std::env::temp_dir()).build();
     let app = router(state.clone());
     let mut grpc = BundleApiClient::new(V2Grpc::new(state));
 
@@ -565,7 +565,7 @@ async fn skill_app() -> axum::Router {
         perm,
         EventBus::default(),
     ));
-    router(state_of(engine, std::env::temp_dir()))
+    router(state_of(engine, std::env::temp_dir()).build())
 }
 
 fn named<'a>(rows: &'a Value, field: &str, name: &str) -> Option<&'a Value> {

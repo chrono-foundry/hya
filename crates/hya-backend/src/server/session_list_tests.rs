@@ -214,7 +214,7 @@ async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start()
             .clone()
             .with_sidecar_environment(Arc::new(FailingSidecar)),
     );
-    let app = AppState::new(engine, base.agent.clone());
+    let app = AppState::builder(engine, base.agent.clone()).build();
     let project = ProjectId::new();
     let session = SessionId::new();
     let store = app.engine.store();

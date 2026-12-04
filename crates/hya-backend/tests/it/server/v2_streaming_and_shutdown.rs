@@ -119,7 +119,9 @@ fn events_for<'a>(frames: &'a [Value], assistant: &str) -> Vec<&'a Value> {
 
 #[tokio::test]
 async fn live_assistant_deltas_stream_over_sse_and_grpc() {
-    let state = state_with_provider(StreamingTextProvider { fail: None }).await;
+    let state = state_with_provider(StreamingTextProvider { fail: None })
+        .await
+        .build();
     let app = router(state.clone());
     let session = create_session(&app, &std::env::temp_dir()).await;
 
@@ -236,7 +238,8 @@ async fn provider_failure_exposes_error_on_turn_message_stream_and_replay() {
         state_with_provider(StreamingTextProvider {
             fail: Some("invalid request: prompt rejected by upstream".into()),
         })
-        .await,
+        .await
+        .build(),
     );
     let session = create_session(&app, &std::env::temp_dir()).await;
     let collector = collect_sse(
@@ -338,7 +341,8 @@ async fn global_stream_pushes_root_session_list_and_hides_children_over_sse_and_
         Arc::clone(&gate),
         Arc::clone(&entered),
     ))
-    .await;
+    .await
+    .build();
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let mut grpc_events = pb::events_client::EventsClient::new(ch.clone())
@@ -540,7 +544,8 @@ async fn delete_session_settles_inflight_root_turn() {
             Arc::clone(&gate),
             Arc::clone(&entered),
         ))
-        .await;
+        .await
+        .build();
         let engine = state.engine.clone();
         let app = router(state.clone());
         let root: SessionId = create_session(&app, &std::env::temp_dir())
@@ -598,7 +603,7 @@ fn assert_stopping_last(frames: &[Value], reason: &str, label: &str) {
 
 #[tokio::test]
 async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unavailable() {
-    let state = base_state().await;
+    let state = base_state().await.build();
     let shutdown = state.streams();
     let app = router(state.clone());
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -693,7 +698,7 @@ async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unav
         (ShutdownReason::Restart, "restart"),
         (ShutdownReason::Signal, "signal"),
     ] {
-        let s = base_state().await;
+        let s = base_state().await.build();
         s.streams().close(reason);
         let mut late = open_sse(&router(s), "/v2/events/stream").await;
         assert_stopping_last(&sse_frames_to_end(&mut late).await, name, name);
@@ -713,7 +718,7 @@ async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> Ap
         perm,
         EventBus::default(),
     ));
-    state_of(engine, workdir)
+    state_of(engine, workdir).build()
 }
 
 fn second_stop() -> impl Fn(&Value) -> bool + Send + 'static {

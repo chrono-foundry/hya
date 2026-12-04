@@ -114,7 +114,8 @@ async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc
     let state = base_state()
         .await
         .with_permission_requests(ask_rx)
-        .with_question_requests(q_rx);
+        .with_question_requests(q_rx)
+        .build();
     let app = router(state.clone());
     let mut grpc = pb::interactions_client::InteractionsClient::new(grpc_channel(state).await);
 
@@ -264,7 +265,8 @@ async fn stream_filtering_descendant_questions_interactions_only_and_catalog_not
     let state = base_state()
         .await
         .with_permission_requests(ask_rx)
-        .with_question_requests(q_rx);
+        .with_question_requests(q_rx)
+        .build();
     let app = router(state.clone());
     let mut events_client = pb::events_client::EventsClient::new(grpc_channel(state.clone()).await);
 
@@ -400,7 +402,7 @@ async fn stream_filtering_descendant_questions_interactions_only_and_catalog_not
 #[tokio::test]
 async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
-    let app = router(base_state().await.with_permission_requests(ask_rx));
+    let app = router(base_state().await.with_permission_requests(ask_rx).build());
     let dir = std::env::temp_dir();
 
     let modes = ok_get(&app, "/v2/permission-modes").await;
@@ -546,7 +548,7 @@ async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
         EventBus::default(),
     ));
     let (tx, rx) = mpsc::unbounded_channel();
-    let app = router(state_of(engine, &dir).with_permission_requests(rx));
+    let app = router(state_of(engine, &dir).with_permission_requests(rx).build());
     let session = create_session(&app, &dir).await;
     let send = |command| {
         let (ask, reply) = bash_ask(
@@ -645,7 +647,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
         plane.clone(),
         EventBus::default(),
     ));
-    let state = state_of(engine, std::env::temp_dir());
+    let state = state_of(engine, std::env::temp_dir()).build();
     assert_eq!(state.restore_saved_permissions().await.unwrap(), 2);
     assert!(authorized_without_ask(&plane, &mut asks).await);
 
@@ -734,6 +736,7 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
         dir.clone(),
     )
     .await;
+    let state = state.build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
 
@@ -901,7 +904,7 @@ async fn permission_interactions_name_tool_and_correlate_call_id() {
         dir.clone(),
     )
     .await;
-    let app = router(state.with_permission_requests(asks));
+    let app = router(state.with_permission_requests(asks).build());
     let session = create_session(&app, &dir).await;
 
     let collector = collect_sse(&app, "/v2/events/stream", |f| {
@@ -963,6 +966,7 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
         dir.clone(),
     )
     .await;
+    let state = state.build();
     let app = router(state.clone());
     let root_id = create_session(&app, &dir).await;
     let lead_id = create_session_id(
@@ -1260,7 +1264,8 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
             dir.clone(),
         )
         .await
-        .0,
+        .0
+        .build(),
     );
     let session = create_session(&app, &dir).await;
 
@@ -1359,7 +1364,8 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
             dir.clone(),
         )
         .await
-        .0,
+        .0
+        .build(),
     );
     let nv_s = create_session(&nv_app, &dir).await;
     assert_err(post(&nv_app, &format!("/v2/sessions/{nv_s}/turns"), json!({"prompt": {"text": "t", "attachments": [{"name": "a.png", "mime": "image/png", "data": b64_encode(PNG)}]}})).await, StatusCode::BAD_REQUEST, "invalid_argument");
@@ -1380,7 +1386,8 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
         dir.clone(),
     )
     .await
-    .0;
+    .0
+    .build();
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let mut turns = pb::turn_client::TurnClient::new(ch.clone())
@@ -1506,7 +1513,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
         .0,
         EventBus::default(),
     ));
-    let app = router(state_of(engine, dir.clone()));
+    let app = router(state_of(engine, dir.clone()).build());
     let session = create_session(&app, &dir).await;
     let saw_result = Arc::new(AtomicBool::new(false));
     let collector = collect_sse(

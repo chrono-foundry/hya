@@ -22,7 +22,7 @@ use hya_backend::engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_backend::server::{AppState, EphemeralGrace, router};
+use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
@@ -47,7 +47,9 @@ use crate::server::support;
 #[tokio::test]
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
     let gate = Arc::new(Semaphore::new(0));
-    let state = state_with_provider(GatedProvider::new(Arc::clone(&gate))).await;
+    let state = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
+        .await
+        .build();
     let app = router(state.clone());
     let dir = std::env::temp_dir();
 
@@ -170,10 +172,12 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
 /// bundle to enable and admits nothing.
 #[tokio::test]
 async fn shell_turn_without_a_bang_runner_names_direct_shell() {
-    let base = state_with_provider(FakeProvider::scripted(vec![])).await;
+    let base = state_with_provider(FakeProvider::scripted(vec![]))
+        .await
+        .build();
     let dir = std::env::temp_dir();
     let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir);
+    let state = state_of(engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -199,10 +203,12 @@ async fn shell_turn_without_a_bang_runner_names_direct_shell() {
 
 #[tokio::test]
 async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
-    let base = state_with_provider(FakeProvider::scripted(vec![])).await;
+    let base = state_with_provider(FakeProvider::scripted(vec![]))
+        .await
+        .build();
     let dir = std::env::temp_dir();
     let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir);
+    let state = state_of(engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -298,7 +304,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
             "task".to_owned(),
             "archive".to_owned(),
         ]));
-    let state = state_of(Arc::clone(&engine), &dir);
+    let state = state_of(Arc::clone(&engine), &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let sid: SessionId = session.parse().unwrap();
@@ -542,7 +548,9 @@ async fn refresh_context_invalidates_agents_md_and_checks_unknown_session() {
     let dir = support::tempdir("refresh-context");
     std::fs::write(dir.join("AGENTS.md"), "RULE_ONE_MARKER\n").unwrap();
     let systems = Arc::new(Mutex::new(Vec::new()));
-    let state = state_with_provider(RecordingSystemProvider(Arc::clone(&systems))).await;
+    let state = state_with_provider(RecordingSystemProvider(Arc::clone(&systems)))
+        .await
+        .build();
     let engine = state.engine.clone();
     let app = router(state);
 
@@ -614,7 +622,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
     assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
 
     let (engine, _) = engine_on(store.clone(), TextProvider, PermissionRules::default());
-    let app = router(state_of(engine, workdir));
+    let app = router(state_of(engine, workdir).build());
     let response = tokio::time::timeout(
         Duration::from_secs(5),
         app.oneshot(
@@ -633,7 +641,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
 
 // ---- Ephemeral Sessions ----
 
-fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppState {
+fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppStateBuilder {
     let (engine, _) = engine_on(store, TextProvider, PermissionRules::default());
     state_of(engine, std::env::temp_dir()).with_ephemeral_grace(grace)
 }
@@ -677,7 +685,8 @@ async fn ephemeral_watched_reconnected_unclaimed_and_scratch_preservation() {
     };
     let app = router(
         ephemeral_state(SessionStore::connect_memory().await.unwrap(), grace)
-            .with_scratch_root(&scratch),
+            .with_scratch_root(&scratch)
+            .build(),
     );
 
     // Watched session kept across multiple viewers and reconnect within grace, then reaped with notices.
@@ -744,10 +753,7 @@ async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
         unclaimed: Duration::from_secs(60),
         startup: Duration::from_secs(60),
     };
-    let app = router(ephemeral_state(
-        SessionStore::connect_memory().await.unwrap(),
-        grace,
-    ));
+    let app = router(ephemeral_state(SessionStore::connect_memory().await.unwrap(), grace).build());
     let wd = std::env::temp_dir().to_string_lossy().into_owned();
 
     let prompted = create_session_id(&app, json!({"workdir": wd, "ephemeral": true})).await;
@@ -820,10 +826,7 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
         unclaimed: Duration::from_secs(60),
         startup: Duration::from_secs(60),
     };
-    let app = router(ephemeral_state(
-        SessionStore::connect_memory().await.unwrap(),
-        grace,
-    ));
+    let app = router(ephemeral_state(SessionStore::connect_memory().await.unwrap(), grace).build());
     let dir = support::tempdir("temp-chat");
     let session = create_session_with(
         &app,
@@ -915,7 +918,8 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         unwatched: Duration::from_millis(40),
         unclaimed: Duration::from_millis(40),
         startup: Duration::from_secs(60),
-    });
+    })
+    .build();
     let app = router(state.clone());
     let mut grpc = pb::events_client::EventsClient::new(grpc_channel(state).await);
     let workdir = std::env::temp_dir();
@@ -1010,7 +1014,7 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
             .unwrap();
     });
 
-    let state = state_with_provider(TextProvider).await;
+    let state = state_with_provider(TextProvider).await.build();
     let app = router(state.clone());
     let workdir = std::env::temp_dir();
     let session = create_session(&app, &workdir).await;
@@ -1112,14 +1116,17 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
         engine.set_title(ids[2], "Used".into()).await.unwrap();
         (ids[0], ids[1], ids[2], ids[3])
     };
-    let app = router(ephemeral_state(
-        SessionStore::connect(&db).await.unwrap(),
-        EphemeralGrace {
-            unwatched: Duration::from_secs(60),
-            unclaimed: Duration::from_secs(60),
-            startup: Duration::from_millis(45),
-        },
-    ));
+    let app = router(
+        ephemeral_state(
+            SessionStore::connect(&db).await.unwrap(),
+            EphemeralGrace {
+                unwatched: Duration::from_secs(60),
+                unclaimed: Duration::from_secs(60),
+                startup: Duration::from_millis(45),
+            },
+        )
+        .build(),
+    );
     let viewer = watch_session(&app, &rewatched.to_string()).await;
     assert!(gone_within(&app, &abandoned.to_string(), Duration::from_secs(2)).await);
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1157,7 +1164,7 @@ async fn edit_fixture(
     ]);
     let (state, _, engine) =
         state_with_rules(FakeProvider::scripted_turns(script), rules, dir.clone()).await;
-    (router(state), engine, dir)
+    (router(state.build()), engine, dir)
 }
 
 #[tokio::test]
@@ -1474,13 +1481,14 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     // 1. Pre-start sidecar interruption + chained restore tracks pending resume.
     let (store, provider, engine, agent, session) = fixture().await;
     let sidecar = Arc::new(GatedSidecar::default());
-    let state = AppState::new(
+    let state = AppState::builder(
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar.clone()),
         ),
         agent.clone(),
-    );
+    )
+    .build();
     assert_eq!(
         post_prompt(router(state.clone()), session).await,
         StatusCode::OK
@@ -1504,13 +1512,14 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
         ]
     );
     let sidecar2 = Arc::new(GatedSidecar::default());
-    let second = AppState::new(
+    let second = AppState::builder(
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar2.clone()),
         ),
         agent.clone(),
-    );
+    )
+    .build();
     assert_eq!(second.resume_interrupted_turns().await, vec![session]);
     entered(&sidecar2.entered).await;
     assert_eq!(restore_count(&store, session).await, 1);
@@ -1523,13 +1532,14 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
 
     // 2. User cancel via HTTP before restored assistant starts clears pending resume.
     let sidecar3 = Arc::new(GatedSidecar::default());
-    let third = AppState::new(
+    let third = AppState::builder(
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar3.clone()),
         ),
         agent.clone(),
-    );
+    )
+    .build();
     let app = router(third.clone());
     assert_eq!(third.resume_interrupted_turns().await, vec![session]);
     entered(&sidecar3.entered).await;
@@ -1564,13 +1574,14 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     // 3. Sidecar prep failure before restored assistant starts closes prompt with error.
     let (store, provider, engine, agent, session) = fixture().await;
     seed_interruption(&store, session).await;
-    let state = AppState::new(
+    let state = AppState::builder(
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(Arc::new(FailingSidecar)),
         ),
         agent,
-    );
+    )
+    .build();
     assert_eq!(state.resume_interrupted_turns().await, vec![session]);
     wait_idle(router(state), session).await;
     let last = store
@@ -1614,16 +1625,17 @@ async fn undo_after_interruption_drops_pending_restore() {
                     .is_some()
             );
         }
-        let app = router(AppState::new(engine.clone(), agent.clone()));
+        let app = router(AppState::builder(engine.clone(), agent.clone()).build());
         let _ = ok_post(&app, &format!("/v2/sessions/{session}/revert"), json!({})).await;
-        let next = AppState::new(
+        let next = AppState::builder(
             Arc::new(next_engine(
                 &store,
                 provider.clone(),
                 engine.runtime_owner(),
             )),
             agent,
-        );
+        )
+        .build();
         assert!(next.resume_interrupted_turns().await.is_empty());
         assert!(store.list_pending_resumes().await.unwrap().is_empty());
         assert!(

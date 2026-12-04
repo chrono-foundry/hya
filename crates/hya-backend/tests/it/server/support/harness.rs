@@ -15,7 +15,7 @@ use base64::Engine as _;
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
-use hya_backend::server::{AppState, Server, build};
+use hya_backend::server::{AppState, AppStateBuilder, Server, build};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
 };
@@ -214,8 +214,8 @@ pub fn engine_on<P: Provider + 'static>(
     (engine, asks)
 }
 
-pub fn state_of(engine: Arc<SessionEngine>, workdir: impl Into<PathBuf>) -> AppState {
-    AppState::new(engine, default_agent(workdir.into()))
+pub fn state_of(engine: Arc<SessionEngine>, workdir: impl Into<PathBuf>) -> AppStateBuilder {
+    AppState::builder(engine, default_agent(workdir.into()))
 }
 
 pub async fn state_with_rules<P: Provider + 'static>(
@@ -223,7 +223,7 @@ pub async fn state_with_rules<P: Provider + 'static>(
     rules: PermissionRules,
     workdir: PathBuf,
 ) -> (
-    AppState,
+    AppStateBuilder,
     mpsc::UnboundedReceiver<AskRequest>,
     Arc<SessionEngine>,
 ) {
@@ -232,13 +232,13 @@ pub async fn state_with_rules<P: Provider + 'static>(
     (state_of(Arc::clone(&engine), workdir), asks, engine)
 }
 
-pub async fn state_with_provider<P: Provider + 'static>(provider: P) -> AppState {
+pub async fn state_with_provider<P: Provider + 'static>(provider: P) -> AppStateBuilder {
     state_with_rules(provider, PermissionRules::default(), std::env::temp_dir())
         .await
         .0
 }
 
-pub async fn base_state() -> AppState {
+pub async fn base_state() -> AppStateBuilder {
     state_with_provider(FakeProvider::scripted(vec![])).await
 }
 
