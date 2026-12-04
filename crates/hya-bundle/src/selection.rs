@@ -228,5 +228,4 @@ impl BuiltinBundleSelection {
     pub fn is_bare(&self) -> bool {
         self.profile == BuiltinBundleProfile::Bare && self.enable.is_empty()
     }
-
 }
