@@ -285,13 +285,16 @@ watch forces a fresh status sample.
 ### Bash process groups and run shutdown
 
 `bash` captures stdout and stderr in one file per call. Normal completion
-follows the shell leader on all supported Unix platforms. As soon as it
-exits, the tool returns its numeric `exit_code`, including when a
-background job started with `&` is still running. Redirect both streams
-to keep the job's output in its own log. When the engine supplies a
-workspace reservation, the supervisor holds it until the process group
-exits, even if the shell leader has already returned its result. The
-reservation covers the Project roots and the command's working directory.
+follows the shell leader on all supported Unix platforms. Once the leader exits
+and the call accepts the result, the supervisor releases its own reservation
+reference and stops supervising the group so detached `&` jobs can outlive both
+the call and run shutdown (redirect both streams to keep their logs). The
+engine continues to hold the step's workspace reservation through file capture,
+after-hooks, and result publication; conflicting follow-up tools can start once
+publication finishes. If the call is cancelled or abandoned before accepting
+normal completion, the supervisor stops the process group before releasing its
+capture tracker and workspace reservation. The reservation covers the Project
+roots and the command's working directory.
 
 A shell still running at the per-call wait limit can yield with
 `exit_code: null`, a `still_running` string, and
