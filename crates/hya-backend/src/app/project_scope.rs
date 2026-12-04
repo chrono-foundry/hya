@@ -36,6 +36,16 @@ pub struct ProjectScopeRefresh {
     changes: FileChanges,
     watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
     scopes: std::sync::Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
+    config_plugins: Option<ConfigPlugins>,
+}
+
+/// Config-file plugins, refreshed at the same bind/explicit-refresh boundary as bundles.
+struct ConfigPlugins {
+    reconciler: Arc<crate::app::runtime_reconcile::RuntimeReconciler>,
+    config_file: PathBuf,
+    /// Last config text applied, including failed ones; only edits or explicit refresh retry.
+    applied: tokio::sync::Mutex<Option<String>>,
+    pure: bool,
 }
 
 #[derive(Default)]
@@ -244,7 +254,87 @@ impl ProjectScopeRefresh {
             changes: FileChanges::new(),
             watched_scopes: Mutex::new(HashMap::new()),
             scopes: std::sync::Mutex::new(HashMap::new()),
+            config_plugins: None,
         }
+    }
+
+    pub(crate) fn with_config_plugins(
+        mut self,
+        reconciler: Arc<crate::app::runtime_reconcile::RuntimeReconciler>,
+        pure: bool,
+    ) -> Result<Self, CoreError> {
+        let config_file = self.installed.config_file().to_path_buf();
+        let applied = read_plugin_config(&config_file)?;
+        self.config_plugins = Some(ConfigPlugins {
+            reconciler,
+            config_file,
+            applied: tokio::sync::Mutex::new(applied),
+            pure,
+        });
+        Ok(self)
+    }
+
+    async fn refresh_global(
+        &self,
+        runtime: &RuntimeRegistry,
+        explicit: bool,
+    ) -> Result<bool, CoreError> {
+        let installed = async {
+            if explicit {
+                self.installed.refresh_explicit(runtime).await
+            } else {
+                self.installed.refresh_watched(runtime).await
+            }
+        };
+        let Some(config) = &self.config_plugins else {
+            return installed.await;
+        };
+        if config.pure {
+            return Ok(false);
+        }
+        let before = runtime.effective_manifest().generation;
+        let catalogs = installed.await;
+        let plugins = Self::refresh_config_plugins(config, explicit).await;
+        catalogs?;
+        plugins?;
+        Ok(runtime.effective_manifest().generation != before)
+    }
+
+    async fn refresh_config_plugins(
+        config: &ConfigPlugins,
+        explicit: bool,
+    ) -> Result<(), CoreError> {
+        let mut applied = config.applied.lock().await;
+        let loaded = match read_plugin_config(&config.config_file) {
+            Ok(next) if !explicit && *applied == next => return Ok(()),
+            Ok(next) => {
+                *applied = next.clone();
+                next.as_deref()
+                    .map_or_else(|| Ok(Vec::new()), crate::app::config::parse_plugin_config)
+                    .map_err(plugin_config_error)
+            }
+            Err(error) => Err(error),
+        };
+        let (specs, config_error) = match loaded {
+            Ok(specs) => (Some(specs), None),
+            Err(error) if explicit => (None, Some(error)),
+            Err(error) => return Err(error),
+        };
+        let invalid = |error: crate::app::runtime_reconcile::ReconcileError| {
+            CoreError::Invalid(error.to_string())
+        };
+        let plan = config
+            .reconciler
+            .replace_plugins(specs, explicit)
+            .map_err(invalid)?;
+        let result = config
+            .reconciler
+            .reconcile_plan(plan, tokio_util::sync::CancellationToken::new())
+            .await;
+        if let Some(error) = config_error {
+            return Err(error);
+        }
+        result.map(drop).map_err(invalid)
     }
 
     /// Configure which project plugin declarations can load.
@@ -1053,6 +1143,18 @@ impl ScopeInputs {
     }
 }
 
+fn read_plugin_config(path: &Path) -> Result<Option<String>, CoreError> {
+    let report =
+        crate::app::config::load_existing_layers(path, &[]).map_err(plugin_config_error)?;
+    toml::to_string(&report.table)
+        .map(Some)
+        .map_err(|error| CoreError::Invalid(format!("serialize plugin config: {error}")))
+}
+
+fn plugin_config_error(error: anyhow::Error) -> CoreError {
+    CoreError::Invalid(format!("load plugin config: {error:#}"))
+}
+
 fn invalid_permissions(error: anyhow::Error) -> CoreError {
     CoreError::Invalid(format!("{error:#}"))
 }
@@ -1164,11 +1266,11 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     }
 
     async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.installed.refresh_watched(runtime).await
+        self.refresh_global(runtime, false).await
     }
 
     async fn refresh_explicit(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.installed.refresh_explicit(runtime).await
+        self.refresh_global(runtime, true).await
     }
 
     async fn refresh_scope(
@@ -1464,6 +1566,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod config_plugin_tests;
 
 #[cfg(test)]
 mod remembered_tests {

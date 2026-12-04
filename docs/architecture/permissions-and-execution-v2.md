@@ -291,8 +291,8 @@ gate: if pinned G ≠ current G', decide again under G';
 
 `generation` advances on every change that can alter a decision: a mode
 switch on the session or its lineage root, a rule edit in `permissions.toml`
-or `saved_permission`, a Project trust change, a `RuntimeExtensionsRefresh`
-catalog rebind (`crates/hya-backend/src/app/runtime_extensions_refresh.rs`), a change
+or `saved_permission`, a Project trust change, a `ProjectScopeRefresh`
+catalog rebind (`crates/hya-backend/src/app/project_scope.rs`), a change
 of the turn's `external_dirs`, and a grant being issued, exhausted, expired
 or revoked. An ordinary budget charge or refund does not advance it: the
 remaining budget is an atomic counter inside the shared `ScopedGrant`. Only

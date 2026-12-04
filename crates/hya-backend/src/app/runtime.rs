@@ -37,7 +37,6 @@ use std::collections::{BTreeMap, HashMap};
 use crate::app::agent_model_control::PersistentAgentModelControl;
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 use crate::app::config;
-use crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh;
 use crate::app::runtime_mcp_control::RuntimeMcpControl;
 use crate::app::runtime_reconcile::{DesiredSource, RuntimeReconciler, SourceId};
 use crate::app::{InstalledBundleRefresh, bundle_registry_path, plugins};
@@ -609,7 +608,7 @@ use crate::server::RuntimeTaskOwner;
 pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
-    catalog_refresh: Arc<RuntimeExtensionsRefresh>,
+    catalog_refresh: Arc<crate::app::ProjectScopeRefresh>,
     provider_manager: Arc<crate::app::ProviderManager>,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
@@ -968,13 +967,12 @@ pub async fn build_session_engine(
         .with_host_runtime(app_host_runtime.clone())
         .with_startup_provider_kinds(startup_provider_kinds.clone());
     let installed_refresh = Arc::new(installed_refresh);
-    let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
+    let catalog_refresh = Arc::new(
         crate::app::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
-            .with_permissions(permissions),
-        reconciler.clone(),
-        options.pure,
-    )?);
+            .with_permissions(permissions)
+            .with_config_plugins(reconciler.clone(), options.pure)?,
+    );
 
     let (interaction, questions) = InteractionPlane::new();
 

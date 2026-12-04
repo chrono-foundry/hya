@@ -50,7 +50,6 @@ pub(crate) mod provider_control;
 pub mod provider_kinds;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
-mod runtime_extensions_refresh;
 mod runtime_mcp_control;
 mod runtime_mcp_source;
 mod runtime_reconcile;
