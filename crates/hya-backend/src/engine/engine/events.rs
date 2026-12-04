@@ -131,22 +131,22 @@ impl EventObserverDispatcher {
                                 if let Err(error) = callback.await {
                                     tracing::warn!(%error, "event observer callback failed");
                                 }
-                                if let Some(session) = probe {
-                                    if let Some(ServiceScope { pin, services }) = service_scope {
-                                        let services = services
-                                            .read()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .clone();
-                                        if services.iter().any(|service| service.is_session_busy(session)) {
-                                            tokio::spawn(async move {
-                                                let _pin = pin;
-                                                for service in services {
-                                                    if let Err(error) = service.wait_session_idle(session).await {
-                                                        tracing::warn!(%session, %error, "could not await scoped service work");
-                                                    }
+                                if let Some(session) = probe
+                                    && let Some(ServiceScope { pin, services }) = service_scope
+                                {
+                                    let services = services
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
+                                    if services.iter().any(|service| service.is_session_busy(session)) {
+                                        tokio::spawn(async move {
+                                            let _pin = pin;
+                                            for service in services {
+                                                if let Err(error) = service.wait_session_idle(session).await {
+                                                    tracing::warn!(%session, %error, "could not await scoped service work");
                                                 }
-                                            });
-                                        }
+                                            }
+                                        });
                                     }
                                 }
                             }
