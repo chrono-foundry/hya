@@ -261,16 +261,6 @@ impl StoreHostAdapter {
             .map_err(map_store_err)
     }
 
-    /// Read folded extension state for `(session, bundle)`.
-    pub(crate) async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        let projection = self.read_projection(session).await?;
-        Ok(projection.extensions.get(bundle).cloned())
-    }
-
     /// Read summary metadata derived from `session`'s projection.
     pub(crate) async fn session_metadata(
         &self,
@@ -293,17 +283,6 @@ impl StoreHostAdapter {
             metadata: Value::Null,
             event_count: projection.last_seq,
         }))
-    }
-
-    /// List direct children of `parent` via the indexed `session.parent_id` column.
-    pub(crate) async fn list_child_sessions(
-        &self,
-        parent: SessionId,
-    ) -> Result<Vec<SessionId>, HostError> {
-        self.store
-            .list_child_sessions(parent)
-            .await
-            .map_err(map_store_err)
     }
 
     /// Find all sessions whose event log contains an `Event::Extension` matching `(bundle, kind)`.
@@ -469,34 +448,6 @@ impl StoreHostAdapter {
             version: row.version,
             updated_at_millis: row.updated_at,
         })
-    }
-
-    /// Delete one `bundle_state` entry by injective `(bundle, scope, key)`.
-    pub(crate) async fn delete_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-    ) -> Result<bool, HostError> {
-        self.store
-            .delete_scoped_bundle_state(bundle, scope, key)
-            .await
-            .map_err(map_store_err)
-    }
-
-    /// List `bundle_state` entries under injective `(bundle, scope)` matching optional `prefix`.
-    pub(crate) async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        let rows = self
-            .store
-            .list_scoped_bundle_state(bundle, scope, prefix)
-            .await
-            .map_err(map_store_err)?;
-        rows.into_iter().map(decode_state_entry).collect()
     }
 
     /// Acquire a fenced lease in `bundle_claim`.
@@ -671,15 +622,14 @@ mod tests {
         let child = create(Some(root)).await.unwrap();
         let leaf = create(Some(child)).await.unwrap();
         let sibling = create(Some(root)).await.unwrap();
-        let host = engine.host_runtime();
-        let turns = &host;
+        let store = &engine.store;
 
         assert_eq!(
-            turns.list_child_sessions(root).await.unwrap(),
+            store.list_child_sessions(root).await.unwrap(),
             vec![child, sibling]
         );
-        assert_eq!(turns.list_child_sessions(child).await.unwrap(), vec![leaf]);
-        assert!(turns.list_child_sessions(leaf).await.unwrap().is_empty());
+        assert_eq!(store.list_child_sessions(child).await.unwrap(), vec![leaf]);
+        assert!(store.list_child_sessions(leaf).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1015,11 +965,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            host.list_child_sessions(root).await.unwrap(),
+            engine.store.list_child_sessions(root).await.unwrap(),
             vec![child_a, child_b]
         );
         assert_eq!(
-            host.list_child_sessions(child_a).await.unwrap(),
+            engine.store.list_child_sessions(child_a).await.unwrap(),
             vec![grandchild]
         );
 
@@ -1101,20 +1051,21 @@ mod tests {
                 engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
             guard
                 .scope(async {
-                    host.stage_extension_event(
-                        root,
-                        root,
-                        "acme/b",
-                        "staged",
-                        serde_json::json!({}),
-                        None,
-                    )
-                    .unwrap();
+                    engine
+                        .stage_extension_event(
+                            root,
+                            root,
+                            "acme/b",
+                            "staged",
+                            serde_json::json!({}),
+                            None,
+                        )
+                        .unwrap();
                 })
                 .await;
         }
         assert!(matches!(
-            host.stage_extension_event(
+            engine.stage_extension_event(
                 root,
                 root,
                 "acme/b",

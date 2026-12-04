@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::effects::ToolCallEffects;
 use hya_tool::host_runtime::{
-    HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
+    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult,
 };
 use hya_tool::{
@@ -33,7 +33,7 @@ const BUNDLE: &str = "test/per-call";
 
 struct ParallelProbe {
     name: &'static str,
-    host: OnceLock<Weak<dyn HostRuntime>>,
+    engine: OnceLock<SessionEngine>,
     callbacks: Arc<Mutex<Vec<(ToolCallId, u8)>>>,
     overlap: Barrier,
     cross_target: OnceLock<SessionId>,
@@ -42,14 +42,14 @@ struct ParallelProbe {
 impl ParallelProbe {
     fn stage(
         &self,
-        host: &dyn HostRuntime,
+        engine: &SessionEngine,
         session: SessionId,
         target: SessionId,
         call: ToolCallId,
         ordinal: u8,
     ) -> Result<(), HostError> {
         let callbacks = Arc::clone(&self.callbacks);
-        host.stage_extension_event(
+        engine.stage_extension_event(
             session,
             target,
             BUNDLE,
@@ -61,8 +61,8 @@ impl ParallelProbe {
         )
     }
 
-    fn host(&self) -> Arc<dyn HostRuntime> {
-        self.host.get().unwrap().upgrade().unwrap()
+    fn engine(&self) -> &SessionEngine {
+        self.engine.get().unwrap()
     }
 }
 
@@ -84,7 +84,7 @@ impl Tool for ParallelProbe {
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         let call = ctx.operation.source_tool_call_id();
         let session = ctx.session.unwrap();
-        self.stage(self.host().as_ref(), session, session, call, 0)
+        self.stage(self.engine(), session, session, call, 0)
             .map_err(|err| ToolError::Other(err.to_string()))?;
         self.overlap.wait().await;
         Ok(json!({"call": call, "label": input["label"]}))
@@ -106,10 +106,10 @@ impl NativeHook for ParallelProbe {
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
         if input.tool == self.name() {
-            let host = self.host();
-            self.stage(host.as_ref(), input.session, input.session, input.call, 1)?;
+            let engine = self.engine();
+            self.stage(engine, input.session, input.session, input.call, 1)?;
             self.stage(
-                host.as_ref(),
+                engine,
                 input.session,
                 *self.cross_target.get().unwrap(),
                 input.call,
@@ -126,10 +126,10 @@ async fn probe_engine(
     name: &'static str,
     provider: FakeProvider,
     config: Option<CodeModeConfig>,
-) -> (SessionEngine, Arc<ParallelProbe>, Arc<dyn HostRuntime>) {
+) -> (SessionEngine, Arc<ParallelProbe>) {
     let probe = Arc::new(ParallelProbe {
         name,
-        host: OnceLock::new(),
+        engine: OnceLock::new(),
         callbacks: Arc::default(),
         overlap: Barrier::new(2),
         cross_target: OnceLock::new(),
@@ -154,9 +154,8 @@ async fn probe_engine(
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );
-    let host = engine.host_runtime();
-    probe.host.set(Arc::downgrade(&host)).ok().unwrap();
-    (engine, probe, host)
+    probe.engine.set(engine.clone()).ok().unwrap();
+    (engine, probe)
 }
 
 async fn assert_isolated_batches(
@@ -329,7 +328,7 @@ async fn overlap(engine: &SessionEngine, session: SessionId, agent: &AgentSpec, 
 
 #[tokio::test]
 async fn overlapping_calls_commit_only_their_own_events_in_staging_order() {
-    let (engine, probe, _host) =
+    let (engine, probe) =
         probe_engine("parallel_probe", FakeProvider::scripted(vec![]), None).await;
     let cross_target = root_session(&engine, "hya-main").await.0;
     probe.cross_target.set(cross_target).unwrap();
@@ -359,14 +358,15 @@ async fn code_mode_overlaps_nested_calls_with_distinct_operations_and_after_hook
         }],
         vec![FakeStep::Text("done".into())],
     ]);
-    let (engine, probe, host) = probe_engine("parallel_probe", provider, Some(config)).await;
+    let (engine, probe) = probe_engine("parallel_probe", provider, Some(config)).await;
     let cross_target = root_session(&engine, "hya-main").await.0;
     probe.cross_target.set(cross_target).unwrap();
     let consumed = Arc::new(AtomicBool::new(false));
     let engine = engine
+        .clone()
         .with_hooks(probe.clone())
         .with_hooks(Arc::new(WatermarkHook {
-            host,
+            engine: engine.clone(),
             consumed: consumed.clone(),
         }));
     let (session, agent) = root_session(&engine, "build").await;
@@ -583,7 +583,7 @@ async fn cancelled_and_aborted_after_hooks_drop_staging_and_callbacks() {
         let callbacks = Arc::new(Mutex::new(Vec::new()));
         let hook = Arc::new(PauseAfterStaging {
             staged: StagingHook {
-                host: engine.host_runtime(),
+                engine: engine.clone(),
                 bus: engine.bus().clone(),
                 callbacks: callbacks.clone(),
             },
@@ -626,7 +626,7 @@ async fn cancelled_and_aborted_after_hooks_drop_staging_and_callbacks() {
 }
 
 struct WatermarkHook {
-    host: Arc<dyn HostRuntime>,
+    engine: SessionEngine,
     consumed: Arc<AtomicBool>,
 }
 
@@ -645,8 +645,11 @@ impl NativeHook for WatermarkHook {
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
         let mut result = input.result;
-        let store = &self.host;
-        let projection = store.read_projection(input.session).await?;
+        let projection = self
+            .engine
+            .read_projection(input.session)
+            .await
+            .map_err(|error| HostError::Internal(error.to_string()))?;
         let acknowledged = projection.extensions.get(BUNDLE).is_some_and(|events| {
             events
                 .as_array()
@@ -660,7 +663,7 @@ impl NativeHook for WatermarkHook {
             && let NativeToolResult::Ok { output, .. } = &mut result
         {
             let consumed = self.consumed.clone();
-            store.stage_extension_event(
+            self.engine.stage_extension_event(
                 input.session,
                 input.session,
                 BUNDLE,
@@ -679,10 +682,10 @@ impl NativeHook for WatermarkHook {
 
 #[tokio::test]
 async fn overlapping_wait_results_see_the_committed_unread_mail_watermark() {
-    let (engine, probe, host) = probe_engine("wait", FakeProvider::scripted(vec![]), None).await;
+    let (engine, probe) = probe_engine("wait", FakeProvider::scripted(vec![]), None).await;
     let consumed = Arc::new(AtomicBool::new(false));
-    let engine = engine.with_hooks(Arc::new(WatermarkHook {
-        host,
+    let engine = engine.clone().with_hooks(Arc::new(WatermarkHook {
+        engine: engine.clone(),
         consumed: consumed.clone(),
     }));
     let (session, agent) = root_session(&engine, "hya-main").await;
@@ -711,7 +714,7 @@ async fn overlapping_wait_results_see_the_committed_unread_mail_watermark() {
 
 #[tokio::test]
 async fn cancelled_completion_waiter_drops_staging_while_sibling_holds_lock() {
-    let (engine, probe, _host) =
+    let (engine, probe) =
         probe_engine("parallel_probe", FakeProvider::scripted(vec![]), None).await;
     let (session, agent) = root_session(&engine, "hya-main").await;
     let cancel = CancellationToken::new();
@@ -888,10 +891,10 @@ async fn after_hooks_in_one_parallel_step_see_staged_watermarks_in_result_order(
         ],
         vec![FakeStep::Text("done".into())],
     ]);
-    let (engine, probe, host) = probe_engine("parallel_probe", provider, None).await;
+    let (engine, probe) = probe_engine("parallel_probe", provider, None).await;
     let consumed = Arc::new(AtomicBool::new(false));
-    let engine = engine.with_hooks(Arc::new(WatermarkHook {
-        host,
+    let engine = engine.clone().with_hooks(Arc::new(WatermarkHook {
+        engine: engine.clone(),
         consumed: consumed.clone(),
     }));
     let (session, agent) = root_session(&engine, "hya-main").await;

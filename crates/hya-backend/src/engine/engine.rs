@@ -480,7 +480,6 @@ impl SessionEngine {
             adapter: StoreHostAdapter::new(self.store.clone(), self.runtime_owner),
             bus: self.bus.clone(),
             transient_state: Arc::clone(&self.transient_state),
-            staged_events: Arc::clone(&self.staged_events),
             turn_gate: Arc::clone(&self.turn_gate),
             permission: self.permission.clone(),
         })

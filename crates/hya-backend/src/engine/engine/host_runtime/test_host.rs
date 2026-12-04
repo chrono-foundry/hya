@@ -11,13 +11,11 @@ pub(crate) use hya_native_v3_wire::domain::{
     ProjectChanges, ProjectId, Projection, SessionId, now_millis,
 };
 pub(crate) use hya_tool::host_runtime::{
-    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostError, HostRuntime, ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
-    TurnStatus,
+    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleClaimLease,
+    BundleClaimRequest, BundleStateEntry, HostError, HostRuntime, ModelCallRequest,
+    ModelCallResponse, ModelStreamChunk, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
+    TurnStartRequest, TurnStatus,
 };
-pub(crate) use hya_tool::{AgentDef, SkillCatalogEntry};
 pub(crate) use serde_json::Value;
 pub(crate) use tokio::sync::{broadcast, mpsc, watch};
 pub(crate) use tokio_util::sync::CancellationToken;
@@ -33,7 +31,6 @@ pub(crate) struct EngineHostRuntime {
     pub(crate) adapter: StoreHostAdapter,
     pub(crate) bus: EventBus,
     pub(crate) transient_state: TransientState,
-    pub(crate) staged_events: StagedEvents,
     pub(crate) turn_gate: Arc<TurnGate>,
     pub(crate) permission: hya_tool::PermissionPlane,
 }
@@ -84,28 +81,11 @@ impl HostRuntime for EngineHostRuntime {
         self.adapter.read_projection(session).await
     }
 
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        self.adapter.read_extension_state(session, bundle).await
-    }
-
     async fn session_metadata(
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
         self.adapter.session_metadata(session).await
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Err(HostError::Unavailable(
-            "list_sessions is not implemented on EngineHostRuntime".into(),
-        ))
     }
 
     async fn find_sessions_with_extension(
@@ -138,26 +118,6 @@ impl HostRuntime for EngineHostRuntime {
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         Some(self.adapter.runtime_owner())
-    }
-
-    fn stage_extension_event(
-        &self,
-        during: SessionId,
-        target: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        stage_event(
-            &self.staged_events,
-            during,
-            target,
-            bundle,
-            kind,
-            payload,
-            on_commit,
-        )
     }
 
     async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
@@ -220,19 +180,6 @@ impl HostRuntime for EngineHostRuntime {
             .await
     }
 
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
-        self.adapter.delete_state(bundle, scope, key).await
-    }
-
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        self.adapter.list_state(bundle, scope, prefix).await
-    }
-
     async fn acquire_claim(
         &self,
         request: BundleClaimRequest,
@@ -264,14 +211,6 @@ impl HostRuntime for EngineHostRuntime {
         self.adapter.list_claims(bundle).await
     }
 
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        self.adapter.list_child_sessions(parent).await
-    }
-
     async fn run_turn(
         &self,
         _request: TurnStartRequest,
@@ -285,10 +224,6 @@ impl HostRuntime for EngineHostRuntime {
         _request: TurnSpawnRequest,
         _cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
         Err(HostError::Unavailable("engine host runtime".into()))
     }
 
@@ -334,10 +269,6 @@ impl HostRuntime for EngineHostRuntime {
         Ok(None)
     }
 
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-
     fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
         self.bus.publish(envelope);
         Ok(())
@@ -367,27 +298,12 @@ impl HostRuntime for EngineHostRuntime {
         Ok(())
     }
 
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
     async fn get_agent(
         &self,
         _name: &AgentName,
         _session: Option<SessionId>,
     ) -> Result<Option<PreparedAgent>, HostError> {
         Ok(None)
-    }
-
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
     }
 
     async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
@@ -421,13 +337,6 @@ impl HostRuntime for EngineHostRuntime {
             .map_err(|error| HostError::PermissionDenied(error.to_string()))
     }
 
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
     async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
         Ok(false)
     }
@@ -436,16 +345,6 @@ impl HostRuntime for EngineHostRuntime {
         &self,
         _invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
         Err(HostError::Unavailable("engine host runtime".into()))
     }
 }

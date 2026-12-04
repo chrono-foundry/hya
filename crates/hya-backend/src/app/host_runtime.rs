@@ -22,16 +22,15 @@ use hya_native_v3_wire::domain::{
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
+use hya_tool::AgentDef;
 use hya_tool::host_runtime::{
     AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostError, HostRuntime, ModelCallRequest, ModelCallResponse, ModelCatalogEntry,
-    ModelCatalogSnapshot, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
-    NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
-    SessionListFilter, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart,
-    TurnStartRequest, TurnStatus,
+    BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError, HostRuntime,
+    ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
+    ModelStreamChunk, ModelToolCall, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
+    ScopeCatalogSnapshot, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStatus,
 };
-use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -984,36 +983,10 @@ impl HostRuntime for AppHostRuntime {
         })
     }
 
-    fn stage_extension_event(
-        &self,
-        during: SessionId,
-        target: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        self.engine()?
-            .stage_extension_event(during, target, bundle, kind, payload, on_commit)
-    }
-
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
         self.on_host(async move {
             let _pin = self.pin_service_projection(session);
             self.storage.read_projection(session).await
-        })
-        .await
-    }
-
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        let bundle = bundle.to_owned();
-        self.on_host(async move {
-            let _pin = self.pin_service_projection(session);
-            self.storage.read_extension_state(session, &bundle).await
         })
         .await
     }
@@ -1039,15 +1012,6 @@ impl HostRuntime for AppHostRuntime {
                 .await
         })
         .await
-    }
-
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Err(HostError::Unavailable(
-            "list_sessions not implemented on AppHostRuntime".into(),
-        ))
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
@@ -1155,31 +1119,6 @@ impl HostRuntime for AppHostRuntime {
         .await
     }
 
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
-        let bundle = bundle.to_owned();
-        let scope = scope.to_owned();
-        let key = key.to_owned();
-        self.on_host(async move { self.storage.delete_state(&bundle, &scope, &key).await })
-            .await
-    }
-
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        let bundle = bundle.to_owned();
-        let scope = scope.to_owned();
-        let prefix = prefix.map(str::to_owned);
-        self.on_host(async move {
-            self.storage
-                .list_state(&bundle, &scope, prefix.as_deref())
-                .await
-        })
-        .await
-    }
-
     async fn acquire_claim(
         &self,
         request: BundleClaimRequest,
@@ -1225,46 +1164,6 @@ impl HostRuntime for AppHostRuntime {
     async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         let bundle = bundle.to_owned();
         self.on_host(async move { self.storage.list_claims(&bundle).await })
-            .await
-    }
-
-    async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let parent_meta = match request.parent {
-                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-                None => None,
-            };
-            let workdir = request
-                .workdir
-                .or_else(|| {
-                    parent_meta
-                        .as_ref()
-                        .and_then(|meta| meta.workdir.as_ref())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| self.default_agent.workdir.clone());
-            let model = request
-                .model
-                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-                .unwrap_or_else(|| self.default_agent.model.clone());
-            engine
-                .create(CreateSession {
-                    parent: request.parent,
-                    agent: request.agent,
-                    model,
-                    workdir: workdir.to_string_lossy().into_owned(),
-                    project: None,
-                    kind: SessionKind::Project,
-                })
-                .await
-                .map_err(map_core_error)
-        })
-        .await
-    }
-
-    async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        self.on_host(async move { self.storage.list_child_sessions(parent).await })
             .await
     }
 
@@ -1371,12 +1270,6 @@ impl HostRuntime for AppHostRuntime {
         .await
     }
 
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        Err(HostError::Unavailable(
-            "steer_turn not wired on AppHostRuntime".into(),
-        ))
-    }
-
     async fn cancel_turn(
         &self,
         session: SessionId,
@@ -1443,10 +1336,6 @@ impl HostRuntime for AppHostRuntime {
         _model: &ModelRef,
         _messages: &[Message],
     ) -> Result<Option<String>, HostError> {
-        Ok(None)
-    }
-
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
         Ok(None)
     }
 
@@ -1579,10 +1468,6 @@ impl HostRuntime for AppHostRuntime {
         Ok(())
     }
 
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
     async fn get_agent(
         &self,
         name: &AgentName,
@@ -1605,29 +1490,6 @@ impl HostRuntime for AppHostRuntime {
                 .cloned())
         })
         .await
-    }
-
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        let Ok(binding) = self.bind_for_workdir(&self.default_agent.workdir).await else {
-            return Ok(Vec::new());
-        };
-        Ok(binding
-            .bundle_catalog()
-            .bundles()
-            .iter()
-            .map(|bundle| BundleCatalogSummary {
-                identity: bundle.identity().clone(),
-                enabled: true,
-                description: None,
-            })
-            .collect())
     }
 
     async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
@@ -1885,24 +1747,6 @@ impl HostRuntime for AppHostRuntime {
         .await
     }
 
-    async fn list_extensions(
-        &self,
-        kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        let mut entries = Vec::new();
-        if kind.is_none() || kind == Some(ExtensionKind::Driver) {
-            for (bundle_id, name) in self.engine()?.runtime_registry().native_driver_names() {
-                entries.push(ExtensionEntry {
-                    bundle_id,
-                    kind: ExtensionKind::Driver,
-                    name,
-                    metadata: Value::Null,
-                });
-            }
-        }
-        Ok(entries)
-    }
-
     async fn has_bundle(&self, bundle_id: &str) -> Result<bool, HostError> {
         Ok(self.get_bundle(bundle_id).await?.is_some())
     }
@@ -1914,18 +1758,6 @@ impl HostRuntime for AppHostRuntime {
         self.invoke_api_with_offers(call)
             .await
             .map(|(reply, _)| reply)
-    }
-
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
-        Err(HostError::Unavailable(
-            "extension_registry.invoke_tool not wired on AppHostRuntime".into(),
-        ))
     }
 
     async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {

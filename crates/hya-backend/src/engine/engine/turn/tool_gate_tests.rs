@@ -7,7 +7,7 @@ use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolNa
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::host_runtime::{
-    HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
+    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
 };
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ impl Tool for ProbeTool {
 /// Stages one event per tool result; its callback records whether the event
 /// was already published, i.e. committed.
 pub(super) struct StagingHook {
-    pub(super) host: Arc<dyn HostRuntime>,
+    pub(super) engine: SessionEngine,
     pub(super) bus: EventBus,
     pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
@@ -65,7 +65,7 @@ impl NativeHook for StagingHook {
     ) -> Result<NativeToolAfterOutcome, HostError> {
         let mut published = self.bus.subscribe();
         let callbacks = Arc::clone(&self.callbacks);
-        self.host.stage_extension_event(
+        self.engine.stage_extension_event(
             input.session,
             input.session,
             BUNDLE,
@@ -164,7 +164,7 @@ async fn staged_extension_events_commit_with_the_tool_result_and_run_callbacks_a
     let engine = engine(provider, PermissionRules::default()).await;
     let callbacks = Arc::new(Mutex::new(Vec::new()));
     let engine = engine.clone().with_hooks(Arc::new(StagingHook {
-        host: engine.host_runtime(),
+        engine: engine.clone(),
         bus: engine.bus().clone(),
         callbacks: Arc::clone(&callbacks),
     }));
@@ -470,7 +470,7 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
     let engine = engine
         .clone()
         .with_hooks(Arc::new(StagingHook {
-            host: engine.host_runtime(),
+            engine: engine.clone(),
             bus: engine.bus().clone(),
             callbacks: Arc::clone(&callbacks),
         }))

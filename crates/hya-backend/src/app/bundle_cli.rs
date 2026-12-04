@@ -14,9 +14,7 @@ use hya_bundle::{
     PreparedRuntimeKind,
 };
 use hya_native_v3_wire::domain::SessionId;
-use hya_tool::host_runtime::{
-    BundleCatalogSummary, HostError, HostRuntime, NativeBundleApiReply, ScopeCatalogSnapshot,
-};
+use hya_tool::host_runtime::{HostError, HostRuntime, NativeBundleApiReply, ScopeCatalogSnapshot};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -474,19 +472,6 @@ struct ReadOnlyCliHostRuntime {
 
 #[async_trait]
 impl HostRuntime for ReadOnlyCliHostRuntime {
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(self
-            .snapshot
-            .bundles
-            .iter()
-            .map(|bundle| BundleCatalogSummary {
-                identity: bundle.identity().clone(),
-                enabled: true,
-                description: None,
-            })
-            .collect())
-    }
-
     async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
         Ok(self
             .snapshot

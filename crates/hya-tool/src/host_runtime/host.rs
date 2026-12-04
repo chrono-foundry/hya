@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{AgentDef, SkillCatalogEntry};
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
+use hya_native_v3_wire::domain::bundle::{ApiMethod, Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
@@ -42,19 +41,6 @@ pub struct SessionSummaryMeta {
     pub metadata: Value,
     /// Number of durable events currently recorded for this session.
     pub event_count: u64,
-}
-
-/// Filter parameters for listing sessions through [`HostSessionStore`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionListFilter {
-    /// Restrict to direct children of `parent`.
-    pub parent: Option<SessionId>,
-    /// Restrict to sessions belonging to `project`.
-    pub project: Option<ProjectId>,
-    /// Include archived sessions when `true`.
-    pub include_archived: bool,
-    /// Optional maximum number of sessions to return.
-    pub limit: Option<usize>,
 }
 
 /// One atomic write of [`HostSessionStore::append_batch`]: events across
@@ -396,17 +382,6 @@ pub enum ModelStreamChunk {
     Finished(FinishReason),
 }
 
-/// Model context window capabilities reported by the host's provider route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelWindowInfo {
-    /// Maximum context window in tokens.
-    pub max_context: u32,
-    /// Whether the route reports token usage.
-    pub usage_reporting: bool,
-    /// Whether the route transmits tool-result images.
-    pub sends_tool_images: bool,
-}
-
 /// One model entry in [`ModelCatalogSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCatalogEntry {
@@ -432,17 +407,6 @@ pub struct ModelCatalogSnapshot {
     pub models: Vec<ModelCatalogEntry>,
     /// Configured model categories mapped to ordered failover candidate lists.
     pub categories: BTreeMap<String, Vec<ModelRef>>,
-}
-
-/// Summary metadata for a bundle known to the host catalog.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BundleCatalogSummary {
-    /// Bundle identity block.
-    pub identity: BundleIdentity,
-    /// Whether this bundle is enabled in the active profile/config.
-    pub enabled: bool,
-    /// Optional bundle description.
-    pub description: Option<String>,
 }
 
 /// Resolved scope-aware catalog snapshot for directory- or session-bound lookups.
@@ -473,41 +437,6 @@ pub struct AgentCallOptions {
     pub model: Option<ModelRef>,
     /// The agent's reasoning effort label.
     pub reasoning: Option<String>,
-}
-
-/// Category of a registered native or JS extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExtensionKind {
-    /// Model-callable tool.
-    Tool,
-    /// Context rewriter extension.
-    Rewriter,
-    /// Long-lived managed native service.
-    Service,
-    /// Runtime lifecycle/execution hook.
-    Hook,
-    /// Bundle API endpoint handler.
-    Api,
-    /// Event-log projection reducer.
-    ProjectionReducer,
-    /// Custom URI scheme handler (`scheme://`).
-    UriScheme,
-    /// Run driver.
-    Driver,
-}
-
-/// Descriptor for one registered extension item.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionEntry {
-    /// Owning bundle id.
-    pub bundle_id: String,
-    /// Extension kind.
-    pub kind: ExtensionKind,
-    /// Extension name, endpoint id, scheme, or hook id.
-    pub name: String,
-    /// Extension-specific metadata JSON.
-    pub metadata: Value,
 }
 
 /// Request parameters for invoking a bundle API endpoint through the host.
@@ -587,29 +516,12 @@ pub trait HostRuntime: Send + Sync {
         unavailable("session store unavailable")
     }
 
-    /// `bundle`'s projected extension state in `session`.
-    async fn read_extension_state(
-        &self,
-        _session: SessionId,
-        _bundle: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(None)
-    }
-
     /// Summary metadata of `session`.
     async fn session_metadata(
         &self,
         _session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
         Ok(None)
-    }
-
-    /// Sessions matching `filter`.
-    async fn list_sessions(
-        &self,
-        _filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
-        Ok(Vec::new())
     }
 
     /// Owner id of this runtime, used for session fences.
@@ -624,20 +536,6 @@ pub trait HostRuntime: Send + Sync {
         _kind: &str,
     ) -> Result<Vec<SessionId>, HostError> {
         Ok(Vec::new())
-    }
-
-    /// Stage an extension event into the running tool call of `during`; it
-    /// commits with that call's result and then runs `on_commit`.
-    fn stage_extension_event(
-        &self,
-        _during: SessionId,
-        _target: SessionId,
-        _bundle: &str,
-        _kind: &str,
-        _payload: Value,
-        _on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        unavailable("staged extension events are unavailable")
     }
 
     /// Atomically check `expect`, append events and mutate claims.
@@ -714,26 +612,6 @@ pub trait HostRuntime: Send + Sync {
         unavailable("bundle storage unavailable")
     }
 
-    /// Delete a durable bundle state entry.
-    async fn delete_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-    ) -> Result<bool, HostError> {
-        unavailable("bundle storage unavailable")
-    }
-
-    /// List durable bundle state entries under `prefix`.
-    async fn list_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
     /// Acquire a leased claim.
     async fn acquire_claim(
         &self,
@@ -768,16 +646,6 @@ pub trait HostRuntime: Send + Sync {
     /// The live claims in `bundle`.
     async fn list_claims(&self, _bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         Ok(Vec::new())
-    }
-
-    /// Create a child session.
-    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        unavailable("turn runner unavailable")
-    }
-
-    /// Direct children of `parent`.
-    async fn list_child_sessions(&self, _parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        unavailable("session tree is unavailable")
     }
 
     /// Run one turn to completion.
@@ -835,11 +703,6 @@ pub trait HostRuntime: Send + Sync {
         unavailable("turn runner unavailable")
     }
 
-    /// Queue guidance for the active turn of `session`.
-    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
-        unavailable("turn runner unavailable")
-    }
-
     /// Cancel the active turn of `session`.
     async fn cancel_turn(
         &self,
@@ -891,11 +754,6 @@ pub trait HostRuntime: Send + Sync {
         Ok(None)
     }
 
-    /// Window facts of `model`.
-    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
-        Ok(None)
-    }
-
     /// Resolve an explicit model route.
     async fn resolve_model_route(
         &self,
@@ -930,11 +788,6 @@ pub trait HostRuntime: Send + Sync {
         unavailable("event bus unavailable")
     }
 
-    /// Agents visible to `session`.
-    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
-        Ok(Vec::new())
-    }
-
     /// The prepared agent `name`.
     async fn get_agent(
         &self,
@@ -942,19 +795,6 @@ pub trait HostRuntime: Send + Sync {
         _session: Option<SessionId>,
     ) -> Result<Option<PreparedAgent>, HostError> {
         Ok(None)
-    }
-
-    /// Skills visible to `session`.
-    async fn list_skills(
-        &self,
-        _session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
-    /// Loaded bundles.
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-        Ok(Vec::new())
     }
 
     /// The loaded bundle `id`.
@@ -1013,14 +853,6 @@ pub trait HostRuntime: Send + Sync {
         ))
     }
 
-    /// Registered extensions of `kind`.
-    async fn list_extensions(
-        &self,
-        _kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError> {
-        Ok(Vec::new())
-    }
-
     /// Whether `bundle_id` is loaded.
     async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
         Ok(false)
@@ -1031,17 +863,6 @@ pub trait HostRuntime: Send + Sync {
         &self,
         _call: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        unavailable("extension registry unavailable")
-    }
-
-    /// Call a registered tool.
-    async fn invoke_tool(
-        &self,
-        _session: Option<SessionId>,
-        _tool_name: &str,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> Result<Value, HostError> {
         unavailable("extension registry unavailable")
     }
 
