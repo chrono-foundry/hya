@@ -1,19 +1,8 @@
-//! Dependency-inverted control port for bundle management: list, install,
-//! uninstall, enable, and disable bundles (`ListBundles`, `InstallBundle`,
-//! `UninstallBundle`, `SetBundleEnabled`).
-//!
-//! The server owns the wire contract and route-facing error codes. The
-//! application runtime (`crate::app`) supplies the implementation, which owns
-//! the user bundle registry, `<directory>/.hya/bundles`, and package
-//! validation; `hya bundle` uses the same implementation. The server
-//! refreshes the scope's runtime catalog after every change.
+//! Bundle management rows and failures shared by the bundle routes
+//! (`ListBundles`, `InstallBundle`, `UninstallBundle`, `SetBundleEnabled`)
+//! and `hya bundle`, both served by
+//! [`crate::bundle_tooling::admin::BundleManager`].
 
-use std::path::PathBuf;
-
-use futures::future::BoxFuture;
-
-/// Stable code: the application did not install a bundle control.
-pub(crate) const BUNDLE_CONTROL_UNAVAILABLE: &str = "BUNDLE_CONTROL_UNAVAILABLE";
 /// Stable code: malformed path or package, or a package that fails validation or its self-check.
 pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
 /// Stable code: no bundle with that id in the named scope.
@@ -104,63 +93,3 @@ impl std::fmt::Display for BundleControlError {
 }
 
 impl std::error::Error for BundleControlError {}
-
-/// Boxed asynchronous result returned by a [`BundleControl`] operation.
-pub type BundleControlFuture<'a, T> = BoxFuture<'a, Result<T, BundleControlError>>;
-
-/// Server-owned control port for bundle management. `project_dir` is the
-/// `.hya/bundles` directory of the request's directory, `None` without one.
-pub trait BundleControl: Send + Sync {
-    /// List the installed and single-directory project bundle inventory,
-    /// sorted by id then scope.
-    fn list(&self, project_dir: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>>;
-
-    /// Install the `.hyabundle` package at `package` into the user registry,
-    /// or into `project_dir` when given. Returns the bundle id.
-    fn install(
-        &self,
-        package: PathBuf,
-        project_dir: Option<PathBuf>,
-        overwrite: bool,
-    ) -> BundleControlFuture<'_, String>;
-
-    /// Remove an installed bundle from the user registry, or from `project_dir` when given.
-    fn uninstall(
-        &self,
-        bundle_id: String,
-        project_dir: Option<PathBuf>,
-    ) -> BundleControlFuture<'_, ()>;
-
-    /// Enable or disable a bundle id in every scope.
-    fn set_enabled(&self, bundle_id: String, enabled: bool) -> BundleControlFuture<'_, ()>;
-}
-
-/// Default control used by callers that do not install an application runtime.
-pub(crate) struct EmptyBundleControl;
-
-fn unavailable<T>() -> BundleControlFuture<'static, T> {
-    Box::pin(async {
-        Err(BundleControlError::new(
-            BUNDLE_CONTROL_UNAVAILABLE,
-            "bundle control is unavailable",
-        ))
-    })
-}
-
-impl BundleControl for EmptyBundleControl {
-    fn list(&self, _: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>> {
-        unavailable()
-    }
-
-    fn install(&self, _: PathBuf, _: Option<PathBuf>, _: bool) -> BundleControlFuture<'_, String> {
-        unavailable()
-    }
-
-    fn uninstall(&self, _: String, _: Option<PathBuf>) -> BundleControlFuture<'_, ()> {
-        unavailable()
-    }
-
-    fn set_enabled(&self, _: String, _: bool) -> BundleControlFuture<'_, ()> {
-        unavailable()
-    }
-}

@@ -508,11 +508,9 @@ async fn prepare_server_with_store(
         None
     };
     emit_startup_mark("engine_built", None);
-    let runtime = engine
-        .assemble(hosts.clone())?
-        .with_bundle_control(Arc::new(
-            crate::bundle_tooling::admin::BundleManager::with_selection(selection),
-        ));
+    let runtime = engine.assemble(hosts.clone())?.with_bundle_control(
+        crate::bundle_tooling::admin::BundleManager::with_selection(selection),
+    );
     if yolo {
         eprintln!("hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)");
     }

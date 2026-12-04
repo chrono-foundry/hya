@@ -9,7 +9,6 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::server::bundle_control::{BundleControl, EmptyBundleControl};
 use crate::server::host::HostPolicy;
 use crate::server::mcp_control::{EmptyMcpControl, McpControl};
 use crate::server::relay_host::RelayHost;
@@ -138,7 +137,7 @@ impl AppState {
             agent_model_control: None,
             permissions_control: None,
             provider_control: None,
-            bundle_control: Arc::new(EmptyBundleControl),
+            bundle_control: None,
             pty: support::pty_state::PtyState::new(),
             default_agent: None,
             catalog_updates: broadcast::channel(16).0,
@@ -311,8 +310,11 @@ impl AppState {
     /// Install the app-owned bundle control (list, install, uninstall,
     /// enable, disable) for the bundle management routes.
     #[must_use]
-    pub fn with_bundle_control(mut self, control: Arc<dyn BundleControl>) -> Self {
-        self.state.bundle_control = control;
+    pub(crate) fn with_bundle_control(
+        mut self,
+        control: crate::bundle_tooling::admin::BundleManager,
+    ) -> Self {
+        self.state.bundle_control = Some(control);
         self
     }
 
@@ -360,7 +362,7 @@ pub struct ServerState {
     pub(crate) agent_model_control: Option<crate::app::PersistentAgentModelControl>,
     pub(crate) permissions_control: Option<Arc<dyn crate::server::PermissionsControl>>,
     pub(crate) provider_control: Option<Arc<crate::app::ProviderManager>>,
-    pub(crate) bundle_control: Arc<dyn BundleControl>,
+    pub(crate) bundle_control: Option<crate::bundle_tooling::admin::BundleManager>,
     pub(crate) pty: support::pty_state::PtyState,
     pub(crate) default_agent: Option<String>,
     pub(crate) catalog_updates: broadcast::Sender<Value>,

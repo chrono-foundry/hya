@@ -49,13 +49,10 @@ mod v2;
 
 pub(crate) use bundle_control::BUNDLE_CONFLICT;
 pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
-pub(crate) use bundle_control::BUNDLE_CONTROL_UNAVAILABLE;
 pub(crate) use bundle_control::BUNDLE_IMMUTABLE;
 pub(crate) use bundle_control::BUNDLE_INVALID_REQUEST;
 pub(crate) use bundle_control::BUNDLE_NOT_FOUND;
-pub use bundle_control::BundleControl;
 pub use bundle_control::BundleControlError;
-pub use bundle_control::BundleControlFuture;
 pub use bundle_control::BundleListing;
 pub(crate) use bundle_control::BundleListingComponents;
 pub use ephemeral::EphemeralGrace;

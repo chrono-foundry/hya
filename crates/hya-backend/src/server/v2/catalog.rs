@@ -186,9 +186,15 @@ fn bundle_error(error: crate::server::BundleControlError) -> V2Error {
         crate::server::BUNDLE_IMMUTABLE | crate::server::BUNDLE_CONFLICT => {
             V2Error::new(hya_api::error::Code::FailedPrecondition, error.message)
         }
-        crate::server::BUNDLE_CONTROL_UNAVAILABLE => V2Error::unavailable(error.message),
         _ => V2Error::internal(error.message),
     }
+}
+
+/// The installed bundle manager.
+fn bundles(st: &ServerState) -> Result<&crate::bundle_tooling::admin::BundleManager, V2Error> {
+    st.bundle_control
+        .as_ref()
+        .ok_or_else(|| V2Error::unavailable("bundle control is unavailable"))
 }
 
 /// The directory that the bundle management API inventories or modifies.
@@ -217,9 +223,8 @@ async fn list_bundles(
     let request: pb::ListBundlesRequest = super::query_request(&[], &query)?;
     let directory = super::request_scope(&request.directory)?;
     let inventory_dir = directory.as_deref().map(project_bundles_dir);
-    let listings = st
-        .bundle_control
-        .list(inventory_dir)
+    let listings = bundles(&st)?
+        .list(inventory_dir.as_deref())
         .await
         .map_err(bundle_error)?;
     Ok(Json(pb::ListBundlesResponse {
@@ -267,9 +272,8 @@ async fn install_bundle(
         )));
     }
     let target = change_target(&request.directory, request.project)?;
-    let bundle_id = st
-        .bundle_control
-        .install(path, target, request.overwrite)
+    let bundle_id = bundles(&st)?
+        .install(&path, target.as_deref(), request.overwrite)
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();
@@ -287,8 +291,8 @@ async fn uninstall_bundle(
 ) -> Result<Json<pb::BundleChange>, V2Error> {
     catalog_scope(&st, &request.directory).await?;
     let target = change_target(&request.directory, request.project)?;
-    st.bundle_control
-        .uninstall(request.bundle_id.clone(), target)
+    bundles(&st)?
+        .uninstall(&request.bundle_id, target.as_deref())
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();
@@ -305,8 +309,8 @@ async fn set_bundle_enabled(
     Json(request): Json<pb::SetBundleEnabledRequest>,
 ) -> Result<Json<pb::BundleChange>, V2Error> {
     catalog_scope(&st, &request.directory).await?;
-    st.bundle_control
-        .set_enabled(request.bundle_id.clone(), request.enabled)
+    bundles(&st)?
+        .set_enabled(&request.bundle_id, request.enabled)
         .await
         .map_err(bundle_error)?;
     st.engine.invalidate_catalog_inputs();

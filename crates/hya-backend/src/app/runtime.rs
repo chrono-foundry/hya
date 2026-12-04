@@ -1377,10 +1377,10 @@ impl ServerRuntime {
 
     /// Attach the host's bundle management (`ListBundles`, `InstallBundle`,
     /// `UninstallBundle`, `SetBundleEnabled`). Without it those routes answer
-    /// `BUNDLE_CONTROL_UNAVAILABLE`.
+    /// `unavailable`.
     pub(crate) fn with_bundle_control(
         mut self,
-        control: Arc<dyn crate::server::BundleControl>,
+        control: crate::bundle_tooling::admin::BundleManager,
     ) -> Self {
         self.state = self.state.with_bundle_control(control);
         self
@@ -1453,7 +1453,7 @@ pub struct HyaRuntime {
 impl HyaRuntime {
     /// Open the store, resolve providers, build the engine, and install the HTTP router.
     /// The router has no bundle control, so the four bundle routes answer
-    /// `BUNDLE_CONTROL_UNAVAILABLE`.
+    /// `unavailable`.
     ///
     /// When `force_offline` is set, uses only [`offline_router`]. Otherwise loads
     /// config via [`resolve_runtime`]. `yolo` forces Bypass permissions and logs

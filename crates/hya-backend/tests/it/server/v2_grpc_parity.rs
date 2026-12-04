@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +13,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
-use hya_backend::server::{
-    AppState, BundleControl, BundleControlFuture, BundleListing, V2Grpc, build, router,
-};
+use hya_backend::server::{AppState, V2Grpc, build, router};
 use hya_native_v3_wire::domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hyper_util::rt::TokioIo;
@@ -466,9 +463,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     )
     .await
     .unwrap();
-    let state = state
-        .with_agent_model_control(agent_models)
-        .with_bundle_control(Arc::new(EmptyListControl));
+    let state = state.with_agent_model_control(agent_models);
     let app = router(state.clone());
     let ch = grpc_channel(state).await;
     let dir = std::env::current_dir()
@@ -557,7 +552,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/agents",
         dp.clone()
     );
-    // Without a provider manager both bindings report the same failure.
+    // Without a provider or bundle manager both bindings report the same failure.
     assert_err(
         get_json(&app, "/v2/auth").await,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -579,13 +574,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/bundle-apis",
         sd.clone()
     );
-    check!(
-        CatalogClient::list_bundles,
-        ListBundlesRequest,
-        "Catalog.ListBundles",
-        "/v2/bundles",
-        d.clone()
+    assert_err(
+        get_json(&app, "/v2/bundles").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
     );
+    assert_eq!(
+        grpc_code(
+            CatalogClient::new(ch.clone())
+                .list_bundles(pb::ListBundlesRequest::default())
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Catalog.ListBundles");
     check!(
         CatalogClient::list_commands,
         ListCommandsRequest,
@@ -949,20 +951,4 @@ async fn one_state_runs_the_background_drivers_once() {
         wait_tcp_notice_and_quiet(&mut global, is_proj, Duration::from_millis(60)).await,
         1
     );
-}
-
-struct EmptyListControl;
-impl BundleControl for EmptyListControl {
-    fn list(&self, _: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn install(&self, _: PathBuf, _: Option<PathBuf>, _: bool) -> BundleControlFuture<'_, String> {
-        panic!("unused")
-    }
-    fn uninstall(&self, _: String, _: Option<PathBuf>) -> BundleControlFuture<'_, ()> {
-        panic!("unused")
-    }
-    fn set_enabled(&self, _: String, _: bool) -> BundleControlFuture<'_, ()> {
-        panic!("unused")
-    }
 }

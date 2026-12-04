@@ -1,13 +1,11 @@
-//! The administrative bundle inventory and the server's bundle control.
+//! The administrative bundle inventory and the server's bundle manager.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::app::bundle_registry::NamespaceInstallPolicy;
 use crate::bundle_tooling::project_install::project_bundles;
-use crate::server::{
-    BundleControl, BundleControlError, BundleControlFuture, BundleListing, BundleListingComponents,
-};
+use crate::server::{BundleControlError, BundleListing, BundleListingComponents};
 use hya_bundle::{Bundle, PreparedCatalog};
 
 use super::changes::{InstallTarget, install, remove, set_enabled};
@@ -193,7 +191,7 @@ pub(crate) async fn listings_for(
     Ok(rows)
 }
 
-/// The server's [`BundleControl`]: the same operations `hya bundle` runs.
+/// The server's bundle management: the same operations `hya bundle` runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BundleManager {
     builtin_selection: Option<hya_bundle::BuiltinBundleSelection>,
@@ -210,60 +208,67 @@ impl BundleManager {
     }
 }
 
-impl BundleControl for BundleManager {
-    fn list(&self, project_dir: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>> {
-        let selection = self.builtin_selection.clone();
-        Box::pin(async move {
-            match selection {
-                Some(selection) => listings_for(project_dir.as_deref(), &selection).await,
-                None => listings(project_dir.as_deref()).await,
-            }
-        })
+impl BundleManager {
+    /// The installed and single-directory project bundle inventory, sorted
+    /// by id then scope. `project_dir` is the request directory's
+    /// `.hya/bundles`, `None` without one.
+    pub(crate) async fn list(
+        &self,
+        project_dir: Option<&Path>,
+    ) -> Result<Vec<BundleListing>, BundleControlError> {
+        match &self.builtin_selection {
+            Some(selection) => listings_for(project_dir, selection).await,
+            None => listings(project_dir).await,
+        }
     }
 
-    fn install(
+    /// Install the `.hyabundle` package at `package` into the user registry,
+    /// or into `project_dir` when given. Returns the bundle id.
+    pub(crate) async fn install(
         &self,
-        package: PathBuf,
-        project_dir: Option<PathBuf>,
+        package: &Path,
+        project_dir: Option<&Path>,
         overwrite: bool,
-    ) -> BundleControlFuture<'_, String> {
-        Box::pin(async move {
-            let public = inspect_installable(&package)?;
-            run_self_check(&public).await?;
-            let bundle_id = public
-                .prepared
-                .bundles()
-                .first()
-                .map(|bundle| bundle.identity().id.clone())
-                .unwrap_or_default();
-            let policy = if overwrite {
-                NamespaceInstallPolicy::OverwriteConflicts
-            } else {
-                NamespaceInstallPolicy::DenyConflicts
-            };
-            match project_dir {
-                Some(dir) => install(public, policy, InstallTarget::Project(&dir)).await?,
-                None => {
-                    let registry = open_registry().await?;
-                    install(public, policy, InstallTarget::User(&registry)).await?
-                }
-            };
-            Ok(bundle_id)
-        })
+    ) -> Result<String, BundleControlError> {
+        let public = inspect_installable(package)?;
+        run_self_check(&public).await?;
+        let bundle_id = public
+            .prepared
+            .bundles()
+            .first()
+            .map(|bundle| bundle.identity().id.clone())
+            .unwrap_or_default();
+        let policy = if overwrite {
+            NamespaceInstallPolicy::OverwriteConflicts
+        } else {
+            NamespaceInstallPolicy::DenyConflicts
+        };
+        match project_dir {
+            Some(dir) => install(public, policy, InstallTarget::Project(dir)).await?,
+            None => {
+                let registry = open_registry().await?;
+                install(public, policy, InstallTarget::User(&registry)).await?
+            }
+        };
+        Ok(bundle_id)
     }
 
-    fn uninstall(
+    /// Remove an installed bundle from the user registry, or from `project_dir` when given.
+    pub(crate) async fn uninstall(
         &self,
-        bundle_id: String,
-        project_dir: Option<PathBuf>,
-    ) -> BundleControlFuture<'_, ()> {
-        Box::pin(async move {
-            remove(&bundle_id, project_dir.as_deref()).await?;
-            Ok(())
-        })
+        bundle_id: &str,
+        project_dir: Option<&Path>,
+    ) -> Result<(), BundleControlError> {
+        remove(bundle_id, project_dir).await?;
+        Ok(())
     }
 
-    fn set_enabled(&self, bundle_id: String, enabled: bool) -> BundleControlFuture<'_, ()> {
-        Box::pin(async move { set_enabled(&bundle_id, enabled).await })
+    /// Enable or disable a bundle id in every scope.
+    pub(crate) async fn set_enabled(
+        &self,
+        bundle_id: &str,
+        enabled: bool,
+    ) -> Result<(), BundleControlError> {
+        set_enabled(bundle_id, enabled).await
     }
 }
