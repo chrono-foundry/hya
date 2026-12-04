@@ -67,8 +67,8 @@ impl Server {
     pub fn router(&self) -> Router {
         self.router.clone()
     }
-    /// Answer one request: gRPC to the tonic services, anything else to
-    /// the router.
+    /// Answer one request: gRPC to the table-driven [`V2Grpc`] service,
+    /// anything else to the router.
     pub(crate) async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
         if is_grpc(&request) {
             let Ok(response) = self.grpc.clone().oneshot(request).await;
