@@ -125,10 +125,27 @@ models = ["fixture"]
         hya_tool::ToolRegistry::default(),
         crate::runtime::builtin_agent_catalog().unwrap(),
     ));
+    let store = hya_store::SessionStore::connect_memory().await.unwrap();
+    let host = Arc::new(crate::host_runtime::AppHostRuntime::new(
+        store.clone(),
+        hya_proto::OwnerRunId::new(),
+        config.clone(),
+        Arc::new(hya_provider::ProviderRouter::new()),
+        hya_engine::AgentSpec {
+            name: "build".into(),
+            model: ModelRef::new("demo/fixture"),
+            workdir: dir.path().into(),
+            system_prompt: String::new(),
+            reasoning: None,
+        },
+        Arc::new(hya_engine::CategoryRegistry::default()),
+    ));
     let refresh = Arc::new(
         crate::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
             crate::ProjectScopeRefresh::new(Arc::new(
-                crate::InstalledBundleRefresh::new(path).with_config_file(config),
+                crate::InstalledBundleRefresh::new(path)
+                    .with_config_file(config)
+                    .with_host_runtime(host.clone()),
             )),
             Arc::new(crate::runtime_reconcile::RuntimeReconciler::new(
                 runtime.clone(),
@@ -139,7 +156,7 @@ models = ["fixture"]
     );
     let engine = Arc::new(
         hya_engine::SessionEngine::new(
-            hya_store::SessionStore::connect_memory().await.unwrap(),
+            store,
             Arc::new(hya_provider::ProviderRouter::new()),
             runtime.clone(),
             PermissionPlane::new(PermissionRules::default()).0,
@@ -147,6 +164,7 @@ models = ["fixture"]
         )
         .with_catalog_refresh(refresh.clone()),
     );
+    host.attach_engine(&engine);
     let providers = Arc::new(crate::ProviderManager::new(
         engine.clone(),
         Arc::new(ProviderKinds::core()),
