@@ -3,7 +3,7 @@
  * bundle API dispatch, and bundle state updates.
  */
 import { afterEach, describe, expect, test } from "bun:test"
-import { HyaClient, type MessageInfo, type SessionInfo, type StreamFrame } from "../src/client"
+import { HyaClient, SseDecoder, type MessageInfo, type SessionInfo, type StreamFrame } from "../src/client"
 import { buildBundleApiUrlPath } from "../src/extensions/wire"
 import { FakeBackend } from "../dev/mock/backend"
 import { renderApp, type RenderedApp } from "./support/appHarness"
@@ -22,9 +22,15 @@ function bundleUrl(bundleId: string, path: string, sessionId?: string): string {
 
 async function firstFrame(response: Response): Promise<StreamFrame> {
   const reader = response.body!.getReader()
-  const { value } = await reader.read()
-  await reader.cancel()
-  return JSON.parse(new TextDecoder().decode(value).replace(/^data: /, "")) as StreamFrame
+  const decoder = new SseDecoder()
+  for (;;) {
+    const { value } = await reader.read()
+    const [frame] = decoder.push(new TextDecoder().decode(value))
+    if (frame) {
+      await reader.cancel()
+      return frame
+    }
+  }
 }
 
 describe("tui-hydrate", () => {

@@ -131,6 +131,8 @@ function makeSseResponse(register: (sink: StreamSink) => () => void, signal?: Ab
         },
         close,
       }
+      // An SSE comment first: over HTTP, Bun sends no headers before a stream's first chunk.
+      controller.enqueue(encoder.encode(": open\n\n"))
       cleanup = register(sink)
       if (signal) {
         if (signal.aborted) close()
