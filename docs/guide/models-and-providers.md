@@ -32,6 +32,12 @@ Changes you make in `/key` take effect **immediately**—no restart needed.
 
 Use browser sign-in for a ChatGPT subscription or xAI Grok Build. Enable the `hya/openai-oauth` bundle for ChatGPT sign-in. It uses a loopback callback and opens your browser by default.
 
+Installing, upgrading, enabling, or disabling a user-installed provider bundle
+updates the running backend's provider kinds and configured routes. All sessions
+use the current routes on their next model request. If a bundle's new provider
+registrations fail to load, the bundle command reports the error and the backend
+keeps its last working registrations.
+
 ```sh
 # Sign in with ChatGPT
 hya bundle install hya/openai-oauth

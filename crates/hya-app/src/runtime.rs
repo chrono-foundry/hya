@@ -1353,14 +1353,18 @@ impl ServerEngine {
             .take_questions()
             .context("questions receiver missing")?;
         let engine = self.built.engine();
-        let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
+        let provider_manager =
+            Arc::new(crate::ProviderManager::new(Arc::clone(&engine), self.kinds));
+        self.built
+            .catalog_refresh
+            .attach_providers(&provider_manager);
         let permissions = crate::permissions_control::PermissionsManager::new(
             engine.clone(),
             self.built.catalog_refresh.clone(),
         );
         let state = hya_server::AppState::new(engine, self.agent)
             .with_permissions_control(Arc::new(permissions))
-            .with_provider_control(Arc::new(provider_manager.clone()))
+            .with_provider_control(provider_manager.clone())
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
@@ -1384,7 +1388,7 @@ impl ServerEngine {
 pub struct ServerRuntime {
     built: BuiltSessionEngine,
     state: hya_server::AppState,
-    provider_manager: crate::ProviderManager,
+    provider_manager: Arc<crate::ProviderManager>,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
 }
 

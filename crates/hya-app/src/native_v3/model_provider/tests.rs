@@ -32,53 +32,219 @@ use hya_tool::{
 use serde_json::{Value, json};
 
 use super::*;
+use crate::provider_kinds::ProviderKinds;
 
-fn bundle() -> &'static Bundle {
-    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    &CATALOG
-        .get_or_init(|| {
-            let path = std::env::current_exe()
-                .unwrap()
-                .ancestors()
-                .map(|path| {
-                    path.join(format!(
-                        "examples/{}test_v3_provider_peer{}",
-                        std::env::consts::DLL_PREFIX,
-                        std::env::consts::DLL_SUFFIX
-                    ))
-                })
-                .find(|path| path.is_file())
-                .expect("Cargo must build the test peer example");
-            hya_bundle_prepare::prepare_package(BundleSource::new(
-                "test-provider-peer",
-                vec![
-                    SourceFile::new(
-                        "bundle.yaml",
-                        r#"kind: Bundle
+fn peer_library() -> Vec<u8> {
+    let path = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|path| {
+            path.join(format!(
+                "examples/{}test_v3_provider_peer{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+        .find(|path| path.is_file())
+        .expect("Cargo must build the test peer example");
+    std::fs::read(path).unwrap()
+}
+
+fn prepare_peer(publisher: &str, library: Vec<u8>) -> PreparedCatalog {
+    let manifest = format!(
+        r#"kind: Bundle
 schema_version: 2
-identity: { id: test/provider-peer, version: 1.0.0, publisher: test }
+identity: {{ id: test/provider-peer, version: 1.0.0, publisher: {publisher} }}
 runtime:
   kind: native
   abi_version: 3
   optional_interfaces:
-    - { interface_id: 12, min_revision: 2 }
-    - { interface_id: 203, min_revision: 2 }
+    - {{ interface_id: 12, min_revision: 2 }}
+    - {{ interface_id: 203, min_revision: 2 }}
   library: native/libprovider-peer.so
   capabilities: [providers, rewriters, tools]
-"#,
-                    ),
-                    SourceFile::new("native/libprovider-peer.so", std::fs::read(path).unwrap()),
-                ],
-            ))
-            .unwrap()
-        })
-        .bundles()[0]
+"#
+    );
+    hya_bundle_prepare::prepare_package(BundleSource::new(
+        "test-provider-peer",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.into_bytes()),
+            SourceFile::new("native/libprovider-peer.so", library),
+        ],
+    ))
+    .unwrap()
+}
+
+fn catalog() -> &'static PreparedCatalog {
+    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| prepare_peer("test", peer_library()))
+}
+
+fn bundle() -> &'static Bundle {
+    &catalog().bundles()[0]
 }
 
 fn kinds() -> ProviderKinds {
-    let mut kinds = ProviderKinds::core();
-    register(&mut kinds, bundle()).unwrap();
-    kinds
+    let (kinds, errors) = ProviderKinds::core().reload_installed([bundle()]);
+    assert!(errors.is_empty(), "{errors:?}");
+    kinds.unwrap()
+}
+
+#[tokio::test]
+async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
+    use crate::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
+    use hya_engine::CatalogScope;
+    use hya_server::ProviderControl as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = crate::test_env::EnvGuard::with_home(dir.path(), dir.path());
+    env.set("XDG_CACHE_HOME", dir.path());
+    env.set("HYA_DISABLE_MODELS_FETCH", "1");
+    let config = dir.path().join("config.toml");
+    let models = dir.path().join("models.toml");
+    env.set("HYA_CONFIG", &config);
+    env.set("HYA_MODELS_CONFIG", &models);
+    std::fs::write(&config, "schema_version = 3\n").unwrap();
+    std::fs::write(
+        models,
+        r#"schema_version = 1
+[providers.demo]
+kind = "fixture-alias"
+base_url = "https://example.invalid/v1"
+api_key = "test-token"
+models = ["fixture"]
+"#,
+    )
+    .unwrap();
+
+    let path = dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
+        hya_tool::ToolRegistry::default(),
+        crate::runtime::builtin_agent_catalog().unwrap(),
+    ));
+    let refresh = Arc::new(
+        crate::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
+            crate::ProjectScopeRefresh::new(Arc::new(
+                crate::InstalledBundleRefresh::new(path).with_config_file(config),
+            )),
+            Arc::new(crate::runtime_reconcile::RuntimeReconciler::new(
+                runtime.clone(),
+            )),
+            false,
+        )
+        .unwrap(),
+    );
+    let engine = Arc::new(
+        hya_engine::SessionEngine::new(
+            hya_store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            runtime.clone(),
+            PermissionPlane::new(PermissionRules::default()).0,
+            hya_engine::EventBus::default(),
+        )
+        .with_catalog_refresh(refresh.clone()),
+    );
+    let providers = Arc::new(crate::ProviderManager::new(
+        engine.clone(),
+        Arc::new(ProviderKinds::core()),
+    ));
+    refresh.attach_providers(&providers);
+
+    let model = ModelRef::new("demo/fixture");
+    let current = || engine.provider_router();
+    let oauth_available = || {
+        providers
+            .list_protocols()
+            .iter()
+            .any(|protocol| protocol.kind == "fixture" && protocol.supports_oauth)
+    };
+    engine
+        .bind_scope_runtime(&CatalogScope::Global, dir.path())
+        .await
+        .unwrap();
+    assert!(!oauth_available());
+    assert!(current().resolve(&model).is_none());
+
+    registry
+        .install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            BundleInstallCandidate {
+                source_digest: [1; 32],
+                prepared_digest: catalog().digest().to_owned(),
+                prepared_bytes: catalog().bytes().to_vec(),
+                installed_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .bind_scope_runtime(&CatalogScope::Global, dir.path())
+        .await
+        .unwrap();
+    let first = current();
+    assert!(oauth_available());
+    assert_eq!(
+        first.reasoning_replay_policy(&model),
+        ReasoningReplayPolicy::SignedCurrentTurn
+    );
+    assert!(!providers.reload_catalog().await.unwrap());
+
+    let upgraded = prepare_peer("fixture-upgrade", peer_library());
+    assert_ne!(catalog().digest(), upgraded.digest());
+    let upgraded = hya_bundle::BundleCatalog::from_verified_catalogs(&[&upgraded]).unwrap();
+    assert!(
+        providers
+            .reload_installed(&upgraded)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let second = current();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(second.resolve(&model).is_some());
+
+    let broken = prepare_peer("fixture-broken", b"invalid native library".to_vec());
+    let broken = hya_bundle::BundleCatalog::from_verified_catalogs(&[&broken]).unwrap();
+    let errors = providers.reload_installed(&broken).await.unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "test/provider-peer");
+    assert!(Arc::ptr_eq(&second, &current()));
+    assert!(oauth_available());
+
+    registry
+        .set_bundle_enabled("test/provider-peer", false)
+        .await
+        .unwrap();
+    engine
+        .refresh_bundles(&CatalogScope::Global, dir.path())
+        .await
+        .unwrap();
+    assert!(!oauth_available());
+    assert!(current().resolve(&model).is_none());
+    assert!(first.resolve(&model).is_some());
+
+    registry
+        .set_bundle_enabled("test/provider-peer", true)
+        .await
+        .unwrap();
+    engine
+        .refresh_bundles(&CatalogScope::Global, dir.path())
+        .await
+        .unwrap();
+    assert!(oauth_available());
+    assert!(current().resolve(&model).is_some());
+
+    registry.uninstall("test/provider-peer").await.unwrap();
+    engine
+        .bind_scope_runtime(&CatalogScope::Global, dir.path())
+        .await
+        .unwrap();
+    assert!(!oauth_available());
+    assert!(current().resolve(&model).is_none());
 }
 
 fn user(text: &str) -> Message {

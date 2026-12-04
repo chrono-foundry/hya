@@ -42,6 +42,8 @@ impl RefreshHarness {
             reconciler: reconciler.clone(),
             config_file: root.join("config.toml"),
             applied: tokio::sync::Mutex::new(Some("schema_version = 3\nplugins = {}\n".into())),
+            providers: Default::default(),
+            provider_refresh: Default::default(),
             pure: false,
         });
         let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());

@@ -3,9 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use hya_bundle::{
-    BuiltinBundleSelection, PreparedCatalog, PreparedNativeCapability, PreparedRuntimeKind,
-};
+use hya_bundle::{BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind};
 use hya_provider::{
     KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
     http::host_codec::HostProtocol,
@@ -18,6 +16,20 @@ pub struct ProviderKinds {
     kinds: AbiProviderKinds,
     aliases: BTreeMap<String, String>,
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
+    bundles: BTreeMap<String, Arc<BundleKinds>>,
+}
+
+#[cfg(unix)]
+pub(crate) struct NativeKind {
+    pub(crate) entry: ProviderKindEntry,
+    pub(crate) codec: Arc<dyn HostProtocol>,
+    pub(crate) aliases: Vec<String>,
+}
+
+struct BundleKinds {
+    digest: String,
+    #[cfg(unix)]
+    kinds: Vec<NativeKind>,
 }
 
 impl std::ops::Deref for ProviderKinds {
@@ -36,6 +48,7 @@ impl ProviderKinds {
             kinds: AbiProviderKinds::core(),
             aliases: BTreeMap::new(),
             codecs: BTreeMap::new(),
+            bundles: BTreeMap::new(),
         }
     }
 
@@ -52,7 +65,7 @@ impl ProviderKinds {
     }
 
     #[cfg(unix)]
-    pub(crate) fn register_host_codec(
+    fn register_host_codec(
         &mut self,
         source: &str,
         entry: ProviderKindEntry,
@@ -109,6 +122,93 @@ impl ProviderKinds {
         labels.sort_unstable();
         labels.into_iter()
     }
+
+    /// Reuse registrations for unchanged digests and assemble a replacement
+    /// publication. A failed bundle leaves its previous registrations intact.
+    pub(crate) fn reload_installed<'a>(
+        &self,
+        bundles: impl IntoIterator<Item = &'a Bundle>,
+    ) -> (Option<Self>, Vec<(String, String)>) {
+        let mut retained = BTreeMap::new();
+        let mut replacements = BTreeMap::new();
+        let mut errors = Vec::new();
+        for bundle in bundles.into_iter().filter(|bundle| provides_kinds(bundle)) {
+            let id = &bundle.identity().id;
+            let previous = self.bundles.get(id);
+            if let Some(previous) = previous.filter(|old| old.digest == bundle.digest()) {
+                retained.insert(id.clone(), Arc::clone(previous));
+                continue;
+            }
+            match BundleKinds::load(bundle) {
+                Ok(kinds) => {
+                    replacements.insert(id.clone(), Arc::new(kinds));
+                }
+                Err(error) => {
+                    errors.push((id.clone(), format!("{error:#}")));
+                    retained.extend(previous.map(|old| (id.clone(), Arc::clone(old))));
+                }
+            }
+        }
+
+        loop {
+            if replacements.is_empty() && retained.len() == self.bundles.len() {
+                return (None, errors);
+            }
+            let mut next = Self::core();
+            let merged = retained
+                .iter()
+                .chain(&replacements)
+                .try_for_each(|(id, kinds)| kinds.mount(&mut next, id));
+            match merged {
+                Ok(()) => {
+                    retained.append(&mut replacements);
+                    next.bundles = retained;
+                    return (Some(next), errors);
+                }
+                Err(error) => {
+                    // Only a replacement can collide. Mount retained entries first
+                    // again after restoring the failed bundle's old registrations.
+                    let id = error.bundle.clone();
+                    errors.push((id.clone(), error.to_string()));
+                    replacements.remove(&id);
+                    if let Some(old) = self.bundles.get(&id) {
+                        retained.insert(id, Arc::clone(old));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl BundleKinds {
+    fn load(bundle: &Bundle) -> anyhow::Result<Self> {
+        #[cfg(not(unix))]
+        hya_tool_loader::load_bundle_v3(bundle)?;
+        Ok(Self {
+            digest: bundle.digest().to_owned(),
+            #[cfg(unix)]
+            kinds: crate::native_v3::model_provider::load(bundle)?,
+        })
+    }
+
+    fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
+        #[cfg(unix)]
+        for kind in &self.kinds {
+            kinds.register_host_codec(id, kind.entry.clone(), kind.codec.clone(), &kind.aliases)?;
+        }
+        #[cfg(not(unix))]
+        let _ = (kinds, id);
+        Ok(())
+    }
+}
+
+fn provides_kinds(bundle: &Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime.kind == PreparedRuntimeKind::Native
+            && runtime
+                .capabilities
+                .contains(&PreparedNativeCapability::Providers)
+    })
 }
 
 fn conflict(source: &str, label: &str, existing: &str) -> KindConflict {
@@ -129,9 +229,24 @@ pub async fn load(
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
     let active = crate::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
-    let mut kinds = ProviderKinds::core();
-    register_installed(&mut kinds, &active.installed)?;
-    Ok(Arc::new(kinds))
+    let bundles = active
+        .installed
+        .iter()
+        .flat_map(|catalog| catalog.bundles());
+    for bundle in bundles.clone() {
+        if let Some(runtime) = bundle
+            .runtime()
+            .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+        {
+            hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
+        }
+    }
+    let core = ProviderKinds::core();
+    let (kinds, errors) = core.reload_installed(bundles);
+    if let Some((id, error)) = errors.into_iter().next() {
+        anyhow::bail!("{id}: {error}");
+    }
+    Ok(Arc::new(kinds.unwrap_or(core)))
 }
 
 /// [`load`] for the active `config.toml`'s bundle selection (or
@@ -170,38 +285,11 @@ pub async fn load_for_selection(
     load(&selection, pure).await
 }
 
-/// Register the kinds of every installed native bundle that declares
-/// the `providers` capability. A load failure is returned with the bundle ID.
-fn register_installed(
-    kinds: &mut ProviderKinds,
-    installed: &[PreparedCatalog],
-) -> anyhow::Result<()> {
-    for bundle in installed.iter().flat_map(|catalog| catalog.bundles()) {
-        let Some(runtime) = bundle
-            .runtime()
-            .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
-        else {
-            continue;
-        };
-        hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
-        if !runtime
-            .capabilities
-            .contains(&PreparedNativeCapability::Providers)
-        {
-            continue;
-        }
-        #[cfg(unix)]
-        crate::native_v3::model_provider::register(kinds, bundle)?;
-        #[cfg(not(unix))]
-        hya_tool_loader::load_bundle_v3(bundle)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use hya_bundle::PreparedCatalog;
 
     const CORE: [&str; 3] = ["openai", "openai-compatible", "openai-completion"];
 
@@ -226,13 +314,13 @@ mod tests {
     /// so a package without its library fails instead of being skipped.
     #[test]
     fn installed_provider_bundle_is_loaded_not_dropped() {
-        let mut kinds = ProviderKinds::core();
-        register_installed(&mut kinds, &[installed("tools")]).unwrap();
-        let error = register_installed(&mut kinds, &[installed("providers")]).unwrap_err();
-        assert!(
-            error.to_string().contains("acme/provider-demo"),
-            "{error:#}"
-        );
+        let kinds = ProviderKinds::core();
+        let (next, errors) = kinds.reload_installed(installed("tools").bundles());
+        assert!(next.is_none() && errors.is_empty());
+        let (next, errors) = kinds.reload_installed(installed("providers").bundles());
+        assert!(next.is_none());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "acme/provider-demo");
         assert_eq!(kinds.labels().collect::<Vec<_>>(), CORE);
     }
 }
