@@ -87,6 +87,17 @@ pub fn inspect_public_package(bytes: &[u8]) -> Result<PreparedCatalog, BundleErr
     read_public_package(bytes).map(|(prepared, _)| prepared)
 }
 
+/// Strictly validates and decodes a public package using its embedded
+/// [`PREPARED_ARCHIVE_ENTRY`] without re-preparing from source even when a
+/// source-preparer hook is registered in the current process.
+///
+/// Intended for runtime verification of already-signed packages so verifying
+/// installed official archives never re-runs source preparation over
+/// multi-megabyte native libraries.
+pub fn inspect_public_package_prepared_only(bytes: &[u8]) -> Result<PreparedCatalog, BundleError> {
+    read_public_package_inner(bytes, false).map(|(prepared, _)| prepared)
+}
+
 /// [`inspect_public_package`] that also returns the archive's source files:
 /// exactly the declared closure (excluding [`PREPARED_ARCHIVE_ENTRY`]), sorted
 /// by path.
@@ -95,6 +106,13 @@ pub fn inspect_public_package(bytes: &[u8]) -> Result<PreparedCatalog, BundleErr
 /// The same as [`inspect_public_package`].
 pub fn read_public_package(
     bytes: &[u8],
+) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
+    read_public_package_inner(bytes, true)
+}
+
+fn read_public_package_inner(
+    bytes: &[u8],
+    reprepare_with_hook: bool,
 ) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
     if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
         return Err(BundleError::PackageLimitExceeded {
@@ -300,8 +318,8 @@ pub fn read_public_package(
                 std::io::Error::other("public package manifest size does not fit usize")
             })?;
             let mut file_actual = 0_usize;
-            let mut file_bytes = Vec::new();
-            let mut buffer = [0_u8; 8 * 1024];
+            let mut file_bytes = Vec::with_capacity(declared_size.min(4 * 1024 * 1024));
+            let mut buffer = [0_u8; 64 * 1024];
             loop {
                 let read = stream.read(&mut buffer)?;
                 if read == 0 {
@@ -366,7 +384,7 @@ pub fn read_public_package(
         let digest = digest_bytes(&prepared_bytes);
         let prepared = PreparedCatalog::decode(&prepared_bytes, &digest)?;
         verify_archive_against_prepared(&prepared, manifest, &source_archive_paths, &source_files)?;
-        if has_source_preparer() {
+        if reprepare_with_hook && has_source_preparer() {
             let reprepared =
                 prepare_source_via_hook(BundleSource::new("public-package", source_files.clone()))?;
             let reprepared = match prepared.bundles()[0]

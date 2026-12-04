@@ -10,9 +10,11 @@ mod verify;
 pub use advisory::{AdvisoryEntry, AdvisoryList, verify_advisories};
 pub use oidc::FulcioExtensions;
 pub use policy::{OfficialPolicy, TrustTier};
-pub use root::{load_trusted_root, refresh_trusted_root_tuf};
+pub use root::{
+    load_trusted_root, load_trusted_root_with_digest, refresh_trusted_root_tuf, trusted_root_digest,
+};
 pub use sigstore_trust_root::TrustedRoot;
-pub use verify::{VerifiedProvenance, verify_artifact_bundle};
+pub use verify::{BundleVerifier, VerifiedProvenance, verify_artifact_bundle};
 
 /// A trust-root, provenance or advisory verification failure.
 #[derive(Debug, thiserror::Error)]

@@ -152,6 +152,7 @@ async fn exec_entry(
     session_arg: Option<String>,
     continue_session: bool,
 ) -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
             if trust_override {
@@ -833,7 +834,6 @@ pub fn cli_main() -> anyhow::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
     }
-    hya_bundle_tooling::install_source_preparer();
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
@@ -866,6 +866,7 @@ async fn run_bundle_command(
     args: serde_json::Value,
     label: &str,
 ) -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     if cli.print.is_some() {
         anyhow::bail!("-p/--print cannot be combined with `{label}`");
     }
@@ -1196,6 +1197,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             .await
         }
         Some(Command::Acp(args)) => {
+            hya_bundle_tooling::install_source_preparer();
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;

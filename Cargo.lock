@@ -1649,6 +1649,7 @@ version = "0.0.0"
 dependencies = [
  "hya-bundle-prepare",
  "hya-bundle-trust",
+ "hya-paths",
  "hya-proto",
  "hya-version",
  "serde",
