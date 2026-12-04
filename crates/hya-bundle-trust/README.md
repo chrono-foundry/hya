@@ -23,7 +23,7 @@ fn check(cache_dir: &Path, artifact: &[u8], signature_json: &str) -> Result<bool
 }
 ```
 
-Pass the cache directory, typically `$XDG_CACHE_HOME/hya/sigstore`, to `load_trusted_root`. A nonempty `HYA_SIGSTORE_TRUSTED_ROOT` names a required JSON file. Otherwise the loader uses a valid cached `trusted_root.json` or the embedded Sigstore production root. Run `refresh_trusted_root_tuf(cache_dir.join("trusted_root.json").as_path()).await` on Tokio to refresh the production cache over HTTPS. TUF checks metadata and target integrity before the atomic replacement. Keep the cache and any root override under the caller's control.
+Pass the cache directory, typically `$XDG_CACHE_HOME/hya/sigstore`, to `load_trusted_root`. A nonempty `HYA_SIGSTORE_TRUSTED_ROOT` names a required JSON file. Otherwise the loader uses a valid cached `trusted_root.json` or the embedded Sigstore production root. hya never writes `trusted_root.json`; the embedded root ships with each release, so a Sigstore root rotation needs a hya release or an override file. Keep the cache and any root override under the caller's control.
 
 `verify_artifact_bundle` accepts a 32-byte SHA-256 and Sigstore bundle JSON carrying a DSSE/in-toto attestation or message signature. Success returns `VerifiedProvenance` with `TrustTier::Official`, the authenticated Fulcio claims and the optional verified Rekor index. Errors are typed as `TrustError`. The tier serializes as `official`, `verified` or `local`. Only `official` is eligible for the full tool plane.
 
