@@ -612,7 +612,7 @@ mod tests {
                     expected_client_id: account.map(|_| "client-alice"),
                     expected_email: account.map(|_| "alice@example.invalid"),
                     expected_id_token: account.filter(|_| signed_in).map(|_| TOKEN),
-                    signs_in: Some("bob").filter(|_| !signed_in),
+                    signs_in: (!signed_in).then_some("bob"),
                 }),
             )
             .await

@@ -1012,7 +1012,6 @@ async fn oauth_exchange(req: &Request<'_>, form: Vec<p::FormField>, client_id: S
                 expires_at_millis: Some(2_000_000_000_000),
                 account_id: Some("fixture".into()),
                 client_id: Some(client_id),
-                ..Default::default()
             }),
         )
         .await
