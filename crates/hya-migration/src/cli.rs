@@ -1,6 +1,7 @@
 //! The `hya-migration` command line: `hya` runs it when invoked under that name.
 
-use std::path::PathBuf;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};
@@ -190,48 +191,43 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One `  <label>(<path>): <status>` line, then `reasons` when given.
+fn print_artifact(label: &str, path: &Path, status: &dyn Debug, reasons: Option<&[String]>) {
+    println!("  {label}({}): {status:?}", path.display());
+    for reason in reasons.into_iter().flatten() {
+        println!("    - {reason}");
+    }
+}
+
 fn print_check_report(report: &CheckReport) {
     println!("hya-migration check (read-only)");
-    println!(
-        "  sessions.db ({}): {:?}",
-        report.db.path.display(),
-        report.db.status
+    let (db, config, tui) = (&report.db, &report.config, &report.tui);
+    print_artifact(
+        "sessions.db ",
+        &db.path,
+        &db.status,
+        (db.status == DbCheckStatus::NeedsMigration).then_some(db.reasons.as_slice()),
     );
-    if report.db.status == DbCheckStatus::NeedsMigration {
-        for reason in &report.db.reasons {
-            println!("    - {reason}");
-        }
-    }
-    println!(
-        "  config     ({}): {:?}",
-        report.config.path.display(),
-        report.config.status
+    print_artifact(
+        "config     ",
+        &config.path,
+        &config.status,
+        (config.status == ConfigCheckStatus::NeedsMigration).then_some(config.reasons.as_slice()),
     );
-    if report.config.status == ConfigCheckStatus::NeedsMigration {
-        for reason in &report.config.reasons {
-            println!("    - {reason}");
-        }
-    }
-    println!(
-        "  tui.toml    ({}): {:?}",
-        report.tui.tui_toml_path.display(),
-        report.tui.tui_toml_status
+    print_artifact(
+        "tui.toml    ",
+        &tui.tui_toml_path,
+        &tui.tui_toml_status,
+        (tui.tui_toml_status == TuiCheckStatus::NeedsMigration)
+            .then_some(tui.tui_toml_reasons.as_slice()),
     );
-    if report.tui.tui_toml_status == TuiCheckStatus::NeedsMigration {
-        for reason in &report.tui.tui_toml_reasons {
-            println!("    - {reason}");
-        }
-    }
-    println!(
-        "  tui.json    ({}): {:?}",
-        report.tui.tui_json_path.display(),
-        report.tui.tui_json_status
+    print_artifact(
+        "tui.json    ",
+        &tui.tui_json_path,
+        &tui.tui_json_status,
+        (tui.tui_json_status == TuiCheckStatus::NeedsMigration)
+            .then_some(tui.tui_json_reasons.as_slice()),
     );
-    if report.tui.tui_json_status == TuiCheckStatus::NeedsMigration {
-        for reason in &report.tui.tui_json_reasons {
-            println!("    - {reason}");
-        }
-    }
     println!(
         "  registry    ({}): {:?}",
         report.bundles.registry.path.display(),
@@ -246,16 +242,13 @@ fn print_check_report(report: &CheckReport) {
         }
     }
     for manifest in &report.bundles.manifests {
-        println!(
-            "  bundle      ({}): {:?}",
-            manifest.manifest_path.display(),
-            manifest.status
+        print_artifact(
+            "bundle      ",
+            &manifest.manifest_path,
+            &manifest.status,
+            (manifest.status == BundleCheckStatus::NeedsMigration)
+                .then_some(manifest.reasons.as_slice()),
         );
-        if manifest.status == BundleCheckStatus::NeedsMigration {
-            for reason in &manifest.reasons {
-                println!("    - {reason}");
-            }
-        }
         for diag in &manifest.diagnostics {
             let tag = match diag.severity {
                 DiagnosticSeverity::Info => "info",
