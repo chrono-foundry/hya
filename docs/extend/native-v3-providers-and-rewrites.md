@@ -117,11 +117,11 @@ Set `SaveCredentialRequest.client_id` (optional string) when the issuer
 returns a client ID. An empty value is treated as absent. The host saves it
 in `auth.json` and passes it in `StartRequest.client_id` on refresh and on
 later logins for the same provider ID and OAuth type. A refresh that omits the
-client ID retains the previously stored one. Each login and refresh also
-receives `StartRequest.host_id`, a string in lowercase `urn:uuid:<uuidv4>`
-form. The host creates `oauth-host-id` atomically on first use in the Hya data
-root with mode `0600` on Unix. An invalid file causes login or refresh to
-fail with the file path in the error.
+client ID retains the previously stored one. Each login also receives
+`StartRequest.host_id`, a string in lowercase `urn:uuid:<uuidv4>` form; a
+refresh does not. The host creates `oauth-host-id` atomically on the first
+login in the Hya data root with mode `0600` on Unix. An invalid file causes
+login to fail with the file path in the error.
 
 When a JSON HTTP response contains an `id_token` with a JWT object payload,
 `PostResponse.public_body` includes its decoded claims as `id_token_claims`.
