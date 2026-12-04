@@ -1698,7 +1698,7 @@ fn submit_pending_snapshot(inner: &Inner) {
             ready
         } else {
             let waiter = request.and_then(|request| request.waiter);
-            let (reducers, generation) = inner.projections.reducer_generation();
+            let generation = inner.projections.reducers_epoch();
             let Some((base, epoch)) = inner
                 .projections
                 .periodic_snapshot(session)
@@ -1738,7 +1738,7 @@ fn submit_pending_snapshot(inner: &Inner) {
                 limit: budget.max_bytes as usize,
             };
             if let Err(error) = inner.projections.render(session, &base).and_then(|view| {
-                view.write_snapshot_with(&mut buffer, &inner.projections.signature(&reducers))
+                view.write_snapshot_with(&mut buffer, &inner.projections.signature())
                     .map_err(StoreError::from)
             }) {
                 let oversized = matches!(&error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge));

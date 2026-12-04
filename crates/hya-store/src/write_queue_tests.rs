@@ -42,6 +42,81 @@ impl Drop for Db {
     }
 }
 
+/// Stateful reducer whose first batch runs `gate` and whose view is `version`.
+struct Gated {
+    bundle: &'static str,
+    version: u32,
+    gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Gated {
+    fn new(
+        bundle: &'static str,
+        version: u32,
+        gate: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bundle,
+            version,
+            gate: Mutex::new(gate),
+            next: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn state(&self) -> crate::ReducerState {
+        crate::ReducerState {
+            handle: crate::StateHandle(self.next.fetch_add(1, Ordering::Relaxed)),
+            retained_bytes: 8,
+        }
+    }
+}
+
+impl crate::StatefulReducer for Gated {
+    fn bundle_id(&self) -> &str {
+        self.bundle
+    }
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+    fn observed_bundles(&self) -> &[String] {
+        &[]
+    }
+    fn create_initial(&self, _: SessionId) -> Result<crate::ReducerState, StoreError> {
+        Ok(self.state())
+    }
+    fn restore_snapshot(
+        &self,
+        _: SessionId,
+        _: u64,
+        _: &[u8],
+    ) -> Result<crate::ReducerState, StoreError> {
+        Ok(self.state())
+    }
+    fn apply_batch(
+        &self,
+        _: crate::StateHandle,
+        _: &[&Envelope],
+    ) -> Result<crate::ReducerBatch, StoreError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate();
+        }
+        Ok(crate::ReducerBatch {
+            state: self.state(),
+            dirty: true,
+            tool_output_overrides: Vec::new(),
+        })
+    }
+    fn snapshot(
+        &self,
+        _: crate::StateHandle,
+    ) -> Result<Arc<serde_json::value::RawValue>, StoreError> {
+        Ok(serde_json::value::to_raw_value(&self.version)?.into())
+    }
+    fn release_states(&self, _: &[crate::StateHandle]) {}
+}
+
 fn title(session: SessionId, title: String) -> Vec<Event> {
     vec![Event::SessionTitled { session, title }]
 }
@@ -736,37 +811,21 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishing() {
-    struct PausedReducer {
-        entered: Arc<Notify>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl hya_native_v3_wire::domain::ProjectionReducer for PausedReducer {
-        fn bundle_id(&self) -> &str {
-            "test/pause"
-        }
-        fn version(&self) -> u32 {
-            1
-        }
-        fn fold_extension(&self, _: &mut Projection, _: SessionId, _: &str, _: &serde_json::Value) {
-            self.entered.notify_one();
-            self.release
-                .lock()
-                .unwrap()
-                .recv_timeout(WRITE_TIMEOUT)
-                .unwrap();
-        }
-    }
-
     let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
     let first = SessionId::new();
     let second = SessionId::new();
     let entered = Arc::new(Notify::new());
     let (release, receiver) = std::sync::mpsc::channel();
-    store.register_projection_reducer(Arc::new(PausedReducer {
-        entered: Arc::clone(&entered),
-        release: Mutex::new(receiver),
-    }));
+    let gate = {
+        let entered = Arc::clone(&entered);
+        Box::new(move || {
+            entered.notify_one();
+            receiver.recv_timeout(WRITE_TIMEOUT).unwrap();
+        })
+    };
+    store
+        .set_stateful_reducers(vec![Gated::new("test/pause", 1, Some(gate))])
+        .unwrap();
     for session in [first, second] {
         store
             .append_events(session, title(session, "old".into()))
@@ -1319,7 +1378,7 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
         .await
         .unwrap();
     let new_projection = store.read_projection_shared(session).await.unwrap();
-    let signature = store.projection_reducers().signature();
+    let signature = store.projections.signature();
     let old_snapshot = old_projection.encode_snapshot_with(&signature).unwrap();
     let new_snapshot = new_projection.encode_snapshot_with(&signature).unwrap();
     let claim = store
@@ -1435,7 +1494,7 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
     );
     assert!(
         store
-            .get_bundle_claim("test", "active")
+            .get_bundle_claim_at("test", "active", hya_native_v3_wire::domain::now_millis())
             .await
             .unwrap()
             .is_none()
@@ -1574,7 +1633,7 @@ async fn stalled_snapshot_preserves_ordinary_ram_acknowledgement() {
         .await
         .unwrap();
     let projection = store.read_projection_shared(session).await.unwrap();
-    let signature = store.projection_reducers().signature();
+    let signature = store.projections.signature();
     let payload = projection.encode_snapshot_with(&signature).unwrap();
     let (mut started, release) = gate_statement(
         &store,
@@ -1983,14 +2042,10 @@ mod projection_contention {
                 queue.0.0.projections.remove_all([session]);
                 let before = hya_native_v3_wire::domain::bench::phase::snapshot()[phase].1;
                 let snapshot = queue.begin_fold();
-                let prepared = crate::projection_cache::fold(
-                    &mut conn,
-                    session,
-                    Some(Arc::clone(&base)),
-                    queue.0.0.projections.reducers(),
-                )
-                .await
-                .unwrap();
+                let prepared =
+                    crate::projection_cache::fold(&mut conn, session, Some(Arc::clone(&base)))
+                        .await
+                        .unwrap();
                 let _ = queue.finish_fold(session, snapshot, prepared, 0, 0);
                 times.push(hya_native_v3_wire::domain::bench::phase::snapshot()[phase].1 - before);
             }
@@ -2010,36 +2065,17 @@ mod projection_contention {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_publishes_while_a_sqlite_tail_reducer_is_paused() {
-        type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
-
-        struct PausedReducer(Mutex<Option<Gate>>);
-
-        impl hya_native_v3_wire::domain::ProjectionReducer for PausedReducer {
-            fn bundle_id(&self) -> &str {
-                "paused"
-            }
-
-            fn fold_extension(
-                &self,
-                _: &mut Projection,
-                _: SessionId,
-                _: &str,
-                _: &serde_json::Value,
-            ) {
-                if let Some((entered, resume)) = self.0.lock().unwrap().take() {
-                    entered.send(()).unwrap();
-                    resume.recv().unwrap();
-                }
-            }
-        }
-
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
         let queue = store.write_queue.as_ref().unwrap().clone();
         let (entered, running) = oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
-        store.register_projection_reducer(Arc::new(PausedReducer(Mutex::new(Some((
-            entered, paused,
-        ))))));
+        let gate = Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        store
+            .set_stateful_reducers(vec![Gated::new("paused", 1, Some(gate))])
+            .unwrap();
         let session = SessionId::new();
         store
             .append_events(session, title(session, "base".into()))
@@ -2056,11 +2092,15 @@ mod projection_contention {
         let tail_seq = store.append_event(session, &tail).await.unwrap().0;
         let snapshot = queue.begin_fold();
         let mut conn = store.read_pool.acquire().await.unwrap();
-        let prepared = crate::projection_cache::fold(
+        let prepared = crate::projection_cache::fold_with_states(
             &mut conn,
             session,
             Some(base),
-            store.projection_reducers(),
+            None,
+            Some((
+                store.projections.stateful(),
+                store.projections.reducers_epoch(),
+            )),
         )
         .await
         .unwrap();
@@ -2188,41 +2228,17 @@ mod projection_contention {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reducer_change_rebuilds_the_racing_read_and_warm_cache() {
-        type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
-
-        struct Versioned(u32, Mutex<Option<Gate>>);
-
-        impl hya_native_v3_wire::domain::ProjectionReducer for Versioned {
-            fn bundle_id(&self) -> &str {
-                "versioned"
-            }
-            fn version(&self) -> u32 {
-                self.0
-            }
-            fn fold_extension(
-                &self,
-                view: &mut Projection,
-                _: SessionId,
-                _: &str,
-                _: &serde_json::Value,
-            ) {
-                if let Some((entered, resume)) = self.1.lock().unwrap().take() {
-                    entered.send(()).unwrap();
-                    resume.recv().unwrap();
-                }
-                view.extensions
-                    .insert("versioned".into(), serde_json::json!(self.0));
-            }
-        }
-
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
         let session = SessionId::new();
         let (entered, running) = oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
-        store.register_projection_reducer(Arc::new(Versioned(
-            1,
-            Mutex::new(Some((entered, paused))),
-        )));
+        let gate = Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        store
+            .set_stateful_reducers(vec![Gated::new("versioned", 1, Some(gate))])
+            .unwrap();
         store
             .append_events(
                 session,
@@ -2243,17 +2259,19 @@ mod projection_contention {
             .await
             .unwrap()
             .unwrap();
-        store.register_projection_reducer(Arc::new(Versioned(2, Mutex::new(None))));
+        store
+            .set_stateful_reducers(vec![Gated::new("versioned", 2, None)])
+            .unwrap();
         resume.send(()).unwrap();
         let racing = reading.await.unwrap();
         let warm = store
             .write_queue
             .as_ref()
             .unwrap()
-            .cached_projection(session)
+            .cached_base(session)
             .unwrap();
         assert_eq!(racing.extensions["versioned"], 2);
-        assert!(Arc::ptr_eq(&racing, &warm));
+        assert_eq!(store.projections.render(session, &warm).unwrap(), racing);
     }
 
     #[tokio::test]

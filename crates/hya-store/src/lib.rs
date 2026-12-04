@@ -35,15 +35,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, ProjectId, Projection, ProjectionReducer, ProjectionReducerRegistry,
-    SessionId, now_millis,
+    Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis,
 };
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
 pub use stateful_reducer::{
     ReducerBatch, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle, StatefulReducer,
-    replace_tool_outputs,
 };
 
 use connect::MemoryFallbackInfo;
@@ -65,9 +63,7 @@ pub use project::{Project, ProjectSummary, normalize_project_path};
 pub use projection_cache::{
     DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard, TranscriptChange, TranscriptChanges,
 };
-#[doc(hidden)]
-pub use projection_size::{ProjectionHeapDelta, measure_projection_reducer};
-pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery, open_turn_terminal_events};
+pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery};
 pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use session_placement::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 pub use write_queue::{
@@ -185,41 +181,13 @@ impl SessionStore {
     }
 
     /// Set how many newly folded events make a projection read persist a
-    /// durable snapshot (default 1024; `0` is treated as `1`, a snapshot on
-    /// every read that folded new events). Applies to every clone of this store.
-    ///
-    /// Snapshots only change how much of a log a later read (or a restarted
-    /// process) must fold; the folded result is the same either way.
+    /// durable snapshot (default 1024; `0` is treated as `1`). Applies to every
+    /// clone of this store and changes only how much of a log a later read
+    /// must fold, never the folded result.
     #[must_use]
     pub fn with_projection_snapshot_interval(self, events: u64) -> Self {
         self.projections.set_snapshot_interval(events);
         self
-    }
-
-    /// Configure the [`ProjectionReducerRegistry`] used when folding
-    /// [`Event::Extension`] events on read and replay. Clears any stale
-    /// in-process cache entries if the reducer signature changed.
-    #[must_use]
-    pub fn with_projection_reducers(self, reducers: ProjectionReducerRegistry) -> Self {
-        self.projections.set_reducers(reducers);
-        self
-    }
-
-    /// Replace the active [`ProjectionReducerRegistry`] for this store.
-    pub fn set_projection_reducers(&self, reducers: ProjectionReducerRegistry) {
-        self.projections.set_reducers(reducers);
-    }
-
-    /// Register one bundle [`ProjectionReducer`] on this store, invalidating
-    /// in-process cached projections so subsequent reads fold with it.
-    pub fn register_projection_reducer(&self, reducer: Arc<dyn ProjectionReducer>) {
-        self.projections.register_reducer(reducer);
-    }
-
-    /// Return the currently active [`ProjectionReducerRegistry`].
-    #[must_use]
-    pub fn projection_reducers(&self) -> Arc<ProjectionReducerRegistry> {
-        self.projections.reducers()
     }
 
     /// Begin a writer transaction for composing event appends with auxiliary rows.
@@ -556,21 +524,6 @@ impl SessionStore {
         self.delete_session_where(session, None).await
     }
 
-    /// Delete the session like [`SessionStore::delete_session`] (root and
-    /// descendants), but only when its log still ends at `last_seq` (the
-    /// newest sequence the caller checked). Returns `false`, deleting
-    /// nothing, when the log grew since (or the session is gone). The check
-    /// and the deletes share one write transaction, so no append can land
-    /// between them.
-    pub async fn delete_session_at(
-        &self,
-        session: SessionId,
-        last_seq: EventSeq,
-    ) -> Result<bool, StoreError> {
-        let (deleted, _) = self.delete_session_tree_at(session, last_seq).await?;
-        Ok(deleted)
-    }
-
     /// Conditional tree deletion with the removed session IDs for live indexes.
     /// Uses the same sequence comparison as [`Self::delete_session_at`].
     pub async fn delete_session_tree_at(
@@ -673,18 +626,6 @@ impl SessionStore {
         self.projections.set_stateful_reducers(reducers)
     }
 
-    /// Fold a historical prefix independently of the live cache.
-    pub async fn read_projection_at(
-        &self,
-        session: SessionId,
-        through_seq: EventSeq,
-    ) -> Result<Arc<Projection>, StoreError> {
-        let events = self.replay(session).await?;
-        let registry = self.projections.stateful();
-        let reducers = self.projections.reducers();
-        projection_cache::historical_view(session, through_seq, &events, &registry, &reducers)
-    }
-
     /// Shared session fold with transcript overrides applied, before rendering
     /// bundle JSON views. Use this for model requests and metadata-only reads.
     pub async fn read_projection_core(
@@ -728,42 +669,8 @@ impl SessionStore {
 
     /// Advance the cached fold of `session` before a writer transaction folds
     /// it, so the transaction reads only the tail.
-    pub async fn warm_projection(&self, session: SessionId) -> Result<(), StoreError> {
+    pub(crate) async fn warm_projection(&self, session: SessionId) -> Result<(), StoreError> {
         self.read_projection_core(session).await.map(drop)
-    }
-
-    /// Fold one Session log inside an existing writer transaction, seeing
-    /// uncommitted events appended in `tx`.
-    pub async fn replay_projection_in_transaction(
-        &self,
-        tx: &mut StoreTransaction<'_>,
-        session: SessionId,
-    ) -> Result<Arc<Projection>, StoreError> {
-        replay_projection(&self.projections, tx, session).await
-    }
-
-    /// Replay all persisted + uncommitted envelopes for `session` inside an open transaction.
-    pub async fn replay_in_transaction(
-        tx: &mut StoreTransaction<'_>,
-        session: SessionId,
-    ) -> Result<Vec<Envelope>, StoreError> {
-        let rows =
-            sqlx::query("SELECT seq, ts, payload FROM event_log WHERE session_id = ? ORDER BY seq")
-                .bind(session.storage_key())
-                .fetch_all(&mut **tx)
-                .await?;
-        let mut envelopes = Vec::with_capacity(rows.len());
-        for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let ts_millis: i64 = row.try_get("ts")?;
-            let payload: String = row.try_get("payload")?;
-            envelopes.push(Envelope {
-                seq: EventSeq(seq.max(0) as u64),
-                ts_millis,
-                event: decode_event(&payload, session, seq)?,
-            });
-        }
-        Ok(envelopes)
     }
 
     /// Find distinct session ids whose event log contains an [`Event::Extension`]
@@ -807,9 +714,9 @@ impl SessionStore {
         session: SessionId,
         base_override: Option<(projection_cache::Base, u64)>,
     ) -> Result<(projection_cache::PreparedFold, u64, u64), StoreError> {
-        let (reducers, epoch) = self.projections.reducer_generation();
+        let epoch = self.projections.reducers_epoch();
         let registry = self.projections.stateful();
-        let signature = registry.signature(reducers.signature());
+        let signature = registry.signature();
         let base = match base_override {
             Some((base, generation)) if generation == epoch => Some(base),
             _ => match self.projections.get(session) {
@@ -833,7 +740,6 @@ impl SessionStore {
             conn,
             session,
             base_projection,
-            reducers,
             sidecar,
             Some((registry, epoch)),
         )
@@ -1102,12 +1008,11 @@ impl SessionStore {
                 .await
             } else {
                 async {
-                    let reducers = self.projections.reducers();
                     if self.projections.reducers_epoch() == reducers_epoch {
                         let payload = self
                             .projections
                             .render(session, &projection)?
-                            .encode_snapshot_with(&self.projections.signature(&reducers))?;
+                            .encode_snapshot_with(&self.projections.signature())?;
                         let mut conn = self.writer_pool.acquire().await?;
                         if projection_cache::persist_snapshot(
                             &mut conn, session, last_seq, &payload,
@@ -1140,17 +1045,6 @@ impl SessionStore {
         }
         sessions.extend(self.projections.known_sessions());
         sessions
-    }
-
-    /// Sessions with materialized placement records, without scanning the event log.
-    pub async fn indexed_session_ids(&self) -> Result<Vec<SessionId>, StoreError> {
-        self.run_read_bounded("indexed_session_ids", async |conn| {
-            let keys = sqlx::query_scalar::<_, Vec<u8>>("SELECT id FROM session")
-                .fetch_all(conn)
-                .await?;
-            keys.iter().map(|key| decode_session_key(key)).collect()
-        })
-        .await
     }
 
     /// Sessions present in the event log, newest-updated first.
@@ -1431,11 +1325,10 @@ pub(crate) async fn insert_event_in_tx(
             cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
             ..
         } => {
-            let empty_reducers = Arc::new(ProjectionReducerRegistry::new());
             let base = projection_cache::load_snapshot(tx, session, "")
                 .await?
                 .map(Arc::new);
-            let proj = projection_cache::fold(tx, session, base, empty_reducers)
+            let proj = projection_cache::fold(tx, session, base)
                 .await?
                 .finish()
                 .projection;
@@ -1625,18 +1518,6 @@ pub async fn append_event_in_transaction(
     Ok(envelope)
 }
 
-/// Check inside a writer transaction that each `(session, seq)` is still the
-/// last sequence of that session's log (`0` for an empty log).
-///
-/// # Errors
-/// [`StoreError::StaleSessionSeq`] for the first session whose log moved.
-pub async fn expect_last_seqs_in_transaction(
-    tx: &mut StoreTransaction<'_>,
-    expect: &[(SessionId, EventSeq)],
-) -> Result<(), StoreError> {
-    expect_last_seqs_on(tx, expect).await
-}
-
 async fn expect_last_seqs_on(
     conn: &mut sqlx::SqliteConnection,
     expect: &[(SessionId, EventSeq)],
@@ -1669,25 +1550,18 @@ pub(crate) async fn replay_projection(
     tx: &mut StoreTransaction<'_>,
     session: SessionId,
 ) -> Result<Arc<Projection>, StoreError> {
-    let (reducers, epoch) = cache.reducer_generation();
+    let epoch = cache.reducers_epoch();
     let registry = cache.stateful();
-    let signature = registry.signature(reducers.signature());
+    let signature = registry.signature();
     let base = match cache.get(session) {
         Some(base) => Some(base),
         None => projection_cache::load_base(tx, session, &signature, &registry).await?,
     };
     let (projection, sidecar) =
         base.map_or((None, None), |base| (Some(base.projection), base.sidecar));
-    projection_cache::fold_with_states(
-        tx,
-        session,
-        projection,
-        reducers,
-        sidecar,
-        Some((registry, epoch)),
-    )
-    .await?
-    .finish_isolated(session)
+    projection_cache::fold_with_states(tx, session, projection, sidecar, Some((registry, epoch)))
+        .await?
+        .finish_isolated(session)
 }
 
 /// Decode `list_sessions`-shaped rows (`session_id`, `started`, `updated`,

@@ -302,7 +302,6 @@ async fn delete_project_enforces_live_session_guard_and_sqlite_root_cascade() {
         .unwrap();
     assert!(store.delete_project(p_archived.id).await.unwrap());
     assert_eq!(store.get_project(p_archived.id).await.unwrap(), None);
-    assert_eq!(store.resolve_project_by_path("/repo").await.unwrap(), None);
     assert!(!store.delete_project(p_archived.id).await.unwrap());
 
     store.delete_session(s2).await.unwrap();
@@ -317,93 +316,6 @@ async fn delete_project_enforces_live_session_guard_and_sqlite_root_cascade() {
         .unwrap();
     assert_eq!(left, 0, "ON DELETE CASCADE removes the roots");
     pool.close().await;
-    remove_db(&path);
-}
-
-#[tokio::test]
-async fn resolve_project_matches_component_boundaries_specificity_recency_and_archive() {
-    let path = temp_db();
-    let store = SessionStore::connect(&path).await.unwrap();
-    let ab = store.create_project("ab", &roots(&["/a/b"])).await.unwrap();
-
-    for inside in ["/a/b", "/a/b/", "/a/b/c", "/a/b/c/d.rs", "/a/b/./c"] {
-        assert_eq!(
-            store
-                .resolve_project_by_path(inside)
-                .await
-                .unwrap()
-                .map(|p| p.id),
-            Some(ab.id),
-            "{inside}"
-        );
-    }
-    for outside in ["/a/bc", "/a/bc/d", "/a", "/", "/x/a/b"] {
-        assert_eq!(
-            store.resolve_project_by_path(outside).await.unwrap(),
-            None,
-            "{outside}"
-        );
-    }
-    assert!(matches!(
-        store.resolve_project_by_path("a/b").await,
-        Err(StoreError::ProjectRootNotAbsolute { .. })
-    ));
-
-    let outer = store
-        .create_project("outer", &roots(&["/other", "/work"]))
-        .await
-        .unwrap();
-    tick().await;
-    let inner = store
-        .create_project("inner", &roots(&["/work/repo"]))
-        .await
-        .unwrap();
-    tick().await;
-    let late_outer = store
-        .create_project("late-outer", &roots(&["/work"]))
-        .await
-        .unwrap();
-
-    let resolved = |p: &'static str| {
-        let store = store.clone();
-        async move {
-            store
-                .resolve_project_by_path(p)
-                .await
-                .unwrap()
-                .map(|proj| proj.id)
-        }
-    };
-    assert_eq!(resolved("/work/repo/src").await, Some(inner.id));
-    assert_eq!(resolved("/work/repo").await, Some(inner.id));
-    assert_eq!(resolved("/work/notes").await, Some(late_outer.id));
-    tick().await;
-    store
-        .update_project(outer.id, Some("outer2"), None)
-        .await
-        .unwrap();
-    assert_eq!(resolved("/work/notes").await, Some(outer.id));
-    assert_eq!(resolved("/other/x").await, Some(outer.id));
-
-    // Archived projects are skipped by resolve and list_projects, but readable via get_project.
-    let pool = raw_pool(&path).await;
-    sqlx::query("UPDATE project SET archived = 1 WHERE id = ?")
-        .bind(ab.id.to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(store.resolve_project_by_path("/a/b/x").await.unwrap(), None);
-    assert!(
-        !store
-            .list_projects()
-            .await
-            .unwrap()
-            .iter()
-            .any(|p| p.project.id == ab.id)
-    );
-    assert!(store.get_project(ab.id).await.unwrap().unwrap().archived);
-    pool.close().await;
-    drop(store);
     remove_db(&path);
 }
 

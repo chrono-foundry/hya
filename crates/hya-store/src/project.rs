@@ -317,48 +317,6 @@ impl SessionStore {
         Ok(deleted.rows_affected() > 0)
     }
 
-    /// The non-archived Project whose root contains `path` (ADR-0024 cwd
-    /// matching), or `None`.
-    ///
-    /// Containment is component-wise (`/a/b` contains `/a/b/c` but not
-    /// `/a/bc`), after normalizing `path` like a root. When several roots
-    /// contain it, the longest root wins; among equally long roots, the most
-    /// recently updated Project wins.
-    ///
-    /// # Errors
-    /// [`StoreError::ProjectRootNotAbsolute`] / [`StoreError::ProjectRootInvalid`]
-    /// for `path`, SQLite failures, or corrupt rows.
-    pub async fn resolve_project_by_path(&self, path: &str) -> Result<Option<Project>, StoreError> {
-        let path = normalize_project_path(path)?;
-        let path = Path::new(&path);
-        let rows = sqlx::query(
-            "SELECT r.project_id, r.path, p.updated_at FROM project_root r \
-             JOIN project p ON p.id = r.project_id WHERE p.archived = 0",
-        )
-        .fetch_all(self.read_pool_checked()?)
-        .await?;
-        let mut best: Option<(usize, i64, String)> = None;
-        for row in rows {
-            let root: String = row.try_get("path")?;
-            let root = Path::new(&root);
-            if !path.starts_with(root) {
-                continue;
-            }
-            let candidate = (
-                root.components().count(),
-                row.try_get::<i64, _>("updated_at")?,
-                row.try_get::<String, _>("project_id")?,
-            );
-            if best.as_ref().is_none_or(|current| candidate > *current) {
-                best = Some(candidate);
-            }
-        }
-        let Some((_, _, raw_id)) = best else {
-            return Ok(None);
-        };
-        self.get_project(parse_project_id(&raw_id)?).await
-    }
-
     /// `EnsureProjectForPath`: the non-archived Project whose root contains
     /// `path` (longest root wins, ties by most recently updated —
     /// [`SessionStore::resolve_project_by_path`]'s rule, evaluated inside this

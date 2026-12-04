@@ -2014,34 +2014,6 @@ async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction
             assert_eq!(reducer_stats(&peer).await[3], read_count);
             drop((core, clean, confirmed));
 
-            if round == 0 {
-                let historical = store
-                    .read_projection_at(session, written[31].seq)
-                    .await
-                    .unwrap();
-                assert_eq!(historical.extensions[ID]["count"], 32);
-                let stable = store.read_projection_shared(session).await.unwrap();
-                assert_eq!(stable.extensions[ID]["count"], 2300);
-
-                let mut tx = store.begin_transaction().await.unwrap();
-                let pending = hya_store::append_event_in_transaction(
-                    &mut tx,
-                    session,
-                    reducer_event(session, "tick", Value::Null),
-                )
-                .await
-                .unwrap();
-                let inside = store
-                    .replay_projection_in_transaction(&mut tx, session)
-                    .await
-                    .unwrap();
-                assert_eq!(inside.last_seq, pending.seq.0);
-                assert_eq!(inside.extensions[ID]["count"], 2301);
-                tx.rollback().await.unwrap();
-                await_resident(&peer, 1, resident).await;
-                assert_eq!(store.read_projection_shared(session).await.unwrap(), stable);
-            }
-
             if index == 1 {
                 // Keep the session's log intact and force eviction on heap size.
                 let _ = store
@@ -2123,26 +2095,6 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
         .await
         .unwrap();
 
-    struct Legacy;
-    impl hya_native_v3_wire::domain::ProjectionReducer for Legacy {
-        fn bundle_id(&self) -> &str {
-            ID
-        }
-        fn fold_extension(
-            &self,
-            projection: &mut hya_native_v3_wire::domain::Projection,
-            _: SessionId,
-            kind: &str,
-            _: &Value,
-        ) {
-            if kind == "tick" {
-                projection
-                    .extensions
-                    .insert(ID.into(), json!({"count": 1, "padding": "x".repeat(1024)}));
-            }
-        }
-    }
-    store.register_projection_reducer(Arc::new(Legacy));
     let app = crate::server::router(crate::server::AppState::new(
         fixture.engine.clone(),
         Arc::new(AgentSpec {
@@ -2167,12 +2119,10 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
         serde_json::from_slice::<Value>(&reply.into_body().collect().await.unwrap().to_bytes())
             .unwrap()
     };
-    let legacy = get().await;
-
-    store.set_projection_reducers(hya_native_v3_wire::domain::ProjectionReducerRegistry::new());
     let native = || fixture.loaded.stateful_reducer().unwrap().unwrap();
     store.set_stateful_reducers(vec![native()]).unwrap();
     let _ = store.clone().with_projection_snapshot_interval(1);
+    let legacy = json!({ "extensions": { ID: {"count": 1.0, "padding": "x".repeat(1024)} } });
     assert_eq!(get().await["extensions"], legacy["extensions"]);
     let before = store.read_projection_core(session).await.unwrap();
     let mut transcript = store.track_transcript(session);
