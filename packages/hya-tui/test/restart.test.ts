@@ -7,7 +7,7 @@ import { transcriptViews } from "../src/state/messages"
 import { createAppStore } from "../src/state/store"
 
 /**
- * `hya serve restart` end to end at the controller (app/reconnect.ts's
+ * `hya server restart` end to end at the controller (app/reconnect.ts's
  * `serverStopping {restart}` path): the successor serves the same URL and
  * session, so the TUI must keep the session open on it, render the turn that
  * is durable there, and re-read everything the new daemon owns. The
@@ -281,7 +281,7 @@ test("after `serverStopping {restart}` the TUI attaches to the successor at the 
   // The stale turn is not running: the TUI does not wait on a turn the old server took with it.
   expect(h.store.state.running).toBe(false)
   // It said it was waiting, and it said where it landed.
-  expect(h.statuses).toContain("Backend restarting (hya serve restart) · waiting for the new one…")
+  expect(h.statuses).toContain("Backend restarting (hya server restart) · waiting for the new one…")
   expect(await h.statusWhere((body) => body.startsWith("Server moved"))).toBe("Server moved · now pid 4242")
 })
 

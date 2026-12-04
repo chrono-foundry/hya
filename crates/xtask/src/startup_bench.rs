@@ -1,7 +1,7 @@
 //! Startup waterfall bench for the 500ms full-sync / 100ms shell budgets.
 //!
 //! Modes:
-//! - `backend` — spawn `hya serve`, time until listen (and parse `HYA_STARTUP_TRACE`)
+//! - `backend` — spawn `hya server`, time until listen (and parse `HYA_STARTUP_TRACE`)
 //! - `parse` — parse marks from stdin or a file (for tests / offline analysis)
 //!
 //! `--db PATH` seeds every run with a copy of an existing database (the

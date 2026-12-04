@@ -37,7 +37,7 @@ For example, `curl -N 'http://127.0.0.1:8080/v2/events/stream?interactionsOnly=t
 sequenceDiagram
     participant TUI as Local TUI + Bridge<br/>(127.0.0.1:port + bridge token)
     participant Proxy as Untrusted hya proxy<br/>(Stateless Room Map)
-    participant Host as Backend relay_host<br/>(inside hya serve)
+    participant Host as Backend relay_host<br/>(inside hya server)
 
     Host->>Proxy: RegisterRoom (Ed25519 challenge signature + open_token hash)
     TUI->>Proxy: OpenStream (room_id + HMAC open_token over gRPC or WS)
@@ -46,7 +46,7 @@ sequenceDiagram
     TUI<<->>Host: Encrypted HTTP/1.1, SSE, PTY WS, or gRPC stream (Origin::Relay)
 ```
 
-1. **Identity & Link (`hya://host/room?t=auto#x25519_pub.psk`):** Derived from `<db>.relay-identity.json` (`0600`). `room_id` is `base32(sha256(ed25519_pub))[..26]`. Rotating the link (`hya serve relay rotate`) swaps `psk` and updates the proxy's open-token hash live, cutting off old links at the proxy before they even reach your machine.
+1. **Identity & Link (`hya://host/room?t=auto#x25519_pub.psk`):** Derived from `<db>.relay-identity.json` (`0600`). `room_id` is `base32(sha256(ed25519_pub))[..26]`. Rotating the link (`hya relay rotate`) swaps `psk` and updates the proxy's open-token hash live, cutting off old links at the proxy before they even reach your machine.
 2. **Stateless `hya proxy`:** Verifies Ed25519 room ownership and HMAC open tokens, enforces room/stream/bandwidth caps, and splices ciphertext bytes over either HTTP/2 gRPC or WebSocket (`t=auto` probes gRPC first and falls back to WebSocket behind proxies that strip trailers).
 3. **Loopback `hya bridge` & `Origin::Relay`:** The client bridge requires a random 256-bit `x-hya-bridge-token` on every local TCP connection so arbitrary local processes or web pages cannot hijack the tunnel. On the backend, decrypted requests carry `Origin::Relay`, which blocks browser `Origin`/`Sec-Fetch-*` headers, `Process.DisposeProcess`/`UpgradeProcess`, and loopback-only `RelayControl` RPCs.
 
@@ -61,7 +61,7 @@ sequenceDiagram
 
 - **Minimal core panes + dynamic bundle pane dispatch:** `src/state/panes.ts` and `src/components/paneRegistry.tsx` render only the five core panes (`conversation`, `composer`, `activity`, `status`, `layout`), delegate workspace slots (`projects`, `sessions`, `todos`, `context`, `jobs`) to `hya/basic-tui-components`, and dispatch all domain panes (`hya/multi-agent#subagents`, `hya/multi-agent#subagent-viewer`, `hya/workflow#workflows`, or third-party `<bundleId>#<paneId>`) generically via the `extension` pane kind.
 - **v2-only layout persistence:** Saved `tui-state.json` `paneLayout` trees strictly require schema `version: 4` (n-ary containers with core/bundled/extension leaf kinds). Legacy v1→v2 `tui.json`/`tui.toml` migration lives exclusively in `crates/hya-migration`, never in `packages/hya-tui`.
-- **Hot supervisor reload:** Bare `hya` launches `packages/hya-tui` under a tiny wrapper (`src/supervisor.ts`). After `hya serve restart` (or `/reload-tui`), the TUI restarts its own JS bundle in place while keeping your open session ID and unsent composer draft intact.
+- **Hot supervisor reload:** Bare `hya` launches `packages/hya-tui` under a tiny wrapper (`src/supervisor.ts`). After `hya server restart` (or `/reload-tui`), the TUI restarts its own JS bundle in place while keeping your open session ID and unsent composer draft intact.
 - **Confined TUI extensions:** Bundle `tui:` extensions (`api_version: 2`, `sdk: "2.0.0"`) run in a separate child process (`packages/hya-tui-sdk`) inside QuickJS WebAssembly VMs (64 MiB cap, 2s call deadline) or trusted JSC realms, wrapped in Linux Landlock + seccomp or macOS `sandbox_init`.
 - **Zero-bundle bare startup (`hya --bare`):** When `GET /v2/tui-extensions` advertises an empty catalog, `ExtensionManager.settled()` resolves immediately without waiting for `hya/basic-tui-components`. `visiblePaneRoot` and `statusLineShown` gracefully collapse unavailable bundled sidebar panes (`projects`, `sessions`, `todos`, `context`, `jobs`, and `extension` panes) back to `chatPaneLayout()` (`conversation` + `activity` + `composer` + status line) with zero `"Loading…"` or missing-pane placeholders, while core overlays (`ProviderView`, `McpView`, `SkillsView`, `BundlesView`, `RulesView`, `DiffView`) remain operational.
 

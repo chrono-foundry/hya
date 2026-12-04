@@ -113,7 +113,7 @@ export type BackendSetup = {
   /** `agents.<id>.model` pins in the backend config, by agent id (docs/configuration.md). */
   agentModels?: Record<string, string>
   mcpServers?: Record<string, McpServerOption>
-  /** Pass `--bare` to `hya serve` (zero built-in bundles, `hya-bare` agent). */
+  /** Pass `--bare` to `hya server` (zero built-in bundles, `hya-bare` agent). */
   bare?: boolean
   /** Pre-trust the isolated workspace directory in `permissions.toml` (default `true`). Set `false` to exercise untrusted startup. */
   trustProject?: boolean
@@ -236,7 +236,7 @@ export async function startBackend(root: string, setup: BackendSetup): Promise<{
     child.stdout!.on("data", onData)
     child.stderr!.on("data", (chunk: Buffer) => (output += chunk.toString()))
     child.once("error", reject)
-    child.once("exit", (code) => reject(new Error(`hya serve exited (${code}): ${output.slice(-2000)}`)))
+    child.once("exit", (code) => reject(new Error(`hya server exited (${code}): ${output.slice(-2000)}`)))
   })
 }
 

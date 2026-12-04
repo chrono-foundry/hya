@@ -173,9 +173,9 @@ export interface ControllerOptions {
    * `--server` without `--db`: the streams just keep retrying it.
    */
   reconnect?: () => Promise<ServerSwitch>
-  /** Find the database's running server without starting one (src/launch.ts `findRunningServer`): how a stopped TUI notices a server another client started, and how it follows `hya serve restart`. */
+  /** Find the database's running server without starting one (src/launch.ts `findRunningServer`): how a stopped TUI notices a server another client started, and how it follows `hya server restart`. */
   find?: () => Promise<ServerSwitch | undefined>
-  /** Called once the TUI followed `hya serve restart` to the successor (app/reconnect.ts `onRestarted`): app/run.tsx reloads the TUI's code then. */
+  /** Called once the TUI followed `hya server restart` to the successor (app/reconnect.ts `onRestarted`): app/run.tsx reloads the TUI's code then. */
   onRestarted?: () => void
   /** Health probe of a server URL (default src/launch.ts `probeHealth`, with the client's bridge token for its own URL). */
   probe?: (url: string) => Promise<boolean>
@@ -232,7 +232,7 @@ type FileRead = { size: number; data?: string } | { error: string }
 const fileLookupLimit = 50
 export const fileSuggestionLimit = 8
 
-export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "start hya serve", preferencesPath, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, interceptSubmit, structure, reloadTui }: ControllerOptions) {
+export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client)
 
   /** Asks a desktop notification was considered for: the open tree's asks arrive on both streams. */
@@ -1399,7 +1399,7 @@ export { bridgeExitedStatus } from "./backendLifecycle"
 export const bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again"
 
 /** Status shown when a prompt or shell command is submitted while the backend is stopped on purpose. */
-export const stoppedPromptStatus = "Not sent · the backend is stopped (hya serve stop) · /reconnect starts it again"
+export const stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
 
 /** Status shown when a prompt is submitted in a subagent's read-only view. */
 export { revertReadOnlyStatus as readOnlyStatus } from "./revert"

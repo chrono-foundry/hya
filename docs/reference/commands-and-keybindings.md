@@ -135,7 +135,7 @@ for each mode's behavior.
 | `/layout ...` | Manage panes in the `workspace` preset (`split`, `focus`, `close`, `reset`, `show`). |
 | `/reload` (`/reload-<target>`) | Hot-reload all resources (or just `-config`, `-keybindings`, `-theme`, `-bundles`, `-extensions`, `-mcp`, `-commands`, `-skills`, `-context`, `-layout`, `-tui`). |
 | `/refresh` | Re-fetch sessions, messages, models, skills, and commands from the server. |
-| `/reconnect` | Reconnect to (or restart) the local database daemon after `hya serve stop`. |
+| `/reconnect` | Reconnect to (or restart) the local database daemon after `hya server stop`. |
 | `/connect-remote [<link>]` / `/disconnect-remote` | Switch this TUI to a remote backend over a `hya://` relay link, or return to the local daemon. |
 | `/api [METHOD /v2/path [JSON]]` | Browse `/v2` endpoints or send a raw JSON API call directly against the connected server. |
 

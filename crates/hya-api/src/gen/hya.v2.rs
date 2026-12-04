@@ -7380,10 +7380,10 @@ pub struct ProjectsUpdated {}
 /// Why the server is going away.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerStopping {
-    /// `stop`: stopped on purpose (`hya serve stop`); do not start another.
-    /// `restart`: `hya serve restart`; a new server of the same database
+    /// `stop`: stopped on purpose (`hya server stop`); do not start another.
+    /// `restart`: `hya server restart`; a new server of the same database
     /// follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything
-    /// else (a foreground `hya serve` interrupted, a supervisor); treat like
+    /// else (a foreground `hya server` interrupted, a supervisor); treat like
     /// `stop`. A stream that ends without this frame lost its server
     /// unexpectedly (crash, kill, network).
     #[prost(string, tag = "1")]
@@ -9786,7 +9786,7 @@ pub struct Bootstrap {
     pub sessions_cursor: ::prost::alloc::string::String,
     /// `AGENTS.md` files a full-mode session in this directory reads into its
     /// initial context, parent first (from the directory up to `$HOME`).
-    /// Empty without a directory scope and with `hya serve --pure`.
+    /// Empty without a directory scope and with `hya server run --pure`.
     #[prost(message, repeated, tag = "13")]
     pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
 }
@@ -12311,7 +12311,7 @@ pub mod pty_client_frame {
         Ping(bool),
         /// A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host
         /// stores it and answers `uploaded` with its path or `upload_failed`;
-        /// `hya serve` PTY sessions always answer `upload_failed`.
+        /// `hya server` PTY sessions always answer `upload_failed`.
         #[prost(message, tag = "5")]
         Upload(super::PtyUpload),
     }

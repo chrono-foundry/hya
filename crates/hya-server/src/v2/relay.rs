@@ -206,7 +206,7 @@ async fn link(
     let Some(link) = st.relay.link() else {
         return Err(V2Error::new(
             Code::FailedPrecondition,
-            "not connected to a relay (hya serve relay connect <url>)",
+            "not connected to a relay (hya relay connect <url>)",
         ));
     };
     Ok(Json(pb::RelayLinkResponse {

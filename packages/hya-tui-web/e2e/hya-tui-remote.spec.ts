@@ -1,5 +1,5 @@
 // `/connect-remote` and `/disconnect-remote` (docs/tui.md "Remote backends"):
-// a real `hya proxy`, a real `hya serve --relay … --relay-ephemeral` behind
+// a real `hya proxy`, a real `hya server run --relay … --relay-ephemeral` behind
 // it, and a TUI on its own local daemon that moves to the remote through its
 // `hya bridge` child and back. The link is a secret: it must not be left in
 // the terminal after it was submitted.

@@ -1,4 +1,4 @@
-// hya-specific fixtures: an isolated `hya serve` on the offline echo model
+// hya-specific fixtures: an isolated `hya server` on the offline echo model
 // (or, when a spec opts in, a scripted fake OpenAI model on the Chat
 // Completions or Responses protocol) and the
 // argv that runs packages/hya-tui against it. The host itself stays generic;
@@ -109,7 +109,7 @@ export type Workspace = {
   root: string
   /** Workspace directory, passed to the TUI as `--dir`. */
   dir: string
-  /** Environment for the TUI (and so its `hya serve`): isolated HOME/XDG, `HYA_BIN`. */
+  /** Environment for the TUI (and so its `hya server`): isolated HOME/XDG, `HYA_BIN`. */
   env: Record<string, string>
 }
 
@@ -125,7 +125,7 @@ type Options = {
   /**
    * Project bundles for the isolated backend, by directory name
    * (`test.use({ projectBundles: { approver: approverBundle({...}) } })`),
-   * written to `<backend.dir>/.hya/bundles/<name>/` before `hya serve`
+   * written to `<backend.dir>/.hya/bundles/<name>/` before `hya server`
    * starts. An object, not an array (see `FakeModelOption`). Unset (the
    * default) writes none.
    */
@@ -135,7 +135,7 @@ type Options = {
   /**
    * Stdio MCP servers for the isolated backend's config `mcp:` map, by
    * server name (`test.use({ mcpServers: { many: { command: mcpToolsServer(40) } } })`);
-   * `hya serve` connects them at startup. Unset (the default) writes
+   * `hya server` connects them at startup. Unset (the default) writes
    * `mcp: {}`.
    */
   mcpServers: Record<string, McpServerOption> | undefined
@@ -147,7 +147,7 @@ type Options = {
    * Unset (the default) writes nothing, so the TUI uses its default preset.
    */
   preset: string | undefined
-  /** Start the isolated `hya serve` with `--bare` (zero built-in bundles). */
+  /** Start the isolated `hya server` with `--bare` (zero built-in bundles). */
   bare: boolean | undefined
 }
 
@@ -399,7 +399,7 @@ export function toolCardBlock(icon: "✓" | "✗" | "◌" | "○", tool: string,
 /**
  * One pid per running TUI among `pids` (matching TUI processes): a TUI is a
  * supervisor plus the app it runs with the same command line (docs/tui.md
- * "Hot update after `hya serve restart`"), so only the processes whose parent
+ * "Hot update after `hya server restart`"), so only the processes whose parent
  * is not one of `pids` count.
  */
 export function tuiInstances(pids: readonly number[]): number[] {
@@ -411,7 +411,7 @@ export function tuiInstances(pids: readonly number[]): number[] {
 
 /**
  * `tui()` arguments that run packages/hya-tui with no `--server`, so it
- * starts its own `hya serve` (`HYA_BIN` = the binary under test) in
+ * starts its own `hya server` (`HYA_BIN` = the binary under test) in
  * `workspace.dir` with the workspace's isolated environment: its default
  * database lands under the workspace's `XDG_STATE_HOME`, so `--continue`
  * sees the sessions of earlier launches in the same test.
@@ -428,7 +428,7 @@ export function workspaceDb(workspace: Workspace): string {
   return join(workspace.env.XDG_STATE_HOME!, "hya", "sessions.db")
 }
 
-/** `hya serve <args> --db <workspace db>` with the workspace environment; stdout, stderr, and exit code. */
+/** `hya server <args> --db <workspace db>` with the workspace environment; stdout, stderr, and exit code. */
 export function daemon(workspace: Workspace, args: string[]): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const { HYA_MODEL: _model, ...inherited } = process.env
   return new Promise((resolve, reject) => {
@@ -442,7 +442,7 @@ export function daemon(workspace: Workspace, args: string[]): Promise<{ stdout: 
   })
 }
 
-/** The workspace daemon's `hya serve status --json`, or `undefined` when none runs. */
+/** The workspace daemon's `hya server status --json`, or `undefined` when none runs. */
 export async function daemonStatus(workspace: Workspace): Promise<{ url: string; pid: number; version: string; startedAt: number } | undefined> {
   const result = await daemon(workspace, ["status", "--json"])
   return result.code === 0 ? JSON.parse(result.stdout.trim()) : undefined

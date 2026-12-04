@@ -1,9 +1,9 @@
 /**
  * Entry point: `bun packages/hya-tui/src/main.ts [--server URL | --grpc HOST:PORT] [--dir PATH] [--hya PATH] [--db PATH] [--continue | --session ID | --resume [ID]] [--web-tab]`
- * (src/cli.ts `usage`). Without either explicit transport the TUI starts its own `hya serve` (src/launch.ts).
+ * (src/cli.ts `usage`). Without either explicit transport the TUI starts its own `hya server` (src/launch.ts).
  *
  * One file, two roles (src/reload.ts): the Bun supervisor (src/supervisor.ts)
- * starts this file again as the app and reloads it after `hya serve restart`.
+ * starts this file again as the app and reloads it after `hya server restart`.
  * The supervisor sets `HYA_TUI_RELOAD_FILE` to mark the app process.
  */
 import { startupMark } from "./startup"

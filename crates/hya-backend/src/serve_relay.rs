@@ -1,7 +1,7 @@
-//! The relay side of `hya serve` (ADR-0025; docs/relay.md "Hosting a
+//! The relay side of `hya server` (ADR-0025; docs/relay.md "Hosting a
 //! backend on a relay"): turning `--relay …` flags into connector settings,
-//! recording them in the discovery file so `hya serve restart` rejoins, and
-//! the `hya serve relay connect|disconnect|status|link|rotate` client of the
+//! recording them in the discovery file so `hya server restart` rejoins, and
+//! the `hya relay connect|disconnect|status|link|rotate` client of the
 //! running backend's loopback-only `RelayControl` rpcs.
 
 use std::path::{Path, PathBuf};
@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use crate::cli_args::{RelayCommand, RelayFlags};
 use crate::db_lock::{self, DiscoveredRelay};
 
-/// Exit status of `hya serve relay …` when no server runs or an rpc fails.
+/// Exit status of `hya relay …` when no server runs or an rpc fails.
 pub(crate) const EXIT_RELAY_FAILED: i32 = 1;
 
-/// The marker in front of the relay link `hya serve --relay` prints once on
-/// stderr (and `hya serve start|restart --relay`).
+/// The marker in front of the relay link `hya server run --relay` prints once on
+/// stderr (and `hya server start|restart --relay`).
 pub(crate) const LINK_MARKER: &str = "hya relay link:";
 
 /// `path` made absolute against the current directory.
@@ -108,7 +108,7 @@ pub(crate) fn flags_of(relay: &DiscoveredRelay) -> RelayFlags {
     }
 }
 
-/// The relay flags of the daemon `hya serve restart` starts: the ones given
+/// The relay flags of the daemon `hya server restart` starts: the ones given
 /// to `restart`, else the relay the old backend was joined to.
 pub(crate) fn restart_flags(explicit: RelayFlags, old: Option<&DiscoveredRelay>) -> RelayFlags {
     if explicit.relay.is_some() {
@@ -185,7 +185,7 @@ fn state_word(status: &Value) -> String {
         .to_ascii_lowercase()
 }
 
-/// The human `hya serve relay status` lines.
+/// The human `hya relay status` lines.
 pub(crate) fn status_lines(status: &Value) -> Vec<String> {
     let state = state_word(status);
     // Values may carry text from the relay (`lastError`): no terminal

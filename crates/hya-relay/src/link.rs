@@ -233,7 +233,7 @@ impl WsRoute {
 
 /// Where a relay is published: TLS or plaintext, host, port, path prefix.
 ///
-/// This is the public address given to `hya serve --relay`, never the
+/// This is the public address given to `hya server run --relay`, never the
 /// proxy's own listen address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RelayAddress {

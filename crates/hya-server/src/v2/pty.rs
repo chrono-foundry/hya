@@ -272,11 +272,11 @@ async fn handle_client_frame(st: &ServerState, id: &str, text: &str) -> Option<S
     }
 }
 
-/// `hya serve` PTY sessions store no uploads (ADR-0037: only the WebUI host does).
+/// `hya server` PTY sessions store no uploads (ADR-0037: only the WebUI host does).
 pub(crate) fn upload_refused(id: String) -> ServerFrame {
     ServerFrame::UploadFailed(pb::PtyUploadFailed {
         id,
-        reason: "uploads are not supported by hya serve PTY sessions".to_owned(),
+        reason: "uploads are not supported by hya server PTY sessions".to_owned(),
     })
 }
 
@@ -314,7 +314,7 @@ mod tests {
         let text = serde_json::to_string(&reply).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"uploadFailed":{"id":"u1","reason":"uploads are not supported by hya serve PTY sessions"}}"#
+            r#"{"uploadFailed":{"id":"u1","reason":"uploads are not supported by hya server PTY sessions"}}"#
         );
     }
 }

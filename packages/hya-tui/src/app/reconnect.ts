@@ -1,7 +1,7 @@
 /**
  * Losing the server (ADR-0023; docs/tui.md "When the server goes away"): the
  * backend is a daemon that outlives its clients, but it can be stopped
- * (`hya serve stop`/`restart`) or crash. A TUI that knows its database
+ * (`hya server stop`/`restart`) or crash. A TUI that knows its database
  * (`--db`, or the one-command launch) then finds or starts the next server.
  *
  * `lost()` runs when a live stream fails or ends. A stream can drop for a
@@ -9,7 +9,7 @@
  * when `GET /v2/health` fails `probes` times, `gapMs` apart (a server that is
  * shutting down answers `unavailable`, which fails the probe at once). Then
  * `reconnect()` runs the launch's attach-or-start (src/launch.ts
- * `connectOrStart`: the discovery file, else `hya serve start`) and
+ * `connectOrStart`: the discovery file, else `hya server start`) and
  * `switchTo()` moves the client to the result: new base URL, both streams
  * resubscribed, the open session's transcript, pending asks, and catalogs
  * reloaded. Calls while one runs join it (both streams fail together). A
@@ -21,12 +21,12 @@
  * stream, which the controller passes to `stopping()` before the stream
  * ends.
  *
- * - `stop` (`hya serve stop`), `signal`, or an unknown reason: nothing is
- *   started. The TUI is *stopped*: it says `Backend stopped (hya serve
+ * - `stop` (`hya server stop`), `signal`, or an unknown reason: nothing is
+ *   started. The TUI is *stopped*: it says `Backend stopped (hya server
  *   stop) · /reconnect starts it again`, refuses prompts, and only looks
  *   (`find`, never start) for a server another client started, attaching
  *   to it when one appears.
- * - `restart` (`hya serve restart`): wait up to `restartWaitMs` (60 s) for
+ * - `restart` (`hya server restart`): wait up to `restartWaitMs` (60 s) for
  *   the next server of the database (`find`) and attach to it; never start
  *   one. If none comes, the TUI is stopped. After the attach `onRestarted`
  *   lets the TUI reload its own code (src/reload.ts).
@@ -65,7 +65,7 @@ export interface ReconnectorOptions {
   status(text: string): void
   /** The TUI entered (`true`) or left (`false`) the stopped state. */
   onStopped?(stopped: boolean): void
-  /** Attached to the successor after `restart` (`hya serve restart`): the TUI reloads its own code then (src/reload.ts). */
+  /** Attached to the successor after `restart` (`hya server restart`): the TUI reloads its own code then (src/reload.ts). */
   onRestarted?(next: ServerSwitch): void
   sleep?: (ms: number) => Promise<void>
   now?: () => number
@@ -86,12 +86,12 @@ export function switchNotice(next: ServerSwitch): string {
 
 /** The status notice of a TUI whose server was stopped on purpose (`reason` from `serverStopping`). */
 export function stoppedNotice(reason: string): string {
-  const why = reason === "stop" ? "hya serve stop" : reason
+  const why = reason === "stop" ? "hya server stop" : reason
   return `Backend stopped (${why}) · /reconnect starts it again`
 }
 
-export const restartWaitNotice = "Backend restarting (hya serve restart) · waiting for the new one…"
-export const restartGoneNotice = "Backend did not come back after hya serve restart · /reconnect starts it again"
+export const restartWaitNotice = "Backend restarting (hya server restart) · waiting for the new one…"
+export const restartGoneNotice = "Backend did not come back after hya server restart · /reconnect starts it again"
 
 const bare = (url: string): string => url.replace(/\/+$/, "")
 
@@ -265,7 +265,7 @@ export function createReconnector({
     busy: (): boolean => running !== undefined,
     /** A reconnect or attachment is underway. Passive health checks and daemon lookups do not count. */
     switching: (): boolean => switching,
-    /** Stopped on purpose (`hya serve stop`): prompts are refused and nothing is started until `/reconnect`. */
+    /** Stopped on purpose (`hya server stop`): prompts are refused and nothing is started until `/reconnect`. */
     stopped: (): boolean => stopped,
   }
 }

@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::common::{Scratch, TestResult, hya_bin};
 
 /// Write `main.ts` and the fixture LSP config under `scratch`, start
-/// `hya serve` with `config_yaml`, and request workspace symbols for `qaSymbol`.
+/// `hya server` with `config_yaml`, and request workspace symbols for `qaSymbol`.
 async fn symbols_response(
     scratch: &Scratch,
     config_yaml: &str,

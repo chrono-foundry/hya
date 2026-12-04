@@ -10,8 +10,8 @@
  *   (`{url, pid, version, startedAt}`) once listening. The TUI attaches when
  *   that pid is alive and `GET /v2/health` answers `ok` (a server that is
  *   shutting down answers `unavailable`).
- * - Start (`startDaemon`): otherwise it runs `hya serve start --json --db
- *   <db>` in `--dir`, which starts `hya serve` detached (own session, output
+ * - Start (`startDaemon`): otherwise it runs `hya server start --json --db
+ *   <db>` in `--dir`, which starts `hya server` detached (own session, output
  *   to `<db>.server.log`), waits until it answers, and prints
  *   `{url, pid, version, startedAt, db, log, started}`. The lock arbitrates
  *   races between clients; `started` is false when another client's daemon
@@ -82,13 +82,13 @@ export function initialSessionId(sessions: readonly SessionInfo[], startup: { co
 
 export interface DaemonOptions {
   bin: string
-  /** Working directory of `hya serve start` (a relative `db` resolves against it); the daemon it starts runs in the home directory. */
+  /** Working directory of `hya server start` (a relative `db` resolves against it); the daemon it starts runs in the home directory. */
   directory: string
   db: string
   env?: Record<string, string | undefined>
 }
 
-/** What `hya serve start --json` reports: the running daemon, and whether this call started it. */
+/** What `hya server start --json` reports: the running daemon, and whether this call started it. */
 export interface DaemonInfo {
   url: string
   pid: number
@@ -142,7 +142,7 @@ export interface DiscoveryInfo {
 
 /**
  * `<db>.lock` and `<db>.server.json` for `db` as `hya` resolves it:
- * relative to `directory` (where `hya serve start` runs), with the directory
+ * relative to `directory` (where `hya server start` runs), with the directory
  * canonicalized the way `hya` does. `undefined` for stores that are not
  * locked (in-memory, SQLite URIs).
  */
@@ -243,7 +243,7 @@ export interface Connection {
 
 /**
  * Attach to the running server of `options.db`, else start the daemon
- * (`hya serve start`, which also resolves races between clients).
+ * (`hya server start`, which also resolves races between clients).
  */
 export async function connectOrStart(options: DaemonOptions, deps: LaunchDeps = {}): Promise<Connection> {
   const { db, directory } = options

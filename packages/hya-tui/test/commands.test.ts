@@ -829,7 +829,7 @@ test("/status names the session a fork came from", async () => {
 
 test("/reconnect finds or starts the backend now", async () => {
   const { calls, run, registry } = harness()
-  expect(registry.get("/reconnect")?.description).toContain("hya serve stop")
+  expect(registry.get("/reconnect")?.description).toContain("hya server stop")
   await run("/reconnect")
   expect(calls).toEqual(["reconnect"])
 })

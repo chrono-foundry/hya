@@ -2,7 +2,7 @@
 // Chat Completions and Responses API SSE framing, tool calls, reasoning,
 // usage/title isolation, route matching, HTTP error steps, model listing,
 // and live hang lifecycle (timeout, abort cancellation, stop cleanup).
-// Runs in-process over loopback HTTP without spawning `hya serve` or a PTY.
+// Runs in-process over loopback HTTP without spawning `hya server` or a PTY.
 import { describe, expect, test } from "bun:test"
 import {
   hangStep,

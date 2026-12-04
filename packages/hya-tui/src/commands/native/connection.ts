@@ -56,7 +56,7 @@ export const connectionCommands: CommandSpec[] = [
   },
   {
     name: "/reconnect",
-    description: "Find or start the backend now (after hya serve stop)",
+    description: "Find or start the backend now (after hya server stop)",
     run: ({ actions }) => actions.reconnect(),
   },
   {

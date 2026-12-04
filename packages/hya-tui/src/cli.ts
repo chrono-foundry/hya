@@ -2,7 +2,7 @@
 import { resolve } from "node:path"
 
 export interface Options {
-  /** Base URL of a running `hya serve`; unset with no `--grpc` = the TUI finds or starts its database's daemon (src/launch.ts). */
+  /** Base URL of a running `hya server`; unset with no `--grpc` = the TUI finds or starts its database's daemon (src/launch.ts). */
   server?: string
   /** Direct hya.v2 gRPC listener (`--grpc HOST:PORT`); no daemon is started. */
   grpc?: string
@@ -60,9 +60,9 @@ export const usage = `Usage: bun packages/hya-tui/src/main.ts [options]
 
 Without --server or --grpc the TUI uses the backend daemon of --db: the server already
 running on it (its <db>.server.json answers), else a new one it starts with
-\`hya serve start\` (detached, in the home directory). The daemon keeps
-running after the TUI exits; \`hya serve stop\` stops it, and the TUI then
-starts nothing until /reconnect. After \`hya serve restart\` it attaches to
+\`hya server start\` (detached, in the home directory). The daemon keeps
+running after the TUI exits; \`hya server stop\` stops it, and the TUI then
+starts nothing until /reconnect. After \`hya server restart\` it attaches to
 the new daemon; after a crash it finds or starts the next one.
 
 Options:

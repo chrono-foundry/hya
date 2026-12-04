@@ -1,5 +1,5 @@
 //! The relay client: both bindings toward a `hya proxy`, shared by the host
-//! connector (inside `hya serve`) and the client bridge.
+//! connector (inside `hya server`) and the client bridge.
 //!
 //! [`RelayClient`] turns a [`RelayAddress`] into relay streams:
 //! [`RelayClient::open`] (client side of a data stream, returned once the

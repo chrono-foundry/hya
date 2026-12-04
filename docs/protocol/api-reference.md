@@ -1762,7 +1762,7 @@ Why the server is going away.
 
 | Field | Type | Description |
 |---|---|---|
-| `reason` (1) | `string` | `stop`: stopped on purpose (`hya serve stop`); do not start another. `restart`: `hya serve restart`; a new server of the same database follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya serve` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
+| `reason` (1) | `string` | `stop`: stopped on purpose (`hya server stop`); do not start another. `restart`: `hya server restart`; a new server of the same database follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya server` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
 
 ### `PartsAdded`
 
@@ -2590,7 +2590,7 @@ One-round-trip startup snapshot for frontends.
 | `interactions` (9) | `repeated Interaction` | Pending permission/question requests across sessions. |
 | `saved_rules` (10) | `repeated SavedRule` | Saved permission rules. |
 | `sessions_cursor` (12) | `string` | Cursor for the session list; fetch sessions with `Session.List`. |
-| `context_files` (13) | `repeated ContextFile` | `AGENTS.md` files a full-mode session in this directory reads into its initial context, parent first (from the directory up to `$HOME`). Empty without a directory scope and with `hya serve --pure`. |
+| `context_files` (13) | `repeated ContextFile` | `AGENTS.md` files a full-mode session in this directory reads into its initial context, parent first (from the directory up to `$HOME`). Empty without a directory scope and with `hya server run --pure`. |
 
 ### `ContextFile`
 
@@ -2898,7 +2898,7 @@ Client-to-server terminal frame.
 | `input` (1) | `oneof `frame`: bytes` | Terminal input bytes (keystrokes, paste). |
 | `resize` (2) | `oneof `frame`: PtyResize` | Terminal resize. |
 | `ping` (3) | `oneof `frame`: bool` | Liveness ping. |
-| `upload` (5) | `oneof `frame`: PtyUpload` | A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host stores it and answers `uploaded` with its path or `upload_failed`; `hya serve` PTY sessions always answer `upload_failed`. |
+| `upload` (5) | `oneof `frame`: PtyUpload` | A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host stores it and answers `uploaded` with its path or `upload_failed`; `hya server` PTY sessions always answer `upload_failed`. |
 
 ### `PtyUpload`
 
