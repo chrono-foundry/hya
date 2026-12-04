@@ -1,2 +1,6 @@
 [alias]
 build-core = "build -p hya-backend --bin hya"
+
+[build]
+# Parallel rustc frontend: hya-backend is one large crate on the critical path.
+rustflags = ["-Zthreads=8"]

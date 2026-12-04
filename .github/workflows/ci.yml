@@ -32,10 +32,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Rust >= 1.90 defaults to bundled rust-lld on x86_64-unknown-linux-gnu
+  # -Zthreads=8: parallel rustc frontend on the pinned nightly; steps that use
+  # the 1.91 MSRV toolchain drop it. Rust >= 1.90 defaults to bundled rust-lld on x86_64-unknown-linux-gnu
   # (workspace MSRV is 1.91), so leaving the default linker enables fast LLD
   # linking without installing a system linker package.
-  RUSTFLAGS: "-D warnings"
+  RUSTFLAGS: "-D warnings -Zthreads=8"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
@@ -183,7 +184,7 @@ jobs:
           HYA_V3_CONFORMANCE_LIBRARY: ${{ github.workspace }}/target/debug/examples/libnative_v3.so
         run: |
           rustup toolchain install 1.91.0 --profile minimal
-          cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
+          RUSTFLAGS="-D warnings" cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3
           cargo run --locked -p hya-backend --bin hya-abi-v3-conformance -- "$HYA_V3_CONFORMANCE_LIBRARY"
           cargo test --locked -p hya-backend --lib sdk_example_uses_real_tool_conduit -- --ignored
       # Frontend-only changes still need the core binaries for the PTY gate.
